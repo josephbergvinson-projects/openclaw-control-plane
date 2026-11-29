@@ -316,6 +316,14 @@ class RuntimeReconstructionTests(unittest.TestCase):
                     self.assertFalse((self.checkout / "native-package-artifacts").exists())
             opener.assert_not_called()
 
+    def test_companion_can_restore_its_exact_assertion_baseline(self) -> None:
+        path = "config/assertion-safety-baseline.txt"
+        RUNTIME.validate_companion_paths(frozenset({path}), allow_delta_metadata=True)
+        with self.assertRaises(RUNTIME.ReconstructionError):
+            RUNTIME.validate_companion_paths(frozenset({path}))
+        with self.assertRaises(RUNTIME.ReconstructionError):
+            RUNTIME.validate_companion_paths(frozenset({path + ".bak"}), allow_delta_metadata=True)
+
     def test_companion_dependency_delta_refuses_inexact_paths_before_any_source_change(self) -> None:
         package, _ = self.companion_package(restore_native_dependencies=True)
         invalid = [package.companion.delta_paths - {name} for name in RUNTIME.NATIVE_DELTA_PATHS]

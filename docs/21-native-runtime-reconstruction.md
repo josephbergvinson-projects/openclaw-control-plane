@@ -71,7 +71,9 @@ of exact relative source paths under `apps/`, `src/`, `extensions/`, `test/`,
 `docs/`, `scripts/`, `packages/` or `skills/`. A companion delta may also declare
 the root files `pnpm-lock.yaml` and `pnpm-workspace.yaml`, allowing the
 companion to restore its own dependency declarations after the distribution
-overlay. Other root files are refused. Traversal, control characters, Git metadata
+overlay. A delta can also restore the companion’s original
+`config/assertion-safety-baseline.txt` when the gateway tightens its assertion
+checks. Fixture normalization excludes this path. Other root files are refused. Traversal, control characters, Git metadata
 and dependency-store paths are refused. Extra or omitted patch paths fail before
 source application or archive retrieval. A target-tree mismatch still fails after
 application and leaves
