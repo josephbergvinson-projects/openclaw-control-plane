@@ -51,6 +51,12 @@ The pinned source's `WORKSPACE_BOOTSTRAP_FILENAMES` in `src/agents/workspace-boo
 
 In an ordinary chat, OpenClaw includes the eligible `USER.md` in the first model input under a separate 4,000-character cap. Local tool conventions belong under `## Tools` in `AGENTS.md`. The capability resolver reads its registry on demand. Heartbeat instructions live in the monitoring job’s scratch. [Workspace files](https://docs.openclaw.ai/concepts/agent-workspace) · [User model](https://docs.openclaw.ai/concepts/user-model) · [Heartbeat](https://docs.openclaw.ai/gateway/heartbeat)
 
+To check the preference budget, start a fresh conversation and compare the
+eligible file on disk with its text in the **first request sent to the model**,
+before any memory lookup. A provider can receive exactly what the gateway
+assembled even when assembly clipped the file. A later field release also
+rejected an over-limit profile edit and preserved the previous file.
+
 The `filterBootstrapFilesForSession` implementation applies two separate decisions: privacy filtering and the session-specific filename allowlist.
 
 | Session classification | Relevant behavior |
