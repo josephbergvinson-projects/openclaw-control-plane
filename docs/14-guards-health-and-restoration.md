@@ -63,6 +63,13 @@ These descriptions need not become another runtime state machine. Native task/se
 
 Use fresh process identity, start time and current probes for a current-outage claim. Keep historical logs and old receipts as context. Evidence from a previous release or a previous command under the same job ID cannot automatically certify the current one.
 
+A gateway can serve requests while startup recovery has failed. In a field
+incident, one obsolete worker database interrupted the recovery pass and the
+gateway still reported ready. Check the recovery outcome, the stores eligible
+for recovery and any workers that were active across the restart. On the
+corrected release the pass finished and the historical receipts remained
+intact. That restart had no active production child to resume.
+
 ## Registered Google account checks
 
 The exported daily/weekly health path enumerates provisioned `provider-oauth`

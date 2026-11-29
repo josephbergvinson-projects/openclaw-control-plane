@@ -7,6 +7,7 @@ the runtime records establish what executed and whether delivery succeeded.
 ## On this page
 
 - [Separate three events](#separate-three-events)
+- [Discord recovery after downtime](#discord-recovery-after-downtime)
 - [One clear result](#one-clear-result)
 - [Discord goal commands](#discord-goal-commands)
 - [Progress should reduce uncertainty](#progress-should-reduce-uncertainty)
@@ -28,6 +29,28 @@ the runtime records establish what executed and whether delivery succeeded.
 A transcript may contain generated responses and delivery mirrors. Count actual
 destination messages when checking duplicates, and inspect the intended account,
 channel and thread when checking a missing final.
+
+## Discord recovery after downtime
+
+A field release newer than the [public R96 build](../runtime/README.md) keeps a
+durable inventory of observed channels and threads across restarts. The earlier
+checkpoint kept at most 64 entries. In a comparison with 73 channels,
+all 73 survived reopening the new store. In a live restart, a message sent
+during downtime received one final reply in its original thread.
+
+On reconnect, the receiver checks for new history in eligible channels. If a
+previously observed channel returns Discord’s `Unknown Channel`, the receiver
+looks for a matching channel or thread deletion in the same server’s audit
+log. It removes the observed entry only after confirming the deletion. If
+access is denied, a lookup fails or the audit has no matching record, it
+retains the entry. Explicitly configured destinations keep their configuration.
+A deletion during the outage leaves a gap for messages posted before deletion.
+
+Read the recovery summary alongside the destination thread. Channel records
+examined, changed channels inspected, inputs admitted and unavailable histories
+measure different things. Coverage excludes newly archived threads, previously
+unobserved direct messages and conversations outside the configured ownership
+scope.
 
 ## One clear result
 

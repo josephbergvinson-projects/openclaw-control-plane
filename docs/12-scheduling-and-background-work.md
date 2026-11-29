@@ -134,6 +134,17 @@ run link when counting matches. Check authored links and any text added by the
 sender. This catches both a duplicate lacking a tracking link and an unwanted
 footer on an otherwise correct report.
 
+For an isolated job that starts a background command, check which session
+collects its exit and output. In a later field test, the initiating job collected
+both and the primary chat received no completion event. A delegated worker
+likewise waited on its original process handle and returned the output to its
+parent.
+
+To check a first announcement in a new Discord thread, use a destination with
+no existing session record. On a later field release, the scheduler created the
+record for the intended agent, Discord account and thread, and the announcement
+appeared there exactly once.
+
 A wrapper propagates child errors and treats missing or malformed required output as unknown. A job whose contract permits silence may succeed without a message; a required report with no delivery remains incomplete. Use each job's declared result contract instead of a universal rule that all empty output is success or failure.
 
 An unchanged trigger can finish successfully without dispatching a payload or
@@ -156,6 +167,12 @@ Preparation and staging do not advance coverage; confirmed native delivery does.
 Ambiguous delivery retains the pending summary for reconciliation. A confirmed
 silent run that never staged a summary can release its preparation while leaving
 the source changes uncovered. The native scheduler owns sending and retries.
+
+A provider workflow can finish between two gateway releases. Bind its
+independent readback to the reviewed source revision and the receipt digest.
+The changelog can then report the provider result alongside changes to working
+files, installed tools and the running gateway. A stale or missing readback
+leaves the provider outcome open.
 
 Forward source history is collected in bounded commit batches. A registered
 source may also be deliberately rewound or replaced with a different history.
