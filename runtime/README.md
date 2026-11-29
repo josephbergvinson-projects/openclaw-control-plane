@@ -12,11 +12,11 @@ Earlier changes are summarized in the [history index](../docs/history/README.md)
 
 ## Current reference
 
-The public reconstruction is frozen at gateway **R96**, released on 13 November
-2026. It uses official OpenClaw **v2026.10.4** and the managed **Codex 0.160.0**
-native package. Mac companion build **508** has a separate source target in the
-manifest. Later field tests in the guides identify the behavior observed on those
-releases. A clean checkout builds the targets pinned here.
+The public gateway and native distribution are maintained from **R96** on
+official OpenClaw **v2026.10.4** with the managed **Codex 0.160.0** package.
+The manifest also records the original 13 November R96 deployment at distribution
+commit `5cf678121da6` and the frozen R93 source for Mac companion build **508**
+at `4b70bad4e50d`. Later field tests in the guides identify the release observed.
 
 For a new installation, reconstruct and build the chosen target, install it through
 the release procedure, then verify a small task. The manifest pins reproducible
@@ -112,20 +112,19 @@ or ordinary-use acceptance on another host.
 | Companion source identity and optional finite delta | `nativeCompanion`                                         |
 | Scope of the existing installed reference         | `referenceDeployment`                                       |
 
-Development-only corrections can advance the source and distribution references
-without replacing the installed runtime. `referenceDeployment` retains the actual
-installed commit. The optional companion patch still reconstructs the separately
-recorded companion tree from the updated distribution reference.
+The November migration review advances the gateway source and native
+distribution references. Use `source` and `nativeDistribution` to reproduce
+that revision, and `referenceDeployment.distributionCommit` for the historical
+installation. Applying the companion delta to the maintained distribution
+reconstructs the separately pinned R93 companion tree.
 
 The custom commit identifies source lineage; it need not exist in the public
 upstream repository. Reconstruction uses the official tag plus the public patch.
 The manifest declares deliberate fixture normalization. The current export replaces
 identifying labels in two synthetic tests across all three source targets. It
 also supplies missing channel, destination and payload fields in one gateway
-delivery integration-test fixture. That typing correction is source-only;
-production code and the installed runtime are unchanged. The resulting Git tree,
-including file modes, is the comparison point; an adopter's commit ID will depend
-on their own author and timestamp.
+delivery integration-test fixture. Compare the resulting Git tree, including
+file modes. A local commit ID also depends on the author's identity and timestamp.
 
 Choose the reconstruction target explicitly:
 
@@ -308,13 +307,6 @@ repository, native-check and build jobs feed `reconstruct-and-build`. Its native
 plan adapter only adds bounded full-lint shard selection; it preserves the other
 planned commands and their failures.
 
-On 29 November 2026, the native check plan stopped at the doctor deprecation
-registry. Twenty compatibility migrations in the frozen R96 source reached
-their `removeAfter` date. The checker uses the current UTC date. Each expired
-migration needs either evidence that supported upgrades work without it or a
-documented blocker for removal. Subsequent native checks in that run did not
-execute. [Native check log](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/runs/46225481746/job/141229463004)
-
 Local changed-file checks use the same import-graph analysis as CI to select
 prompt-snapshot validation when prompt-producing source changes. Generated
 snapshots capture the current tool descriptions and schemas.
@@ -344,6 +336,32 @@ Check all required jobs on the exact public commit being adopted. Command plans,
 results and build logs are workflow artifacts; a cancelled run or partial log is
 not successful qualification. Linux CI does not replace macOS installation,
 device permissions or real channel/account acceptance.
+
+### November migration review
+
+On 29 November the public build completed, but the native checks stopped when
+20 Doctor migrations reached their removal date. OpenClaw supports formats
+written by releases published from 1 July 2026 onward, including legacy fields a
+release preserves when rewriting existing data. The July 13 release still wrote
+or preserved inputs for each of the 20 migrations. [Original failing native job](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/runs/46226119483/job/141231469403) · [Upstream retention policy](https://github.com/openclaw/openclaw/blob/383c124cc32ffee3f8e56f549b88da94d269a4af/docs/gateway/doctor/config-migrations.md#retention-policy) · [July release source](https://github.com/openclaw/openclaw/tree/2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4)
+
+| Area | Migrations | What a direct upgrade must preserve |
+| --- | ---: | --- |
+| Models and executable integrations | 5 | The selected primary model, per-model budgets and provider overrides. CLI backend and Codex supervisor settings need a route to their plugin owners. |
+| Runtime and workspace configuration | 6 | Agent rosters, memory search scope, idle reset policy and cross-context permissions while Doctor removes retired product, browser and gateway settings. |
+| Channels, sessions and media | 6 | Account-level direct-message policy, thread settings, session retention and typing behavior. Media capabilities and speech settings must reach their new owners. |
+| External services and stored data | 3 | MCP timeout units, the webhook destination for stored jobs and existing canvas documents. |
+
+Each record in the reconstructed `src/commands/doctor/shared/deprecation-compat.ts`
+names the supported input that blocks removal. The registry records all 20 as
+`removal-pending` and retains their original deadlines. The checker continues
+to evaluate outstanding deprecations against the current UTC date.
+
+The hosted workflow exercises actual Doctor upgrades against the rebuilt runtime.
+The media fixtures check that unrelated repairs preserve authored settings and
+that old model lists still converge in one pass. The cron fixtures simulate a
+failed backup and retry, then read the jobs and configuration from disk to
+verify delivery destinations and job state.
 
 ## License
 

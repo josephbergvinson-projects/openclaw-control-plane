@@ -41,8 +41,8 @@ boundaries, and the [calendar example](docs/07-worked-example.md) follows one ta
 
 ## What you can reproduce
 
-- **Runtime:** the **R96** gateway source from 13 November 2026, reconstructed
-  from official OpenClaw **v2026.10.4**, plus regression tests and the managed
+- **Runtime:** the maintained **R96** gateway source, reconstructed from official
+  OpenClaw **v2026.10.4**, with tests for supported upgrades and the managed
   **Codex 0.160.0** native package.
 - **Workspace:** operating instructions, source/account routing, release
   activation, maintenance and recovery helpers.
@@ -50,11 +50,13 @@ boundaries, and the [calendar example](docs/07-worked-example.md) follows one ta
   connecting your own services and devices.
 - **Operating workflow:** build, install, verify and recover a selected release.
 
-The [manifest](runtime/manifest.json) pins the public build, including the source
-for Mac companion **508**. The delivery and evaluation guides also report field
-tests of later releases. To reproduce the public gateway or companion, use the
-corresponding [source target](runtime/README.md#source-identities). Supply the
-companion's local Bun security payload separately.
+The manifest pins the maintained build, records the original 13 November R96
+deployment, and identifies the frozen **R93** source for Mac companion **508**.
+The 29 November compatibility review explains why 20 Doctor migrations still
+matter for upgrades. [Manifest](runtime/manifest.json) · [Source targets](runtime/README.md#source-identities) · [Migration review](runtime/README.md#november-migration-review)
+
+The delivery and evaluation guides also report field tests of later releases.
+Supply the companion's local Bun security payload separately.
 For the October 2026 native releases, see the [download and reconstruction notes](docs/21-native-runtime-reconstruction.md#october-2026-native-releases).
 
 Company Alpha, Company Beta and the Personal Data Project are fictional. Example
