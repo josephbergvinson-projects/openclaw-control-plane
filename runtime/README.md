@@ -308,6 +308,13 @@ repository, native-check and build jobs feed `reconstruct-and-build`. Its native
 plan adapter only adds bounded full-lint shard selection; it preserves the other
 planned commands and their failures.
 
+On 29 November 2026, the native check plan stopped at the doctor deprecation
+registry. Twenty compatibility migrations in the frozen R96 source reached
+their `removeAfter` date. The checker uses the current UTC date. Each expired
+migration needs either evidence that supported upgrades work without it or a
+documented blocker for removal. Subsequent native checks in that run did not
+execute. [Native check log](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/runs/46225481746/job/141229463004)
+
 Local changed-file checks use the same import-graph analysis as CI to select
 prompt-snapshot validation when prompt-producing source changes. Generated
 snapshots capture the current tool descriptions and schemas.
