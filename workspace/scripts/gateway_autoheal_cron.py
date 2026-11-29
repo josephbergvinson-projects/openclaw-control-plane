@@ -25,34 +25,58 @@ RESTART_TAIL = ('gateway', 'restart', '--json', '--safe')
 READYZ_URL = OPERATOR.require_string('runtime.readyz_url')
 READYZ_TIMEOUT_SECONDS = 10
 COMMAND_TIMEOUT_SECONDS = 60
-# Upstream may defer a safe restart for five minutes; retain two minutes for the new listener.
+# An accepted deferral may outlast this observation; only a new healthy listener proves recovery.
 RESTART_OBSERVE_TIMEOUT_SECONDS = 420
 RESTART_OBSERVE_POLL_SECONDS = 1
 SAFE_RESTART_RESULTS = frozenset({'scheduled', 'deferred', 'coalesced'})
-SAFE_RESTART_COUNT_FIELDS = (
-    'queueSize',
-    'pendingReplies',
-    'embeddedRuns',
-    'cronRuns',
-    'backgroundExecSessions',
-    'rootRequests',
-    'agentRuns',
-    'acpRuns',
-    'mediaRuns',
-)
-SAFE_RESTART_BLOCKER_KINDS = frozenset(
-    {
-        'queue',
-        'reply',
-        'embedded-run',
-        'cron-run',
-        'background-exec',
-        'root-request',
-        'agent-run',
-        'acp-run',
-        'media-generation',
-    }
-)
+# Serving and stable expose complete preflight shapes. An unrecognized shape
+# cannot establish that the CLI and this reader agree about active work.
+LEGACY_RESTART_BLOCKERS = {
+    'queueSize': 'queue',
+    'pendingReplies': 'reply',
+    'embeddedRuns': 'embedded-run',
+    'cronRuns': 'cron-run',
+    'backgroundExecSessions': 'background-exec',
+    'rootRequests': 'root-request',
+    'agentRuns': 'agent-run',
+    'acpRuns': 'acp-run',
+    'mediaRuns': 'media-generation',
+}
+STABLE_RESTART_BLOCKERS = {
+    **LEGACY_RESTART_BLOCKERS,
+    'sessionAdmissions': 'session-admission',
+    'sessionMutations': 'session-mutation',
+    'chatRuns': 'chat-run',
+    'queuedTurns': 'queued-turn',
+    'terminalPersistence': 'terminal-persistence',
+    'terminalSessions': 'terminal-session',
+}
+
+
+def valid_restart_work(counts: object, blockers: object) -> bool:
+    if not isinstance(counts, dict) or not isinstance(blockers, list):
+        return False
+    fields = counts.keys() - {'totalActive'}
+    if fields == LEGACY_RESTART_BLOCKERS.keys():
+        kinds = LEGACY_RESTART_BLOCKERS
+    elif fields == STABLE_RESTART_BLOCKERS.keys():
+        kinds = STABLE_RESTART_BLOCKERS
+    else:
+        return False
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        return False
+    expected = {kind: counts[field] for field, kind in kinds.items() if counts[field]}
+    if counts.get('totalActive') != sum(expected.values()) or len(blockers) != len(expected):
+        return False
+    for blocker in blockers:
+        if not isinstance(blocker, dict):
+            return False
+        kind, count, message = blocker.get('kind'), blocker.get('count'), blocker.get('message')
+        if not isinstance(kind, str) or type(count) is not int or expected.pop(kind, None) != count:
+            return False
+        if not isinstance(message, str) or not message.strip():
+            return False
+    return True
 
 
 def trim(text: str, limit: int = 220) -> str:
@@ -126,36 +150,9 @@ def request_safe_restart(
     target_pid = restart.get('pid') if isinstance(restart, dict) else None
     counts = preflight.get('counts') if isinstance(preflight, dict) else None
     blockers = preflight.get('blockers') if isinstance(preflight, dict) else None
-    counts_valid = (
-        isinstance(counts, dict)
-        and all(
-            isinstance(counts.get(field), int)
-            and not isinstance(counts.get(field), bool)
-            and counts.get(field) >= 0
-            for field in SAFE_RESTART_COUNT_FIELDS
-        )
-        and isinstance(counts.get('totalActive'), int)
-        and not isinstance(counts.get('totalActive'), bool)
-        and counts.get('totalActive')
-        == sum(counts.get(field) for field in SAFE_RESTART_COUNT_FIELDS)
-    )
-    blockers_valid = (
-        isinstance(blockers, list)
-        and all(
-            isinstance(blocker, dict)
-            and blocker.get('kind') in SAFE_RESTART_BLOCKER_KINDS
-            and isinstance(blocker.get('count'), int)
-            and not isinstance(blocker.get('count'), bool)
-            and blocker.get('count') > 0
-            and isinstance(blocker.get('message'), str)
-            and bool(blocker.get('message').strip())
-            for blocker in blockers
-        )
-    )
     preflight_safe = preflight.get('safe') if isinstance(preflight, dict) else None
     preflight_consistent = (
-        counts_valid
-        and blockers_valid
+        valid_restart_work(counts, blockers)
         and isinstance(preflight_safe, bool)
         and preflight_safe is (counts.get('totalActive') == 0)
         and preflight_safe is (len(blockers) == 0)
