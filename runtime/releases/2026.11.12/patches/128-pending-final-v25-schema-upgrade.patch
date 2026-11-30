@@ -1,0 +1,363 @@
+diff --git a/src/infra/state-migrations.media-persistence.bounded.test.ts b/src/infra/state-migrations.media-persistence.bounded.test.ts
+index 3894afe040fe1e994c51b841897638b4aacc1ddb..43392276964abc42bb52109b9ab6810660ee5daa 100644
+--- a/src/infra/state-migrations.media-persistence.bounded.test.ts
++++ b/src/infra/state-migrations.media-persistence.bounded.test.ts
+@@ -5,6 +5,8 @@ import { afterEach, expect, it } from "vitest";
+ import { makeTempDir } from "../../test/helpers/temp-dir.js";
+ import { prepareDoctorDatabaseMigrations } from "../commands/doctor-schema-migrations.js";
+ import { withDoctorSqliteMaintenanceLock } from "../commands/doctor-sqlite-maintenance-lock.js";
++import type { PendingFinalDeliveryRecord } from "../config/sessions/pending-final-delivery-types.js";
++import { appendPendingFinalDelivery } from "../config/sessions/pending-final-delivery.js";
+ import { resolveSqliteTranscriptArchiveDirectory } from "../config/sessions/session-accessor.sqlite-scope.js";
+ import { EMPTY_LEGACY_SESSION_SURFACES } from "../plugins/legacy-session-surfaces.types.js";
+ import { registerOpenClawAgentDatabase } from "../state/openclaw-agent-db-registry.js";
+@@ -12,7 +14,12 @@ import {
+   OPENCLAW_AGENT_SCHEMA_VERSION,
+   resolveOpenClawAgentSqlitePath,
+ } from "../state/openclaw-agent-db.js";
++import { OPENCLAW_AGENT_SCHEMA_V24_SQL } from "../state/openclaw-agent-schema-v24.test-support.js";
+ import { OPENCLAW_AGENT_SCHEMA_V25_SQL } from "../state/openclaw-agent-schema-v25.test-support.js";
++import {
++  captureOpenClawMigrationWitness,
++  assertOpenClawMigrationWitnessPreserved,
++} from "../state/openclaw-migration-witness.js";
+ import {
+   readPersistedQuarantineRow,
+   seedOpenClawDatabaseQuarantine,
+@@ -151,6 +158,100 @@ function readState(file: string) {
+   };
+ }
+ 
++it.each([
++  { version: 24, damaged: false },
++  { version: 25, damaged: false },
++  { version: 25, damaged: true },
++])(
++  "migrates the retained v$version writer schema and pending replies (damaged=$damaged)",
++  async ({ version, damaged }) => {
++    const { stateDir, env, pathname } = retainedDatabase(25);
++    const pending = (id: string): PendingFinalDeliveryRecord => ({
++      intentId: id,
++      kind: "replayable",
++      text: id,
++      createdAt: 1,
++      sourceRunId: id,
++      source: { turnId: id, sessionId: "retained", requesterFinal: true },
++      context: { channel: "discord", to: "channel:fixture" },
++      outbox: "admitted",
++      deliveries: [],
++    });
++    const entry = JSON.stringify({
++      sessionId: "retained",
++      updatedAt: 1,
++      pendingFinalDelivery: appendPendingFinalDelivery(pending("first"), pending("second")),
++    });
++    {
++      using old = openNodeSqliteDatabase(":memory:");
++      old.exec(OPENCLAW_AGENT_SCHEMA_V24_SQL);
++      using database = openNodeSqliteDatabase(pathname);
++      for (const row of old
++        .prepare(
++          "SELECT sql FROM sqlite_schema WHERE type='trigger' AND (name GLOB '*_canonical_pending_after_*' OR name GLOB '*_entry_valid_after_*')",
++        )
++        .all()) {
++        database.exec(String(row.sql));
++      }
++      database.exec(`
++      DROP INDEX idx_agent_voice_session_open_scope;
++      DROP INDEX idx_agent_voice_session_open_updated;
++      DROP INDEX idx_agent_trajectory_runtime_run;
++      CREATE INDEX idx_agent_trajectory_runtime_run ON trajectory_runtime_events(session_id, run_id, seq) WHERE run_id IS NOT NULL;
++      CREATE INDEX idx_agent_trajectory_runtime_retention ON trajectory_runtime_events(session_id, run_id, created_at, octet_length(event_json));
++    `);
++      if (version === 25) {
++        database.exec(`CREATE INDEX idx_agent_session_nodes_pending_final ON session_nodes(session_key)
++        WHERE CASE WHEN json_valid(entry_json) THEN json_type(entry_json, '$.pendingFinalDelivery') END = 'object'`);
++      } else {
++        database.exec(
++          "PRAGMA user_version = 24; UPDATE schema_meta SET schema_version=24 WHERE meta_key='primary'",
++        );
++      }
++      database.prepare("UPDATE session_nodes SET entry_json=?").run(entry);
++      // The historical ordinary writer validated its completed entry after the raw-write trigger.
++      database.exec("UPDATE session_nodes SET entry_valid=1");
++      if (damaged) {
++        database.exec(`DROP TRIGGER session_nodes_canonical_pending_after_delete;
++        CREATE TRIGGER session_nodes_canonical_pending_after_delete AFTER DELETE ON session_nodes BEGIN SELECT 1; END;`);
++      }
++    }
++    const before = () => {
++      using db = openNodeSqliteDatabase(pathname, { readOnly: true });
++      return {
++        version: db.prepare("PRAGMA user_version").get()?.user_version,
++        entry: db.prepare("SELECT entry_json FROM session_nodes").get()?.entry_json,
++        triggers: db
++          .prepare(
++            "SELECT count(*) n FROM sqlite_schema WHERE type='trigger' AND name GLOB '*_canonical_pending_after_*'",
++          )
++          .get()?.n,
++      };
++    };
++    const witness = () => {
++      using db = openNodeSqliteDatabase(pathname, { readOnly: true });
++      return captureOpenClawMigrationWitness(db, { role: "agent", agentId: "main" });
++    };
++    const originalWitness = damaged ? undefined : witness();
++    const original = before();
++    expect(original).toEqual({ version, entry, triggers: 9 });
++    const execution = await withMaintenance(env, () =>
++      runPrelude(stateDir, [{ agentId: "main", path: pathname }]),
++    );
++    const after = before();
++    if (damaged) {
++      expect(after).toEqual(original);
++      expect(execution.sources.flatMap((x) => x.warnings).length).toBeGreaterThan(0);
++    } else {
++      expect(execution.sources.flatMap((x) => x.warnings)).toEqual([]);
++      expect(after).toEqual({ version: OPENCLAW_AGENT_SCHEMA_VERSION, entry, triggers: 0 });
++      expect(() =>
++        assertOpenClawMigrationWitnessPreserved(originalWitness, witness()),
++      ).not.toThrow();
++    }
++  },
++);
++
+ it("keeps entry state outside a precommitted version-only migration", async () => {
+   const { stateDir, env, pathname } = retainedDatabase(26);
+   const target = { agentId: "main", path: pathname };
+diff --git a/src/state/openclaw-agent-canonical-validation-migration.ts b/src/state/openclaw-agent-canonical-validation-migration.ts
+index 57391a3173a456ca2255884f46d7d7d2fa8a7318..3179c8e2df1ff088a509a1dac9042b080a697959 100644
+--- a/src/state/openclaw-agent-canonical-validation-migration.ts
++++ b/src/state/openclaw-agent-canonical-validation-migration.ts
+@@ -1,4 +1,5 @@
+ import type { DatabaseSync } from "node:sqlite";
++import { normalizeSchemaSql } from "../infra/sqlite-schema-sql.js";
+ import {
+   LEGACY_CANONICAL_VALIDATION_TRIGGER_NAMES,
+   LEGACY_ENTRY_VALIDITY_TRIGGERS_SQL,
+@@ -7,6 +8,42 @@ import { ensureColumn } from "./openclaw-state-db-schema-helpers.js";
+ 
+ export { LEGACY_CANONICAL_VALIDATION_TRIGGER_NAMES } from "./openclaw-agent-schema-history.js";
+ 
++// The deployed pending-final release used the same version as the canonical-writer
++// cutover. Both retained the original entry JSON. Its named index distinguishes
++// that released schema from an ordinary v25 store with unexpected triggers.
++const pendingFinalIndex = normalizeSchemaSql(`CREATE INDEX idx_agent_session_nodes_pending_final
++  ON session_nodes(session_key)
++  WHERE CASE WHEN json_valid(entry_json) THEN json_type(entry_json, '$.pendingFinalDelivery') END = 'object'`);
++
++// Historical retention used a separate index alongside its run-ordered lookup.
++const retainedTrajectoryIndex =
++  normalizeSchemaSql(`CREATE INDEX idx_agent_trajectory_runtime_retention
++  ON trajectory_runtime_events(session_id, run_id, created_at, octet_length(event_json))`);
++
++export function hasRetainedTrajectoryIndex(database: DatabaseSync): boolean {
++  const row = database
++    .prepare(
++      "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name='idx_agent_trajectory_runtime_retention'",
++    )
++    .get();
++  return typeof row?.sql === "string" && normalizeSchemaSql(row.sql) === retainedTrajectoryIndex;
++}
++
++export function hasPendingFinalSchema25(database: DatabaseSync, version: number): boolean {
++  if (version !== 25) {
++    return false;
++  }
++  const index = database
++    .prepare(`
++    SELECT sql FROM main.sqlite_schema
++    WHERE type = 'index' AND name = 'idx_agent_session_nodes_pending_final'
++      AND EXISTS (SELECT 1 FROM main.sqlite_schema
++        WHERE type = 'trigger' AND name = 'session_nodes_canonical_pending_after_insert')
++  `)
++    .get();
++  return typeof index?.sql === "string" && normalizeSchemaSql(index.sql) === pendingFinalIndex;
++}
++
+ /** Legacy shape repair precedes the historical schema assertion during offline migration. */
+ export function ensureLegacySessionEntryValidityTriggers(db: DatabaseSync): void {
+   db.exec(LEGACY_ENTRY_VALIDITY_TRIGGERS_SQL);
+diff --git a/src/state/openclaw-agent-db-schema-helpers.ts b/src/state/openclaw-agent-db-schema-helpers.ts
+index e76121fb269dcd6b92b2d24fa9de97e960f6736e..aac43cc1300250bb29196da2009435868c108fa7 100644
+--- a/src/state/openclaw-agent-db-schema-helpers.ts
++++ b/src/state/openclaw-agent-db-schema-helpers.ts
+@@ -33,7 +33,11 @@ import {
+   AGENT_V14_BOARD_SCHEMA_SQL,
+   ensureOpenClawAgentBoardSchemaInTransaction,
+ } from "./openclaw-agent-board-schema.js";
+-import { ensureLegacySessionEntryValidityTriggers } from "./openclaw-agent-canonical-validation-migration.js";
++import {
++  ensureLegacySessionEntryValidityTriggers,
++  hasPendingFinalSchema25,
++  hasRetainedTrajectoryIndex,
++} from "./openclaw-agent-canonical-validation-migration.js";
+ import { hasPendingAgentStartupColumns } from "./openclaw-agent-db-additive-columns.js";
+ import { persistAgentSchemaMetadata } from "./openclaw-agent-db-metadata-write.js";
+ import { AGENT_SCHEMA_COMPATIBILITY } from "./openclaw-agent-db-schema-compatibility.js";
+@@ -70,7 +74,8 @@ export {
+   assertExistingAgentSchemaOwner,
+ } from "./openclaw-agent-db-schema-read.js";
+ 
+-export { getOpenClawAgentMigrationSchema } from "./openclaw-agent-schema-history.js";
++import { getOpenClawAgentMigrationSchema } from "./openclaw-agent-schema-history.js";
++export { getOpenClawAgentMigrationSchema };
+ 
+ const PUBLISHED_MEMORY_FTS_TABLES = ["memory_index_chunks_fts", "memory_index_paths_fts"] as const;
+ /** Exact FTS5 module tables. SQLite reports these as shadows; a same-named ordinary table is not one. */
+@@ -412,6 +417,24 @@ export function migrateRetiredAgentStateLeaseSchema(
+   db.exec("DROP TABLE state_leases;");
+ }
+ 
++/** The pending-final release has v24's physical writer contract under a v25 format marker. */
++export function assertHistoricalAgentSchema(
++  database: DatabaseSync,
++  pathname: string,
++  version: number,
++): void {
++  const pendingFinal = hasPendingFinalSchema25(database, version);
++  const acceptsLegacyIndexes =
++    pendingFinal || (version === 24 && hasRetainedTrajectoryIndex(database));
++  assertOpenClawAgentSchemaContains(
++    database,
++    pathname,
++    getOpenClawAgentMigrationSchema(pendingFinal ? 24 : version),
++    "current",
++    acceptsLegacyIndexes,
++  );
++}
++
+ export function assertAgentSchemaVersion(
+   db: DatabaseSync,
+   options: { agentId: string; pathname: string; version: number },
+diff --git a/src/state/openclaw-agent-db-schema.ts b/src/state/openclaw-agent-db-schema.ts
+index f43bb7e98f64ac695c5ed02f032e3a16dc7250fe..34790ddbd312657d28d5e0eb499eb6a1e3f9e113 100644
+--- a/src/state/openclaw-agent-db-schema.ts
++++ b/src/state/openclaw-agent-db-schema.ts
+@@ -36,6 +36,7 @@ import {
+ import { ensureOpenClawAgentBoardSchemaInTransaction } from "./openclaw-agent-board-schema.js";
+ import {
+   ensureLegacySessionEntryValidityTriggers,
++  hasPendingFinalSchema25,
+   migrateCanonicalSessionWriterValidation,
+   seedCanonicalSessionValidationPending,
+ } from "./openclaw-agent-canonical-validation-migration.js";
+@@ -435,6 +436,17 @@ function ensureAgentSchema(
+         previousVersion >= CANONICAL_SESSION_WRITER_VALIDATION_SCHEMA_VERSION &&
+         previousVersion < targetVersion
+       ) {
++        if (hasPendingFinalSchema25(db, previousVersion)) {
++          const historicalSchema = getOpenClawAgentMigrationSchema(24);
++          // Read-only validation requires the whole released trigger group and every
++          // table/constraint before the existing maintenance owner changes any DDL.
++          assertOpenClawAgentSchemaContains(db, pathname, historicalSchema, "current", true);
++          repairCanonicalSqliteIndexes(db, pathname, historicalSchema, {
++            verifyPhysicalIntegrity: false,
++            integrity,
++          });
++          migrateCanonicalSessionWriterValidation(db);
++        }
+         assertAgentSchemaVersion(
+           db,
+           { agentId, pathname, version: previousVersion },
+diff --git a/src/state/openclaw-agent-schema-inspection.ts b/src/state/openclaw-agent-schema-inspection.ts
+index 084dc3b1bac69648f1e4e06bdc973facbfd7f9d0..67985250c005fa874932da625fc136c1350450b3 100644
+--- a/src/state/openclaw-agent-schema-inspection.ts
++++ b/src/state/openclaw-agent-schema-inspection.ts
+@@ -20,8 +20,7 @@ import {
+   assertOpenClawAgentCurrentRuntimeSchema,
+   readExistingAgentSchemaMeta,
+   hasPendingCurrentVersionAgentDatabaseMigration,
+-  assertOpenClawAgentSchemaContains,
+-  getOpenClawAgentMigrationSchema,
++  assertHistoricalAgentSchema,
+ } from "./openclaw-agent-db-schema-helpers.js";
+ import type { OpenClawAgentSchemaPreflightResult } from "./openclaw-database-preflight.types.js";
+ import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db-contract.js";
+@@ -75,11 +74,7 @@ function isEmptyAgentStore(
+     return false;
+   }
+   assertSqliteIntegrity(database, input.pathname);
+-  assertOpenClawAgentSchemaContains(
+-    database,
+-    input.pathname,
+-    getOpenClawAgentMigrationSchema(metadata.schemaVersion),
+-  );
++  assertHistoricalAgentSchema(database, input.pathname, metadata.schemaVersion);
+   for (const table of readMainTableList(database, { includeInternal: true })) {
+     if (table.type === "shadow" || table.name === "sqlite_schema") {
+       continue;
+diff --git a/src/state/openclaw-migration-witness.ts b/src/state/openclaw-migration-witness.ts
+index c93439bd61e9ec667e62bc6f303a89efa41e4d14..8a3a8a3a5e3bec1aa3f9408f29789ee29eb0b287 100644
+--- a/src/state/openclaw-migration-witness.ts
++++ b/src/state/openclaw-migration-witness.ts
+@@ -12,7 +12,11 @@ import { parseSqliteTableDefinition } from "../infra/sqlite-schema-contract-asse
+ import { runSqliteReadSnapshotSync } from "../infra/sqlite-transaction.js";
+ import { readSqliteUserVersion } from "../infra/sqlite-user-version.js";
+ import { AGENT_ACTIVE_EVENT_FACTS_SCHEMA_VERSION } from "./openclaw-agent-active-event-facts-schema.js";
+-import { LEGACY_CANONICAL_VALIDATION_TRIGGER_NAMES } from "./openclaw-agent-canonical-validation-migration.js";
++import {
++  hasPendingFinalSchema25,
++  hasRetainedTrajectoryIndex,
++  LEGACY_CANONICAL_VALIDATION_TRIGGER_NAMES,
++} from "./openclaw-agent-canonical-validation-migration.js";
+ import { withoutAgentColdNavigation } from "./openclaw-agent-cold-navigation-schema.js";
+ import { AGENT_CREATION_OPERATIONS_SCHEMA_VERSION } from "./openclaw-agent-creation-operations-schema.js";
+ import {
+@@ -23,10 +27,7 @@ import {
+   MEDIA_ROWS_MIGRATION_META_KEY,
+   OPENCLAW_AGENT_SCHEMA_VERSION,
+ } from "./openclaw-agent-db-contract.js";
+-import {
+-  assertOpenClawAgentSchemaContains,
+-  getOpenClawAgentMigrationSchema,
+-} from "./openclaw-agent-db-schema-helpers.js";
++import { assertHistoricalAgentSchema } from "./openclaw-agent-db-schema-helpers.js";
+ import { AGENT_JSON_PREDICATE_COLUMNS } from "./openclaw-agent-json-predicate-schema.js";
+ import { LEGACY_MEMORY_REVISION_TRIGGER_NAMES } from "./openclaw-agent-memory-revision-migration.js";
+ import { withoutOutboxEnqueueSequence } from "./openclaw-agent-outbox-sequence-migration.js";
+@@ -415,11 +416,7 @@ export function captureOpenClawMigrationWitness(
+         if (!agentSchemaVersions.has(schemaVersion)) {
+           throw new Error(`Unsupported agent migration witness schema: ${schemaVersion}`);
+         }
+-        assertOpenClawAgentSchemaContains(
+-          database,
+-          "migration witness",
+-          getOpenClawAgentMigrationSchema(schemaVersion),
+-        );
++        assertHistoricalAgentSchema(database, "migration witness", schemaVersion);
+       } else {
+         if (schemaVersion !== OPENCLAW_STATE_SCHEMA_VERSION) {
+           throw new Error(`Unsupported shared-state migration witness schema: ${schemaVersion}`);
+@@ -477,6 +474,10 @@ export function captureOpenClawMigrationWitness(
+       );
+     });
+     const schemaHash = createHash("sha256");
++    const usesRetainedIndexes = role === "agent" && hasRetainedTrajectoryIndex(database);
++    const tracksLegacyWriters =
++      role === "agent" &&
++      (schemaVersion === 24 || hasPendingFinalSchema25(database, schemaVersion));
+     const migrationSchemaHash = createHash("sha256");
+     for (const object of iterateSqliteQuerySync(
+       database,
+@@ -500,7 +501,7 @@ export function captureOpenClawMigrationWitness(
+       const indexKey = `${object.tbl_name}.${object.name}`;
+       if (
+         role === "agent" &&
+-        ((schemaVersion === 24 &&
++        ((tracksLegacyWriters &&
+           object.type === "trigger" &&
+           LEGACY_CANONICAL_VALIDATION_TRIGGER_NAMES.includes(object.name)) ||
+           (schemaVersion < AGENT_MEMORY_REVISION_SCHEMA_VERSION &&
+@@ -509,6 +510,11 @@ export function captureOpenClawMigrationWitness(
+           (object.type === "index" &&
+             (indexKey === "session_windows.idx_agent_session_windows_conversation" ||
+               indexKey === "trajectory_runtime_events.idx_agent_trajectory_runtime_run" ||
++              // This retained release predates the two cache projections. Their
++              // native definitions are validated before comparing authoritative rows.
++              (usesRetainedIndexes &&
++                (indexKey === "cache_entries.idx_agent_voice_session_open_scope" ||
++                  indexKey === "cache_entries.idx_agent_voice_session_open_updated")) ||
+               (schemaVersion >= 39 &&
+                 (indexKey ===
+                   "session_input_completions.idx_agent_session_input_completions_session_key" ||

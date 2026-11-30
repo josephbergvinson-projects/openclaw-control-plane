@@ -28,6 +28,15 @@ await prepareWorkerDarwinNativeAssets(root, resolveFsSafePackageManifest(root));
 JS
 ```
 
+## Rehearse an upgrade from R96
+
+Run the candidate's Doctor on an isolated copy of the stopped predecessor. Include the shared database, registered agent stores, configuration and scoped workspace files. A newly initialized store misses several real upgrade paths. Keep outbound delivery and schedules off during this rehearsal.
+
+- **Data.** R96 and upstream assigned different migrations to agent schema 25. Check which tables and triggers are actually present. Compare session history and pending final replies before and after migration, including two requests awaiting separate replies in one conversation. Read the resulting schema and rows through an independent connection.
+- **Schedules.** Compare job IDs, enabled state, destinations, model and reasoning effort. An explicitly disabled monitor should still be disabled after conversion. Check that its scoped workspace instructions reached the converted job.
+- **Access.** The compatibility setting `agents.defaults.ownerPermissionMode` supplies the default for an authenticated owner request. An explicit session mode takes precedence. Exercise the same harmless file read as the owner, a delegated worker and another participant in the same conversation. Check a queued request, a standing remote grant and its revocation. After Doctor runs, read back the effective setting and repeat the owner request.
+- **Rollback.** Restore the previous runtime together with the matching state snapshot. Open it with the previous release and verify the original job definitions and outstanding replies.
+
 ## Follow a change
 
 | Question | Start here |

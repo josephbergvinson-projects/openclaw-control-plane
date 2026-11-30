@@ -1,0 +1,97 @@
+diff --git a/src/infra/update-candidate-agent-deletion.ts b/src/infra/update-candidate-agent-deletion.ts
+index 1f240f0539e3b431646743815be315b4b7c7b1a0..6759b73672513d38036bc1b571dbb1b7f68f48dd 100644
+--- a/src/infra/update-candidate-agent-deletion.ts
++++ b/src/infra/update-candidate-agent-deletion.ts
+@@ -10,6 +10,19 @@ import type { DB } from "../state/openclaw-state-db.generated.js";
+ import { executeSqliteQuerySync, getNodeSqliteKysely } from "./kysely-sync.js";
+ import { resolveUpdateCandidateStatePath } from "./update-candidate-paths.js";
+ 
++function readUsablePathField<T>(value: unknown, parse: (input: string) => T): T | undefined {
++  if (typeof value !== "string") {
++    return undefined;
++  }
++  try {
++    return parse(value);
++  } catch {
++    // Native Doctor quarantines the original damaged field and can recover
++    // independently readable paths elsewhere in the same row.
++    return undefined;
++  }
++}
++
+ /** Rebase journal locators in the captured shared database. A physical deletion claim
+  * still identifies the source inode. Never mint authority for its independent copy.
+  */
+@@ -30,10 +43,8 @@ export function projectCandidateAgentDeletionJournal(
+   const file = (name: string) => path.join(directory(path.dirname(name)), path.basename(name));
+   for (const row of rows) {
+     const directories = new Set([row.agent_dir, row.workspace_dir, row.sessions_dir]);
+-    const databases =
+-      typeof row.database_paths_json === "string"
+-        ? parseAgentDeletionDatabasePaths(row.database_paths_json)
+-        : [];
++    const databases = readUsablePathField(row.database_paths_json, parseAgentDeletionDatabasePaths);
++    const cleanups = readUsablePathField(row.cleanup_paths_json, parseCleanupPaths);
+     const databaseSet = new Set(databases);
+     const projectClaimPath = (name: string) =>
+       databaseSet.has(name) && !directories.has(name) ? file(name) : directory(name);
+@@ -43,12 +54,12 @@ export function projectCandidateAgentDeletionJournal(
+         updates[key] = directory(row[key]);
+       }
+     }
+-    if (typeof row.database_paths_json === "string") {
++    if (databases !== undefined) {
+       updates.database_paths_json = JSON.stringify(databases.map(file));
+     }
+-    if (typeof row.cleanup_paths_json === "string") {
++    if (cleanups !== undefined) {
+       updates.cleanup_paths_json = JSON.stringify(
+-        parseCleanupPaths(row.cleanup_paths_json).map((entry) => ({
++        cleanups.map((entry) => ({
+           ...entry,
+           path: projectClaimPath(entry.path),
+           canonicalPath: projectClaimPath(entry.canonicalPath),
+diff --git a/src/infra/update-candidate-state.schema.test.ts b/src/infra/update-candidate-state.schema.test.ts
+index d2fde19d1f586c28cb797b79dc3e5d761b041f69..7a7951095410b1929ca9e23e5c78eaf1b0393770 100644
+--- a/src/infra/update-candidate-state.schema.test.ts
++++ b/src/infra/update-candidate-state.schema.test.ts
+@@ -499,7 +499,7 @@ it("confines retained and pending agent deletion locators to the new candidate w
+   };
+   {
+     using db = openNodeSqliteDatabase(shared);
+-    for (const id of ["retained", "pending"]) {
++    for (const id of ["retained", "pending", "damaged"]) {
+       const { dir, db: file } = paths(source, id);
+       const cleanup = {
+         path: dir,
+@@ -518,8 +518,8 @@ it("confines retained and pending agent deletion locators to the new candidate w
+         dir,
+         external,
+         path.join(source, "agents", id, "sessions"),
+-        JSON.stringify([file, file + "-wal"]),
+-        JSON.stringify(id === "pending" ? [cleanup] : []),
++        id === "damaged" ? "[" : JSON.stringify([file, file + "-wal"]),
++        id === "damaged" ? "[0]" : JSON.stringify(id === "pending" ? [cleanup] : []),
+         Number(id === "retained"),
+         Number(id === "pending"),
+       );
+@@ -530,12 +530,17 @@ it("confines retained and pending agent deletion locators to the new candidate w
+     readOnly: true,
+   });
+   const rows = copied.prepare("SELECT * FROM agent_deletion_journal ORDER BY agent_id").all();
+-  expect(rows).toHaveLength(2);
++  expect(rows).toHaveLength(3);
+   for (const row of rows) {
+     const id = String(row.agent_id);
+     const { dir, db: file } = paths(target, id);
+     expect(row.agent_dir).toBe(dir);
+-    expect(JSON.parse(String(row.database_paths_json))).toEqual([file, file + "-wal"]);
++    if (id === "damaged") {
++      expect(row.database_paths_json).toBe("[");
++      expect(row.cleanup_paths_json).toBe("[0]");
++    } else {
++      expect(JSON.parse(String(row.database_paths_json))).toEqual([file, file + "-wal"]);
++    }
+     expect(row.sessions_dir).toBe(path.join(target, "agents", id, "sessions"));
+     expect(path.relative(target, String(row.workspace_dir)).split(path.sep)[0]).toBe(
+       "candidate-external",
