@@ -536,9 +536,10 @@ python3 "$agent_workspace/scripts/openclaw_runtime_activate.py" activate \
   --stopped-snapshot-manifest "$snapshot_directory/stopped-snapshot.json"
 ```
 
-All artifact paths are new absolute paths. A version upgrade additionally requires
-`--upgrade-config` with its reviewed immutable target config; omit it for the
-same-version case shown. Follow the [activation runbook](../workspace/runbooks/runtime-activation.md)
+Use new absolute paths for the artifacts. For a version upgrade, add
+`--upgrade-config` with the reviewed Doctor input. When the rehearsal produces a
+configuration write, supply the reviewed output with `--upgrade-config-after-doctor`.
+The same-version example above uses the existing configuration. Follow the [activation runbook](../workspace/runbooks/runtime-activation.md)
 for exact preservation, consumed-start recovery and receipt retirement. Do not
 bootstrap manually after a consumed activation failure.
 

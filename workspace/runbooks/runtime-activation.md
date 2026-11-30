@@ -261,8 +261,22 @@ make all physical release contents non-writable, and retain the build's exact
 commit in `dist/build-info.json`. The activator checks these properties itself.
 Use the candidate and stopped-snapshot command sequence in the
 [adoption guide](../../docs/17-adoption-guide.md), with a unique snapshot directory.
-A version change also requires `--upgrade-config` naming a reviewed immutable
-mode-`0400` target config. A same-version change must omit that argument.
+For a version change, pass the reviewed input file to `--upgrade-config`. If Doctor
+rewrites the configuration in rehearsal, also pass the reviewed output file to
+`--upgrade-config-after-doctor`. Use absolute paths to mode-`0400` files and
+translate any copy-only paths to their reviewed deployment values. The ordinary
+same-version activation shown in the adoption guide takes neither argument.
+
+The activator checks the actual root file against Doctor’s write receipt and
+carries its verified hash through the first start and subsequent readback.
+When Doctor writes a new `wizard.lastRunAt`, that timestamp must fall within
+the observed invocation. Substituting the reviewed timestamp must reproduce the
+entire reviewed file byte for byte. An unrelated edit, unexpected config write
+or inconsistent receipt stops the upgrade before the candidate starts.
+
+Size the maintenance interval using the measured drain, stopped snapshot,
+migration, startup and readmission on a representative copy. Recheck scheduled
+work against that duration before draining the live gateway.
 
 Before capture, inventory every actual external state owner. Include configured
 agent/plugin directories and config includes, native rollout/home and separately

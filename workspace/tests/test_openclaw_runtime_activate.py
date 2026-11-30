@@ -9,6 +9,7 @@ import io
 import json
 import os
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 import plistlib
 import re
@@ -2688,11 +2689,107 @@ def upgrade_fixture(fixture):
     return fixture, target
 
 
-def run_upgrade(fixture, target, backend):
+def run_upgrade(fixture, target, backend, *, after_doctor=None):
     return activate_module.activate(
         fixture.paths, fixture.candidate, CANDIDATE_COMMIT, fixture.seal,
-        fixture.snapshot, backend, upgrade_config=target,
+        fixture.snapshot, backend, upgrade_config=target, upgrade_config_after_doctor=after_doctor,
     )
+
+
+@pytest.mark.parametrize("incident", [None, "wrong-input", "unexpected-root", "extra-write", "missing-input"])
+def test_native_config_migration_binds_both_reviewed_files(upgrade_fixture, incident):
+    fixture, before = upgrade_fixture
+    after = fixture.root / "reviewed-after-doctor.json"
+    expected = json.loads(before.read_bytes())
+    expected["meta"] = {"lastTouchedVersion": "2026.9.2"}
+    after.write_bytes((json.dumps(expected, indent=2) + "\n").encode())
+    after.chmod(0o400)
+    input_hash = hashlib.sha256(before.read_bytes()).hexdigest()
+    output_hash = hashlib.sha256(after.read_bytes()).hexdigest()
+
+    class ConfigMigrator(UpgradeBackend):
+        def migrate_state_once(self, release):
+            receipt = super().migrate_state_once(release)
+            file = self.fixture.paths.candidate_state_dir / "openclaw.json"
+            assert file.read_bytes() == before.read_bytes()
+            file.write_bytes(after.read_bytes() + (b"\n" if incident == "unexpected-root" else b""))
+            write = {"inputHash": input_hash, "hash": output_hash}
+            report = {"configHash": output_hash, "configInputHash": input_hash,
+                      "configFileWrites": {str(file): write}}
+            if incident == "wrong-input":
+                report["configInputHash"] = "0" * 64
+            if incident == "missing-input":
+                del report["configInputHash"]
+            if incident == "extra-write":
+                report["configFileWrites"][str(file.with_name("unreviewed.json"))] = write
+            return {**receipt, "doctor": report}
+
+    backend = ConfigMigrator(fixture)
+    result = run_upgrade(fixture, before, backend, after_doctor=after)
+    assert backend.migrations == 1
+    assert result["upgrade"]["sha256"] == input_hash
+    assert result["upgrade"]["afterDoctor"]["sha256"] == output_hash
+    if incident:
+        assert result["outcome"] == "snapshot_restore_required"
+        assert backend.gateway_boots == backend.node_boots == 0
+        assert restore(fixture, UpgradeBackend(fixture))["outcome"] == "restored"
+        assert (fixture.paths.candidate_state_dir / "openclaw.json").read_bytes() == fixture.config_bytes
+    else:
+        assert result["outcome"] == "activated"
+        assert result["verification"]["recoveredInvariants"]["config"]["sha256"] == output_hash
+        repeated = UpgradeBackend(fixture)
+        assert run_upgrade(fixture, before, repeated, after_doctor=after) == result
+        assert repeated.migrations == repeated.gateway_boots == repeated.node_boots == 0
+        after.chmod(0o600)
+        after.write_bytes(after.read_bytes() + b"\n")
+        after.chmod(0o400)
+        with pytest.raises(activate_module.ActivationError, match="upgrade binding drift"):
+            run_upgrade(fixture, before, repeated, after_doctor=after)
+
+
+@pytest.mark.parametrize("incident", [None, "outside-run", "operator-setting", "false-receipt", "after-boot-edit"])
+def test_doctor_wizard_timestamp_stays_bound_to_the_native_write(upgrade_fixture, incident):
+    fixture, before = upgrade_fixture
+    config = json.loads(before.read_bytes())
+    config["wizard"] = {"lastRunAt": "2025-01-01T00:00:00.000Z", "lastRunCommand": "doctor"}
+    after = fixture.root / "reviewed-wizard-output.json"
+    after.write_bytes((json.dumps(config, indent=2) + "\n").encode())
+    after.chmod(0o400)
+    actual_file = fixture.paths.candidate_state_dir / "openclaw.json"
+
+    class WizardDoctor(UpgradeBackend):
+        def migrate_state_once(self, release):
+            result = super().migrate_state_once(release)
+            config["wizard"]["lastRunAt"] = (
+                "2025-02-01T00:00:00.000Z" if incident == "outside-run" else
+                datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            )
+            if incident == "operator-setting":
+                config["agents"] = {"defaults": {"ownerPermissionMode": "restricted"}}
+            actual_file.write_bytes((json.dumps(config, indent=2) + "\n").encode())
+            output_hash = hashlib.sha256((after if incident == "false-receipt" else actual_file).read_bytes()).hexdigest()
+            return {**result, "doctor": {"configInputHash": hashlib.sha256(before.read_bytes()).hexdigest(),
+                                        "configHash": output_hash}}
+
+    backend = WizardDoctor(fixture)
+    result = run_upgrade(fixture, before, backend, after_doctor=after)
+    if incident in {"outside-run", "operator-setting", "false-receipt"}:
+        assert result["outcome"] == "snapshot_restore_required"
+        assert backend.node_boots == backend.gateway_boots == 0
+        assert restore(fixture, UpgradeBackend(fixture))["outcome"] == "restored"
+        assert actual_file.read_bytes() == fixture.config_bytes
+        return
+    assert result["outcome"] == "activated"
+    assert result["verification"]["recoveredInvariants"]["config"]["sha256"] == hashlib.sha256(actual_file.read_bytes()).hexdigest()
+    assert actual_file.read_bytes() != after.read_bytes()
+    if incident == "after-boot-edit":
+        actual_file.write_bytes(actual_file.read_bytes() + b" ")
+        with pytest.raises(activate_module.ActivationError, match="other reviewed config bytes"):
+            run_upgrade(fixture, before, UpgradeBackend(fixture), after_doctor=after)
+    else:
+        repeat = UpgradeBackend(fixture)
+        assert run_upgrade(fixture, before, repeat, after_doctor=after) == result
+        assert repeat.migrations == repeat.gateway_boots == repeat.node_boots == 0
 
 
 def test_upgrade_preserves_old_snapshot_and_uses_native_readers_in_schema_order(upgrade_fixture):
@@ -2895,7 +2992,11 @@ def test_native_migration_invoker_uses_one_native_doctor_and_protected_result(mo
         assert env["OPENCLAW_CONFIG_PATH"] == str(fixture.paths.candidate_state_dir / "openclaw.json")
         assert env["XDG_CACHE_HOME"] == str(fixture.paths.candidate_state_dir / ".cache")
         assert env["OPENCLAW_LOG_LEVEL"] == "silent"
-        assert env["OPENCLAW_UPDATE_IN_PROGRESS"] == "1"
+        assert env["OPENCLAW_UPDATE_IN_PROGRESS"] == env["OPENCLAW_UPDATE_POST_CORE_CONVERGENCE"] == "1"
+        assert env["OPENCLAW_UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE"] == "1"
+        assert env["OPENCLAW_UPDATE_PARENT_SUPPORTS_GATEWAY_RESTART"] == "1"
+        assert env["OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_ACTIVATION"] == "0"
+        assert env["OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_SERVICE_REPAIR"] == "0"
         assert "OPENCLAW_MIGRATION_ENTRYPOINT" not in env
         assert env["OPENCLAW_SUPERVISOR_MODE"] == env["OPENCLAW_SERVICE_REPAIR_POLICY"] == "external"
         if "OPENCLAW_NATIVE_SECURITY_SDK" in env:

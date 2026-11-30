@@ -88,7 +88,11 @@ declared worker/SDK entrypoints and the native protected result-file contract;
 successful process exit alone is insufficient. Advisory results and native
 maintenance/config-write refusals remain failures. After migration it rechecks the
 protected state, service definitions and semantic approval/authentication bindings.
-The migration path is not a license to rewrite unrelated account state.
+When Doctor rewrites the configuration, the rehearsal supplies the reviewed output.
+The activator binds the actual file to Doctor’s receipt and uses its digest for
+post-start verification. A new wizard timestamp is accepted only within the observed
+migration interval and only when the remaining bytes match the reviewed output.
+[Upgrade inputs and rollback](../workspace/runbooks/runtime-activation.md#promotion-and-recovery)
 
 ## One start and an inspectable outcome
 
