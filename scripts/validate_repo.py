@@ -518,14 +518,6 @@ def validate_tree() -> list[Finding]:
             findings.append(Finding(ROOT / rel, "required file missing"))
     manifest_path = ROOT / "runtime/manifest.json"
     try:
-        patch = json.loads(manifest_path.read_text())["patch"]["file"]
-        if not isinstance(patch, str) or Path(patch).name != patch or not patch.endswith(".patch"):
-            findings.append(Finding(manifest_path, "patch must name a runtime package file"))
-        elif not (ROOT / "runtime" / patch).is_file():
-            findings.append(Finding(ROOT / "runtime" / patch, "required manifest patch missing"))
-    except (OSError, ValueError, KeyError, TypeError):
-        findings.append(Finding(manifest_path, "runtime patch declaration unavailable"))
-    try:
         spec = importlib.util.spec_from_file_location(
             "reference_runtime_package", ROOT / "scripts/reconstruct_runtime.py")
         if spec is None or spec.loader is None:

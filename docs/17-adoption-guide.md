@@ -64,6 +64,20 @@ background, but the pinned source defines the exact version being installed.
 
 ## 2. Install a separate workspace
 
+Choose the smallest starting point that serves your use case.
+
+| Task | What to install | What to verify |
+| --- | --- | --- |
+| Review or build the gateway | Reconstruct the runtime from its pinned upstream tag. | Compare the staged Git tree with the manifest. |
+| Try the workspace conventions | Install the reference workspace in a new directory. | Inspect the installed bootstrap files and the first session's prompt report. |
+| Enable an integration | Configure its account and host bindings in that workspace. | Exercise one ordinary request through that adapter and inspect its result. |
+
+The installer places the detailed tools guide at `runbook/tools-reference.md`. A session
+can read it when a procedure calls for it. Measure the prompt on the turn you are
+investigating. The session's prompt report identifies injected files and skills, and
+the provider observation records the instructions the model received. The full size
+of the exported workspace includes many files that do not enter that turn.
+
 The installer copies the full `workspace/` implementation, policy templates and the
 nested analytical-workbook template. It also installs the reference chapters, diagrams,
 runtime package and supporting documentation, rebasing their links to the installed

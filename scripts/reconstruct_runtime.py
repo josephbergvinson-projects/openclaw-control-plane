@@ -18,8 +18,9 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import urlsplit
@@ -91,14 +92,22 @@ class NativeCompanion:
 
 
 @dataclass(frozen=True)
+class SourceStep:
+    file: str
+    tree: str
+    sha256: str
+    data: bytes
+
+
+@dataclass(frozen=True)
 class SourcePackage:
     tag: str
     tag_object: str
     base_commit: str
     base_tree: str
     normalized_tree: str
-    patch_sha256: str
-    patch: bytes
+    patch_sha256: str | None
+    patch: bytes | tuple[SourceStep, ...]
     native: NativeDistribution | None = None
     companion: NativeCompanion | None = None
 
@@ -456,6 +465,20 @@ def load_native_companion(directory: Path, manifest: dict, native: NativeDistrib
     return result
 
 
+def read_source_patch(directory: Path, declaration: dict) -> tuple[str, str, bytes]:
+    name = declaration.get("file")
+    if not isinstance(name, str) or Path(name).name != name or not name.endswith(".patch"):
+        raise ReconstructionError("Patch must name a file inside the runtime package")
+    path = directory / name
+    if path.is_symlink() or not path.is_file():
+        raise ReconstructionError("Patch must be a regular package file, not a symlink")
+    raw = path.read_bytes()
+    digest = require_digest(declaration.get("sha256"), 64, "patch SHA-256")
+    if type(declaration.get("bytes")) is not int or declaration["bytes"] != len(raw) or hashlib.sha256(raw).hexdigest() != digest:
+        raise ReconstructionError("Patch size or SHA-256 does not match the manifest")
+    return name, digest, raw
+
+
 def load_package(directory: Path, *, native_distribution: bool = False,
                  native_companion: bool = False) -> SourcePackage:
     if native_companion and not native_distribution:
@@ -463,41 +486,45 @@ def load_package(directory: Path, *, native_distribution: bool = False,
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     validate_manifest_metadata(manifest, native_distribution=native_distribution)
     upstream = manifest["upstream"]
-    patch = manifest["patch"]
-    name = patch["file"]
-    if not isinstance(name, str) or Path(name).name != name or not name.endswith(".patch"):
-        raise ReconstructionError("Patch must name a file inside the runtime package")
-    path = directory / name
-    if path.is_symlink() or not path.is_file():
-        raise ReconstructionError("Patch must be a regular package file, not a symlink")
-    raw = path.read_bytes()
-    digest = require_digest(patch["sha256"], 64, "patch SHA-256")
-    if type(patch["bytes"]) is not int or patch["bytes"] != len(raw) or hashlib.sha256(raw).hexdigest() != digest:
-        raise ReconstructionError("Patch size or SHA-256 does not match the manifest")
+    declaration = manifest["patch"]
+    if not isinstance(declaration, dict):
+        raise ReconstructionError("Source patch declaration must be an object")
+    if "series" in declaration:
+        steps = declaration["series"]
+        if set(declaration) != {"series"} or not isinstance(steps, list) or not steps:
+            raise ReconstructionError("Expected a nonempty ordered source patch series")
+        folder = directory / "patches"
+        if folder.is_symlink() or not folder.is_dir():
+            raise ReconstructionError("Source patch series requires a regular patches directory")
+        seen = set()
+        series = []
+        for step in steps:
+            if not isinstance(step, dict) or set(step) != {"file", "bytes", "sha256", "tree"}:
+                raise ReconstructionError("Each source step requires its file, bytes, SHA-256 and resulting Git tree")
+            name, digest, content = read_source_patch(folder, step)
+            if name in seen:
+                raise ReconstructionError("Duplicate file in source patch series")
+            seen.add(name)
+            series.append(SourceStep(name, require_digest(step["tree"], 40, "step tree SHA-1"), digest, content))
+        if series[-1].tree != manifest["source"]["normalizedTree"]:
+            raise ReconstructionError("Last source step must name the normalized source tree")
+        digest, patch = None, tuple(series)
+    else:
+        _, digest, patch = read_source_patch(directory, declaration)
     package = SourcePackage(
         upstream["tag"], upstream["tagObject"], upstream["commit"], upstream["tree"],
-        manifest["source"]["normalizedTree"], digest, raw,
+        manifest["source"]["normalizedTree"], digest, patch,
     )
     for value in (package.tag_object, package.base_commit, package.base_tree, package.normalized_tree):
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
             raise ReconstructionError("Manifest requires full Git SHA-1 object IDs")
     if not isinstance(package.tag, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", package.tag):
         raise ReconstructionError("Manifest requires an explicit stable version tag")
-    if not isinstance(package.patch_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", package.patch_sha256):
-        raise ReconstructionError("Manifest requires a full patch SHA-256")
     if native_distribution:
-        package = SourcePackage(
-            package.tag, package.tag_object, package.base_commit, package.base_tree,
-            package.normalized_tree, package.patch_sha256, package.patch,
-            load_native_distribution(directory, manifest, package.normalized_tree),
-        )
+        package = replace(package, native=load_native_distribution(directory, manifest, package.normalized_tree))
     if native_companion:
         assert package.native is not None
-        package = SourcePackage(
-            package.tag, package.tag_object, package.base_commit, package.base_tree,
-            package.normalized_tree, package.patch_sha256, package.patch, package.native,
-            load_native_companion(directory, manifest, package.native),
-        )
+        package = replace(package, companion=load_native_companion(directory, manifest, package.native))
     return package
 
 
@@ -624,10 +651,16 @@ def provision_native_artifact(checkout: Path, artifact: NativeArtifact) -> dict:
     }
 
 
-def git(checkout: Path, *args: str, data: bytes | None = None) -> str:
+def git_bytes(checkout: Path, *args: str, data: bytes | None = None,
+              scratch: Path | None = None) -> bytes:
     # Inherited Git redirection must not move writes outside the supplied checkout.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    if scratch is not None:
+        env["GIT_INDEX_FILE"] = str(scratch / "index")
+        env["GIT_OBJECT_DIRECTORY"] = str(scratch / "objects")
+        # Git quotes alternate paths containing the platform separator.
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = json.dumps(str(checkout / ".git" / "objects"), ensure_ascii=False)
     command = [
         "git", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false",
         "-c", "core.hooksPath=/dev/null", "-c", "core.fileMode=true", *args,
@@ -636,7 +669,30 @@ def git(checkout: Path, *args: str, data: bytes | None = None) -> str:
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ReconstructionError(f"Git {args[0]} failed: {detail}")
-    return result.stdout.decode("utf-8").strip()
+    return result.stdout
+
+
+def git(checkout: Path, *args: str, data: bytes | None = None) -> str:
+    return git_bytes(checkout, *args, data=data).decode("utf-8").strip()
+
+
+def replay_source_series(checkout: Path, package: SourcePackage, steps: tuple[SourceStep, ...]) -> bytes:
+    # Verify every intermediate tree before touching the adopter's working tree or index.
+    with tempfile.TemporaryDirectory(prefix="openclaw-source-") as directory:
+        scratch = Path(directory)
+        (scratch / "objects").mkdir()
+        git_bytes(checkout, "read-tree", package.base_tree, scratch=scratch)
+        for step in steps:
+            if hashlib.sha256(step.data).hexdigest() != step.sha256:
+                raise ReconstructionError(f"Source step {step.file} differs from its SHA-256")
+            git_bytes(checkout, "apply", "--cached", "--whitespace=error-all", "-", data=step.data, scratch=scratch)
+            tree = git_bytes(checkout, "write-tree", scratch=scratch).decode().strip()
+            if tree != step.tree:
+                raise ReconstructionError(f"Source step {step.file} differs from its declared tree")
+        if not steps or steps[-1].tree != package.normalized_tree:
+            raise ReconstructionError("Source series did not reconstruct the normalized source tree")
+        return git_bytes(checkout, "diff", "--no-ext-diff", "--no-textconv", "--binary",
+                         "--full-index", "--no-renames", package.base_tree, package.normalized_tree, scratch=scratch)
 
 
 def reconstruct(checkout: Path, package: SourcePackage, *, apply: bool = False) -> dict:
@@ -653,7 +709,7 @@ def reconstruct(checkout: Path, package: SourcePackage, *, apply: bool = False) 
         raise ReconstructionError("The checkout must own its Git directory")
     if (checkout / ".git" / "objects" / "info" / "alternates").exists():
         raise ReconstructionError("Shared object stores are unsupported; use an independent clone")
-    if hashlib.sha256(package.patch).hexdigest() != package.patch_sha256:
+    if isinstance(package.patch, bytes) and hashlib.sha256(package.patch).hexdigest() != package.patch_sha256:
         raise ReconstructionError("Patch SHA-256 does not match the manifest")
     if package.native is not None:
         native = package.native
@@ -705,9 +761,15 @@ def reconstruct(checkout: Path, package: SourcePackage, *, apply: bool = False) 
         raise ReconstructionError("Upstream tag does not resolve to the pinned commit")
     if git(checkout, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"):
         raise ReconstructionError("Checkout must be clean, including untracked and ignored files")
-    git(checkout, "apply", "--check", "--index", "--whitespace=error-all", "-", data=package.patch)
+    series = isinstance(package.patch, tuple)
+    source_delta = replay_source_series(checkout, package, package.patch) if series else package.patch
+    if source_delta:
+        git(checkout, "apply", "--check", "--index", "--whitespace=error-all", "-", data=source_delta)
+    elif not series:
+        raise ReconstructionError("Source patch is empty")
     if apply:
-        git(checkout, "apply", "--index", "--whitespace=error-all", "-", data=package.patch)
+        if source_delta:
+            git(checkout, "apply", "--index", "--whitespace=error-all", "-", data=source_delta)
         tree = git(checkout, "write-tree")
         if tree != package.normalized_tree:
             raise ReconstructionError("Applied tree differs from the manifest; inspect this isolated checkout")
@@ -716,9 +778,13 @@ def reconstruct(checkout: Path, package: SourcePackage, *, apply: bool = False) 
         "status": "applied-and-staged" if apply else "checked-without-applying",
         "upstreamCommit": package.base_commit,
         "normalizedTree": package.normalized_tree,
-        "normalizedTreeVerified": apply,
-        "patchSha256": package.patch_sha256,
+        "normalizedTreeVerified": apply or series,
     }
+    if series:
+        result["patchSeries"] = [{"file": step.file, "sha256": step.sha256, "tree": step.tree}
+                                 for step in package.patch]
+    else:
+        result["patchSha256"] = package.patch_sha256
     if package.native is not None:
         native = package.native
         git(checkout, "apply", "--check", "--index", "--whitespace=error-all", "-", data=native.patch)

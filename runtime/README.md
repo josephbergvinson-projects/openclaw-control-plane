@@ -10,6 +10,19 @@ The [manifest](manifest.json) is the current machine-readable authority. Use the
 [adoption guide](../docs/17-adoption-guide.md) for workspace and host setup.
 Earlier changes are summarized in the [history index](../docs/history/README.md).
 
+## Reviewing source changes
+
+Each packet pins its upstream tag and normalized Git tree. R96 publishes a single gateway
+patch with its SHA-256. The reader also accepts an ordered source series in
+`manifest.json` under `patch.series`. Each entry names one file under `patches/`, its
+byte count and SHA-256, and the Git tree produced by applying it to the preceding tree.
+Standard Git-format patches let a maintainer review, port or retire each change separately.
+
+The reader replays a series using temporary Git objects and an index, verifies each
+step, then checks the combined change against the requested checkout. Run without
+`--apply` to review the chain. Use `--apply` to stage the verified result. Native
+distribution and companion targets retain their own source and artifact identities.
+
 ## Current reference
 
 The public gateway and native distribution are maintained from **R96** on
