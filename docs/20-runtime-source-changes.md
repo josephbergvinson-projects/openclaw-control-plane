@@ -35,11 +35,12 @@ Policy describes the intended behavior. Runtime source binds the requester,
 execution, continuation and delivery. Workspace helpers own their checked
 operations. No one layer substitutes for the others.
 
-The current source also carries child follow-up completion back to its original
-requester. Completion is matched to that request and session generation, so a
-late child result neither reopens a finished answer nor settles unrelated newer
-work. See `src/agents/tools/sessions-send*` and the existing subagent registry and
-announcement code. Progress remains separate from the final result.
+The runtime matches child completion to its original request and session
+generation. R96 can still wake the parent after several workers have already
+delivered and the parent has answered. To check a multi-worker run, inspect
+both the visible final and the subsequent model requests. A pending sibling
+still needs a consumer. The delivery records and requester-settlement code in
+the subagent registry distinguish these cases.
 
 Before substantial interactive tool work, the main agent acknowledges the task.
 Avoiding redundant acknowledgments of child completion does not remove the

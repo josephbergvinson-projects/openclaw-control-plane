@@ -54,6 +54,67 @@ class RuntimeReconstructionTests(unittest.TestCase):
             base, base_tree, normalized_tree, hashlib.sha256(raw).hexdigest(), raw,
         )
 
+    def write_source_series(self):
+        package = self.package
+        directory = Path(self.temporary.name) / "packet"
+        steps = directory / "patches"
+        steps.mkdir(parents=True)
+        descriptions = []
+        for filename, payload in (("01-choice.patch", "first"), ("02-result.patch", "second")):
+            (self.checkout / "runtime.txt").write_text(payload + "\n")
+            self.run_git("add", "runtime.txt")
+            self.run_git("commit", "-qm", payload)
+            data = self.run_git_bytes("format-patch", "-1", "--stdout", "--binary", "--no-signature")
+            (steps / filename).write_bytes(data)
+            descriptions.append({"file": filename, "sha256": hashlib.sha256(data).hexdigest(),
+                                 "bytes": len(data), "tree": self.run_git("rev-parse", "HEAD^{tree}")})
+        manifest = {"schemaVersion": 1,
+                    "upstream": {"tag": package.tag, "tagObject": package.tag_object,
+                                 "commit": package.base_commit, "tree": package.base_tree},
+                    "source": {"normalizedTree": descriptions[-1]["tree"]}, "patch": {"series": descriptions}}
+        (directory / "manifest.json").write_text(json.dumps(manifest))
+        self.run_git("checkout", "--detach", package.base_commit)
+        return directory, manifest
+
+    def test_ordered_source_series_is_verified_before_applying(self):
+        directory, manifest = self.write_source_series()
+        package = RUNTIME.load_package(directory)
+        checked = RUNTIME.reconstruct(self.checkout, package)
+        self.assertTrue(checked["normalizedTreeVerified"])
+        self.assertEqual(checked["normalizedTree"], manifest["source"]["normalizedTree"])
+        self.assertEqual([item["file"] for item in checked["patchSeries"]], ["01-choice.patch", "02-result.patch"])
+        self.assertEqual(self.run_git("write-tree"), package.base_tree)
+        self.assertEqual((self.checkout / "runtime.txt").read_text(), "upstream\n")
+        applied = RUNTIME.reconstruct(self.checkout, package, apply=True)
+        self.assertEqual(self.run_git("write-tree"), applied["normalizedTree"])
+        self.assertEqual((self.checkout / "runtime.txt").read_text(), "second\n")
+
+    def test_invalid_source_series_leaves_original_index_and_files(self):
+        directory, manifest = self.write_source_series()
+        first, second = manifest["patch"]["series"]
+        invalid_series = ([second, first], [first, first, second], [{**first, "tree": "1" * 40}, second],
+                          [{**first, "sha256": "0" * 64}, second], [{**first, "file": "../escape.patch"}, second], [])
+        for steps in invalid_series:
+            with self.subTest(steps=[item["file"] for item in steps]):
+                manifest["patch"] = {"series": steps}
+                (directory / "manifest.json").write_text(json.dumps(manifest))
+                with self.assertRaises(RUNTIME.ReconstructionError):
+                    RUNTIME.reconstruct(self.checkout, RUNTIME.load_package(directory), apply=True)
+                self.assertEqual(self.run_git("write-tree"), self.package.base_tree)
+                self.assertEqual((self.checkout / "runtime.txt").read_text(), "upstream\n")
+        manifest["patch"] = {"series": [first, second], "file": "ambiguous.patch"}
+        (directory / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaises(RUNTIME.ReconstructionError):
+            RUNTIME.load_package(directory)
+        manifest["patch"] = {"series": [first, second]}
+        (directory / "manifest.json").write_text(json.dumps(manifest))
+        folder = directory / "patches"
+        other = directory / "elsewhere"
+        folder.rename(other)
+        folder.symlink_to(other, target_is_directory=True)
+        with self.assertRaises(RUNTIME.ReconstructionError):
+            RUNTIME.load_package(directory)
+
     def run_git_bytes(self, *args: str) -> bytes:
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         return subprocess.check_output(
