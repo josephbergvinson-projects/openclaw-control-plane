@@ -201,35 +201,35 @@ installation-specific configuration.
 
 ## Bind the adopter's auth order without copying credentials
 
-The runtime exposes the read-only approvals/auth inspector through its declared
-`dist/plugin-sdk/exec-approvals-runtime.js` entrypoint. Run it against the initialized state
-before the stopped snapshot. In the snippet, `$NODE`, `$RELEASE`, `$STATE` and
-`$LEGACY_APPROVALS` are absolute paths read from the private operator contract.
-It emits counts, digests and validity flags, not profile names or credentials.
+Select the intended accounts with the native order command above. Bind the
+count and digest of that exact sequence in the private operator contract before
+capturing the first snapshot. The native command supplies the selected main
+agent order on both supported releases. This pipeline emits only the two values
+to put in the contract.
 
 ```sh
-OPENCLAW_STATE_DIR="$STATE" \
-OPENCLAW_LEGACY_EXEC_APPROVALS_PATH="$LEGACY_APPROVALS" \
-OPENCLAW_APPROVALS_INSPECTOR="$RELEASE/dist/plugin-sdk/exec-approvals-runtime.js" \
-"$NODE" --input-type=module <<'JS'
-import { pathToFileURL } from 'node:url';
-const { inspectExecApprovalsState } = await import(
-  pathToFileURL(process.env.OPENCLAW_APPROVALS_INSPECTOR).href
-);
-const report = inspectExecApprovalsState({
-  stateDir: process.env.OPENCLAW_STATE_DIR,
-  legacyPath: process.env.OPENCLAW_LEGACY_EXEC_APPROVALS_PATH,
-});
-process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-JS
+"$NODE" "$OPENCLAW" models auth order get --provider openai --agent main --json |
+  "$NODE" --input-type=module -e '
+    import { createHash } from "node:crypto";
+    import { readFileSync } from "node:fs";
+    const { agentId, provider, order } = JSON.parse(readFileSync(0, "utf8"));
+    if (agentId !== "main" || provider !== "openai" || !Array.isArray(order) ||
+        order.length === 0 || new Set(order).size !== order.length ||
+        !order.every(id => typeof id === "string" && id.trim())) process.exit(1);
+    const sha = createHash("sha256").update(JSON.stringify(order)).digest("hex");
+    console.log(JSON.stringify({ expected_auth_order_count: order.length, expected_auth_order_sha256: sha }));
+  '
 ```
 
-Review all validity flags, then bind `runtime.expected_auth_order_count` and
-`runtime.expected_auth_order_sha256` to that report's `openAIProfileOrderCount`
-and `openAIProfileOrderSha256`. The count must be positive. These are an
-attestation of the adopter's own accounts, never values copied from the reference
-host. Changing accounts requires deliberately refreshing this preservation
-binding; an observed login screen is not persistence proof.
+Set `runtime.expected_auth_order_count` and `runtime.expected_auth_order_sha256`
+to the reviewed values. Repeat enrollment when you deliberately change the
+account order. The activator independently reads the persisted policy, confirms
+every selected account is usable and checks the expected order. R96 supplies a
+combined inspection. Stable supplies an asynchronous policy snapshot, a native
+credential eligibility check and a separate local socket store. During a
+stopped upgrade, the activator checks credential and socket continuity across
+the Doctor write before it starts the candidate. Each installation keeps its own
+policy, account material and socket.
 
 ## Historical reservation state: required or explicitly absent
 

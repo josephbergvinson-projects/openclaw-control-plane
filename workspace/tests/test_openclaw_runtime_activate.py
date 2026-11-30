@@ -2649,6 +2649,12 @@ class UpgradeBackend(FakeBackend):
         return {"schemaVersion": 1, "status": "completed", "stateSchemaVersion": 15,
                 "agentSchemaVersion": 19, "agentDatabaseCount": 1}
 
+    def inspect_migration_access(self, release):
+        assert release in (self.fixture.predecessor, self.fixture.candidate)
+        if self.migration_failure == "credential-drift" and release == self.fixture.candidate:
+            return "2" * 64
+        return "1" * 64
+
     def verify_candidate_discord(self, release, config_path):
         assert (self.fixture.paths.candidate_state_dir / "schema.version").read_text() == "19"
         return {"origin": "bundled", "configSha256": hashlib.sha256(config_path.read_bytes()).hexdigest()}
@@ -2847,6 +2853,7 @@ def test_upgrade_preserves_old_snapshot_and_uses_native_readers_in_schema_order(
     assert result["outcome"] == "activated"
     assert backend.migrations == backend.gateway_boots == backend.node_boots == 1
     assert backend.inspected_releases == [fixture.predecessor, fixture.candidate, fixture.candidate]
+    assert result["migration"]["stoppedAccessUnchanged"] is True
     assert result["snapshot"]["recoveredInvariants"]["config"]["sha256"] == hashlib.sha256(fixture.config_bytes).hexdigest()
     assert result["verification"]["recoveredInvariants"]["config"]["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
     assert result["firstBootAttempted"] is True
@@ -2856,7 +2863,7 @@ def test_upgrade_preserves_old_snapshot_and_uses_native_readers_in_schema_order(
     assert repeated.migrations == repeated.gateway_boots == repeated.node_boots == 0
 
 
-@pytest.mark.parametrize("failure", ["partial", "invalid-config", "config-drift", "auth-drift"])
+@pytest.mark.parametrize("failure", ["partial", "invalid-config", "config-drift", "auth-drift", "credential-drift"])
 def test_upgrade_migration_failure_is_fenced_before_boot_and_restorable(upgrade_fixture, failure):
     fixture, target = upgrade_fixture
     backend = UpgradeBackend(fixture, migration_failure=failure)
@@ -5947,3 +5954,27 @@ def test_legacy_node_precondition_fails_forward_cli_before_any_stop_or_write(
     assert before == (os.readlink(item.paths.node_alias), item.paths.gateway_plist.read_bytes(),
                       item.paths.node_plist.read_bytes(), os.readlink(item.paths.current_link))
     assert not activate_module._start_fence_path(item.paths).exists()
+
+
+@pytest.mark.parametrize("exit_code,stdout,stderr,fall_back", [
+    (78, b"", b"", True), (78, b"_", b"", False), (78, b"", b"_", False),
+    (1, b"", b"", False),
+])
+def test_stable_approval_reader_accepts_only_the_specific_native_dispatch(
+    fixture, monkeypatch, exit_code, stdout, stderr, fall_back,
+):
+    backend = activate_module.SystemBackend(fixture.paths, fixture.legacy_exec_approvals_path)
+    monkeypatch.setattr(activate_module, "run_bounded", lambda argv, *a, **kw:
+                        command_result(argv, returncode=exit_code, stdout=stdout, stderr=stderr))
+    seen = []
+    def read_stable(release, inspector):
+        seen.append((release, inspector))
+        return approval_report()
+    monkeypatch.setattr(backend, "_inspect_stable_approvals", read_stable)
+    if fall_back:
+        assert backend.inspect_exec_approvals(fixture.candidate) == approval_report()
+        assert seen == [(fixture.candidate, fixture.candidate / "dist/plugin-sdk/exec-approvals-runtime.js")]
+    else:
+        with pytest.raises(activate_module.ActivationError, match="candidate exec approvals inspection failed"):
+            backend.inspect_exec_approvals(fixture.candidate)
+        assert not seen

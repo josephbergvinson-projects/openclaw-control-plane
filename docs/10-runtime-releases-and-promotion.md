@@ -75,6 +75,12 @@ captured predecessor, and the support links and service definitions to match the
 recorded bindings. Runtime state, configuration and native execution approval records
 have their own checks.
 
+Doctor can move the local socket credential into its own client database. The
+activator checks that the approved policy still has the same meaning and the
+stopped account and socket credentials survive the move. The stable SDK reads a
+closed, checkpointed database from a temporary native snapshot so verification
+leaves the original database and its journal files intact.
+
 Provider authentication is persisted native state. The activator checks the expected
 profile-order count and digest and the usability of that order; these are
 **adopter-derived inputs**. Copying another operator's values would reject the adopter's

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -643,6 +644,7 @@ class ActivationBackend(Protocol):
     def use_runtime_paths(self, paths: ActivationPaths) -> None: ...
     def assert_gateway_and_node_stopped(self) -> None: ...
     def inspect_exec_approvals(self, release: Path) -> dict[str, Any]: ...
+    def inspect_migration_access(self, release: Path) -> str: ...
     def verify_screen_capture_continuity(self) -> dict[str, Any] | None: ...
     def verify_candidate_discord(self, release: Path, config_path: Path) -> dict[str, Any]: ...
     def migrate_state_once(self, release: Path) -> dict[str, Any]: ...
@@ -3222,6 +3224,42 @@ def process_start_time_us(start_token: str) -> int:
     return seconds * 1_000_000 + microseconds
 
 
+@contextmanager
+def stable_approval_sdk_state(state: Path):
+    """Keep native SQLite's journal sidecars outside a fully checkpointed source."""
+    database = state / "state" / "openclaw.sqlite"
+    wal = database.with_name(database.name + "-wal")
+    shm = database.with_name(database.name + "-shm")
+    journal = database.with_name(database.name + "-journal")
+
+    def stamp(file: Path):
+        try:
+            row = file.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(row.st_mode) or file.resolve(strict=True) != file:
+            raise ActivationError("approvals database locator drift")
+        return (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns)
+
+    initial = stamp(database)
+    if initial is None:
+        raise ActivationError("approvals database missing")
+    wal_before, shm_before, journal_before = stamp(wal), stamp(shm), stamp(journal)
+    if journal_before and journal_before[2] or wal_before and wal_before[2] and not shm_before:
+        raise ActivationError("approvals journal is incomplete")
+    if wal_before is not None and shm_before is not None:
+        yield state
+        return
+    # The native SQLite SDK captures and owns the inspection image. Its caller
+    # provides only a secure staging directory on the source volume.
+    with tempfile.TemporaryDirectory(prefix=".openclaw-approval-snapshot-", dir=state.parent) as temporary:
+        root = Path(temporary)
+        (root / "state").mkdir(mode=0o700)
+        yield root
+        if (stamp(database), stamp(wal), stamp(shm), stamp(journal)) != (initial, wal_before, shm_before, journal_before):
+            raise ActivationError("checkpointed approvals database changed during inspection")
+
+
 class SystemBackend:
     def __init__(
         self,
@@ -3428,6 +3466,7 @@ const module = await import(
   pathToFileURL(process.env.OPENCLAW_APPROVALS_INSPECTOR).href
 );
 if (typeof module.inspectExecApprovalsState !== "function") {
+  if (typeof module.readExecApprovalsSnapshotAsync === "function" && typeof module.resolveExecApprovalsFromFile === "function") process.exit(78);
   throw new Error("candidate exec approvals inspector export drift");
 }
 const report = module.inspectExecApprovalsState({
@@ -3450,6 +3489,8 @@ process.stdout.write(JSON.stringify(report));
             env=environment,
         )
         self.command_evidence.append(result.evidence("exec_approvals_inspection"))
+        if result.returncode == 78 and not result.timed_out and not result.stdout and not result.stderr:
+            return self._inspect_stable_approvals(release, inspector_path)
         if (
             result.returncode != 0
             or result.timed_out
@@ -3461,6 +3502,105 @@ process.stdout.write(JSON.stringify(report));
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ActivationError("candidate exec approvals receipt malformed") from exc
         return validate_exec_approvals_inspection(receipt)
+
+    @staticmethod
+    def _approvals_observer() -> Path:
+        directory = Path(__file__).parent
+        for filename, digest in {
+                "openclaw_runtime_auth_continuity.mjs": "93fb564c2318cccee7433e45f259bb39627ed23431b6d48321c9fed71189b59e",
+                "openclaw_runtime_stable_approvals.mjs": "789f52550bf817cdeebae24323bbacc53b5c7866b47e8b3893899061f8c889a8",
+        }.items():
+            payload, _ = read_physical(directory / filename, "activation observation source")
+            if sha256_bytes(payload) != digest:
+                raise ActivationError("activation observation source drift")
+        return directory / "openclaw_runtime_stable_approvals.mjs"
+
+    def inspect_migration_access(self, release: Path) -> str:
+        state = self.paths.candidate_state_dir
+        helper = self._approvals_observer()
+        program = r"""
+import { pathToFileURL } from "node:url";
+try {
+  const {inspectMigrationAccess} = await import(pathToFileURL(process.env.OPENCLAW_ACTIVATION_OBSERVER).href);
+  process.stdout.write(inspectMigrationAccess(process.env.OPENCLAW_STATE_DIR));
+} catch { process.exitCode = 1; }
+"""
+        sandbox = '(version 1)(allow default)(deny network*)(deny file-write* (subpath ' + json.dumps(str(state)) + '))'
+        result = run_bounded(("/usr/bin/sandbox-exec", "-p", sandbox, str(self.paths.node),
+                              "--disable-warning=ExperimentalWarning", "--input-type=module", "--eval", program),
+                             self.paths.command_timeout_seconds, cwd=release,
+                             env={"OPENCLAW_STATE_DIR": str(state), "OPENCLAW_ACTIVATION_OBSERVER": str(helper)})
+        self.command_evidence.append(result.evidence("stopped_upgrade_access"))
+        if result.returncode or result.timed_out or result.stderr or not re.fullmatch(rb"[0-9a-f]{64}", result.stdout):
+            raise ActivationError("stopped upgrade access observation failed")
+        return result.stdout.decode("ascii")
+
+    def _inspect_stable_approvals(self, release: Path, inspector: Path) -> dict[str, Any]:
+        """Join the official read-only policy snapshot to its native local socket and auth owners."""
+        state = self.paths.candidate_state_dir
+        versions = native_migration_schema_versions(release)
+        helper = self._approvals_observer()
+        auth_reader = release / "dist" / "plugin-sdk" / "agent-runtime.js"
+        auth_payload, auth_info = read_physical(auth_reader, "sealed OAuth eligibility reader")
+        if not auth_payload or stat.S_IMODE(auth_info.st_mode) & 0o222:
+            raise ActivationError("sealed OAuth eligibility reader unavailable")
+        program = r"""
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+try {
+  const load = (file) => import(pathToFileURL(file).href);
+  const { inspectStableApprovals } = await load(process.env.OPENCLAW_ACTIVATION_OBSERVER);
+  const sdk = await load(process.env.OPENCLAW_APPROVALS_INSPECTOR);
+  const { resolveAuthProfileEligibility: classify } = await load(process.env.OPENCLAW_NATIVE_AUTH_READER);
+  const state = process.env.OPENCLAW_INSPECTED_STATE, sdkRoot = process.env.OPENCLAW_STATE_DIR;
+  let prepared, link, result;
+  try {
+    if (state !== sdkRoot) {
+      const {prepareSqliteReadOnlyLocation} = await load(path.join(path.dirname(process.env.OPENCLAW_APPROVALS_INSPECTOR), "sqlite-runtime.js"));
+      const original = path.join(state, "state", "openclaw.sqlite");
+      prepared = await prepareSqliteReadOnlyLocation(original, {preserveSourceArtifacts:true,allowLiveOwner:false,shared:false,requireCleanup:true});
+      const image = fs.realpathSync(prepared.location);
+      if (!fs.realpathSync(prepared.cleanupRoot).startsWith(sdkRoot + path.sep) || !image.startsWith(fs.realpathSync(prepared.cleanupRoot) + path.sep)) throw Error("unowned image");
+      const source = fs.statSync(original), copy = fs.statSync(image);
+      if (!copy.isFile() || (source.dev === copy.dev && source.ino === copy.ino)) throw Error("source alias");
+      link = path.join(sdkRoot, "state", "openclaw.sqlite");
+      fs.linkSync(image, link);
+    }
+    result = await inspectStableApprovals({sdk, classify, stateDir:process.env.OPENCLAW_INSPECTED_STATE,
+      legacyPath:process.env.OPENCLAW_LEGACY_EXEC_APPROVALS_PATH, expectedCount:Number(process.env.EXPECTED_COUNT),
+      expectedOrder:process.env.EXPECTED_ORDER, schemaVersions:JSON.parse(process.env.EXPECTED_SCHEMAS)});
+  } finally {
+    try { if (link) fs.rmSync(link, {force:true}); }
+    finally { if (prepared && !(await prepared.cleanupAsync())) throw Error("inspection cleanup failed"); }
+  }
+  process.stdout.write(JSON.stringify(result), () => process.exit(0));
+} catch { process.exit(1); }
+"""
+        sandbox = '(version 1)(allow default)(deny network*)(deny file-write* (subpath ' + json.dumps(str(state)) + '))'
+        with stable_approval_sdk_state(state) as sdk_state:
+            result = run_bounded(("/usr/bin/sandbox-exec", "-p", sandbox, str(self.paths.node),
+                                  "--disable-warning=ExperimentalWarning", "--input-type=module", "--eval", program),
+                                 self.paths.command_timeout_seconds, cwd=release, env={
+                                     "OPENCLAW_STATE_DIR": str(sdk_state),
+                                     "OPENCLAW_INSPECTED_STATE": str(state),
+                                     **({"TMPDIR": str(sdk_state), "OPENCLAW_UPDATE_IN_PROGRESS": "1"}
+                                        if sdk_state != state else {}),
+                                     "OPENCLAW_APPROVALS_INSPECTOR": str(inspector),
+                                     "OPENCLAW_ACTIVATION_OBSERVER": str(helper),
+                                     "OPENCLAW_LEGACY_EXEC_APPROVALS_PATH": str(self._legacy_exec_approvals_path),
+                                     "OPENCLAW_NATIVE_AUTH_READER": str(auth_reader),
+                                     "EXPECTED_COUNT": str(expected_auth_order_count()),
+                                     "EXPECTED_ORDER": expected_auth_order_sha256(),
+                                     "EXPECTED_SCHEMAS": json.dumps(versions),
+                                 })
+        self.command_evidence.append(result.evidence("stable_exec_approvals_inspection"))
+        if result.returncode != 0 or result.timed_out or result.stderr:
+            raise ActivationError("candidate stable approvals observation failed")
+        try:
+            return validate_exec_approvals_inspection(json.loads(result.stdout))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ActivationError("candidate stable approvals receipt malformed") from error
 
     def verify_candidate_discord(self, release: Path, config_path: Path) -> dict[str, Any]:
         """Observe native registry provenance and the leased runtime inspection CLI."""
@@ -5818,6 +5958,8 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
             approvals = backend.inspect_exec_approvals(stopped_inspection_release(candidate_record, predecessor))
             if approvals != snapshot["execApprovals"]:
                 raise ActivationError("stopped exec approvals raw CAS drift")
+            if upgrade is not None:
+                stopped_access = backend.inspect_migration_access(Path(predecessor["path"]))
             validate_support_links(paths)
             plists = validate_plists(paths)
             if any(
@@ -5879,6 +6021,9 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
                 upgrade = verify_doctor_config_transition(paths, upgrade, result["migration"])
                 backend.assert_gateway_and_node_stopped()
                 migrated_approvals = backend.inspect_exec_approvals(candidate)
+                if backend.inspect_migration_access(candidate) != stopped_access:
+                    raise ActivationError("native Doctor changed protected socket credentials or OAuth store")
+                result["migration"]["stoppedAccessUnchanged"] = True
                 migrated_plists = validate_plists(candidate_paths)
                 if (
                     validate_recovered_invariants(paths) != activation_invariants(snapshot, upgrade)
