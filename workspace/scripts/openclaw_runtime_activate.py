@@ -5138,6 +5138,29 @@ def _assert_copy_hardlinks_internal(root: Path) -> None:
         raise ActivationError("projected copy hardlink depends on another root")
 
 
+def _load_copy_only_historical_baseline(paths: ActivationPaths, reference: dict) -> dict:
+    manifest = _read_rehearsal_reference(reference, "historical stopped snapshot")
+    inspector = manifest.get("execApprovalsInspector")
+    if not isinstance(inspector, dict) or not all(
+        isinstance(inspector.get(key), str)
+        for key in ("candidatePath", "candidateCommit", "candidateSealPath")
+    ):
+        raise ActivationError("historical snapshot inspector binding is invalid")
+    # The archived reader and seal belong to the release that captured this
+    # baseline. The separately authenticated rehearsal candidate may be newer.
+    captured_candidate = validate_candidate_seal(
+        paths, Path(inspector["candidatePath"]),
+        require_commit(inspector["candidateCommit"], "historical candidate commit"),
+        Path(inspector["candidateSealPath"]),
+    )
+    original = load_stopped_snapshot(
+        paths, Path(reference["path"]), captured_candidate, verify_predecessor_selector=False,
+    )
+    if original["manifestSha256"] != reference["sha256"]:
+        raise ActivationError("historical original snapshot reference drift")
+    return original
+
+
 def _create_copy_only_projected_snapshot(paths: ActivationPaths, output_root: Path,
                                          candidate: Path, expected_commit: str, candidate_seal: Path,
                                          descriptor_ref: dict, backend: ActivationBackend) -> dict:
@@ -5149,9 +5172,7 @@ def _create_copy_only_projected_snapshot(paths: ActivationPaths, output_root: Pa
                 or native["candidateSourceCommit"] != require_commit(expected_commit, "candidate commit")):
             raise ActivationError("copy-only projected source/observer binding drift")
         candidate_record = validate_candidate_seal(paths, candidate, expected_commit, candidate_seal)
-        original = load_stopped_snapshot(paths, Path(native["baselineSnapshot"]["path"]), candidate_record)
-        if original["manifestSha256"] != native["baselineSnapshot"]["sha256"]:
-            raise ActivationError("historical original snapshot reference drift")
+        original = _load_copy_only_historical_baseline(paths, native["baselineSnapshot"])
         root = Path(native["copiedStateRoot"])
         parent_identity = _rehearsal_directory(root.parent, paths.operator_uid)
         output_parent_identity = _rehearsal_directory(output_root.parent, paths.operator_uid)
@@ -5226,9 +5247,7 @@ def _load_copy_only_projected_snapshot(paths: ActivationPaths, candidate: Path, 
     candidate_record = validate_candidate_seal(paths, candidate, expected_commit, candidate_seal)
     if value.get("candidate") != candidate_record:
         raise ActivationError("copy-only projected sealed candidate drift")
-    original = load_stopped_snapshot(paths, Path(native["baselineSnapshot"]["path"]), candidate_record)
-    if original["manifestSha256"] != native["baselineSnapshot"]["sha256"]:
-        raise ActivationError("historical original snapshot reference drift")
+    original = _load_copy_only_historical_baseline(paths, native["baselineSnapshot"])
     root = Path(native["copiedStateRoot"])
     _validate_copy_quiescence_evidence(root, value["preCapture"])
     _validate_copy_quiescence_evidence(root, value["postCapture"])

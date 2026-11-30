@@ -363,6 +363,13 @@ that old model lists still converge in one pass. The cron fixtures simulate a
 failed backup and retry, then read the jobs and configuration from disk to
 verify delivery destinations and job state.
 
+The November 30 SDK review retained the session-agent resolution aliases.
+The November 29 date opened the removal review. Existing plugins can still
+use ambient owner fallback while they migrate to explicit or prepared owners.
+The boundary report lists the original date and the outstanding requirements
+for published-reader migration and approval of a breaking release. The native
+workflow exercises both the compatibility aliases and the strict resolvers.
+
 ## License
 
 The incorporated OpenClaw source remains MIT licensed. Retain [LICENSE](LICENSE),

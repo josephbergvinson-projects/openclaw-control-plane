@@ -83,6 +83,32 @@ The fixtures had small source sets. Accuracy across these pairs justified leavin
 the prompt alone. Broader search, long-running work and day-to-day speed still
 need direct observation in their own settings.
 
+### When a successful run gives weak advice
+
+A product comparison finished normally after a retailer blocked several source
+pages. Another page returned HTTP 200, but the extracted description belonged
+to a different product. The assistant then verified its own recommendation in
+more detail than the items the user had chosen. An editorial review showed a
+different weakness. It raised a serious objection to the author's argument and
+left the author to work out which passage that objection should change.
+
+These cases suggest three questions for the first answer a user receives.
+
+- **Did the assistant see what it compared?** Match the item and variant. When
+  shape or construction drives the choice, inspect a photograph or technical
+  drawing and identify the detail that changes the recommendation.
+- **What does an empty search cover?** A summary that mirrors a ledger has the
+  same gap as the ledger. A receipt can establish a purchase. The person's own
+  account can establish how they experienced it. Either can change the advice.
+- **Can the author act on the criticism?** Follow one objection far enough to
+  show which claim it weakens, what evidence would settle it, and what revision
+  would make the argument stronger.
+
+To test a change in answer detail, give fresh sessions the same source material,
+model and reasoning setting. Record the verbosity actually sent to the provider.
+Have a reviewer compare the answers without seeing the settings. Include an
+ordinary question whose best answer fits in one sentence.
+
 ### How a resumed investigation lost scope
 
 In a field investigation, two workers returned and the assistant gave the

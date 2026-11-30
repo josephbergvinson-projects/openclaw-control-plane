@@ -3548,6 +3548,41 @@ def test_snapshot_capture_accepts_legacy_predecessor_and_observes_stopped(
     assert stat.S_IMODE(manifest.stat().st_mode) == 0o400
 
 
+def test_copy_only_reads_historical_seal_without_reselecting_its_predecessor(fixture: Fixture):
+    reference = activate_module._rehearsal_reference(fixture.snapshot)
+    fixture.paths.current_link.unlink()
+    fixture.paths.current_link.symlink_to(fixture.candidate)
+    baseline = activate_module._load_copy_only_historical_baseline(fixture.paths, reference)
+    assert baseline["predecessor"]["commit"] == PREDECESSOR_COMMIT
+    assert baseline["execApprovalsInspector"]["candidateCommit"] == CANDIDATE_COMMIT
+    assert baseline["manifestSha256"] == reference["sha256"]
+    assert fixture.paths.current_link.readlink() == fixture.candidate
+    with pytest.raises(activate_module.ActivationError, match="stopped snapshot preimage drift"):
+        activate_module.load_stopped_snapshot(fixture.paths, fixture.snapshot, sealed_candidate(fixture))
+
+
+@pytest.mark.parametrize("damage", ["inspector", "archive", "seal"])
+def test_copy_only_rejects_corrupted_historical_custody(fixture: Fixture, damage: str):
+    manifest = json.loads(fixture.snapshot.read_bytes())
+    if damage == "inspector":
+        manifest["execApprovalsInspector"]["candidateSealSha256"] = "a" * 64
+        fixture.snapshot.chmod(0o600)
+        fixture.snapshot.write_text(json.dumps(manifest))
+        fixture.snapshot.chmod(0o400)
+    elif damage == "archive":
+        archive = Path(manifest["tarPath"])
+        archive.chmod(0o600)
+        with archive.open("ab") as stream:
+            stream.write(b"damaged")
+        archive.chmod(0o400)
+    else:
+        fixture.seal.chmod(0o600)
+    with pytest.raises(activate_module.ActivationError):
+        activate_module._load_copy_only_historical_baseline(
+            fixture.paths, activate_module._rehearsal_reference(fixture.snapshot),
+        )
+
+
 @pytest.mark.parametrize("with_uuid", [False, True])
 def test_snapshot_old_and_uuid_shapes_keep_activation_and_restore_equality(fixture: Fixture, with_uuid: bool):
     if with_uuid:

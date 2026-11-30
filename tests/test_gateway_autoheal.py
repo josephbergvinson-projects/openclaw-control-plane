@@ -30,7 +30,10 @@ class SafeRestartContractTests(unittest.TestCase):
             spec.loader.exec_module(self.module)
 
     def receipt(self, active=None, result="scheduled"):
-        counts = {field: 0 for field in self.module.SAFE_RESTART_COUNT_FIELDS}
+        counts = dict.fromkeys((
+            "queueSize", "pendingReplies", "embeddedRuns", "cronRuns", "backgroundExecSessions",
+            "rootRequests", "agentRuns", "acpRuns", "mediaRuns",
+        ), 0)
         counts.update(active or {})
         total = sum(counts.values())
         kinds = {"agentRuns": "agent-run", "acpRuns": "acp-run", "mediaRuns": "media-generation"}

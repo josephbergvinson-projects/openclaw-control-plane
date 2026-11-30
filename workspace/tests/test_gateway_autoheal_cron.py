@@ -21,7 +21,18 @@ from scripts import gateway_autoheal_cron as cron
 
 def safe_restart_payload(*, result: str = 'scheduled', pid: int = 4242) -> dict:
     safe = result != 'deferred'
-    counts = {field: 0 for field in cron.SAFE_RESTART_COUNT_FIELDS}
+    # Native restart-coordinator fields, independent of the parser under test.
+    counts = {
+        'queueSize': 0,
+        'pendingReplies': 0,
+        'embeddedRuns': 0,
+        'cronRuns': 0,
+        'backgroundExecSessions': 0,
+        'rootRequests': 0,
+        'agentRuns': 0,
+        'acpRuns': 0,
+        'mediaRuns': 0,
+    }
     blockers = []
     if not safe:
         counts['queueSize'] = 1
@@ -162,6 +173,50 @@ class GatewayAutohealCronTests(unittest.TestCase):
             self.assertTrue(request['requestAccepted'])
             self.assertEqual(request['requestStatus'], result)
             self.assertEqual(request['targetPid'], 4242)
+
+    def test_stable_preflight_tracks_every_session_blocker_and_accepts_coalescing(self):
+        additions = {
+            'sessionAdmissions': 'session-admission',
+            'sessionMutations': 'session-mutation',
+            'chatRuns': 'chat-run',
+            'queuedTurns': 'queued-turn',
+            'terminalPersistence': 'terminal-persistence',
+            'terminalSessions': 'terminal-session',
+        }
+        for field, kind in additions.items():
+            for result in ('deferred', 'coalesced'):
+                with self.subTest(field=field, result=result):
+                    payload = safe_restart_payload(result='deferred')
+                    payload['result'] = result
+                    payload['restart']['coalesced'] = result == 'coalesced'
+                    preflight = payload['preflight']
+                    preflight['counts'].update(dict.fromkeys(additions, 0))
+                    preflight['counts'].update(queueSize=0, totalActive=2)
+                    preflight['counts'][field] = 2
+                    preflight['blockers'] = [{'kind': kind, 'count': 2, 'message': 'two active'}]
+                    with mock.patch.object(cron, 'run', return_value=(0, json.dumps(payload))):
+                        _, _, request = cron.request_safe_restart('/opt/openclaw')
+                    self.assertTrue(request['requestAccepted'])
+
+    def test_restart_rejects_partial_stable_signature_and_misattributed_blockers(self):
+        for variant in ('partial', 'unknown', 'wrong-kind', 'wrong-count', 'duplicate'):
+            with self.subTest(variant=variant):
+                payload = safe_restart_payload(result='deferred')
+                counts = payload['preflight']['counts']
+                blockers = payload['preflight']['blockers']
+                if variant == 'partial':
+                    counts['chatRuns'] = 0
+                elif variant == 'unknown':
+                    counts['futureWork'] = 0
+                elif variant == 'wrong-kind':
+                    blockers[0]['kind'] = 'reply'
+                elif variant == 'wrong-count':
+                    blockers[0]['count'] = 2
+                else:
+                    blockers.append(dict(blockers[0]))
+                with mock.patch.object(cron, 'run', return_value=(0, json.dumps(payload))):
+                    _, _, request = cron.request_safe_restart('/opt/openclaw')
+                self.assertFalse(request['requestAccepted'])
 
     def test_safe_restart_rejects_inconsistent_or_incomplete_acknowledgements(self):
         scheduled_coalesced = safe_restart_payload(result='scheduled')
