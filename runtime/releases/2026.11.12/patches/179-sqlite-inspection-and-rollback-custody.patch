@@ -1,0 +1,408 @@
+diff --git a/src/agents/agent-command.live-model-switch.test.ts b/src/agents/agent-command.live-model-switch.test.ts
+index 86eb5b354401d22867a36da24eadd796510c4e4b..69359884790f6a96f5d10c23c05679c4d13ce2da 100644
+--- a/src/agents/agent-command.live-model-switch.test.ts
++++ b/src/agents/agent-command.live-model-switch.test.ts
+@@ -2438,17 +2438,23 @@ describe("agentCommand – LiveSessionModelSwitchError retry", () => {
+       intentId: "intent-1",
+       ...(owned ? { deliveries: [{ id: "delivery-1", state: "queued" as const }] } : {}),
+     };
+-    setupBareStoredSession({ pendingFinalDelivery: pending });
+-    await agentCommand({
+-      message: "hello",
+-      channel: "whatsapp",
+-      to: "+1234567890",
+-      deliver: true,
+-    });
+-
+-    expect(state.persistSessionEntryMock.mock.lastCall?.[0]).toMatchObject({
+-      entry: { pendingFinalDelivery: owned ? pending : undefined },
+-    });
++    await withStoredAgentCommandRecoverySession(
++      getAgentCommandRecoveryFixture(),
++      async (scope) => {
++        await agentCommand({
++          message: "hello",
++          channel: "whatsapp",
++          to: "+1234567890",
++          deliver: true,
++        });
++        const entry = expectDefined(
++          sessionAccessor.loadSessionEntry(scope),
++          "stored delivery session",
++        );
++        expect(entry.pendingFinalDelivery).toEqual(owned ? pending : undefined);
++      },
++      { pendingFinalDelivery: pending },
++    );
+   });
+ 
+   it("keeps internal session-effect CLI runs out of visible session state", async () => {
+diff --git a/src/cli/update-cli/update-command-database-rollback.test-support.ts b/src/cli/update-cli/update-command-database-rollback.test-support.ts
+index f6b19fe0eb5eaf5e9bb2503f5c37ea597ded8168..577c4622d7f9f0e5b169c0ea923101c17cd7ee1c 100644
+--- a/src/cli/update-cli/update-command-database-rollback.test-support.ts
++++ b/src/cli/update-cli/update-command-database-rollback.test-support.ts
+@@ -214,6 +214,12 @@ export async function createRollbackDatabases(params: {
+   sharedVersion?: number;
+ }): Promise<void> {
+   openOpenClawStateDatabase({ env: params.env });
++  registerOpenClawAgentDatabase({
++    agentId: "main",
++    path: params.agent,
++    schemaVersion: 21,
++    env: params.env,
++  });
+   await closeOpenClawStateDatabaseAsync();
+   for (const [file, version] of [
+     [params.shared, params.sharedVersion ?? 15],
+@@ -228,13 +234,6 @@ export async function createRollbackDatabases(params: {
+       db.prepare("UPDATE schema_meta SET schema_version=? WHERE meta_key='primary'").run(version);
+     }
+   }
+-  registerOpenClawAgentDatabase({
+-    agentId: "main",
+-    path: params.agent,
+-    schemaVersion: 21,
+-    env: params.env,
+-  });
+-  await closeOpenClawStateDatabaseAsync();
+ }
+ 
+ /**
+diff --git a/src/config/sessions/session-sqlite-target.ts b/src/config/sessions/session-sqlite-target.ts
+index 1195f084001a8edcb3e04ec42e67f6d4e0660864..c0f05cf29cb343488ebddffcfc051e06c7308a8f 100644
+--- a/src/config/sessions/session-sqlite-target.ts
++++ b/src/config/sessions/session-sqlite-target.ts
+@@ -1,6 +1,10 @@
+ import { lstatSync, readdirSync } from "node:fs";
+ import path from "node:path";
+ import { LEGACY_IMPLICIT_AGENT_ID, normalizeAgentId } from "../../routing/session-key.js";
++import {
++  isArtifactPreservingStateRead,
++  withArtifactPreservingStateReads,
++} from "../../state/artifact-preserving-state-reads.js";
+ import type { OpenClawRegisteredAgentDatabase } from "../../state/openclaw-agent-db-contract.js";
+ import { inspectOpenClawAgentDatabaseOwner } from "../../state/openclaw-agent-db-owner-read.js";
+ import {
+@@ -86,6 +90,9 @@ export async function prepareSqliteTargetFromSessionStorePath(
+   const registryRead = prepareOpenClawAgentDatabaseRegistrySnapshotRead({ env });
+   const input = {
+     storePath: path.resolve(storePath.trim()),
++    ...(isArtifactPreservingStateRead("agent", unsuffixed.path)
++      ? { preserveSourceArtifacts: true as const }
++      : {}),
+     agentId: options.agentId,
+     defaultAgentId: options.defaultAgentId,
+     env,
+@@ -102,6 +109,16 @@ export async function prepareSqliteTargetFromSessionStorePath(
+   return resolveSessionSqliteTargetInWorker({ ...input, registeredDatabases }, signal);
+ }
+ 
++/** Worker isolates must establish their own artifact scope before inspecting a custom locator. */
++export function resolveSessionStoreWorkerTarget(
++  request: import("./session-transcript-worker-read.types.js").SessionSqliteTargetWorkerInput,
++): ResolvedSqliteStoreTarget {
++  const resolve = () => resolveSqliteTargetFromSessionStorePath(request.storePath, request);
++  return request.preserveSourceArtifacts
++    ? withArtifactPreservingStateReads(resolve, { agentDatabases: true })
++    : resolve();
++}
++
+ function resolvePersistedOwners(
+   pathname: string,
+   registeredDatabases: readonly Pick<OpenClawRegisteredAgentDatabase, "agentId" | "path">[],
+diff --git a/src/config/sessions/session-transcript-worker-read.types.ts b/src/config/sessions/session-transcript-worker-read.types.ts
+index 321cf3f7e2f6b6f302cba24580226f51f5bb94c1..8afd453659629c7012bd450fad2ac3b7342bd6ee 100644
+--- a/src/config/sessions/session-transcript-worker-read.types.ts
++++ b/src/config/sessions/session-transcript-worker-read.types.ts
+@@ -192,6 +192,7 @@ export type VoiceSessionsWorkerInput = {
+ export type SessionSqliteTargetWorkerInput = {
+   kind: "sqlite-target";
+   storePath: string;
++  preserveSourceArtifacts?: true;
+   agentId?: string;
+   defaultAgentId?: string;
+   env: NodeJS.ProcessEnv;
+diff --git a/src/config/sessions/session-transcript.worker.ts b/src/config/sessions/session-transcript.worker.ts
+index 8a40d1ca15c1d83389da1e9530c3d4dd9025d43d..26eddba8d558035f300281bbd7f6b7da9697b895 100644
+--- a/src/config/sessions/session-transcript.worker.ts
++++ b/src/config/sessions/session-transcript.worker.ts
+@@ -74,12 +74,8 @@ serveOwnedWorkerTasks(
+       };
+     }
+     if (request.kind === "sqlite-target") {
+-      const { resolveSqliteTargetFromSessionStorePath } =
+-        await import("./session-sqlite-target.js");
+-      return {
+-        ok: true,
+-        value: { target: resolveSqliteTargetFromSessionStorePath(request.storePath, request) },
+-      };
++      const { resolveSessionStoreWorkerTarget } = await import("./session-sqlite-target.js");
++      return { ok: true, value: { target: resolveSessionStoreWorkerTarget(request) } };
+     }
+     if (request.kind === "usage-cost") {
+       const { executeUsageCostWorker, usageCostWorkerFailure } =
+diff --git a/src/cron/service.pr-automation.test.ts b/src/cron/service.pr-automation.test.ts
+index 96dfc97afba2a21e9a35215cfee235fade70c05a..3fbaeaf4c5dc3933d761795d196d7a5abaf0b1d1 100644
+--- a/src/cron/service.pr-automation.test.ts
++++ b/src/cron/service.pr-automation.test.ts
+@@ -532,7 +532,7 @@ it.each([
+     await assertUnpublished();
+     return;
+   }
+-  expect(firstEvent).toMatchObject({ status: "ok" });
++  expect(firstEvent, firstEvent.error).toMatchObject({ status: "ok" });
+   if (pendingPlacement) {
+     const requestId = expectDefined(publication, "accepted publication").requestId;
+     expect(publication).toMatchObject({ status: "requested", requestId: expect.any(String) });
+diff --git a/src/gateway/server.talk-consult-history.test.ts b/src/gateway/server.talk-consult-history.test.ts
+index 09b4ac4c84a8003578113bf223b3c549be12f70f..40552204822e2e94cc63e2057f4b2a734618d1ac 100644
+--- a/src/gateway/server.talk-consult-history.test.ts
++++ b/src/gateway/server.talk-consult-history.test.ts
+@@ -682,7 +682,11 @@ it.each(["before-final", "after-final"] as const)(
+       await expect(runner.runArgs(args)).rejects.toThrow("voice session is closed");
+       releaseModel.resolve();
+       releaseResult.resolve();
+-      await expect(directRun).resolves.toEqual({ text: directAnswer });
++      await expect(directRun).resolves.toEqual({
++        text: directAnswer,
++        provider: "test",
++        model: "test",
++      });
+       expect(runEmbeddedAgent).toHaveBeenCalledOnce();
+       await drainPublications();
+       expectNoGeneratedInput(liveMessages(), "direct live publication");
+diff --git a/src/infra/sqlite-database-admission-context.ts b/src/infra/sqlite-database-admission-context.ts
+index 77fbe8c127863619a0f963702ea6655ef7223376..4073d723f5d553e038c40352c268fad203007b42 100644
+--- a/src/infra/sqlite-database-admission-context.ts
++++ b/src/infra/sqlite-database-admission-context.ts
+@@ -20,6 +20,7 @@ const state = resolveGlobalSingleton(Symbol.for("openclaw.sqliteDatabaseAdmissio
+   descriptorPreparation: Promise.resolve(),
+   connections: new WeakMap<DatabaseSync, Admission>(),
+   openedIdentities: new WeakMap<DatabaseSync, string>(),
++  pendingVersionChecks: new WeakSet<DatabaseSync>(),
+   unproven: new WeakSet<DatabaseSync>(),
+   suspended: new WeakSet<DatabaseSync>(),
+   local: new WeakMap<DatabaseSync, Map<string, StagedAdmissionFact>>(),
+diff --git a/src/infra/sqlite-database-admission-read.ts b/src/infra/sqlite-database-admission-read.ts
+index 0a1ced5df406c7c024008631c9533bd09c770582..0f2c64253c06cbad86f51c74346ea6bfd11152e6 100644
+--- a/src/infra/sqlite-database-admission-read.ts
++++ b/src/infra/sqlite-database-admission-read.ts
+@@ -37,6 +37,7 @@ export function createSqliteDatabaseAdmissionReader(owner: {
+     localSchemaRevisions: Map<string, number>;
+     localWriteRevisions: WeakMap<DatabaseSync, number>;
+   };
++  verifyRetainedVersions: (database: DatabaseSync, record: Admission) => void;
+   admission: (database: DatabaseSync, create?: boolean) => Admission | undefined;
+   pathAdmission: (location: string) => Admission | undefined;
+   prepareFileIdentity: (location: string) => string | undefined;
+@@ -165,6 +166,7 @@ export function createSqliteDatabaseAdmissionReader(owner: {
+     if (!record) {
+       return undefined;
+     }
++    owner.verifyRetainedVersions(anchor, record);
+     const local =
+       (isPostgresSqlConnection(database)
+         ? undefined
+@@ -303,6 +305,11 @@ export function createSqliteDatabaseAdmissionReader(owner: {
+     return fileIdentity ? (state.localSchemaRevisions.get(fileIdentity) ?? 0) : undefined;
+   }
+ 
++  /** Presence selects a warm reader. The first use checks its physical version. */
++  function hasRetainedSqliteDatabaseSchema(database: DatabaseSync): boolean {
++    return hasSqliteDatabaseSchemaAdmission(admission(database, false));
++  }
++
+   function hasSqliteDatabaseSchemaAdmissionForPath(location: string): boolean {
+     return hasSqliteDatabaseSchemaAdmission(pathAdmission(location));
+   }
+@@ -356,6 +363,7 @@ export function createSqliteDatabaseAdmissionReader(owner: {
+     getOrLoadSqliteDatabaseAdmissionForPath,
+     peekSqliteDatabaseAdmissionForPath,
+     prepareSqliteDatabaseAdmissionForPath,
++    hasRetainedSqliteDatabaseSchema,
+     hasSqliteDatabaseSchemaAdmissionForPath,
+     getSqliteDatabaseAdmissionIdentityForPath,
+     getSqliteDatabaseAdmissionSourceForPath,
+diff --git a/src/infra/sqlite-database-admission.ts b/src/infra/sqlite-database-admission.ts
+index 9d3f4290ee96fa4137489cdc89189518865c3f03..a060e8f5ae1a81f0db817e1a39e65f14d292e243 100644
+--- a/src/infra/sqlite-database-admission.ts
++++ b/src/infra/sqlite-database-admission.ts
+@@ -107,6 +107,11 @@ export function prepareSqliteDatabaseCleanClose(database: DatabaseSync) {
+ const reader = createSqliteDatabaseAdmissionReader({
+   state,
+   admission,
++  verifyRetainedVersions(database, record) {
++    if (state.pendingVersionChecks.delete(database)) {
++      seals.recheckVersions(database, record);
++    }
++  },
+   pathAdmission,
+   prepareFileIdentity: prepareSqliteDatabaseAdmission,
+   integrityVerificationKey,
+@@ -126,6 +131,7 @@ export const {
+   getOrLoadSqliteDatabaseAdmissionForPath,
+   peekSqliteDatabaseAdmissionForPath,
+   prepareSqliteDatabaseAdmissionForPath,
++  hasRetainedSqliteDatabaseSchema,
+   hasSqliteDatabaseSchemaAdmissionForPath,
+   getSqliteDatabaseAdmissionIdentityForPath,
+   getSqliteDatabaseAdmissionSourceForPath,
+@@ -259,9 +265,9 @@ function retainConnection(database: DatabaseSync, record: Admission): Admission
+         if (retirement === 0) {
+           state.connections.set(database, current);
+           retained = true;
+-          // A cold descriptor may load its restart proof only on this first native read.
+-          // Active handles return their admitted record without repeating the version read.
+-          seals.recheckVersions(database, current);
++          // Some handles only establish a lock or inspect the database without borrowing its schema.
++          // Reading WAL before the owner's first operation would change its lock or sidecar state.
++          state.pendingVersionChecks.add(database);
+           return current;
+         }
+         if (retirement !== 2) {
+diff --git a/src/infra/sqlite-schema-facts.ts b/src/infra/sqlite-schema-facts.ts
+index 1f1d15dd1fce492d70abd7786d8b2cafaf45d440..9c0361e060bcde0cd695236e775435170a3490d9 100644
+--- a/src/infra/sqlite-schema-facts.ts
++++ b/src/infra/sqlite-schema-facts.ts
+@@ -9,6 +9,7 @@ import {
+   beginSqliteDatabaseWrite,
+   discardSqliteDatabaseTransactionAdmissions,
+   getSqliteDatabaseAdmission,
++  hasRetainedSqliteDatabaseSchema,
+   getSqliteDatabaseSchemaRevision,
+   finishSqliteDatabaseWrite,
+   releaseSqliteDatabaseAdmission,
+@@ -622,14 +623,7 @@ export function trackSqliteSchema(
+     };
+     owners.set(database, owner);
+     trackSchemaChanges(database, owner, native, writable);
+-    // Read the generation first so a concurrent publication cannot certify an older catalog.
+-    const processRevision = getSqliteDatabaseSchemaRevision(database, { existingOnly: true });
+-    const retained = getSqliteDatabaseAdmission(database, schemaAdmission, { existingOnly: true });
+-    if (retained) {
+-      owner.admitted = true;
+-      owner.facts = { ...retained, revision: owner.revision };
+-      owner.processRevision = processRevision;
+-    }
++    owner.admitted = hasRetainedSqliteDatabaseSchema(database);
+   }
+ }
+ 
+diff --git a/src/infra/sqlite-user-version.test.ts b/src/infra/sqlite-user-version.test.ts
+index 4cf467a89ed7e87e394e16edeb8cedb7200ceab3..f2bb28691d344d58fe6be3692dc6467bd02e715b 100644
+--- a/src/infra/sqlite-user-version.test.ts
++++ b/src/infra/sqlite-user-version.test.ts
+@@ -1,13 +1,8 @@
+ // Tests for SQLite user_version pragma helper.
+ import { DatabaseSync } from "node:sqlite";
+ import { expect, it, vi } from "vitest";
+-
+-vi.mock("../version.js", async (importOriginal) => {
+-  const actual = await importOriginal<typeof import("../version.js")>();
+-  return { ...actual, resolveRuntimeServiceCommit: () => "aaaaaaa" };
+-});
+ import { OpenClawDatabaseSchemaPreflightError } from "../state/openclaw-database-preflight.messages.js";
+-import { VERSION } from "../version.js";
++import { resolveRuntimeServiceCommit, VERSION } from "../version.js";
+ import { enableNodeSqliteKyselyStatementCache } from "./kysely-sync-cache-state.js";
+ import {
+   createNewerSqliteSchemaVersionError,
+@@ -63,7 +58,10 @@ it.each(["runtime", "doctor-maintenance"] as const)("handles %s writers", (kind)
+     expect(error.name).toBe("SqliteSchemaVersionError");
+     expect(error.message).toContain("https://docs.openclaw.ai/reference/database-schemas");
+     expect(error.message).toMatch(/uses newer schema version 12; this build supports 11/);
+-    expect(error.message).toContain(`OpenClaw ${VERSION} (aaaaaaa) installed at `);
++    const commit = resolveRuntimeServiceCommit();
++    expect(error.message).toContain(
++      `OpenClaw ${VERSION}${commit ? ` (${commit})` : ""} installed at `,
++    );
+     expect(error.message).toContain("supports schema 12 or newer");
+     expect(error.message).toMatch(/restore your pre-update backup.*openclaw backup create/);
+     // Two builds sharing one release version can support different schemas (#115008).
+diff --git a/src/state/openclaw-database-writer-reopen.test.ts b/src/state/openclaw-database-writer-reopen.test.ts
+index 60168b5900e6958b7adf029ab03cef13772ed9d8..dcb84958db5802cf90c8c4dc2a3346d7b705c843 100644
+--- a/src/state/openclaw-database-writer-reopen.test.ts
++++ b/src/state/openclaw-database-writer-reopen.test.ts
+@@ -116,6 +116,25 @@ for (const kind of ["state", "agent"] as const) {
+     },
+   );
+ 
++  it(`leaves ${kind} lock and inspection handles unopened for schema work`, () => {
++    const source = writer(kind);
++    source.open();
++    expect(source.close(source.pathname)).toBe(true);
++    using reads = observeNativeWriterReads(source.pathname);
++    {
++      using inspect = nodeSqlite.openNodeSqliteDatabase(source.pathname, { readOnly: true });
++      expect(inspect.isOpen).toBe(true);
++    }
++    {
++      using exclusion = nodeSqlite.openNodeSqliteDatabase(source.pathname);
++      exclusion.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK");
++    }
++    expect(reads.versions).toHaveLength(0);
++    expect(reads.full).toHaveLength(0);
++    expect(source.open().path).toBe(source.pathname);
++    expect(reads.versions).toHaveLength(1);
++  });
++
+   it(`sees an external upgrade after an uncheckpointed ${kind} writer close`, () => {
+     const source = writer(kind);
+     const owned = source.open();
+diff --git a/src/state/openclaw-state-db-removal-exclusion.ts b/src/state/openclaw-state-db-removal-exclusion.ts
+index f0ec64786bf097349b07b63436e5e452334d9167..0c99187bd148f8e3c011252632d2eae286b4d315 100644
+--- a/src/state/openclaw-state-db-removal-exclusion.ts
++++ b/src/state/openclaw-state-db-removal-exclusion.ts
+@@ -41,7 +41,10 @@ export function retainSqliteDatabaseRemovalExclusion(
+     maintenance.own(database, "shared-handles", close);
+     // Exclusive connection mode obtains the main-file lock even in WAL mode.
+     // Do not change journal_mode: a refused removal must preserve recovery bytes.
+-    database.exec("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;"); // sqlite-allow-raw -- Native file-removal exclusion, without mutating journal mode.
++    // Set connection mode before BEGIN's schema observer can attach to normal WAL.
++    // A normal-mode attachment would create a new WAL index on a drained database.
++    database.exec("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE"); // sqlite-allow-raw -- Configure the native file-removal lock before transaction admission.
++    database.exec("BEGIN EXCLUSIVE"); // sqlite-allow-raw -- Retain file exclusion until maintenance releases the handle.
+   } catch (error) {
+     try {
+       close();
+diff --git a/ui/src/test-helpers/control-ui-webkit-animations.ts b/ui/src/test-helpers/control-ui-webkit-animations.ts
+index 71f9a7e7681adda14ed804db05ca7e3ec24aef5a..3c9f7293678728d06c32232515c96aa47bdb3ebb 100644
+--- a/ui/src/test-helpers/control-ui-webkit-animations.ts
++++ b/ui/src/test-helpers/control-ui-webkit-animations.ts
+@@ -40,15 +40,31 @@ export async function readWebKitAnimations(page: Page): Promise<AnimationSnapsho
+     const snapshots: AnimationSnapshot[] = [];
+     for (const animationId of ids) {
+       try {
+-        const { object } = await session.send<{ object: { objectId: string } }>(
+-          "Animation.resolveAnimation",
+-          { animationId, objectGroup },
+-        );
++        const resolved = await session
++          .send<{ object: { objectId: string } }>("Animation.resolveAnimation", {
++            animationId,
++            objectGroup,
++          })
++          .catch((error: unknown) => {
++            // WebKit can retire the effect between enumeration and endpoint inspection.
++            if (
++              error instanceof Error &&
++              error.message.endsWith(
++                "(Animation.resolveAnimation): Missing animation for given animationId",
++              )
++            ) {
++              return undefined;
++            }
++            throw error;
++          });
++        if (!resolved) {
++          continue;
++        }
+         const result = await session.send<{
+           result: { value: AnimationSnapshot };
+           wasThrown?: boolean;
+         }>("Runtime.callFunctionOn", {
+-          objectId: object.objectId,
++          objectId: resolved.object.objectId,
+           functionDeclaration: `function () {
+               const target = this.effect?.target;
+               return {
