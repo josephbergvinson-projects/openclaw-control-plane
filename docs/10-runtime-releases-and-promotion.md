@@ -81,8 +81,8 @@ profile-order count and digest and the usability of that order; these are
 valid accounts or falsely imply account equivalence. Secret token values do not belong
 in an activation receipt or public configuration.
 
-A same-version change preserves the protected runtime configuration and uses the same
-state root. A version upgrade additionally binds an explicitly reviewed configuration
+A change that keeps the package version and database schemas preserves the protected
+configuration and state root. A package or schema upgrade binds a reviewed configuration
 and invokes the candidate's native Doctor migration once. The helper uses the
 declared worker/SDK entrypoints and the native protected result-file contract;
 successful process exit alone is insufficient. Advisory results and native

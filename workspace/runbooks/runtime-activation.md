@@ -261,11 +261,12 @@ make all physical release contents non-writable, and retain the build's exact
 commit in `dist/build-info.json`. The activator checks these properties itself.
 Use the candidate and stopped-snapshot command sequence in the
 [adoption guide](../../docs/17-adoption-guide.md), with a unique snapshot directory.
-For a version change, pass the reviewed input file to `--upgrade-config`. If Doctor
+When the package version or declared state or agent schema changes, pass the
+reviewed input file to `--upgrade-config`. If Doctor
 rewrites the configuration in rehearsal, also pass the reviewed output file to
 `--upgrade-config-after-doctor`. Use absolute paths to mode-`0400` files and
 translate any copy-only paths to their reviewed deployment values. The ordinary
-same-version activation shown in the adoption guide takes neither argument.
+activation with unchanged version and schemas takes neither argument.
 
 The activator checks the actual root file against Doctor’s write receipt and
 carries its verified hash through the first start and subsequent readback.

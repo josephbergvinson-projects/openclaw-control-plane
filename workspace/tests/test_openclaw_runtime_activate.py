@@ -2655,15 +2655,24 @@ class UpgradeBackend(FakeBackend):
 
 
 @pytest.fixture
-def upgrade_fixture(fixture):
+def upgrade_fixture(fixture, request):
+    same_package = getattr(request, "param", None) == "schema-only"
     chmod_tree(fixture.predecessor, True)
+    if same_package:
+        package = fixture.predecessor / "package.json"
+        declaration = json.loads(package.read_bytes())
+        declaration["openclaw"] = {"schemaVersions": {"state": 14, "agent": 17}}
+        package.write_text(json.dumps(declaration) + "\n")
     inspector = fixture.predecessor / "dist" / "infra" / "exec-approvals-inspection.js"
     inspector.parent.mkdir(parents=True)
     inspector.write_text("export function inspectExecApprovalsState() {}\n")
     chmod_tree(fixture.predecessor, False)
     chmod_tree(fixture.candidate, True)
     package = fixture.candidate / "package.json"
-    package.write_text(json.dumps({"name": "openclaw", "version": "2026.9.2",
+    version = "2026.9.2"
+    if same_package:
+        version = json.loads((fixture.predecessor / "package.json").read_bytes())["version"]
+    package.write_text(json.dumps({"name": "openclaw", "version": version,
                                    "openclaw": {"schemaVersions": {"state": 15, "agent": 19}}}) + "\n")
     # The current candidate already carries its Doctor leaf; the existing
     # UpgradeBackend owns synthetic migration behavior, not a retired export.
@@ -2792,6 +2801,45 @@ def test_doctor_wizard_timestamp_stays_bound_to_the_native_write(upgrade_fixture
         assert repeat.migrations == repeat.gateway_boots == repeat.node_boots == 0
 
 
+@pytest.mark.parametrize("original,target,required", [
+    ({"state": 20, "agent": 24}, {"state": 20, "agent": 24}, False),
+    ({"state": 20, "agent": 24}, {"state": 20, "agent": 25}, True),
+    ({"state": 20, "agent": 24}, {"state": 21, "agent": 24}, True),
+    (None, None, False),
+    (None, {"state": 20, "agent": 25}, True),
+])
+def test_schema_upgrade_classification_preserves_legacy_and_same_schema(tmp_path, original, target, required):
+    records = []
+    for name, versions in (("original", original), ("target", target)):
+        root = tmp_path.resolve() / name
+        root.mkdir()
+        package = {"name": "openclaw", "version": "2026.10.4"}
+        if versions is not None:
+            package["openclaw"] = {"schemaVersions": versions}
+        file = root / "package.json"
+        file.write_text(json.dumps(package) + "\n")
+        file.chmod(0o444)
+        records.append({"path": str(root), "packageVersion": "2026.10.4"})
+    assert activate_module.requires_native_upgrade(records[1], records[0]) is required
+
+
+def test_same_package_schema_downgrade_requires_matching_snapshot_restore(tmp_path):
+    records = []
+    for name, agent in (("original", 25), ("target", 24)):
+        root = tmp_path.resolve() / name
+        root.mkdir()
+        file = root / "package.json"
+        file.write_text(json.dumps({
+            "name": "openclaw", "version": "2026.10.4",
+            "openclaw": {"schemaVersions": {"state": 20, "agent": agent}},
+        }) + "\n")
+        file.chmod(0o444)
+        records.append({"path": str(root), "packageVersion": "2026.10.4"})
+    with pytest.raises(activate_module.ActivationError, match="schema downgrade requires stopped snapshot"):
+        activate_module.requires_native_upgrade(records[1], records[0])
+
+
+@pytest.mark.parametrize("upgrade_fixture", ["package-version", "schema-only"], indirect=True)
 def test_upgrade_preserves_old_snapshot_and_uses_native_readers_in_schema_order(upgrade_fixture):
     fixture, target = upgrade_fixture
     backend = UpgradeBackend(fixture)
@@ -2847,6 +2895,7 @@ def test_upgrade_config_write_occurs_after_fence_and_failure_is_restorable(monke
 
 
 @pytest.mark.parametrize("after_success", [False, True])
+@pytest.mark.parametrize("upgrade_fixture", ["package-version", "schema-only"], indirect=True)
 def test_upgrade_restore_after_boot_preserves_effects_and_does_not_replay(upgrade_fixture, after_success):
     fixture, target = upgrade_fixture
     backend = UpgradeBackend(fixture, gateway_failure=not after_success)

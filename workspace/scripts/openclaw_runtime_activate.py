@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Activate one OpenClaw release from a stopped predecessor snapshot.
 
-Same-version activation changes only the selector unless an explicit Node
-security transition binds its toolchain to this same activation. Explicit version upgrades
-install reviewed config and invoke the candidate's native state migration under
+Matching package and schema versions allow a selector switch. An explicit Node
+security transition also binds its toolchain to this activation. A package or schema
+upgrade installs reviewed config and invokes the candidate's native state migration under
 the same start fence. The matching predecessor state and release remain the
 sole rollback target; this owner never retries migration or lifecycle work.
 """
@@ -1814,6 +1814,41 @@ def validate_exec_approvals_inspection(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
+def declared_release_schema_versions(
+    release: Path, expected_package_version: str | None = None,
+) -> dict[str, int] | None:
+    package, _, info = read_json(release / "package.json", "runtime schema package")
+    if (package.get("name") != "openclaw" or stat.S_IMODE(info.st_mode) & 0o222
+            or (expected_package_version is not None
+                and package.get("version") != expected_package_version)):
+        raise ActivationError("runtime schema package binding drift")
+    metadata = package.get("openclaw")
+    versions = metadata.get("schemaVersions") if isinstance(metadata, dict) else None
+    if versions is None:
+        # Historical releases predate this native package declaration.
+        return None
+    if (not isinstance(versions, dict)
+            or any(type(versions.get(key)) is not int or versions[key] < 1
+                   for key in ("state", "agent"))):
+        raise ActivationError("native state migration contract drift")
+    return {key: versions[key] for key in ("state", "agent")}
+
+
+def requires_native_upgrade(candidate: dict[str, Any], predecessor: dict[str, Any]) -> bool:
+    if candidate["packageVersion"] != predecessor.get("packageVersion"):
+        return True
+    target = declared_release_schema_versions(
+        Path(candidate["path"]), candidate["packageVersion"],
+    )
+    original = declared_release_schema_versions(
+        Path(predecessor["path"]), predecessor["packageVersion"],
+    )
+    if (target is not None and original is not None
+            and any(target[key] < original[key] for key in ("state", "agent"))):
+        raise ActivationError("schema downgrade requires stopped snapshot restoration")
+    return target != original
+
+
 def exec_approvals_inspector_binding(
     candidate: dict[str, Any], predecessor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1825,7 +1860,7 @@ def exec_approvals_inspector_binding(
         "candidateSealPath": candidate["sealPath"],
         "candidateSealSha256": candidate["sealSha256"],
     }
-    if predecessor is not None and candidate["packageVersion"] != predecessor.get("packageVersion"):
+    if predecessor is not None and requires_native_upgrade(candidate, predecessor):
         # The target reader may correctly reject the predecessor's old schema.
         # Bind its native reader to the already inventory-bound predecessor,
         # without relaxing either runtime's database guards.
@@ -1841,7 +1876,7 @@ def exec_approvals_inspector_binding(
 def stopped_inspection_release(candidate: dict[str, Any], predecessor: dict[str, Any]) -> Path:
     return Path(
         predecessor["path"]
-        if candidate["packageVersion"] != predecessor["packageVersion"]
+        if requires_native_upgrade(candidate, predecessor)
         else candidate["path"]
     )
 
@@ -2205,7 +2240,7 @@ def activation_invariants(snapshot: dict[str, Any], upgrade: dict[str, Any] | No
 
 def resolve_upgrade_config(candidate: dict[str, Any], snapshot: dict[str, Any],
                            config_path: Path | None, after_path: Path | None = None) -> dict[str, Any] | None:
-    cross_version = candidate["packageVersion"] != snapshot["predecessor"]["packageVersion"]
+    cross_version = requires_native_upgrade(candidate, snapshot["predecessor"])
     if cross_version != (config_path is not None):
         raise ActivationError("version upgrade requires its reviewed target config only")
     if config_path is None:
@@ -2276,15 +2311,10 @@ def verify_doctor_config_transition(paths: ActivationPaths, upgrade: dict[str, A
 def native_migration_schema_versions(release: Path) -> dict[str, int]:
     entrypoint = release / "dist" / "commands" / "doctor.worker.js"
     payload, info = read_physical(entrypoint, "native Doctor entrypoint")
-    package, _, _ = read_json(release / "package.json", "migration package")
-    metadata = package.get("openclaw")
-    versions = metadata.get("schemaVersions") if isinstance(metadata, dict) else None
-    if (not payload or stat.S_IMODE(info.st_mode) & 0o222
-            or not isinstance(versions, dict)
-            or any(type(versions.get(key)) is not int or versions[key] < 1
-                   for key in ("state", "agent"))):
+    versions = declared_release_schema_versions(release)
+    if not payload or stat.S_IMODE(info.st_mode) & 0o222 or versions is None:
         raise ActivationError("native state migration contract drift")
-    return {key: versions[key] for key in ("state", "agent")}
+    return versions
 
 
 def validate_support_links(paths: ActivationPaths) -> None:
@@ -4225,7 +4255,8 @@ def terminal_restore_outcome(
     if not isinstance(candidate, dict) or not isinstance(snapshot, dict):
         raise ActivationError("terminal activation restore receipt binding drift")
     cross_version = (isinstance(snapshot.get("predecessor"), dict)
-                     and candidate.get("packageVersion") != snapshot["predecessor"].get("packageVersion"))
+                     and (candidate.get("packageVersion") != snapshot["predecessor"].get("packageVersion")
+                          or isinstance(result.get("upgrade"), dict)))
     node_transition = (isinstance(snapshot.get("nodeToolchain"), dict)
                        and result.get("nodeToolchain") == snapshot["nodeToolchain"])
     restored_successful_upgrade = (
@@ -4385,7 +4416,8 @@ def retire_terminal_receipts(
         cross_version = (
             isinstance(candidate, dict) and isinstance(snapshot, dict)
             and isinstance(snapshot.get("predecessor"), dict)
-            and candidate.get("packageVersion") != snapshot["predecessor"].get("packageVersion")
+            and (candidate.get("packageVersion") != snapshot["predecessor"].get("packageVersion")
+                 or isinstance(result.get("upgrade"), dict))
         )
         node_transition = (isinstance(snapshot, dict)
                            and isinstance(snapshot.get("nodeToolchain"), dict)
@@ -4879,7 +4911,7 @@ def restore_failed_activation(
         fence, fence_payload, fence_info = read_json(
             fence_path, "failed activation start fence"
         )
-        cross_version = candidate_record["packageVersion"] != snapshot["predecessor"]["packageVersion"]
+        cross_version = requires_native_upgrade(candidate_record, snapshot["predecessor"])
         successful_upgrade = (
             after_success and (cross_version or paths.node_toolchain_transition is not None)
             and result.get("outcome") == "activated"
