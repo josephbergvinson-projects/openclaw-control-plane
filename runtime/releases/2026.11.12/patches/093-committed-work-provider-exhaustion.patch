@@ -1,0 +1,138 @@
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts
+index 426e9a8807a68bdef2dfe1fb0e50b72b393e3116..a3925cf0433fae383be47d6a7e74a0f07b499f4b 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts
+@@ -245,7 +245,10 @@ describe("quota recovery preserves committed work", () => {
+         authProfileIdSource: pinned ? "user" : "auto",
+         failoverRetryController: profiles.controller,
+       });
+-      expect(fixture.recovery.action).toBe("proceed");
++      expect(fixture.recovery).toMatchObject({
++        action: "complete",
++        result: { meta: { replayInvalid: true, livenessState: "blocked" } },
++      });
+       expect(profiles.selected()).toBe("openai:primary");
+       expect(fixture.continueFromCurrentTranscript).not.toHaveBeenCalled();
+       if (pinned) {
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.ts
+index 6189a0a99573e1a5a022baaa33a916e88e6be924..2466ce14a15ed651b595ab0c0c733f57e2b08582 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.ts
+@@ -6,6 +6,7 @@ import { emitDiagnosticsTimelineEvent } from "../../../infra/diagnostics-timelin
+ import { formatErrorMessage, toErrorObject } from "../../../infra/errors.js";
+ import { isTransientNetworkError } from "../../../infra/retryable-network-errors.js";
+ import { isRetryableAssistantError, isTerminalAssistantError } from "../../../llm/utils/retry.js";
++import { hasCompletionMessageSessionSpawn } from "../../accepted-session-spawn.js";
+ import { projectAgentRunAttemptTerminal } from "../../agent-run-terminal-outcome.js";
+ import { DEFAULT_MODEL, DEFAULT_PROVIDER } from "../../defaults.js";
+ import { buildAssistantFailoverSignal } from "../../embedded-agent-helpers/assistant-message-failures.js";
+@@ -13,6 +14,7 @@ import {
+   findCliTerminalStopError,
+   resolveFailoverClassificationFromError,
+ } from "../../failover-error.js";
++import { renderAssistantRequestFailureCopy } from "../../failover/assistant-request-failure-copy.js";
+ import { failoverReasonFromClassification } from "../../failover/classification-rules.js";
+ import { classifyFailoverSignal } from "../../failover/classify.js";
+ import { getFailoverErrorCode } from "../../failover/error.js";
+@@ -20,7 +22,7 @@ import { resolveRetryAfterMs } from "../../failover/retry-evidence.js";
+ import type { FailoverReason } from "../../failover/signal.js";
+ import { LiveSessionModelSwitchError } from "../../live-model-switch-error.js";
+ import { shouldSwitchToLiveModel, clearLiveModelSwitchPending } from "../../live-model-switch.js";
+-import { observeReplyDelivery } from "../../reply-completion.js";
++import { observeReplyDelivery, withToolSideEffectNotice } from "../../reply-completion.js";
+ import type { normalizeUsage } from "../../usage.js";
+ import { resolveSourceReplyDelivery } from "../delivery-evidence.js";
+ import { log } from "../logger.js";
+@@ -642,8 +644,10 @@ export async function recoverEmbeddedRunAttempt(input: {
+     !attempt.clientToolCalls &&
+     toolsAllowContinuation &&
+     attempt.itemLifecycle.activeCount === 0 &&
+-    !preparedRuntime.lockedProfileId &&
+     runtime.lastProfileId &&
++    !hasCompletionMessageSessionSpawn(attempt.acceptedSessionSpawns) &&
++    resolveSourceReplyDelivery(attempt) === "missing" &&
++    (attempt.replayMetadata.hadPotentialSideEffects || !currentAttemptReplaySafe) &&
+     (canRecoverSettledToolResults ||
+       (currentAttemptReplaySafe &&
+         attempt.replayMetadata.hadPotentialSideEffects &&
+@@ -651,9 +655,11 @@ export async function recoverEmbeddedRunAttempt(input: {
+   ) {
+     runInput.laneController.throwIfAborted();
+     const failedProfileId = runtime.lastProfileId;
+-    const rotated = await failoverRetryController.advanceAuthProfile("rate_limit", {
+-      allowModelFallback: false,
+-    });
++    const rotated =
++      !preparedRuntime.lockedProfileId &&
++      (await failoverRetryController.advanceAuthProfile("rate_limit", {
++        allowModelFallback: false,
++      }));
+     try {
+       await failoverRetryController.maybeMarkAuthProfileFailure({
+         profileId: failedProfileId,
+@@ -685,6 +691,11 @@ export async function recoverEmbeddedRunAttempt(input: {
+         thinkLevel: runtime.thinkLevel,
+       });
+     }
++    // A subsequent ordinary assistant failover can replay the first task at another model.
++    // Once the authorized same-model profiles run out, report the partial result here.
++    recordRecoveryDecision("rejected", "replay_unsafe");
++    const failure = renderAssistantRequestFailureCopy({ reason: "rate_limit" })!;
++    return completeBlocked("incomplete_turn", failure, withToolSideEffectNotice(failure));
+   }
+   // Original-prompt replay still requires replay-safe evidence for the whole
+   // task. A later prompt rejection may execute no new tools while earlier
+diff --git a/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts b/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
+index 47675b51477bfa5143335e2449d9b148cb63cb8a..a3c6711f18fa463a855bd21d3f5c67fef295b34d 100644
+--- a/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
++++ b/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
+@@ -20,6 +20,7 @@ import { buildProviderAuthRecoveryHint } from "../../provider-auth-recovery-hint
+ import {
+   MISSING_REPLY_NOTICE_TEXT,
+   MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT,
++  withToolSideEffectNotice,
+ } from "../../reply-completion.js";
+ import {
+   hasCommittedMessagingToolDeliveryEvidence,
+@@ -200,7 +201,7 @@ export function resolveIncompleteTurnPayloadText(params: {
+       : undefined);
+   if (params.hadPotentialSideEffects || params.attempt.replayMetadata.hadPotentialSideEffects) {
+     return promptFailureText
+-      ? `${promptFailureText} Note: some tool actions may have already been executed — please verify before retrying.`
++      ? withToolSideEffectNotice(promptFailureText)
+       : MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT;
+   }
+   if (textToolCallFailureText) {
+diff --git a/src/agents/model-fallback.quota-continuation.e2e.test.ts b/src/agents/model-fallback.quota-continuation.e2e.test.ts
+index cb0260044fe743bf4258569bb0320494b1adbec9..cdaee932deac82839bd65e36f909c26be364cccf 100644
+--- a/src/agents/model-fallback.quota-continuation.e2e.test.ts
++++ b/src/agents/model-fallback.quota-continuation.e2e.test.ts
+@@ -348,10 +348,7 @@ describe("quota continuation through the embedded runner", () => {
+         expect(result.payloads).toContainEqual(
+           expect.objectContaining({
+             isError: true,
+-            text:
+-              outcome === "prompt failures exhaust"
+-                ? "⚠️ The AI service needs a short break. Please try again in a few minutes. Note: some tool actions may have already been executed — please verify before retrying."
+-                : "⚠️ Agent couldn't generate a response. Note: some tool actions may have already been executed — please verify before retrying.",
++            text: "⚠️ The AI service needs a short break. Please try again in a few minutes. Note: some tool actions may have already been executed — please verify before retrying.",
+           }),
+         );
+       }
+diff --git a/src/agents/reply-completion.ts b/src/agents/reply-completion.ts
+index 30352d775bd85544060557c7290498f90e187428..f858ecf7e49057805a6e1316636cc85448880a11 100644
+--- a/src/agents/reply-completion.ts
++++ b/src/agents/reply-completion.ts
+@@ -40,7 +40,11 @@ export type ReplyDeliveryFactsObserver = (minimumAssistantMessageIndex?: number)
+ }>;
+ 
+ export const MISSING_REPLY_NOTICE_TEXT = "No answer was returned. Ask again if you still need one.";
+-export const MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT = `${MISSING_REPLY_NOTICE_TEXT} Note: some tool actions may have already been executed — please verify before retrying.`;
++export function withToolSideEffectNotice(text: string): string {
++  return `${text} Note: some tool actions may have already been executed — please verify before retrying.`;
++}
++export const MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT =
++  withToolSideEffectNotice(MISSING_REPLY_NOTICE_TEXT);
+ 
+ /** Only host-authored missing-reply copy may cross the terminal error egress boundary. */
+ export function isHostMissingReplyNoticeText(text: string | undefined): boolean {

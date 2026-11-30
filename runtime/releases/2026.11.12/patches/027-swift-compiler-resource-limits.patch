@@ -1,0 +1,309 @@
+diff --git a/scripts/build-mac-swift.mts b/scripts/build-mac-swift.mts
+index 870090e3388b8016a0c2ba56baaa474515d5f618..82db96f44ebe31a5e0d3b13418c962b40e9860eb 100644
+--- a/scripts/build-mac-swift.mts
++++ b/scripts/build-mac-swift.mts
+@@ -1,8 +1,9 @@
+ #!/usr/bin/env node
+ import { execFileSync } from "node:child_process";
+ import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, writeFile } from "node:fs/promises";
+-import { availableParallelism } from "node:os";
++import { availableParallelism, totalmem } from "node:os";
+ import path from "node:path";
++import { resolveLocalCheckAdmission } from "./lib/local-check-runtime.mts";
+ import { runManagedCommand, signalExitCode } from "./lib/managed-child-process.mts";
+ 
+ const [root, configuration, peekabooCommit, skipMlx, resultsRoot, ...architectures] =
+@@ -22,8 +23,17 @@ if (
+     "Expected build root, configuration, source revision, MLX flag, result directory and unique macOS architectures",
+   );
+ }
+-const concurrency = Math.min(architectures.length, availableParallelism());
+-const jobs = Math.max(1, Math.floor(availableParallelism() / concurrency));
++const logicalCpuCount = availableParallelism();
++const parallelConcurrency = Math.min(architectures.length, logicalCpuCount);
++const localCheckAdmission = resolveLocalCheckAdmission(process.env, {
++  logicalCpuCount,
++  totalMemoryBytes: totalmem(),
++});
++// Swift frontend workers are memory-heavy even for one architecture. The
++// existing constrained host lane bounds their count as well as serializing archs.
++const concurrency = localCheckAdmission ? 1 : parallelConcurrency;
++const priorJobs = Math.max(1, Math.floor(logicalCpuCount / parallelConcurrency));
++const jobs = localCheckAdmission ? Math.min(priorJobs, 2) : priorJobs;
+ const controller = new AbortController();
+ const owned: Array<{ arch: string; lock: string; work: string; treeSafe: boolean }> = [];
+ const failures: unknown[] = [];
+@@ -78,6 +88,7 @@ try {
+           const code = await runManagedCommand({
+             bin: "/bin/bash",
+             args: workerArgs("build", arch, work),
++            localCheckAdmission,
+             requireProcessTreeExit: true,
+             signal: controller.signal,
+           });
+diff --git a/scripts/lib/mac-swift-build.sh b/scripts/lib/mac-swift-build.sh
+index 1d2e3b7c5467e0eb51b234f2eaeb24c9fe63cb74..15243feaf9ccce0525a9979618110fdc533160a9 100644
+--- a/scripts/lib/mac-swift-build.sh
++++ b/scripts/lib/mac-swift-build.sh
+@@ -31,7 +31,7 @@ build_mlx_tts_helper() {
+   local arch="$1"
+   shift
+   # Swift 6.3 needs Swift Build for Metal and --show-bin-path for its output directory.
+-  swift build --build-system swiftbuild \
++  swift build --disable-keychain --disable-netrc --force-resolved-versions --build-system swiftbuild \
+     --package-path "$MLX_TTS_HELPER_ROOT" \
+     -c "$BUILD_CONFIG" \
+     --product "$MLX_TTS_HELPER_PRODUCT" \
+@@ -265,12 +265,27 @@ prepare_swift_package_root() {
+ 
+ clear_peekaboo_edit() {
+   local build_path="$1"
+-  swift package --scratch-path "$build_path" unedit --force Peekaboo >/dev/null 2>&1 || true
++  swift package --disable-keychain --disable-netrc --scratch-path "$build_path" unedit --force Peekaboo >/dev/null 2>&1 || true
+ }
+ 
+ edit_peekaboo_from_snapshot() {
+   local build_path="$1"
+-  swift package --scratch-path "$build_path" edit Peekaboo --path "$PEEKABOO_SNAPSHOT_MOUNT"
++  swift package --disable-keychain --disable-netrc --force-resolved-versions --scratch-path "$build_path" edit Peekaboo --path "$PEEKABOO_SNAPSHOT_MOUNT"
++}
++
++prepare_snapshot_swift_lock() {
++  # Only Peekaboo changes from the committed graph to its verified read-only snapshot.
++  /usr/bin/python3 - "$SWIFT_PACKAGE_LOCK_BASELINE" "$SWIFT_PACKAGE_ROOT/Package.resolved" <<'PYLOCK'
++import json
++import sys
++from pathlib import Path
++baseline, destination = map(Path, sys.argv[1:])
++lock = json.loads(baseline.read_text())
++if len([pin for pin in lock["pins"] if pin["identity"] == "peekaboo"]) != 1:
++    raise SystemExit("Expected exactly one committed Peekaboo pin")
++lock["pins"] = [pin for pin in lock["pins"] if pin["identity"] != "peekaboo"]
++destination.write_text(json.dumps(lock, indent=2) + "\n")
++PYLOCK
+ }
+ 
+ verify_snapshot_swift_lock() {
+@@ -525,17 +540,20 @@ build_swift_architecture() {
+   prepare_swift_package_root
+   cd "$SWIFT_PACKAGE_ROOT"
+   BUILD_PATH="$(build_path_for_arch "$arch")"
++  clear_peekaboo_edit "$BUILD_PATH"
++  cp "$SWIFT_PACKAGE_LOCK_BASELINE" "$SWIFT_PACKAGE_ROOT/Package.resolved"
+   echo "📦 Resolving Swift packages [$arch]"
+   # The reused scratch path still records local packages under the previous run's
+   # package root. A full resolve (any resolve with Peekaboo edited, or a stale
+   # originHash) drops pins it cannot reach and floats them, e.g. swift-cmark via
+   # OpenClawKit. Lock-file mode rebinds local packages, checks out exactly the
+   # committed pins and returns an interrupted run's edited Peekaboo to its pin.
+-  run_with_locked_swift_packages swift package --scratch-path "$BUILD_PATH" resolve --force-resolved-versions
++  run_with_locked_swift_packages swift package --disable-keychain --disable-netrc --scratch-path "$BUILD_PATH" resolve --force-resolved-versions
+   echo "🔒 Freezing authenticated Peekaboo sources in a read-only snapshot [$arch]"
+   create_verified_peekaboo_snapshot "$BUILD_PATH" "$PEEKABOO_LOCKED_SOURCE_COMMIT"
+   edit_peekaboo_from_snapshot "$BUILD_PATH"
+-  swift package --scratch-path "$BUILD_PATH" resolve
++  prepare_snapshot_swift_lock
++  swift package --disable-keychain --disable-netrc --force-resolved-versions --scratch-path "$BUILD_PATH" resolve
+   verify_snapshot_swift_lock
+   patch_swiftpm_resource_lookups "$BUILD_PATH"
+   # SwiftPM compiles each dependency for its own floored platform (KeyboardShortcuts: macOS 12),
+@@ -547,10 +565,10 @@ build_swift_architecture() {
+   local target_flags=(-Xswiftc -target -Xswiftc "$arch-apple-macosx$deployment_target")
+   echo "🔨 Building $PRODUCT ($BUILD_CONFIG) [$arch]"
+   verify_snapshot_swift_lock
+-  swift build -c "$BUILD_CONFIG" --jobs "$SWIFT_BUILD_JOBS" --product "$PRODUCT" --build-path "$BUILD_PATH" --arch "$arch" "${target_flags[@]}" -Xlinker -rpath -Xlinker @executable_path/../Frameworks
++  swift build --disable-keychain --disable-netrc --force-resolved-versions -c "$BUILD_CONFIG" --jobs "$SWIFT_BUILD_JOBS" --product "$PRODUCT" --build-path "$BUILD_PATH" --arch "$arch" "${target_flags[@]}" -Xlinker -rpath -Xlinker @executable_path/../Frameworks
+   verify_snapshot_swift_lock
+   echo "🔨 Building openclaw-mac ($BUILD_CONFIG) [$arch]"
+-  swift build -c "$BUILD_CONFIG" --jobs "$SWIFT_BUILD_JOBS" --product openclaw-mac --build-path "$BUILD_PATH" --arch "$arch" "${target_flags[@]}" -Xlinker -rpath -Xlinker @executable_path/../Frameworks
++  swift build --disable-keychain --disable-netrc --force-resolved-versions -c "$BUILD_CONFIG" --jobs "$SWIFT_BUILD_JOBS" --product openclaw-mac --build-path "$BUILD_PATH" --arch "$arch" "${target_flags[@]}" -Xlinker -rpath -Xlinker @executable_path/../Frameworks
+   verify_snapshot_swift_lock
+   arch_peekaboo_commit="$(compiled_peekaboo_commit "$PEEKABOO_SNAPSHOT_MOUNT" "$PEEKABOO_LOCKED_SOURCE_COMMIT")"
+   printf '%s\n' "$arch_peekaboo_commit" > "$SWIFT_WORK_ROOT/peekaboo-commit"
+diff --git a/test/scripts/package-mac-app.test.ts b/test/scripts/package-mac-app.test.ts
+index d6b54b0413e5db39b241b777e3a5b0aa5e23f7d6..0819b70859d4b9f50a6a60ac7dc84d0102c2625d 100644
+--- a/test/scripts/package-mac-app.test.ts
++++ b/test/scripts/package-mac-app.test.ts
+@@ -12,11 +12,12 @@ import {
+   symlinkSync,
+   writeFileSync,
+ } from "node:fs";
+-import { availableParallelism } from "node:os";
++import { availableParallelism, totalmem } from "node:os";
+ import path from "node:path";
+ import { createInterface } from "node:readline";
+ import * as tar from "tar";
+ import { afterEach, describe, expect, it } from "vitest";
++import { resolveLocalCheckAdmission } from "../../scripts/lib/local-check-runtime.mts";
+ import { runManagedCommand } from "../../scripts/lib/managed-child-process.mts";
+ import { UPDATE_COMPATIBILITY_CHUNK_HEADER } from "../../scripts/lib/update-compat-contract.mjs";
+ import { listCoreRuntimePostBuildOutputs } from "../../scripts/runtime-postbuild.mts";
+@@ -145,13 +146,21 @@ describe.skipIf(process.platform === "win32")("cloud-worker app packaging identi
+ });
+ 
+ describe.skipIf(process.platform === "win32" || availableParallelism() < 2)(
+-  "parallel macOS Swift build ownership",
++  "macOS Swift build ownership",
+   () => {
+     const test = createMacScriptTest();
+     test.for(["success", "failure", "wrong-source", "cancel", "cleanup-failure"])(
+       "joins architecture workers and preserves assembly safety: %s",
+       { timeout: 15_000 },
+       async (mode, { mac, onTestFinished, signal }) => {
++        const logicalCpuCount = availableParallelism();
++        const serializeArchitectures =
++          resolveLocalCheckAdmission(process.env, {
++            logicalCpuCount,
++            totalMemoryBytes: totalmem(),
++          }) !== undefined;
++        const priorJobs = Math.max(1, Math.floor(logicalCpuCount / Math.min(2, logicalCpuCount)));
++        const jobs = serializeArchitectures ? Math.min(priorJobs, 2) : priorJobs;
+         const root = mac.createTempDir("openclaw-swift-parallel-");
+         const stage = path.join(root, "stage");
+         const scripts = path.join(root, "scripts/lib");
+@@ -183,6 +192,7 @@ import path from 'node:path';
+ import { spawn } from 'node:child_process';
+ const [operation, root, arch, config, jobs, commit, skip, work, mount] = process.argv.slice(2);
+ const mode = ${JSON.stringify(mode)};
++const serializeArchitectures = ${JSON.stringify(serializeArchitectures)};
+ const event = (value) => fs.appendFileSync(path.join(root, 'events'), value + '\\n');
+ if (!mount || path.dirname(path.dirname(mount)) !== fs.realpathSync(path.join(root, 'Darwin private temp'))) {
+   throw new Error('snapshot mount must use the OS temp location, independently of work or TMPDIR');
+@@ -205,10 +215,12 @@ const released = new Promise(resolve => process.once('SIGUSR2', resolve));
+ console.log('ready:' + arch + ':' + process.pid);
+ await released;
+ event('barrier:' + arch);
+-if (mode === 'cancel' || (mode === 'failure' && arch === 'arm64')) await new Promise(() => {});
++if ((mode === 'cancel' && (!serializeArchitectures || arch === 'x86_64')) ||
++    (mode === 'failure' && arch === 'arm64' && !serializeArchitectures)) await new Promise(() => {});
+ child.kill(); await exited;
+-if (mode === 'failure') process.exit(42);
+-fs.writeFileSync(path.join(work, 'peekaboo-commit'), mode === 'wrong-source' ? 'wrong' : commit);
++if (mode === 'failure' && (!serializeArchitectures || arch === 'x86_64')) process.exit(42);
++fs.writeFileSync(path.join(work, 'peekaboo-commit'),
++  mode === 'wrong-source' && (!serializeArchitectures || arch === 'x86_64') ? 'wrong' : commit);
+ `,
+         );
+         const script = readFileSync(scriptPath, "utf8");
+@@ -265,6 +277,14 @@ touch "$ROOT_DIR/assembled"
+                 const match = /^ready:(arm64|x86_64):(\d+)$/.exec(line);
+                 if (match) {
+                   workers.set(match[1]!, Number(match[2]));
++                  if (serializeArchitectures && match[1] === "arm64") {
++                    // The admitted serial lane cannot start x86_64 until this worker exits.
++                    try {
++                      process.kill(Number(match[2]), "SIGUSR2");
++                    } catch (error) {
++                      ready.reject(error);
++                    }
++                  }
+                   if (workers.size === 2) {
+                     ready.resolve();
+                   }
+@@ -285,9 +305,20 @@ touch "$ROOT_DIR/assembled"
+           awaitGateBeforeSettlement(ready.promise, closed, "architecture barrier did not open"),
+           signal,
+         );
++        if (serializeArchitectures) {
++          const arm64Worker = workers.get("arm64");
++          if (arm64Worker === undefined) {
++            throw new Error("Serial architecture admission lost the arm64 worker");
++          }
++          const arm64Child = Number(readFileSync(path.join(root, "pid-arm64"), "utf8"));
++          expect(() => process.kill(arm64Worker, 0)).toThrow();
++          expect(() => process.kill(arm64Child, 0)).toThrow();
++        }
+         // Each worker installs its release handler before publishing its PID.
+-        for (const pid of workers.values()) {
+-          process.kill(pid, "SIGUSR2");
++        for (const [arch, pid] of workers) {
++          if (!serializeArchitectures || arch === "x86_64") {
++            process.kill(pid, "SIGUSR2");
++          }
+         }
+         if (mode === "cancel") {
+           child!.kill("SIGTERM");
+@@ -300,6 +331,15 @@ touch "$ROOT_DIR/assembled"
+         expect(existsSync(stage)).toBe(mode === "cleanup-failure");
+         expect(readdirSync(mountParent)).toHaveLength(mode === "cleanup-failure" ? 1 : 0);
+         const events = read(root, "events").trim().split("\n");
++        expect(events.filter((event) => event.startsWith("build:")).toSorted()).toEqual([
++          `build:arm64:${jobs}`,
++          `build:x86_64:${jobs}`,
++        ]);
++        if (serializeArchitectures) {
++          expect(events.indexOf("barrier:arm64")).toBeLessThan(
++            events.indexOf(`build:x86_64:${jobs}`),
++          );
++        }
+         expect(events.filter((event) => event.startsWith("cleanup:")).toSorted()).toEqual([
+           "cleanup:arm64",
+           "cleanup:x86_64",
+@@ -1945,9 +1985,7 @@ try {
+       const pin = (identity: string, revision: string) => ({ identity, state: { revision } });
+       const dependency = pin("swift-cmark", "c".repeat(40));
+       const committed = JSON.stringify({ version: 3, pins: [pin("peekaboo", commit), dependency] });
+-      const edited = path.join(root, "edited-lock");
+       const drifted = path.join(root, "drifted-lock");
+-      writeFileSync(edited, JSON.stringify({ version: 3, pins: [dependency] }));
+       writeFileSync(
+         drifted,
+         JSON.stringify({ version: 3, pins: [pin("swift-cmark", "d".repeat(40))] }),
+@@ -1985,18 +2023,19 @@ try {
+         swift() {
+           local operation
+           case "$*" in
+-            'package --scratch-path '*' resolve --force-resolved-versions') operation=locked-resolve ;;
+-            'package --scratch-path '*' edit Peekaboo --path '*) operation=edit ;;
+-            'package --scratch-path '*' resolve')
++            'package --disable-keychain --disable-netrc --scratch-path '*' resolve --force-resolved-versions') operation=locked-resolve ;;
++            'package --disable-keychain --disable-netrc --force-resolved-versions --scratch-path '*' edit Peekaboo --path '*) operation=edit ;;
++            'package --disable-keychain --disable-netrc --force-resolved-versions --scratch-path '*' resolve')
+               operation=edited-resolve
+-              cp ${JSON.stringify(edited)} "$SWIFT_PACKAGE_ROOT/Package.resolved" ;;
+-            'package --scratch-path '*' unedit --force Peekaboo') operation=unedit ;;
+-            'build '*"--product OpenClaw "*) operation=app-build ;;
+-            'build '*"--product openclaw-mac "*) operation=cli-build ;;
+-            'build '*"--product openclaw-mlx-tts "*' --show-bin-path')
++              # The real worker prepares the edited lock before invoking SwiftPM in locked mode.
++              verify_snapshot_swift_lock ;;
++            'package --disable-keychain --disable-netrc --scratch-path '*' unedit --force Peekaboo') operation=unedit ;;
++            'build --disable-keychain --disable-netrc --force-resolved-versions '*"--product OpenClaw "*) operation=app-build ;;
++            'build --disable-keychain --disable-netrc --force-resolved-versions '*"--product openclaw-mac "*) operation=cli-build ;;
++            'build --disable-keychain --disable-netrc --force-resolved-versions '*"--product openclaw-mlx-tts "*' --show-bin-path')
+               operation=helper-products
+               printf '%s\\n' "$ROOT_DIR/helper-products" ;;
+-            'build '*"--product openclaw-mlx-tts "*) operation=helper-build ;;
++            'build --disable-keychain --disable-netrc --force-resolved-versions '*"--product openclaw-mlx-tts "*) operation=helper-build ;;
+             *) printf 'unexpected swift: %s\\n' "$*" >&2; return 79 ;;
+           esac
+           event "$operation"
+@@ -2013,6 +2052,7 @@ try {
+         build_swift_architecture arm64
+       `);
+       const allEvents = [
++        "unedit",
+         "locked-resolve",
+         "snapshot",
+         "edit",
+@@ -2077,6 +2117,10 @@ try {
+       PEEKABOO_LOCKED_SOURCE_COMMIT=${JSON.stringify("b".repeat(40))}
+       swift() {
+         printf '%s\\n' "$*" >> ${JSON.stringify(invocations)}
++        case "$*" in
++          *"unedit --force Peekaboo") printf 'stale edit' > "$SWIFT_PACKAGE_ROOT/Package.resolved";;
++          *"resolve --force-resolved-versions") cmp "$SWIFT_PACKAGE_ROOT/Package.resolved" "$SWIFT_PACKAGE_LOCK_BASELINE";;
++        esac
+         ${
+           native
+             ? 'cat "$SWIFT_PACKAGE_CONTAINER/crates/openclaw-iroh-ffi/Package.swift" > "$ROOT_DIR/native-at-resolve"'
+@@ -2089,7 +2133,8 @@ try {
+ 
+       expect(result.status, result.stderr).toBe(0);
+       expect(readFileSync(invocations, "utf8")).toBe(
+-        `package --scratch-path ${root}/apps/macos/.build/arm64 resolve --force-resolved-versions\n`,
++        `package --disable-keychain --disable-netrc --scratch-path ${root}/apps/macos/.build/arm64 unedit --force Peekaboo\n` +
++          `package --disable-keychain --disable-netrc --scratch-path ${root}/apps/macos/.build/arm64 resolve --force-resolved-versions\n`,
+       );
+       if (native) {
+         expect(readFileSync(path.join(root, "native-at-resolve"), "utf8")).toBe(

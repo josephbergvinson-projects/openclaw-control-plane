@@ -826,6 +826,8 @@ def reconstruct(checkout: Path, package: SourcePackage, *, apply: bool = False) 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help="existing clean standalone clone of the pinned upstream tag")
+    parser.add_argument("--package-dir", type=Path,
+                        help="release packet containing manifest.json (defaults to the reference under runtime/)")
     parser.add_argument("--apply", action="store_true", help="apply and stage the patch after checking; never commit")
     parser.add_argument("--native-distribution", action="store_true", help="with --apply, stage the native delta and provision its verified public archive")
     parser.add_argument("--native-companion", action="store_true",
@@ -833,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--native-artifact-provenance", type=Path,
                         help="provision only the existing packet-bound local dependency; never apply source or select a runtime")
     args = parser.parse_args(argv)
-    if args.native_artifact_provenance is not None and (args.apply or args.native_distribution or args.native_companion):
+    if args.native_artifact_provenance is not None and (args.apply or args.native_distribution or args.native_companion or args.package_dir):
         parser.error("--native-artifact-provenance cannot be combined with source reconstruction options")
     if args.native_distribution and not args.apply:
         parser.error("--native-distribution requires --apply")
@@ -844,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
             result = provision_native_from_provenance(args.checkout, args.native_artifact_provenance)
         else:
             result = reconstruct(
-                args.checkout, load_package(ROOT / "runtime", native_distribution=args.native_distribution,
+                args.checkout, load_package(args.package_dir or ROOT / "runtime", native_distribution=args.native_distribution,
                                             native_companion=args.native_companion),
                 apply=args.apply,
             )

@@ -1,0 +1,369 @@
+diff --git a/extensions/discord/src/voice/session.ts b/extensions/discord/src/voice/session.ts
+index cf70f6acbfc3b74794c50f4d43b1188e7834b55c..ce0862742308d5023676ef12c8d29c60bc920df7 100644
+--- a/extensions/discord/src/voice/session.ts
++++ b/extensions/discord/src/voice/session.ts
+@@ -20,6 +20,8 @@ export type VoiceOperationResult = {
+   channelName?: string;
+   guildId?: string;
+   warning?: string;
++  /** Re-entering the same room requires a new visit after a local bootstrap failure. */
++  retryOnNextVisit?: true;
+ };
+ 
+ export type VoiceJoinOptions = {
+diff --git a/extensions/discord/src/voice/voice-following.test.ts b/extensions/discord/src/voice/voice-following.test.ts
+index d0c2e0ce0d4e3584d58fe22c7b90aca6bb88dfd8..c57b95b72bea5c9adc67cbbd5e21290cb10c74b0 100644
+--- a/extensions/discord/src/voice/voice-following.test.ts
++++ b/extensions/discord/src/voice/voice-following.test.ts
+@@ -2,6 +2,32 @@ import { defineDiscordVoiceTests } from "./voice-test-harness.test-support.js";
+ 
+ defineDiscordVoiceTests((h) => {
+   const { expect, it, vi } = h;
++  it("checks required realtime context before joining and retries on the user's next visit", async () => {
++    const client = h.createClient();
++    const manager = h.createFollowManager({ mode: "bidi" }, client, { guilds: { g1: {} } });
++    h.resolveRealtimeVoiceAgentContextInstructionsMock.mockRejectedValueOnce(
++      new Error("Required realtime bootstrap file unavailable"),
++    );
++    try {
++      await h.updateVoiceState(manager, "u-owner", "1001");
++      client.rest.get.mockResolvedValueOnce({
++        guild_id: "g1",
++        user_id: "u-owner",
++        channel_id: "1001",
++      });
++      await manager.autoJoin();
++      await h.updateVoiceState(manager, "u-owner", "1001");
++      expect(h.joinVoiceChannelMock).not.toHaveBeenCalled();
++      expect(h.resolveRealtimeVoiceAgentContextInstructionsMock).toHaveBeenCalledOnce();
++      expect(manager.status()).toEqual([]);
++      await h.updateVoiceState(manager, "u-owner", null);
++      await h.updateVoiceState(manager, "u-owner", "1001");
++      expect(h.joinVoiceChannelMock).toHaveBeenCalledOnce();
++      h.expectConnectedStatus(manager, "1001");
++    } finally {
++      await manager.destroy();
++    }
++  });
+   const voiceState = (
+     userId: string,
+     name: string,
+diff --git a/extensions/discord/src/voice/voice-following.ts b/extensions/discord/src/voice/voice-following.ts
+index 44b4e37a952620d5f58cbb45ee41427f053025fb..d76166c3f04d4cc75d5493a5ed54d16366aa1346 100644
+--- a/extensions/discord/src/voice/voice-following.ts
++++ b/extensions/discord/src/voice/voice-following.ts
+@@ -48,7 +48,7 @@ function normalizeDiscordUserIds(entries: string[] | undefined): Set<string> {
+ 
+ export class DiscordVoiceFollowing {
+   private readonly followUserIds: Set<string>;
+-  readonly followedUserChannels = new Map<string, VoiceChannelResidency>();
++  readonly followedUserChannels = new Map<string, VoiceChannelResidency & { paused?: true }>();
+   private readonly followedVoiceGuilds = new Set<string>();
+   private readonly scheduler: PluginServiceSchedulerV1;
+   private followUsersReconcileTask: Promise<void> | null = null;
+@@ -158,10 +158,14 @@ export class DiscordVoiceFollowing {
+     }
+     const { guildId, channelId, userId } = params;
+     const followKey = `${guildId}:${userId}`;
+-    const previousFollowedChannelId = this.followedUserChannels.get(followKey)?.channelId;
++    const previous = this.followedUserChannels.get(followKey);
++    if (previous?.paused && previous.channelId === channelId) {
++      return;
++    }
++    const previousFollowedChannelId = previous?.channelId;
+     const existing = this.params.sessions.get(guildId);
+     const wasFollowedVoiceSession =
+-      this.followedUserChannels.has(followKey) || this.followedVoiceGuilds.has(guildId);
++      (previous !== undefined && !previous.paused) || this.followedVoiceGuilds.has(guildId);
+     if (!channelId || !this.params.isAllowedVoiceChannel({ guildId, channelId })) {
+       this.followedUserChannels.delete(followKey);
+       if (channelId) {
+@@ -229,6 +233,8 @@ export class DiscordVoiceFollowing {
+       const current = this.params.sessions.get(guildId);
+       if (current?.channelId === channelId) {
+         this.followedVoiceGuilds.add(guildId);
++      } else if (result.retryOnNextVisit) {
++        this.followedUserChannels.set(followKey, { ...followedChannel, paused: true });
+       } else {
+         this.followedUserChannels.delete(followKey);
+       }
+@@ -250,7 +256,9 @@ export class DiscordVoiceFollowing {
+   isFollowOwnedGuild(guildId: string): boolean {
+     return (
+       this.followedVoiceGuilds.has(guildId) ||
+-      Array.from(this.followedUserChannels.values()).some((entry) => entry.guildId === guildId)
++      Array.from(this.followedUserChannels.values()).some(
++        (entry) => !entry.paused && entry.guildId === guildId,
++      )
+     );
+   }
+ 
+@@ -356,7 +364,10 @@ export class DiscordVoiceFollowing {
+ 
+   private hasFollowedUserInChannel(entry: VoiceChannelResidency): boolean {
+     return Array.from(this.followedUserChannels.values()).some(
+-      (candidate) => candidate.guildId === entry.guildId && candidate.channelId === entry.channelId,
++      (candidate) =>
++        !candidate.paused &&
++        candidate.guildId === entry.guildId &&
++        candidate.channelId === entry.channelId,
+     );
+   }
+ 
+@@ -366,6 +377,7 @@ export class DiscordVoiceFollowing {
+   ): VoiceChannelResidency | null {
+     for (const entry of this.followedUserChannels.values()) {
+       if (
++        !entry.paused &&
+         entry.guildId === guildId &&
+         entry.channelId !== currentChannelId &&
+         this.params.isAllowedVoiceChannel(entry)
+@@ -384,7 +396,11 @@ export class DiscordVoiceFollowing {
+       return;
+     }
+     const { guildId, reason } = params;
+-    if (Array.from(this.followedUserChannels.values()).some((entry) => entry.guildId === guildId)) {
++    if (
++      Array.from(this.followedUserChannels.values()).some(
++        (entry) => !entry.paused && entry.guildId === guildId,
++      )
++    ) {
+       return;
+     }
+     const existing = this.params.sessions.get(guildId);
+diff --git a/extensions/discord/src/voice/voice-session.ts b/extensions/discord/src/voice/voice-session.ts
+index 37cf20738e12b4dcce12cbbc4c33a9d318ce4bad..4c51fce3102290c6488cd21d7c278f0bb2d0209d 100644
+--- a/extensions/discord/src/voice/voice-session.ts
++++ b/extensions/discord/src/voice/voice-session.ts
+@@ -150,10 +150,19 @@ export class DiscordVoiceSessions {
+         existing.realtimeLifecycle.status !== "active" &&
+         existing.realtimeLifecycle.status !== "starting"
+       ) {
+-        const realtimeError = await this.attachRealtimeSession(existing, voiceMode, {
+-          requireLiveEntry: true,
+-          isCurrent: authority?.isCurrent,
+-        });
++        const bootstrap = await this.prepareRealtimeBootstrap(existing.route);
++        if (!bootstrap.ok) {
++          return { ...failedJoinResult(bootstrap.message), retryOnNextVisit: true };
++        }
++        const realtimeError = await this.attachRealtimeSession(
++          existing,
++          voiceMode,
++          bootstrap.instructions,
++          {
++            requireLiveEntry: true,
++            isCurrent: authority?.isCurrent,
++          },
++        );
+         if (realtimeError) {
+           return failedJoinResult(realtimeError);
+         }
+@@ -166,14 +175,6 @@ export class DiscordVoiceSessions {
+         channelId,
+       };
+     }
+-    if (existing) {
+-      logVoiceVerbose(`join: replacing existing session for guild ${guildId}`);
+-      await this.leave(
+-        { guildId },
+-        { preserveFollowState: options?.preserveFollowState, disposition: "abort" },
+-      );
+-    }
+-
+     const resolved = await this.resolveChannel(params);
+     // Leave or replacement wins over a lookup that failed after this join lost ownership.
+     if (authority && !authority.isCurrent()) {
+@@ -189,56 +190,6 @@ export class DiscordVoiceSessions {
+       return { ok: false, message: "Discord voice plugin is not available." };
+     }
+ 
+-    const audioInputBudget = await getDiscordRuntime().mediaUnderstanding.resolveAudioInputBudget({
+-      cfg: this.params.readConfig(),
+-    });
+-    if (authority && !authority.isCurrent()) {
+-      return failedJoinResult("Discord voice join was cancelled.");
+-    }
+-    const adapterCreator = voicePlugin.getGatewayAdapterCreator(guildId);
+-    const daveEncryption = voiceConfig?.daveEncryption;
+-    const decryptionFailureTolerance = voiceConfig?.decryptionFailureTolerance;
+-    const connectReadyTimeoutMs = voiceConfig?.connectTimeoutMs ?? VOICE_CONNECT_READY_TIMEOUT_MS;
+-    const reconnectGraceMs = voiceConfig?.reconnectGraceMs ?? VOICE_RECONNECT_GRACE_MS;
+-    logVoiceVerbose(
+-      `join: DAVE settings encryption=${daveEncryption === false ? "off" : "on"} tolerance=${
+-        decryptionFailureTolerance ?? "default"
+-      } connectTimeout=${connectReadyTimeoutMs}ms reconnectGrace=${reconnectGraceMs}ms`,
+-    );
+-    await this.stopTransport(guildId);
+-    // Leave/destroy can win while the previous worker is releasing its sockets.
+-    // Revalidate before a replacement can send a new voice-state update.
+-    if (this.params.destroyed() || authority?.isCurrent() === false) {
+-      return failedJoinResult("Discord voice join was cancelled.");
+-    }
+-    const audio = new DiscordAudioTransport(
+-      {
+-        guildId,
+-        channelId,
+-        group: "openclaw:" + this.params.accountId,
+-        selfDeaf: false,
+-        selfMute: false,
+-        daveEncryption,
+-        decryptionFailureTolerance,
+-        connectTimeoutMs: connectReadyTimeoutMs,
+-        reconnectGraceMs,
+-        captureSilenceGraceMs: voiceConfig?.captureSilenceGraceMs ?? CAPTURE_FINALIZE_GRACE_MS,
+-        realtime: isDiscordRealtimeVoiceMode(voiceMode),
+-      },
+-      adapterCreator,
+-    );
+-    this.transports.set(guildId, audio);
+-    try {
+-      await audio.ready;
+-    } catch (error) {
+-      await this.stopTransport(guildId);
+-      return failedJoinResult("Failed to join voice channel: " + formatErrorMessage(error));
+-    }
+-    if (this.params.destroyed() || authority?.isCurrent() === false) {
+-      await this.stopTransport(guildId);
+-      return failedJoinResult("Discord voice join was cancelled.");
+-    }
+-
+     const sessionChannelId = channelInfo.id;
+     // Use the voice channel id as the session channel so text chat in the voice channel
+     // shares the same session as spoken audio.
+@@ -289,11 +240,80 @@ export class DiscordVoiceSessions {
+         agentSessionTarget = parsed.normalized;
+       }
+     } catch (err) {
+-      await this.stopTransport(guildId);
+       return failedJoinResult(
+         `Failed to resolve Discord voice agent session: ${formatErrorMessage(err)}`,
+       );
+     }
++    let bootstrapContextInstructions: string | undefined;
++    if (!options?.captureOnly && isDiscordRealtimeVoiceMode(voiceMode)) {
++      const bootstrap = await this.prepareRealtimeBootstrap(route);
++      if (this.params.destroyed() || authority?.isCurrent() === false) {
++        return failedJoinResult("Discord voice join was cancelled.");
++      }
++      if (!bootstrap.ok) {
++        return { ...failedJoinResult(bootstrap.message), retryOnNextVisit: true };
++      }
++      bootstrapContextInstructions = bootstrap.instructions;
++    }
++
++    if (existing) {
++      logVoiceVerbose(`join: replacing existing session for guild ${guildId}`);
++      await this.leave(
++        { guildId },
++        { preserveFollowState: options?.preserveFollowState, disposition: "abort" },
++      );
++    }
++
++    const audioInputBudget = await getDiscordRuntime().mediaUnderstanding.resolveAudioInputBudget({
++      cfg: this.params.readConfig(),
++    });
++    if (authority && !authority.isCurrent()) {
++      return failedJoinResult("Discord voice join was cancelled.");
++    }
++    const adapterCreator = voicePlugin.getGatewayAdapterCreator(guildId);
++    const daveEncryption = voiceConfig?.daveEncryption;
++    const decryptionFailureTolerance = voiceConfig?.decryptionFailureTolerance;
++    const connectReadyTimeoutMs = voiceConfig?.connectTimeoutMs ?? VOICE_CONNECT_READY_TIMEOUT_MS;
++    const reconnectGraceMs = voiceConfig?.reconnectGraceMs ?? VOICE_RECONNECT_GRACE_MS;
++    logVoiceVerbose(
++      `join: DAVE settings encryption=${daveEncryption === false ? "off" : "on"} tolerance=${
++        decryptionFailureTolerance ?? "default"
++      } connectTimeout=${connectReadyTimeoutMs}ms reconnectGrace=${reconnectGraceMs}ms`,
++    );
++    await this.stopTransport(guildId);
++    // Leave/destroy can win while the previous worker is releasing its sockets.
++    // Revalidate before a replacement can send a new voice-state update.
++    if (this.params.destroyed() || authority?.isCurrent() === false) {
++      return failedJoinResult("Discord voice join was cancelled.");
++    }
++    const audio = new DiscordAudioTransport(
++      {
++        guildId,
++        channelId,
++        group: "openclaw:" + this.params.accountId,
++        selfDeaf: false,
++        selfMute: false,
++        daveEncryption,
++        decryptionFailureTolerance,
++        connectTimeoutMs: connectReadyTimeoutMs,
++        reconnectGraceMs,
++        captureSilenceGraceMs: voiceConfig?.captureSilenceGraceMs ?? CAPTURE_FINALIZE_GRACE_MS,
++        realtime: isDiscordRealtimeVoiceMode(voiceMode),
++      },
++      adapterCreator,
++    );
++    this.transports.set(guildId, audio);
++    try {
++      await audio.ready;
++    } catch (error) {
++      await this.stopTransport(guildId);
++      return failedJoinResult("Failed to join voice channel: " + formatErrorMessage(error));
++    }
++    if (this.params.destroyed() || authority?.isCurrent() === false) {
++      await this.stopTransport(guildId);
++      return failedJoinResult("Discord voice join was cancelled.");
++    }
++
+     logger.info(
+       `discord voice: joining guild=${guildId} channel=${channelId} mode=${voiceMode} agent=${route.agentId} voiceSession=${voiceRoute.sessionKey} supervisorSession=${route.sessionKey} agentSessionMode=${agentSessionMode}${agentSessionTarget ? ` agentSessionTarget=${agentSessionTarget}` : ""} voiceModel=${voiceConfig?.model ?? "route-default"} realtimeProvider=${voiceConfig?.realtime?.provider ?? "auto"} realtimeModel=${voiceConfig?.realtime?.model ?? "provider-default"} realtimeVoice=${voiceConfig?.realtime?.speakerVoice ?? voiceConfig?.realtime?.speakerVoiceId ?? "provider-default"}`,
+     );
+@@ -392,9 +412,14 @@ export class DiscordVoiceSessions {
+     };
+     audio.on("stopped", destroyedHandler);
+     if (!entry.captureOnly && isDiscordRealtimeVoiceMode(voiceMode)) {
+-      const realtimeError = await this.attachRealtimeSession(entry, voiceMode, {
+-        isCurrent: authority?.isCurrent,
+-      });
++      const realtimeError = await this.attachRealtimeSession(
++        entry,
++        voiceMode,
++        bootstrapContextInstructions,
++        {
++          isCurrent: authority?.isCurrent,
++        },
++      );
+       if (realtimeError) {
+         await entry.stop(`realtime setup failed guild ${guildId} channel ${channelId}`);
+         return failedJoinResult(realtimeError);
+@@ -464,16 +489,30 @@ export class DiscordVoiceSessions {
+     };
+   }
+ 
++  private async prepareRealtimeBootstrap(
++    route: VoiceSessionEntry["route"],
++  ): Promise<{ ok: true; instructions: string | undefined } | { ok: false; message: string }> {
++    try {
++      const instructions = await resolveDiscordVoiceRealtimeAgentContext({
++        discordConfig: this.params.discordConfig,
++        cfg: this.params.readConfig(),
++        entry: { route },
++      });
++      return { ok: true, instructions };
++    } catch (error) {
++      return {
++        ok: false,
++        message: `Failed to start Discord realtime voice: ${formatErrorMessage(error)}`,
++      };
++    }
++  }
++
+   private async attachRealtimeSession(
+     entry: VoiceSessionEntry,
+     voiceMode: Exclude<DiscordVoiceMode, "stt-tts">,
++    bootstrapContextInstructions: string | undefined,
+     options?: { requireLiveEntry?: boolean; isCurrent?: () => boolean },
+   ): Promise<string | undefined> {
+-    const bootstrapContextInstructions = await resolveDiscordVoiceRealtimeAgentContext({
+-      ...this.params,
+-      cfg: this.params.readConfig(),
+-      entry,
+-    });
+     const isCurrent = () =>
+       !isVoiceSessionStopped(entry) &&
+       options?.isCurrent?.() !== false &&

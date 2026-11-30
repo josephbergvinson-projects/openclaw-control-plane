@@ -528,18 +528,22 @@ def validate_tree() -> list[Finding]:
     except (OSError, ImportError, ValueError) as error:
         findings.append(Finding(manifest_path, f"reconstruction helper unavailable: {error}"))
     else:
-        try:
-            current = json.loads(manifest_path.read_text(encoding="utf-8"))
-            companion = current.get("nativeCompanion")
-            has_companion_source = ((isinstance(companion, dict) and "delta" in companion)
-                                    or companion_uses_native_source(current))
-            runtime = package.load_package(ROOT / "runtime", native_distribution=True,
-                                           native_companion=has_companion_source)
-            if runtime.native is not None:
-                native_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))["nativeDistribution"]
-                findings.extend(validate_native_provenance(runtime.native.artifact, native_manifest.get("provenanceFile")))
-        except (package.ReconstructionError, OSError, ValueError, KeyError, TypeError) as error:
-            findings.append(Finding(manifest_path, f"invalid reconstruction package: {error}"))
+        releases = ROOT / "runtime/releases"
+        manifests = [manifest_path, *(entry / "manifest.json" for entry in sorted(releases.glob("*"))
+                                      if entry.is_dir() and not entry.is_symlink())]
+        for packet_manifest in manifests:
+            directory = packet_manifest.parent
+            try:
+                current = json.loads(packet_manifest.read_text(encoding="utf-8"))
+                companion = current.get("nativeCompanion")
+                has_companion_source = ((isinstance(companion, dict) and "delta" in companion)
+                                        or companion_uses_native_source(current))
+                runtime = package.load_package(directory, native_distribution=True, native_companion=has_companion_source)
+                if runtime.native is not None:
+                    findings.extend(validate_native_provenance(runtime.native.artifact,
+                                    current["nativeDistribution"].get("provenanceFile"), directory))
+            except (package.ReconstructionError, OSError, ValueError, KeyError, TypeError) as error:
+                findings.append(Finding(packet_manifest, f"invalid reconstruction package: {error}"))
     for path in ROOT.rglob("*"):
         if any(part in SKIP_PARTS for part in path.parts):
             continue
@@ -548,16 +552,18 @@ def validate_tree() -> list[Finding]:
     return findings
 
 
-def validate_native_provenance(artifact, provenance_file: str | None = None) -> list[Finding]:
-    manifest = ROOT / "runtime/manifest.json"
+def validate_native_provenance(artifact, provenance_file: str | None = None,
+                               directory: Path | None = None) -> list[Finding]:
+    directory = directory or ROOT / "runtime"
+    manifest = directory / "manifest.json"
     if (not isinstance(provenance_file, str) or not provenance_file
             or Path(provenance_file).is_absolute()
             or any(part in {"", ".", ".."} for part in provenance_file.split("/"))
             or Path(provenance_file).suffix != ".json"):
         return [Finding(manifest, "native provenance must name a confined runtime package JSON file")]
-    path = ROOT / "runtime" / provenance_file
+    path = directory / provenance_file
     try:
-        if path.is_symlink() or not path.resolve().is_relative_to((ROOT / "runtime").resolve()):
+        if path.is_symlink() or not path.resolve().is_relative_to(directory.resolve()):
             return [Finding(path, "native provenance escapes the runtime package")]
         provenance = json.loads(path.read_text(encoding="utf-8"))
         expected = {

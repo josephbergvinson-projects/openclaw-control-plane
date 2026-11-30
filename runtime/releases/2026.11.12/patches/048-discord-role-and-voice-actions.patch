@@ -1,0 +1,1022 @@
+diff --git a/extensions/discord/src/actions/handle-action.guild-admin.ts b/extensions/discord/src/actions/handle-action.guild-admin.ts
+index b789f951940f94a57051dc5a9bae40b565258719..cfe55401fd0457330edea7e85f8a01bda38bc2fe 100644
+--- a/extensions/discord/src/actions/handle-action.guild-admin.ts
++++ b/extensions/discord/src/actions/handle-action.guild-admin.ts
+@@ -9,6 +9,7 @@ import {
+ } from "openclaw/plugin-sdk/param-readers";
+ import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import { handleDiscordAction } from "../../action-runtime-api.js";
++import { resolveDefaultDiscordAccountId } from "../accounts.js";
+ import { isTrustedRequesterGuildAdminAction } from "../trusted-requester-actions.js";
+ import type { DiscordMessagingActionOptions } from "./runtime.messaging.shared.js";
+ import {
+@@ -19,6 +20,7 @@ import {
+   readDiscordChannelCreateParams,
+   readDiscordChannelEditParams,
+   readDiscordChannelMoveParams,
++  readDiscordRoleCreateParams,
+ } from "./runtime.shared.js";
+ 
+ type Ctx = Pick<
+@@ -159,6 +161,27 @@ export async function tryHandleDiscordMessageActionGuildAdmin(params: {
+     );
+   }
+ 
++  if (action === "role-create" || action === "role-delete") {
++    if (
++      ctx.toolContext?.currentChannelProvider?.trim().toLowerCase() === "discord" &&
++      (!senderUserId ||
++        !ctx.requesterAccountId ||
++        ctx.requesterAccountId !== (accountId ?? resolveDefaultDiscordAccountId(cfg)))
++    ) {
++      throw new Error(
++        "Discord role changes require the trusted Discord sender and originating bot account.",
++      );
++    }
++    return await runAction(action === "role-create" ? "roleCreate" : "roleDelete", {
++      ...(action === "role-create"
++        ? readDiscordRoleCreateParams(actionParams)
++        : {
++            guildId: readStringParam(actionParams, "guildId", { required: true }),
++            roleId: readStringParam(actionParams, "roleId", { required: true }),
++          }),
++      ...sender,
++    });
++  }
+   if (action === "role-add" || action === "role-remove") {
+     return await runAction(action === "role-add" ? "roleAdd" : "roleRemove", {
+       guildId: readStringParam(actionParams, "guildId", { required: true }),
+diff --git a/extensions/discord/src/actions/handle-action.ts b/extensions/discord/src/actions/handle-action.ts
+index b8b2810d98ce96db11d5e1dd81ddb5da781cac12..c19b7ec58dcbb38b46a56c535c33ff01a1479a4f 100644
+--- a/extensions/discord/src/actions/handle-action.ts
++++ b/extensions/discord/src/actions/handle-action.ts
+@@ -36,6 +36,7 @@ import {
+ } from "../shared-interactive.js";
+ import { parseDiscordTarget, resolveDiscordChannelId } from "../target-parsing.js";
+ import { tryHandleDiscordMessageActionGuildAdmin } from "./handle-action.guild-admin.js";
++import { handleDiscordVoiceAction } from "./handle-action.voice.js";
+ import type { DiscordMessagingActionOptions } from "./runtime.messaging.shared.js";
+ import { readDiscordAutoArchiveDurationParam } from "./runtime.shared.js";
+ 
+@@ -87,6 +88,9 @@ async function dispatchDiscordMessageAction(
+   ctx: DiscordMessageActionContext,
+ ): Promise<AgentToolResult<unknown>> {
+   const { action, params, cfg } = ctx;
++  if (action === "voice-join" || action === "voice-leave") {
++    return await handleDiscordVoiceAction(ctx);
++  }
+   const accountId = ctx.accountId ?? readStringParam(params, "accountId");
+   const readContext =
+     ctx.requesterAccountId &&
+diff --git a/extensions/discord/src/actions/handle-action.voice.ts b/extensions/discord/src/actions/handle-action.voice.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b7098d3706c4f17d531c44c579f9bf82066d6f4
+--- /dev/null
++++ b/extensions/discord/src/actions/handle-action.voice.ts
+@@ -0,0 +1,64 @@
++import { jsonResult, readStringParam } from "openclaw/plugin-sdk/agent-runtime";
++import type { ChannelMessageActionContext } from "openclaw/plugin-sdk/channel-contract";
++import { resolveDiscordAccount } from "../accounts.js";
++import { resolveDiscordVoiceEnabled } from "../voice/config.js";
++import { getDiscordVoiceManager } from "../voice/transcripts-source.js";
++
++type Context = Pick<
++  ChannelMessageActionContext,
++  | "action"
++  | "params"
++  | "cfg"
++  | "accountId"
++  | "requesterAccountId"
++  | "requesterSenderId"
++  | "senderIsOwner"
++  | "toolContext"
++  | "assertDirectAdapterHandoff"
++>;
++
++export async function handleDiscordVoiceAction(ctx: Context) {
++  const account = resolveDiscordAccount({
++    cfg: ctx.cfg,
++    accountId: ctx.accountId ?? readStringParam(ctx.params, "accountId"),
++  });
++  const assertAuthority = ctx.assertDirectAdapterHandoff;
++  if (!assertAuthority) {
++    throw new Error("Discord voice controls require an active authorized request.");
++  }
++  assertAuthority();
++  const provider = ctx.toolContext?.currentChannelProvider?.trim().toLowerCase();
++  const senderId = provider === "discord" ? ctx.requesterSenderId?.trim() : undefined;
++  if (provider === "discord") {
++    if (!senderId || ctx.requesterAccountId !== account.accountId) {
++      throw new Error(
++        "Discord voice controls require the trusted sender and originating bot account.",
++      );
++    }
++  } else if (provider || ctx.senderIsOwner !== true) {
++    throw new Error("Discord voice controls require a trusted Discord sender or local owner.");
++  }
++  if (!account.enabled || !resolveDiscordVoiceEnabled(account.config.voice)) {
++    throw new Error("Discord voice is disabled for this account.");
++  }
++  const manager = getDiscordVoiceManager(account.accountId);
++  if (!manager) {
++    throw new Error("Discord voice manager is not available yet.");
++  }
++  return jsonResult(
++    await manager.controlVoice({
++      action: ctx.action === "voice-join" ? "join" : "leave",
++      guildId: readStringParam(ctx.params, "guildId", { required: true }),
++      channelId: readStringParam(ctx.params, "channelId", {
++        required: ctx.action === "voice-join",
++      }),
++      ...(senderId ? { senderId } : {}),
++      assertCurrent: () => {
++        assertAuthority();
++        if (getDiscordVoiceManager(account.accountId) !== manager) {
++          throw new Error("Discord voice manager changed. Please retry.");
++        }
++      },
++    }),
++  );
++}
+diff --git a/extensions/discord/src/actions/runtime.guild.ts b/extensions/discord/src/actions/runtime.guild.ts
+index 447a27c0e02c1034ea042c0e7ab774160560d658..9d8e043d573a5afa41eb15868688483a133f15a2 100644
+--- a/extensions/discord/src/actions/runtime.guild.ts
++++ b/extensions/discord/src/actions/runtime.guild.ts
+@@ -23,6 +23,7 @@ import {
+   readDiscordChannelCreateParams,
+   readDiscordChannelEditParams,
+   readDiscordChannelMoveParams,
++  readDiscordRoleCreateParams,
+ } from "./runtime.shared.js";
+ 
+ type GuildAdminActionGuard = {
+@@ -100,6 +101,8 @@ const guildActionGuards: Partial<Record<string, GuildAdminActionGuard>> = {
+   },
+   roleAdd: roleGuard,
+   roleRemove: roleGuard,
++  roleCreate: roleGuard,
++  roleDelete: roleGuard,
+   eventCreate: {
+     gate: "events",
+     disabledMessage: "Discord events are disabled.",
+@@ -237,6 +240,36 @@ async function verifySenderGuildAdminPermission(params: GuildActionParams) {
+     throw new Error("Sender does not have required permissions for this guild action.");
+   }
+ 
++  if (params.action === "roleCreate") {
++    const { permissions } = readDiscordRoleCreateParams(params.values);
++    if (permissions !== undefined) {
++      const allowed = await discordGuildActionRuntime.fetchMemberGuildPermissionsDiscord(
++        guildId,
++        senderUserId,
++        actionOptions,
++      );
++      if (
++        allowed === null ||
++        ((allowed & PermissionFlagsBits.Administrator) === 0n &&
++          (BigInt(permissions) & ~allowed) !== 0n)
++      ) {
++        throw new Error("Sender cannot create a role with permissions they do not have.");
++      }
++    }
++  }
++  if (params.action === "roleDelete") {
++    const roleId = readStringParam(params.values, "roleId", { required: true });
++    if (
++      (await discordGuildActionRuntime.canManageGuildRoleDiscord(
++        guildId,
++        senderUserId,
++        roleId,
++        actionOptions,
++      )) !== true
++    ) {
++      throw new Error("Sender cannot manage the requested role.");
++    }
++  }
+   if (params.action === "roleAdd" || params.action === "roleRemove") {
+     const targetUserId = readStringParam(params.values, "userId", { required: true });
+     const roleId = readStringParam(params.values, "roleId", { required: true });
+@@ -437,6 +470,23 @@ export async function handleDiscordGuildAction(
+       );
+       return jsonResult({ ok: true, sticker });
+     }
++    case "roleCreate": {
++      const role = await discordGuildActionRuntime.createRoleDiscord(
++        readDiscordRoleCreateParams(params),
++        withOpts(),
++      );
++      return jsonResult({ ok: true, role });
++    }
++    case "roleDelete": {
++      await discordGuildActionRuntime.deleteRoleDiscord(
++        {
++          guildId: readStringParam(params, "guildId", { required: true }),
++          roleId: readStringParam(params, "roleId", { required: true }),
++        },
++        withOpts(),
++      );
++      return jsonResult({ ok: true });
++    }
+     case "roleAdd":
+     case "roleRemove": {
+       const guildId = readRequiredString("guildId");
+diff --git a/extensions/discord/src/actions/runtime.roles.test.ts b/extensions/discord/src/actions/runtime.roles.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5399c6ea147a7864a47e306ab182b13fe2687e74
+--- /dev/null
++++ b/extensions/discord/src/actions/runtime.roles.test.ts
+@@ -0,0 +1,112 @@
++import { PermissionFlagsBits } from "discord-api-types/v10";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { handleDiscordAction } from "./runtime.js";
++import { readDiscordRoleCreateParams } from "./runtime.shared.js";
++
++const mocks = vi.hoisted(() => ({
++  create: vi.fn(async () => ({ id: "new-role" })),
++  remove: vi.fn(async () => {}),
++  allowed: vi.fn(async () => true),
++  permissions: vi.fn<() => Promise<bigint | null>>(),
++  hierarchy: vi.fn(async () => true),
++}));
++vi.mock("../send.js", async (actual) => ({
++  ...(await actual<typeof import("../send.js")>()),
++  createRoleDiscord: mocks.create,
++  deleteRoleDiscord: mocks.remove,
++  hasAnyGuildPermissionDiscord: mocks.allowed,
++  fetchMemberGuildPermissionsDiscord: mocks.permissions,
++  canManageGuildRoleDiscord: mocks.hierarchy,
++}));
++const cfg = { channels: { discord: { token: "synthetic", actions: { roles: true } } } };
++beforeEach(() => {
++  mocks.create.mockClear();
++  mocks.remove.mockClear();
++  mocks.allowed.mockReset().mockResolvedValue(true);
++  mocks.permissions.mockReset().mockResolvedValue(PermissionFlagsBits.ManageRoles);
++  mocks.hierarchy.mockReset().mockResolvedValue(true);
++});
++describe("native role creation and deletion", () => {
++  it.each([8, null, "", "-1", "8.0", "0x8"])(
++    "rejects a malformed permission bitfield before a role effect: %s",
++    (permissions) => {
++      expect(() =>
++        readDiscordRoleCreateParams({ guildId: "guild", name: "role", permissions }),
++      ).toThrow("decimal bitfield string");
++      expect(mocks.create).not.toHaveBeenCalled();
++    },
++  );
++  it("preserves false presentation options and the exact decimal permission value", () => {
++    expect(
++      readDiscordRoleCreateParams({
++        guildId: "guild",
++        name: "role",
++        permissions: "0",
++        hoist: false,
++        mentionable: false,
++      }),
++    ).toMatchObject({ permissions: "0", hoist: false, mentionable: false });
++  });
++  it("executes creation through the native role gate and REST owner", async () => {
++    expect(
++      await handleDiscordAction(
++        {
++          action: "roleCreate",
++          guildId: "guild",
++          name: "role",
++          permissions: "0",
++          senderUserId: "sender",
++        },
++        cfg,
++      ),
++    ).toMatchObject({ details: { ok: true, role: { id: "new-role" } } });
++    expect(mocks.create).toHaveBeenCalledOnce();
++  });
++  it("does not create permissions beyond the authenticated sender's current ceiling", async () => {
++    await expect(
++      handleDiscordAction(
++        {
++          action: "roleCreate",
++          guildId: "guild",
++          name: "role",
++          permissions: PermissionFlagsBits.Administrator.toString(),
++          senderUserId: "sender",
++        },
++        cfg,
++      ),
++    ).rejects.toThrow("permissions they do not have");
++    expect(mocks.create).not.toHaveBeenCalled();
++  });
++  it("does not dispatch when native guild permission or configured role access is absent", async () => {
++    mocks.allowed.mockResolvedValue(false);
++    await expect(
++      handleDiscordAction(
++        { action: "roleCreate", guildId: "guild", name: "role", senderUserId: "sender" },
++        cfg,
++      ),
++    ).rejects.toThrow("required permissions");
++    await expect(
++      handleDiscordAction(
++        { action: "roleDelete", guildId: "guild", roleId: "role", senderUserId: "sender" },
++        { channels: { discord: { token: "synthetic", actions: { roles: false } } } },
++      ),
++    ).rejects.toThrow("role changes are disabled");
++    expect(mocks.create).not.toHaveBeenCalled();
++    expect(mocks.remove).not.toHaveBeenCalled();
++  });
++  it("checks the sender's role hierarchy before native deletion", async () => {
++    mocks.hierarchy.mockResolvedValueOnce(false);
++    await expect(
++      handleDiscordAction(
++        { action: "roleDelete", guildId: "guild", roleId: "role", senderUserId: "sender" },
++        cfg,
++      ),
++    ).rejects.toThrow("cannot manage the requested role");
++    expect(mocks.remove).not.toHaveBeenCalled();
++    await handleDiscordAction(
++      { action: "roleDelete", guildId: "guild", roleId: "role", senderUserId: "sender" },
++      cfg,
++    );
++    expect(mocks.remove).toHaveBeenCalledOnce();
++  });
++});
+diff --git a/extensions/discord/src/actions/runtime.shared.ts b/extensions/discord/src/actions/runtime.shared.ts
+index 6297394b5c803be3edb7c8cc678dcea8bddd496b..12e3774ae69b385605a9c7c0332198e390b63ff8 100644
+--- a/extensions/discord/src/actions/runtime.shared.ts
++++ b/extensions/discord/src/actions/runtime.shared.ts
+@@ -1,3 +1,4 @@
++import { readBooleanParam } from "openclaw/plugin-sdk/boolean-param";
+ import {
+   parseAvailableTags,
+   readNonNegativeIntegerParam,
+@@ -11,11 +12,33 @@ import type {
+   DiscordChannelCreate,
+   DiscordChannelEdit,
+   DiscordChannelMove,
++  DiscordRoleCreate,
+ } from "../send.types.js";
+ 
+ /** Discord REST auto_archive_duration allowlist (minutes). */
+ const DISCORD_AUTO_ARCHIVE_MINUTES = new Set([60, 1440, 4320, 10080]);
+ 
++export function readDiscordRoleCreateParams(params: Record<string, unknown>): DiscordRoleCreate {
++  const name = readStringParam(params, "name", { required: true });
++  if (name.length > 100) {
++    throw new Error("Role name must be at most 100 characters.");
++  }
++  if (params.permissions !== undefined && typeof params.permissions !== "string") {
++    throw new Error("Role permissions must be a decimal bitfield string.");
++  }
++  const permissions = readStringParam(params, "permissions");
++  if (params.permissions !== undefined && (!permissions || !/^\d+$/.test(permissions))) {
++    throw new Error("Role permissions must be a decimal bitfield string.");
++  }
++  return {
++    guildId: readStringParam(params, "guildId", { required: true }),
++    name,
++    permissions,
++    hoist: readBooleanParam(params, "hoist"),
++    mentionable: readBooleanParam(params, "mentionable"),
++  };
++}
++
+ export function readDiscordParentIdParam(
+   params: Record<string, unknown>,
+ ): string | null | undefined {
+diff --git a/extensions/discord/src/channel-actions.test.ts b/extensions/discord/src/channel-actions.test.ts
+index 0d7b8d88ef424f7e06465ef911e05221ef42781f..c32173b6390960f23e3ac39fd5299fdf50753790 100644
+--- a/extensions/discord/src/channel-actions.test.ts
++++ b/extensions/discord/src/channel-actions.test.ts
+@@ -76,6 +76,48 @@ function schemaForAction(discovery: DiscordDiscovery, action: string) {
+ }
+ 
+ describe("discordMessageActions", () => {
++  it("discovers role create/delete only for the selected roles-enabled account with their native schema", () => {
++    const cfg = {
++      channels: {
++        discord: {
++          accounts: {
++            managed: { token: "synthetic-managed", actions: { roles: true } },
++            restricted: { token: "synthetic-restricted", actions: { roles: false } },
++          },
++        },
++      },
++    };
++    const managed = discordMessageActions.describeMessageTool?.({ cfg, accountId: "managed" });
++    const restricted = discordMessageActions.describeMessageTool?.({
++      cfg,
++      accountId: "restricted",
++    });
++    for (const action of ["role-create", "role-delete"] as const) {
++      expect(managed?.actions).toContain(action);
++      expect(restricted?.actions).not.toContain(action);
++      expect(schemaForAction(managed, action)?.properties).toHaveProperty("guildId");
++      expect(discordMessageActions.resolveExecutionMode?.({ action })).toBe("gateway");
++    }
++  });
++  it("discovers voice controls only for a configured voice-capable account", () => {
++    const cfg = {
++      channels: {
++        discord: {
++          accounts: {
++            work: { token: "synthetic-work", voice: { enabled: true } },
++            text: { token: "synthetic-text", voice: { enabled: false } },
++          },
++        },
++      },
++    };
++    const work = discordMessageActions.describeMessageTool?.({ cfg, accountId: "work" });
++    const text = discordMessageActions.describeMessageTool?.({ cfg, accountId: "text" });
++    expect(work?.actions).toEqual(expect.arrayContaining(["voice-join", "voice-leave"]));
++    expect(text?.actions).not.toContain("voice-join");
++    expect(text?.actions).not.toContain("voice-leave");
++    expect(schemaForAction(work, "voice-join")?.properties).toHaveProperty("channelId");
++    expect(discordMessageActions.resolveExecutionMode?.({ action: "voice-join" })).toBe("gateway");
++  });
+   it("returns no tool actions when no token-sourced Discord accounts are enabled", () => {
+     withEnv({ DISCORD_BOT_TOKEN: undefined }, () => {
+       const discovery = discordMessageActions.describeMessageTool?.({
+diff --git a/extensions/discord/src/channel-actions.ts b/extensions/discord/src/channel-actions.ts
+index d33bc5f0d4bf09446238270574183c6cda588628..bd4824e8ebf406e438676eb076495ead7dc43f95 100644
+--- a/extensions/discord/src/channel-actions.ts
++++ b/extensions/discord/src/channel-actions.ts
+@@ -18,6 +18,7 @@ import { coerceDiscordComponentParam, readDiscordComponentSpec } from "./compone
+ import { withDiscordInboundEventDeliveryMetadata } from "./inbound-event-delivery.js";
+ import { matchesDiscordToolContextTarget, normalizeDiscordMessagingTarget } from "./normalize.js";
+ import { isTrustedRequesterGuildAdminAction } from "./trusted-requester-actions.js";
++import { resolveDiscordVoiceEnabled } from "./voice/config.js";
+ 
+ const localExecutionActions = new Set<ChannelMessageActionName>([
+   "send",
+@@ -51,7 +52,11 @@ const discordActionGroups: ReadonlyArray<{
+   { gate: "roleInfo", actions: ["role-info"] },
+   { gate: "emojiUploads", actions: ["emoji-upload"] },
+   { gate: "stickerUploads", actions: ["sticker-upload"] },
+-  { gate: "roles", actions: ["role-add", "role-remove"], defaultEnabled: false },
++  {
++    gate: "roles",
++    actions: ["role-add", "role-remove", "role-create", "role-delete"],
++    defaultEnabled: false,
++  },
+   { gate: "channelInfo", actions: ["channel-info", "channel-list"] },
+   {
+     gate: "channels",
+@@ -116,6 +121,40 @@ export const discordMessageActions: ChannelMessageActionAdapter = {
+       }
+     }
+     const schema: ChannelMessageToolSchemaContribution[] = [];
++    if (accounts.some((account) => resolveDiscordVoiceEnabled(account.config.voice))) {
++      actions.add("voice-join");
++      actions.add("voice-leave");
++      schema.push({
++        actions: ["voice-join", "voice-leave"],
++        properties: {
++          guildId: Type.Optional(Type.String({ description: "Discord server ID." })),
++          channelId: Type.Optional(
++            Type.String({
++              description:
++                "Voice channel to join, or expected current channel when leaving. Conversation control does not enable meeting capture; use transcripts for minutes.",
++            }),
++          ),
++        },
++      });
++    }
++    if (actions.has("role-create")) {
++      schema.push({
++        actions: ["role-create", "role-delete"],
++        properties: {
++          guildId: Type.Optional(Type.String()),
++          roleId: Type.Optional(Type.String()),
++          name: Type.Optional(Type.String({ maxLength: 100 })),
++          permissions: Type.Optional(
++            Type.String({
++              pattern: "^\\d+$",
++              description: "Decimal Discord permission bitfield for role creation.",
++            }),
++          ),
++          hoist: Type.Optional(Type.Boolean()),
++          mentionable: Type.Optional(Type.Boolean()),
++        },
++      });
++    }
+     if (actions.has("react")) {
+       schema.push({
+         actions: ["react", "reactions"],
+diff --git a/extensions/discord/src/send.guild.ts b/extensions/discord/src/send.guild.ts
+index 8a6a568cba98a7247d5bd80d985a6ddcf0c1d197..f358c2e824e68c91ede6b7bd48f946f78e760217 100644
+--- a/extensions/discord/src/send.guild.ts
++++ b/extensions/discord/src/send.guild.ts
+@@ -22,6 +22,7 @@ import type {
+   DiscordOutboundMediaOpts,
+   DiscordReactOpts,
+   DiscordRoleChange,
++  DiscordRoleCreate,
+   DiscordTimeoutTarget,
+ } from "./send.types.js";
+ import { DISCORD_MAX_EVENT_COVER_BYTES } from "./send.types.js";
+@@ -57,6 +58,34 @@ export const fetchRoleInfoDiscord = readDiscordResource(async (rest, guildId) =>
+   return (await rest.get(Routes.guildRoles(guildId))) as APIRole[];
+ });
+ 
++export async function createRoleDiscord(
++  payload: DiscordRoleCreate,
++  opts: DiscordReactOpts,
++): Promise<APIRole> {
++  const { guildId, ...body } = payload;
++  // SAFETY: Discord's Create Guild Role route returns the created API role.
++  return (await resolveDiscordRest(opts).post(Routes.guildRoles(guildId), { body })) as APIRole;
++}
++
++export async function deleteRoleDiscord(
++  payload: { guildId: string; roleId: string },
++  opts: DiscordReactOpts,
++): Promise<void> {
++  if (payload.roleId === payload.guildId) {
++    throw new Error("The everyone role cannot be deleted.");
++  }
++  const role = (await fetchRoleInfoDiscord(payload.guildId, opts)).find(
++    (candidate) => candidate.id === payload.roleId,
++  );
++  if (!role) {
++    throw new Error("Role not found.");
++  }
++  if (role.managed) {
++    throw new Error("A managed role cannot be deleted.");
++  }
++  await resolveDiscordRest(opts).delete(Routes.guildRole(payload.guildId, payload.roleId));
++}
++
+ function roleMutation(method: "put" | "delete") {
+   return async (payload: DiscordRoleChange, opts: DiscordReactOpts) => {
+     const rest = resolveDiscordRest(opts);
+diff --git a/extensions/discord/src/send.ts b/extensions/discord/src/send.ts
+index 9b14f6cae94aa891b9bdf1b1e0d12711d74bbe1d..dc2d46821c8b948b197974d0ca4328818ea21642 100644
+--- a/extensions/discord/src/send.ts
++++ b/extensions/discord/src/send.ts
+@@ -13,6 +13,8 @@ export {
+ } from "./send.emojis-stickers.js";
+ export {
+   addRoleDiscord,
++  createRoleDiscord,
++  deleteRoleDiscord,
+   banMemberDiscord,
+   createScheduledEventDiscord,
+   resolveEventCoverImage,
+diff --git a/extensions/discord/src/send.types.ts b/extensions/discord/src/send.types.ts
+index d087f87850c08580e3cb8028eb7c51303985ffad..cf0c2845e7ed1740abb34b0324deb3f3339a1ee9 100644
+--- a/extensions/discord/src/send.types.ts
++++ b/extensions/discord/src/send.types.ts
+@@ -135,6 +135,14 @@ export type DiscordRoleChange = {
+   roleId: string;
+ };
+ 
++export type DiscordRoleCreate = {
++  guildId: string;
++  name: string;
++  permissions?: string;
++  hoist?: boolean;
++  mentionable?: boolean;
++};
++
+ export type DiscordModerationTarget = {
+   guildId: string;
+   userId: string;
+diff --git a/extensions/discord/src/trusted-requester-actions.ts b/extensions/discord/src/trusted-requester-actions.ts
+index deddc6dd09dfc845316b026e0fe471d12d7e60a2..1681f6ea395f02e6ca534af1ebfb725380c46147 100644
+--- a/extensions/discord/src/trusted-requester-actions.ts
++++ b/extensions/discord/src/trusted-requester-actions.ts
+@@ -6,6 +6,8 @@ const trustedRequesterGuildAdminActions = new Set<ChannelMessageActionName>([
+   "sticker-upload",
+   "role-add",
+   "role-remove",
++  "role-create",
++  "role-delete",
+   "channel-create",
+   "channel-edit",
+   "channel-delete",
+diff --git a/extensions/discord/src/voice/message-control.ts b/extensions/discord/src/voice/message-control.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae20343f64d04442b14b09ed9b356ae308e0a80a
+--- /dev/null
++++ b/extensions/discord/src/voice/message-control.ts
+@@ -0,0 +1,103 @@
++import { authorizeDiscordVoiceIngress } from "./access.js";
++import { resolveDiscordVoiceAccess, type resolveDiscordVoiceAccessTarget } from "./owner-access.js";
++import type {
++  VoiceControlRequest,
++  VoiceGuildLifecycle,
++  VoiceJoinOptions,
++  VoiceOperationResult,
++} from "./session.js";
++import type { DiscordVoiceSpeakerContextResolver } from "./speaker-context.js";
++
++type DiscordVoiceControlTarget = { guildId: string; channelId: string };
++
++type DiscordVoiceControlContext = {
++  readAccess: () => Parameters<typeof resolveDiscordVoiceAccess>[0] &
++    Pick<Parameters<typeof authorizeDiscordVoiceIngress>[0], "readPolicy">;
++  guildLifecycles: ReadonlyMap<string, VoiceGuildLifecycle>;
++  speakerContext: Pick<DiscordVoiceSpeakerContextResolver, "resolveIdentity">;
++  destroyed: () => boolean;
++  resolveAccessTarget: (
++    target: DiscordVoiceControlTarget,
++  ) => ReturnType<typeof resolveDiscordVoiceAccessTarget>;
++  join: (
++    target: DiscordVoiceControlTarget,
++    options?: VoiceJoinOptions,
++  ) => Promise<VoiceOperationResult>;
++  leave: (target: DiscordVoiceControlTarget) => Promise<VoiceOperationResult>;
++};
++
++export async function controlDiscordVoice(
++  context: DiscordVoiceControlContext,
++  request: VoiceControlRequest,
++): Promise<VoiceOperationResult> {
++  request.assertCurrent();
++  const guildId = request.guildId.trim();
++  const lifecycle = context.guildLifecycles.get(guildId);
++  const channelId =
++    request.channelId?.trim() ||
++    (request.action === "leave" &&
++    lifecycle &&
++    (lifecycle.status === "active" || lifecycle.status === "starting")
++      ? lifecycle.instance.channelId
++      : undefined);
++  if (!channelId) {
++    return {
++      ok: false,
++      message:
++        request.action === "join"
++          ? "A voice channel is required."
++          : "Not connected to a voice channel.",
++    };
++  }
++  let policyIsCurrent: (() => boolean) | undefined;
++  if (request.senderId) {
++    const [target, sender] = await Promise.all([
++      context.resolveAccessTarget({ guildId, channelId }),
++      context.speakerContext.resolveIdentity(guildId, request.senderId),
++    ]);
++    request.assertCurrent();
++    if (!target) {
++      return { ok: false, message: "Discord voice access target is unavailable." };
++    }
++    const accessParams = context.readAccess();
++    const access = await authorizeDiscordVoiceIngress({
++      ...accessParams,
++      ...target,
++      guildId,
++      channelId,
++      memberRoleIds: sender.memberRoleIds,
++      admissionAllowFrom: resolveDiscordVoiceAccess(accessParams).admissionAllowFrom,
++      sender,
++    });
++    request.assertCurrent();
++    if (!access.ok) {
++      return { ok: false, message: access.message };
++    }
++    policyIsCurrent = access.isCurrent;
++  }
++  const isCurrent = () => {
++    try {
++      request.assertCurrent();
++      return !context.destroyed() && policyIsCurrent?.() !== false;
++    } catch {
++      return false;
++    }
++  };
++  if (!isCurrent()) {
++    return { ok: false, message: "Voice request authorization changed. Please retry." };
++  }
++  if (request.action === "join") {
++    return await context.join({ guildId, channelId }, { isCurrent });
++  }
++  if (context.guildLifecycles.get(guildId) !== lifecycle) {
++    return { ok: false, message: "The voice session changed. Please retry leaving it." };
++  }
++  if (
++    lifecycle &&
++    (lifecycle.status === "starting" || lifecycle.status === "active") &&
++    lifecycle.instance.channelId !== channelId
++  ) {
++    return { ok: false, message: "Not connected to that voice channel." };
++  }
++  return await context.leave({ guildId, channelId });
++}
+diff --git a/extensions/discord/src/voice/message-controls.test.ts b/extensions/discord/src/voice/message-controls.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4af2621c1df2d16829fa3a8b736bb50a8abd1b74
+--- /dev/null
++++ b/extensions/discord/src/voice/message-controls.test.ts
+@@ -0,0 +1,178 @@
++import type { ChannelMessageActionContext } from "openclaw/plugin-sdk/channel-contract";
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
++import { handleDiscordMessageAction } from "../actions/handle-action.js";
++import { setDiscordTranscriptsVoiceManager } from "./transcripts-source.js";
++import { defineDiscordVoiceTests } from "./voice-test-harness.test-support.js";
++
++defineDiscordVoiceTests(
++  ({
++    expect,
++    it,
++    vi,
++    createClientWithMember,
++    createManager,
++    makeVoiceConfig,
++    joinVoiceChannelMock,
++    getSessionEntry,
++  }) => {
++    const setup = () => {
++      const accountId = "voice-controls";
++      const config = makeVoiceConfig(
++        {},
++        { token: "synthetic", groupPolicy: "open", allowFrom: ["discord:u-owner"] },
++      );
++      const cfg = { channels: { discord: { accounts: { [accountId]: config } } } };
++      const manager = createManager(
++        config,
++        createClientWithMember("u-owner", "Owner", "0001"),
++        cfg,
++        accountId,
++      );
++      setDiscordTranscriptsVoiceManager({ accountId, manager });
++      const context = {
++        cfg,
++        accountId,
++        requesterAccountId: accountId,
++        requesterSenderId: "u-owner",
++        senderIsOwner: true,
++        toolContext: { currentChannelProvider: "discord", currentChannelId: "text-channel" },
++        assertDirectAdapterHandoff: vi.fn(),
++      } satisfies Partial<ChannelMessageActionContext>;
++      const execute = (
++        action: "voice-join" | "voice-leave",
++        params: Record<string, unknown> = {},
++        overrides: Partial<ChannelMessageActionContext> = {},
++      ) =>
++        handleDiscordMessageAction({
++          ...context,
++          ...overrides,
++          action,
++          params: {
++            guildId: "g1",
++            ...(action === "voice-join" ? { channelId: "1001" } : {}),
++            ...params,
++          },
++        });
++      const cleanup = async () => {
++        setDiscordTranscriptsVoiceManager({ accountId, manager: null, expectedManager: manager });
++        await manager.destroy();
++      };
++      return { accountId, manager, execute, cleanup, context };
++    };
++    it("joins and leaves via the native message adapter without starting meeting capture", async () => {
++      const f = setup();
++      try {
++        expect(await f.execute("voice-join")).toMatchObject({
++          details: { ok: true, guildId: "g1", channelId: "1001" },
++        });
++        expect(getSessionEntry(f.manager).transcripts).toBeUndefined();
++        expect(await f.execute("voice-leave")).toMatchObject({
++          details: { ok: true, channelId: "1001" },
++        });
++        expect(f.manager.status()).toEqual([]);
++      } finally {
++        await f.cleanup();
++      }
++    });
++    it("uses the authenticated sender rather than a model-supplied sender field", async () => {
++      const f = setup();
++      try {
++        expect(
++          await f.execute(
++            "voice-join",
++            { senderUserId: "u-owner" },
++            { requesterSenderId: "u-denied", senderIsOwner: false },
++          ),
++        ).toMatchObject({ details: { ok: false } });
++        expect(joinVoiceChannelMock).not.toHaveBeenCalled();
++      } finally {
++        await f.cleanup();
++      }
++    });
++    it("rejects a foreign account and missing source authority before changing call state", async () => {
++      const f = setup();
++      try {
++        await expect(
++          f.execute("voice-join", {}, { requesterAccountId: "different-account" }),
++        ).rejects.toThrow("originating bot account");
++        await expect(
++          f.execute("voice-join", {}, { assertDirectAdapterHandoff: undefined }),
++        ).rejects.toThrow("active authorized request");
++        expect(joinVoiceChannelMock).not.toHaveBeenCalled();
++      } finally {
++        await f.cleanup();
++      }
++    });
++    it("permits the trusted local owner while rejecting a foreign provider", async () => {
++      const f = setup();
++      try {
++        expect(
++          await f.execute(
++            "voice-join",
++            {},
++            {
++              toolContext: undefined,
++              requesterAccountId: undefined,
++              requesterSenderId: undefined,
++              senderIsOwner: true,
++            },
++          ),
++        ).toMatchObject({ details: { ok: true } });
++        await expect(
++          f.execute(
++            "voice-leave",
++            {},
++            { toolContext: { currentChannelProvider: "telegram" }, senderIsOwner: true },
++          ),
++        ).rejects.toThrow("trusted Discord sender or local owner");
++        expect(f.manager.status()).toHaveLength(1);
++      } finally {
++        await f.cleanup();
++      }
++    });
++    it("does not disconnect a different channel through a stale leave target", async () => {
++      const f = setup();
++      try {
++        await f.execute("voice-join");
++        expect(await f.execute("voice-leave", { channelId: "2002" })).toMatchObject({
++          details: { ok: false },
++        });
++        expect(f.manager.status()).toMatchObject([{ channelId: "1001" }]);
++      } finally {
++        await f.cleanup();
++      }
++    });
++    it("rechecks the original source authority after asynchronous access discovery", async () => {
++      const f = setup();
++      const pending = createDeferred<Awaited<ReturnType<typeof f.manager.resolveAccessTarget>>>();
++      const entered = createDeferred<void>();
++      let current = true;
++      vi.spyOn(f.manager, "resolveAccessTarget").mockImplementationOnce(async () => {
++        entered.resolve();
++        return await pending.promise;
++      });
++      const result = f.execute(
++        "voice-join",
++        {},
++        {
++          assertDirectAdapterHandoff: () => {
++            if (!current) {
++              throw new Error("source revoked");
++            }
++          },
++        },
++      );
++      const rejected = expect(result).rejects.toThrow("source revoked");
++      await entered.promise;
++      current = false;
++      pending.resolve(undefined);
++      try {
++        await rejected;
++        expect(joinVoiceChannelMock).not.toHaveBeenCalled();
++      } finally {
++        pending.resolve(undefined);
++        await f.cleanup();
++      }
++    });
++  },
++);
+diff --git a/extensions/discord/src/voice/session.ts b/extensions/discord/src/voice/session.ts
+index 18ff86d2ade34dc8e0a9a3350264530e5a7ce3a1..4d14eaaef2cbf5e0b5d690590796d1039958cfa4 100644
+--- a/extensions/discord/src/voice/session.ts
++++ b/extensions/discord/src/voice/session.ts
+@@ -24,6 +24,14 @@ export type VoiceOperationResult = {
+   retryOnNextVisit?: true;
+ };
+ 
++export type VoiceControlRequest = {
++  action: "join" | "leave";
++  guildId: string;
++  channelId?: string;
++  senderId?: string;
++  assertCurrent: () => void;
++};
++
+ export type VoiceJoinOptions = {
+   isCurrent?: () => boolean;
+   preserveFollowState?: boolean;
+diff --git a/extensions/discord/src/voice/transcripts-source.ts b/extensions/discord/src/voice/transcripts-source.ts
+index 10cc25c8b414c33f60b1c3b9fb168922f04ddfa6..55ea9e679637608c29fd9097240cadc7f36f633a 100644
+--- a/extensions/discord/src/voice/transcripts-source.ts
++++ b/extensions/discord/src/voice/transcripts-source.ts
+@@ -14,11 +14,12 @@ import type { DiscordLivePolicyReader } from "../monitor/live-policy.js";
+ import { authorizeDiscordVoiceIngress } from "./access.js";
+ import { resolveDiscordVoiceEnabled } from "./config.js";
+ import { resolveDiscordVoiceAccess } from "./owner-access.js";
+-import type { VoiceOperationResult, VoiceSessionEntry } from "./session.js";
++import type { VoiceControlRequest, VoiceOperationResult, VoiceSessionEntry } from "./session.js";
+ 
+ type CaptureSource = { accountId: string; guildId: string; channelId: string };
+ type CaptureTarget = Pick<CaptureSource, "guildId" | "channelId">;
+ type DiscordTranscriptsManager = {
++  controlVoice?: (request: VoiceControlRequest) => Promise<VoiceOperationResult>;
+   readPolicy?: DiscordLivePolicyReader;
+   resolveAccessTarget: (
+     target: CaptureTarget,
+@@ -90,6 +91,22 @@ const captures = TRANSCRIPTS_STATE.captures;
+ const managerWaiters = TRANSCRIPTS_STATE.managerWaiters;
+ const logger = createSubsystemLogger("discord/voice");
+ 
++/** Reuse the exact live account owner; capture-only test/provider managers cannot control calls. */
++export function getDiscordVoiceManager(accountId: string):
++  | (DiscordTranscriptsManager & {
++      controlVoice: NonNullable<DiscordTranscriptsManager["controlVoice"]>;
++    })
++  | undefined {
++  const manager = managersByAccountId.get(accountId);
++  if (typeof manager?.controlVoice !== "function") {
++    return undefined;
++  }
++  // SAFETY: The function guard refines only controlVoice on this exact live manager.
++  return manager as DiscordTranscriptsManager & {
++    controlVoice: NonNullable<DiscordTranscriptsManager["controlVoice"]>;
++  };
++}
++
+ function captureKey(source: CaptureSource): string {
+   return JSON.stringify([source.accountId, source.guildId, source.channelId]);
+ }
+diff --git a/extensions/discord/src/voice/voice-runtime.ts b/extensions/discord/src/voice/voice-runtime.ts
+index 683793b596483f2e2484d84bf32cb2061dbb85a7..1e2832e4e618f6bcd131aa4771744e07d99a1c4e 100644
+--- a/extensions/discord/src/voice/voice-runtime.ts
++++ b/extensions/discord/src/voice/voice-runtime.ts
+@@ -9,6 +9,7 @@ import type { DiscordLivePolicyReader } from "../monitor/live-policy.js";
+ import { resolveDiscordVoiceEnabled } from "./config.js";
+ import { createDiscordFollowRecording } from "./follow-recording.js";
+ import { DiscordVoiceMembershipTracker } from "./membership.js";
++import { controlDiscordVoice } from "./message-control.js";
+ import { resolveDiscordVoiceAccess, resolveDiscordVoiceAccessTarget } from "./owner-access.js";
+ import {
+   countDiscordVoiceHumanParticipants,
+@@ -17,6 +18,7 @@ import {
+ } from "./participant-context.js";
+ import {
+   logVoiceVerbose,
++  type VoiceControlRequest,
+   type VoiceGuildLifecycle,
+   type VoiceJoinOptions,
+   type VoiceOperationResult,
+@@ -51,6 +53,7 @@ export class DiscordVoiceManager {
+     { message: string; skipLogged: boolean }
+   >();
+   readonly readPolicy?: DiscordLivePolicyReader;
++  readonly controlVoice: (request: VoiceControlRequest) => Promise<VoiceOperationResult>;
+   private readonly membership: DiscordVoiceMembershipTracker;
+   private readonly allowedChannels: VoiceChannelResidency[] | null;
+   private readonly autoJoinChannels: VoiceChannelResidency[];
+@@ -102,6 +105,24 @@ export class DiscordVoiceManager {
+       client: params.client,
+       ownerAllowFrom,
+     });
++    this.controlVoice = (request) =>
++      controlDiscordVoice(
++        {
++          readAccess: () => ({
++            cfg: params.readConfig(),
++            discordConfig: params.discordConfig,
++            accountId: params.accountId,
++            readPolicy: this.readPolicy,
++          }),
++          guildLifecycles: this.guildLifecycles,
++          speakerContext,
++          destroyed: () => this.destroyed,
++          resolveAccessTarget: (target) => this.resolveAccessTarget(target),
++          join: (target, options) => this.join(target, options),
++          leave: (target) => this.leave(target),
++        },
++        request,
++      );
+     this.membership = new DiscordVoiceMembershipTracker(
+       params.client,
+       speakerContext,
+diff --git a/src/channels/plugins/message-action-names.ts b/src/channels/plugins/message-action-names.ts
+index 2d3eca07465cfb637385207095a927a88984b14c..6923684efd995dc545aa71c7598f745ec9975775 100644
+--- a/src/channels/plugins/message-action-names.ts
++++ b/src/channels/plugins/message-action-names.ts
+@@ -99,6 +99,8 @@ const CHANNEL_MESSAGE_ACTION_DEFINITIONS = [
+   { name: "sticker-upload", ...NO_CONVERSATION_READ },
+   { name: "role-add", ...NO_CONVERSATION_READ },
+   { name: "role-remove", ...NO_CONVERSATION_READ },
++  { name: "role-create", ...NO_CONVERSATION_READ },
++  { name: "role-delete", ...NO_CONVERSATION_READ },
+   { name: "channel-info", ...RETRIEVAL, targetMode: "channelId" },
+   { name: "channel-list", ...RETRIEVAL },
+   { name: "channel-create", ...NO_CONVERSATION_READ },
+@@ -112,6 +114,8 @@ const CHANNEL_MESSAGE_ACTION_DEFINITIONS = [
+   { name: "topic-create", ...GUARDED_ACTION },
+   { name: "topic-edit", ...GUARDED_ACTION },
+   { name: "voice-status", ...RETRIEVAL },
++  { name: "voice-join", ...NO_CONVERSATION_READ },
++  { name: "voice-leave", ...NO_CONVERSATION_READ },
+   { name: "event-list", ...RETRIEVAL },
+   { name: "event-create", ...NO_CONVERSATION_READ },
+   { name: "timeout", ...NO_CONVERSATION_READ },

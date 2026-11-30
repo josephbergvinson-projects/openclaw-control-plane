@@ -1,0 +1,949 @@
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..426e9a8807a68bdef2dfe1fb0e50b72b393e3116
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts
+@@ -0,0 +1,256 @@
++import { describe, expect, it, vi } from "vitest";
++import {
++  recoverAfterTransportDrop,
++  type TransportDropScenario,
++} from "./attempt-recovery.test-support.js";
++import { createEmbeddedRunFailoverRetryController } from "./failover-retry-controller.js";
++
++function quotaProfiles(profileIds = ["openai:primary", "openai:backup"], pinned = false) {
++  let index = 0;
++  const advanceAuthProfile = vi.fn(async () => {
++    if (pinned || index + 1 >= profileIds.length) {
++      return false;
++    }
++    index += 1;
++    return true;
++  });
++  const controller = createEmbeddedRunFailoverRetryController({
++    runInput: {
++      runParams: {
++        runId: "quota-after-write",
++        authProfileId: profileIds[0],
++        authProfileIdSource: pinned ? "user" : "auto",
++      } as never,
++      globalLane: "test",
++      agentDir: "/tmp/quota-continuation-test",
++      fallbackConfigured: true,
++      startedAtMs: Date.now(),
++    },
++    preparedRuntime: {
++      provider: "openai",
++      modelId: "gpt-6-astra",
++      profileFailureStore: { version: 1, profiles: {} },
++      snapshot: () => ({
++        lastProfileId: profileIds[index],
++        pluginHarnessOwnsTransport: false,
++        agentHarness: { id: "embedded" },
++      }),
++      getApiKeyInfo: () => null,
++      advanceAttemptAuthProfile: advanceAuthProfile,
++    },
++    getSessionId: () => "quota-session",
++  });
++  const markFailure = vi.spyOn(controller, "maybeMarkAuthProfileFailure").mockResolvedValue();
++  return { controller, advanceAuthProfile, markFailure, selected: () => profileIds[index] };
++}
++
++const quotaError = "Codex error: The usage limit has been reached";
++
++describe("quota recovery preserves committed work", () => {
++  it("rotates an automatic profile and continues the settled transcript without replaying the write", async () => {
++    const profiles = quotaProfiles();
++    const fixture = await recoverAfterTransportDrop({
++      toolCallIds: ["persisted_mutation"],
++      modelId: "gpt-6-astra",
++      thinkLevel: "ultra",
++      errorMessage: quotaError,
++      diagnostics: [],
++      content: [],
++      authProfileId: profiles.selected,
++      authProfileIdSource: "auto",
++      failoverRetryController: profiles.controller,
++    });
++    expect(fixture.recovery).toMatchObject({
++      action: "retry",
++      lastRetryFailoverReason: "rate_limit",
++      thinkLevel: "ultra",
++    });
++    expect(profiles.selected()).toBe("openai:backup");
++    expect(profiles.advanceAuthProfile).toHaveBeenCalledOnce();
++    expect(profiles.markFailure).toHaveBeenCalledWith(
++      expect.objectContaining({ profileId: "openai:primary", reason: "rate_limit" }),
++    );
++    expect(fixture.markOwnedTranscriptRetry).toHaveBeenCalledOnce();
++    expect(fixture.continueFromCurrentTranscript).toHaveBeenCalledExactlyOnceWith({
++      includeToolFailureInstruction: false,
++    });
++    expect(
++      fixture.attempt.messagesSnapshot.filter((message) => message.role === "toolResult"),
++    ).toHaveLength(1);
++    expect(fixture.traceAttempts).toEqual([
++      expect.objectContaining({
++        result: "rotate_profile",
++        reason: "rate_limit",
++        provider: "openai",
++        model: "gpt-6-astra",
++      }),
++    ]);
++    expect(profiles.controller.transientRetryCount).toBe(0);
++  });
++
++  it("restores negotiated effort after native credential advancement resets it", async () => {
++    const profiles = quotaProfiles();
++    let effort: NonNullable<TransportDropScenario["thinkLevel"]> = "ultra";
++    const advance = profiles.advanceAuthProfile.getMockImplementation();
++    if (!advance) {
++      throw new Error("Missing native profile-advance fixture");
++    }
++    profiles.advanceAuthProfile.mockImplementation(async () => {
++      effort = "off";
++      return await advance();
++    });
++    const result = await recoverAfterTransportDrop({
++      modelId: "gpt-6-astra",
++      get thinkLevel() {
++        return effort;
++      },
++      onSetThinkLevel: (value) => {
++        effort = value;
++      },
++      errorMessage: quotaError,
++      diagnostics: [],
++      content: [],
++      authProfileId: profiles.selected,
++      failoverRetryController: profiles.controller,
++    });
++    expect(result.recovery).toMatchObject({ action: "retry", thinkLevel: "ultra" });
++    expect(effort).toBe("ultra");
++    expect(profiles.selected()).toBe("openai:backup");
++  });
++
++  it("continues through more than one authorized account without a model fallback", async () => {
++    const profiles = quotaProfiles(["openai:primary", "openai:backup", "openai:third"]);
++    await recoverAfterTransportDrop({
++      errorMessage: quotaError,
++      diagnostics: [],
++      content: [],
++      authProfileId: profiles.selected,
++      failoverRetryController: profiles.controller,
++    });
++    const second = await recoverAfterTransportDrop({
++      noTools: true,
++      replaySafe: true,
++      continuingTranscript: true,
++      errorMessage: quotaError,
++      diagnostics: [],
++      content: [],
++      authProfileId: profiles.selected,
++      failoverRetryController: profiles.controller,
++    });
++    expect(second.recovery.action).toBe("retry");
++    expect(profiles.selected()).toBe("openai:third");
++    expect(profiles.advanceAuthProfile).toHaveBeenCalledTimes(2);
++  });
++
++  it("leaves effect-free internal prompts on native ordinary rate-limit recovery", async () => {
++    const profiles = quotaProfiles();
++    const result = await recoverAfterTransportDrop({
++      noTools: true,
++      replaySafe: true,
++      continuingTranscript: true,
++      cumulativeEffects: false,
++      errorMessage: quotaError,
++      diagnostics: [],
++      content: [],
++      authProfileId: profiles.selected,
++      failoverRetryController: profiles.controller,
++    });
++    expect(result.continueFromCurrentTranscript).not.toHaveBeenCalled();
++    expect(result.markOwnedTranscriptRetry).not.toHaveBeenCalled();
++  });
++
++  it.each<[string, TransportDropScenario]>([
++    ["a raw model run without retained history", { modelRun: true }],
++    ["a prompt without retained history", { promptMode: "none" }],
++    ["a missing persisted result", { missingToolResult: true }],
++    ["an active lifecycle item", { activeCount: 1 }],
++    ["asynchronous work", { asyncStarted: true }],
++    ["an intentional termination", { terminate: true }],
++    ["pending approval", { didSendDeterministicApprovalPrompt: true }],
++    ["an owning plugin harness", { pluginHarnessOwnsTransport: true }],
++    ["a yielded attempt", { yieldDetected: true }],
++    ["external cancellation", { terminal: { kind: "aborted", source: "external" } }],
++    ["an owned interruption", { signalOwnedInterruption: true }],
++    [
++      "a compaction timeout",
++      { terminal: { kind: "timeout", phase: "compaction", source: "runtime" } },
++    ],
++    [
++      "a tool execution timeout",
++      { terminal: { kind: "timeout", phase: "tool_execution", source: "runtime" } },
++    ],
++    [
++      "an expired run deadline",
++      { terminal: { kind: "timeout", phase: "prompt", source: "run_budget" } },
++    ],
++  ])("does not rotate after %s", async (_name, scenario) => {
++    const profiles = quotaProfiles();
++    const fixture = await recoverAfterTransportDrop({
++      ...scenario,
++      errorMessage: quotaError,
++      diagnostics: [],
++      content: [],
++      authProfileId: profiles.selected,
++      failoverRetryController: profiles.controller,
++    });
++    expect(fixture.recovery.action).toBe("proceed");
++    expect(profiles.advanceAuthProfile).not.toHaveBeenCalled();
++    expect(fixture.continueFromCurrentTranscript).not.toHaveBeenCalled();
++  });
++
++  it("does not continue when credential advancement fails", async () => {
++    const profiles = quotaProfiles();
++    profiles.advanceAuthProfile.mockRejectedValueOnce(new Error("credential source unavailable"));
++    await expect(
++      recoverAfterTransportDrop({
++        errorMessage: quotaError,
++        diagnostics: [],
++        content: [],
++        authProfileId: profiles.selected,
++        failoverRetryController: profiles.controller,
++      }),
++    ).rejects.toThrow("credential source unavailable");
++    expect(profiles.advanceAuthProfile).toHaveBeenCalledOnce();
++    expect(profiles.selected()).toBe("openai:primary");
++  });
++
++  it("keeps the advanced profile when failure bookkeeping is unavailable", async () => {
++    const profiles = quotaProfiles();
++    profiles.markFailure.mockRejectedValueOnce(new Error("metadata write unavailable"));
++    const fixture = await recoverAfterTransportDrop({
++      errorMessage: quotaError,
++      diagnostics: [],
++      content: [],
++      authProfileId: profiles.selected,
++      failoverRetryController: profiles.controller,
++    });
++    expect(fixture.recovery.action).toBe("retry");
++    expect(profiles.selected()).toBe("openai:backup");
++    expect(profiles.advanceAuthProfile).toHaveBeenCalledOnce();
++    expect(fixture.continueFromCurrentTranscript).toHaveBeenCalledOnce();
++  });
++
++  it.each([false, true])(
++    "leaves exhausted/pinned profiles terminal (pinned=%s)",
++    async (pinned) => {
++      const profiles = quotaProfiles(
++        pinned ? ["openai:primary", "openai:backup"] : ["openai:primary"],
++        pinned,
++      );
++      const fixture = await recoverAfterTransportDrop({
++        errorMessage: quotaError,
++        diagnostics: [],
++        content: [],
++        authProfileId: profiles.selected,
++        authProfileIdSource: pinned ? "user" : "auto",
++        failoverRetryController: profiles.controller,
++      });
++      expect(fixture.recovery.action).toBe("proceed");
++      expect(profiles.selected()).toBe("openai:primary");
++      expect(fixture.continueFromCurrentTranscript).not.toHaveBeenCalled();
++      if (pinned) {
++        expect(profiles.advanceAuthProfile).not.toHaveBeenCalled();
++      }
++    },
++  );
++});
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.test-support.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.test-support.ts
+index cc53c4a307ac38221a6fae3d94ff50faee210193..22ecf74094e54c7e7c25da6afed476810b3e18f7 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.test-support.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.test-support.ts
+@@ -1,4 +1,5 @@
+ import { vi } from "vitest";
++import type { ThinkLevel } from "../../../auto-reply/thinking.js";
+ import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+ import type { AssistantMessage } from "../../../llm/types.js";
+ import type { PreparedProviderFailoverOwner } from "../../failover/provider-patterns.js";
+@@ -54,6 +55,16 @@ export type TransportDropScenario = {
+   continueFromCurrentTranscript?: Awaited<
+     ReturnType<typeof createEmbeddedRunSessionPromptState>
+   >["continueFromCurrentTranscript"];
++  authProfileId?: () => string | undefined;
++  authProfileIdSource?: "auto" | "user";
++  continuingTranscript?: boolean;
++  cumulativeEffects?: boolean;
++  modelId?: string;
++  thinkLevel?: ThinkLevel;
++  onSetThinkLevel?: (value: ThinkLevel) => void;
++  signalOwnedInterruption?: boolean;
++  toolCallIds?: string[];
++  failoverRetryController?: ReturnType<typeof createEmbeddedRunFailoverRetryController>;
+   config?: OpenClawConfig;
+   assistant?: AssistantMessage;
+   providerOwner?: PreparedProviderFailoverOwner;
+@@ -105,7 +116,7 @@ export const disabledCompactionRuntime = {
+ // Live shape: a code-mode exec batch settled, then the ChatGPT Responses stream
+ // died while the model was still reasoning, so the errored turn is thinking-only.
+ export async function recoverAfterTransportDrop(scenario: TransportDropScenario = {}) {
+-  const toolCalls = scenario.noTools ? [] : ["call_1", "call_2"];
++  const toolCalls = scenario.noTools ? [] : (scenario.toolCallIds ?? ["call_1", "call_2"]);
+   const toolAssistant = buildEmbeddedRunnerAssistant({
+     stopReason: "toolUse",
+     content: toolCalls.map((id) => ({ type: "toolCall", id, name: "exec", arguments: {} })),
+@@ -113,6 +124,7 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario
+   const erroredAssistant =
+     scenario.assistant ??
+     buildEmbeddedRunnerAssistant({
++      ...(scenario.modelId ? { model: scenario.modelId } : {}),
+       stopReason: scenario.terminal?.kind === "timeout" ? "aborted" : "error",
+       errorMessage:
+         scenario.errorMessage ??
+@@ -184,6 +196,14 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario
+     ...(scenario.terminal ? { terminal: scenario.terminal } : {}),
+     ...(scenario.yieldDetected ? { yieldDetected: true } : {}),
+     providerRetryMaxDelayMs: scenario.providerRetryMaxDelayMs,
++    ...(scenario.continuingTranscript
++      ? {
++          replayMetadata: {
++            replaySafe: !(scenario.cumulativeEffects ?? true),
++            hadPotentialSideEffects: scenario.cumulativeEffects ?? true,
++          },
++        }
++      : {}),
+     ...(scenario.replaySafe
+       ? { currentAttemptReplayMetadata: { replaySafe: true, hadPotentialSideEffects: false } }
+       : {}),
+@@ -195,34 +215,45 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario
+     assistant: erroredAssistant,
+   });
+   const markOwnedTranscriptRetry = vi.fn();
+-  const continueFromCurrentTranscript = vi.fn(scenario.continueFromCurrentTranscript);
+-  const contextRecoveryState = createEmbeddedRunContextRecoveryState();
+-  const failoverRetryController = createEmbeddedRunFailoverRetryController({
+-    runInput: {
+-      runParams: {
+-        runId: "run:transport-drop",
+-        config: scenario.config,
+-        retryConnectionErrors: scenario.retryConnectionErrors,
+-      } as Parameters<typeof createEmbeddedRunFailoverRetryController>[0]["runInput"]["runParams"],
+-      globalLane: "test",
+-      agentDir: "/tmp/provider-recovery-test",
+-      fallbackConfigured: scenario.fallbackConfigured ?? false,
+-      startedAtMs: Date.now(),
++  const activePrompt = { internal: scenario.continuingTranscript ?? false };
++  const continueFromCurrentTranscript = vi.fn(
++    (...args: Parameters<NonNullable<TransportDropScenario["continueFromCurrentTranscript"]>>) => {
++      activePrompt.internal = true;
++      return scenario.continueFromCurrentTranscript?.(...args);
+     },
+-    preparedRuntime: {
+-      provider,
+-      modelId,
+-      profileFailureStore: { version: 1, profiles: {} },
+-      snapshot: () => ({
+-        lastProfileId: undefined,
+-        pluginHarnessOwnsTransport: scenario.pluginHarnessOwnsTransport ?? false,
+-        agentHarness: { id: "embedded" },
+-      }),
+-      getApiKeyInfo: () => null,
+-      advanceAttemptAuthProfile: vi.fn(async () => false),
+-    },
+-    getSessionId: () => "session:transport-drop",
+-  });
++  );
++  const traceAttempts: Parameters<typeof recoverEmbeddedRunAttempt>[0]["traceAttempts"] = [];
++  const contextRecoveryState = createEmbeddedRunContextRecoveryState();
++  const failoverRetryController =
++    scenario.failoverRetryController ??
++    createEmbeddedRunFailoverRetryController({
++      runInput: {
++        runParams: {
++          runId: "run:transport-drop",
++          config: scenario.config,
++          retryConnectionErrors: scenario.retryConnectionErrors,
++        } as Parameters<
++          typeof createEmbeddedRunFailoverRetryController
++        >[0]["runInput"]["runParams"],
++        globalLane: "test",
++        agentDir: "/tmp/provider-recovery-test",
++        fallbackConfigured: scenario.fallbackConfigured ?? false,
++        startedAtMs: Date.now(),
++      },
++      preparedRuntime: {
++        provider,
++        modelId,
++        profileFailureStore: { version: 1, profiles: {} },
++        snapshot: () => ({
++          lastProfileId: undefined,
++          pluginHarnessOwnsTransport: scenario.pluginHarnessOwnsTransport ?? false,
++          agentHarness: { id: "embedded" },
++        }),
++        getApiKeyInfo: () => null,
++        advanceAttemptAuthProfile: vi.fn(async () => false),
++      },
++      getSessionId: () => "session:transport-drop",
++    });
+   if (scenario.retryAvailable === false) {
+     failoverRetryController.observeAttempt({ providerRetryMaxRetries: 0 });
+   }
+@@ -244,6 +275,8 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario
+           sessionPersistence: "detached",
+           runId: "run:transport-drop",
+           onAgentEvent,
++          authProfileId: scenario.authProfileId?.(),
++          authProfileIdSource: scenario.authProfileIdSource,
+         },
+         resolvedSessionKey: "agent:main:transport-drop",
+         fallbackConfigured: scenario.fallbackConfigured ?? false,
+@@ -255,12 +288,16 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario
+         provider,
+         modelId,
+         model: { id: modelId },
++        setThinkLevel: (value: ThinkLevel) => scenario.onSetThinkLevel?.(value),
+         genericCompactionRecoveryAllowed: scenario.compactionEnabled ?? false,
+         attemptedThinking: new Set(["off"]),
+         maybeRefreshRuntimeAuthForAuthError: vi.fn(async () => false),
+         refreshTransportForConnectionError: vi.fn(async () => {}),
++        lockedProfileId:
++          scenario.authProfileIdSource === "user" ? scenario.authProfileId?.() : undefined,
+         snapshot: () => ({
+-          thinkLevel: "off",
++          thinkLevel: scenario.thinkLevel ?? "off",
++          lastProfileId: scenario.authProfileId?.(),
+           agentHarness: { id: "openclaw" },
+           outerContextTokenMeta: {},
+           contextTokenBudget: scenario.compactionEnabled ? 200_000 : undefined,
+@@ -277,7 +314,11 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario
+         currentAttemptAssistant: erroredAssistant,
+         currentAttemptCompletedAssistant: scenario.completedAssistant,
+         assistantErrorText: erroredAssistant.errorMessage,
+-        terminalState,
++        terminalState: {
++          ...terminalState,
++          signalOwnedInterruption:
++            scenario.signalOwnedInterruption ?? terminalState.signalOwnedInterruption,
++        },
+         setTerminalLifecycleMeta: vi.fn(),
+         attemptCompactionCount: 0,
+         activeErrorContext: { provider, model: modelId },
+@@ -286,6 +327,7 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario
+       },
+       runtimePlan: { auth: {} },
+       sessionPromptState: {
++        activePrompt,
+         sessionFile: "/tmp/session.jsonl",
+         withSessionWriterContext: (run: () => Promise<unknown>) => run(),
+         recordOutputLimitNotice: vi.fn(async () => {}),
+@@ -307,13 +349,14 @@ export async function recoverAfterTransportDrop(scenario: TransportDropScenario
+       codexAppServerRecoveryRetryAvailable: false,
+       codexAppServerRecoveryRetries: 0,
+       lastRetryFailoverReason: null,
+-      traceAttempts: [],
++      traceAttempts,
+       sessionAgentId: "main",
+     } as never);
+   const recovery = await recover();
+   return {
+     recovery,
+     recover,
++    traceAttempts,
+     attempt,
+     erroredAssistant,
+     markOwnedTranscriptRetry,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.ts
+index 00b6a1dd9981b59fd8dad0a320e5ed04a8cb5334..6189a0a99573e1a5a022baaa33a916e88e6be924 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.ts
+@@ -153,6 +153,7 @@ export async function recoverEmbeddedRunAttempt(input: {
+       | "prompt_failure"
+       | "prompt_recovery"
+       | "boundary_maintenance"
++      | "quota_profile_continuation"
+       | "no_recovery",
+   ) => {
+     emitDiagnosticsTimelineEvent(
+@@ -617,8 +618,78 @@ export async function recoverEmbeddedRunAttempt(input: {
+       attempt.finalPromptText,
+     );
+   }
+-  // Profile rotation and original-prompt replay still require replay-safe evidence.
+-  if (!currentAttemptReplaySafe) {
++  // A quota rejection after settled work needs another authorized account, not
++  // a replay of the original task. Keep the same model and transcript owner;
++  // the auth controller advances monotonically and enforces the configured
++  // candidate set. Subsequent quota failures may have no new tools, but must
++  // remain on this continuation path until the candidates are exhausted.
++  if (
++    failureReason === "rate_limit" &&
++    params.modelRun !== true &&
++    params.promptMode !== "none" &&
++    !externalAbort &&
++    !signalOwnedInterruption &&
++    !timedOutByRunBudget &&
++    !timedOutDuringCompaction &&
++    !timedOutDuringToolExecution &&
++    !findCliTerminalStopError(promptError) &&
++    (!promptError || promptErrorSource === "prompt") &&
++    !runtime.pluginHarnessOwnsTransport &&
++    !terminalInterrupted &&
++    !isTerminalAssistantError(attemptAssistant) &&
++    !attempt.codexAppServerFailure &&
++    !attempt.yieldDetected &&
++    !attempt.clientToolCalls &&
++    toolsAllowContinuation &&
++    attempt.itemLifecycle.activeCount === 0 &&
++    !preparedRuntime.lockedProfileId &&
++    runtime.lastProfileId &&
++    (canRecoverSettledToolResults ||
++      (currentAttemptReplaySafe &&
++        attempt.replayMetadata.hadPotentialSideEffects &&
++        sessionPromptState.activePrompt.internal))
++  ) {
++    runInput.laneController.throwIfAborted();
++    const failedProfileId = runtime.lastProfileId;
++    const rotated = await failoverRetryController.advanceAuthProfile("rate_limit", {
++      allowModelFallback: false,
++    });
++    try {
++      await failoverRetryController.maybeMarkAuthProfileFailure({
++        profileId: failedProfileId,
++        reason: failoverRetryController.resolveAuthProfileFailureReason("rate_limit"),
++        modelId: preparedRuntime.modelId,
++      });
++    } catch {
++      log.warn("quota profile failure bookkeeping failed after credential advancement");
++    }
++    runInput.laneController.throwIfAborted();
++    if (rotated) {
++      // Auth advancement resets its bootstrap effort. This continuation keeps
++      // the currently negotiated effort on the same model and saved transcript.
++      preparedRuntime.setThinkLevel(runtime.thinkLevel);
++      sessionPromptState.markOwnedTranscriptRetry();
++      sessionPromptState.continueFromCurrentTranscript({
++        includeToolFailureInstruction: Boolean(attempt.lastToolError),
++      });
++      input.traceAttempts.push({
++        provider: preparedRuntime.provider,
++        model: preparedRuntime.modelId,
++        result: "rotate_profile",
++        reason: "rate_limit",
++        stage: promptError ? "prompt" : "assistant",
++      });
++      recordRecoveryDecision("accepted", "quota_profile_continuation");
++      return retry({
++        lastRetryFailoverReason: "rate_limit",
++        thinkLevel: runtime.thinkLevel,
++      });
++    }
++  }
++  // Original-prompt replay still requires replay-safe evidence for the whole
++  // task. A later prompt rejection may execute no new tools while earlier
++  // transcript continuations have already committed effects.
++  if (!currentAttemptReplaySafe || attempt.replayMetadata.hadPotentialSideEffects) {
+     recordRecoveryDecision("rejected", "replay_unsafe");
+     return { action: "proceed" };
+   }
+diff --git a/src/agents/embedded-agent-runner/run/failover-retry-controller.ts b/src/agents/embedded-agent-runner/run/failover-retry-controller.ts
+index 70caf1a8ff5f3b3a79813f91e4484b5452c3696b..2b22983499de7b2c825f5df9e0bd762132e22190 100644
+--- a/src/agents/embedded-agent-runner/run/failover-retry-controller.ts
++++ b/src/agents/embedded-agent-runner/run/failover-retry-controller.ts
+@@ -83,11 +83,14 @@ export type EmbeddedRunFailoverRetryController = ReturnType<
+ type AuthRetryTrace = TraceAttempt & { reason: FailoverReason };
+ type TransientRetryReason = FailoverReason | "output_limit";
+ 
+-type RateLimitAuthProfileContext = {
+-  failoverProvider: string;
+-  failoverModel: string;
+-  logFallbackDecision: (decision: "fallback_model", extra?: { status?: number }) => void;
+-};
++type RateLimitAuthProfileContext =
++  | { allowModelFallback: false }
++  | {
++      allowModelFallback?: true;
++      failoverProvider: string;
++      failoverModel: string;
++      logFallbackDecision: (decision: "fallback_model", extra?: { status?: number }) => void;
++    };
+ 
+ export function createEmbeddedRunFailoverRetryController(input: {
+   runInput: Pick<
+@@ -201,7 +204,11 @@ export function createEmbeddedRunFailoverRetryController(input: {
+     if (sharedTpmFallback) {
+       return false;
+     }
+-    if (rateLimitProfileRotations >= MAX_RATE_LIMIT_PROFILE_ROTATIONS && fallbackConfigured) {
++    if (
++      context.allowModelFallback !== false &&
++      rateLimitProfileRotations >= MAX_RATE_LIMIT_PROFILE_ROTATIONS &&
++      fallbackConfigured
++    ) {
+       const status = resolveFailoverStatus("rate_limit");
+       log.warn(
+         `rate-limit profile rotation cap reached for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)} after ${rateLimitProfileRotations} rotations; escalating to model fallback`,
+diff --git a/src/agents/model-fallback.quota-continuation.e2e.test.ts b/src/agents/model-fallback.quota-continuation.e2e.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..254de014ee3cad2e9556ef8a2836b16038ed0efa
+--- /dev/null
++++ b/src/agents/model-fallback.quota-continuation.e2e.test.ts
+@@ -0,0 +1,355 @@
++// Keeps committed work on the same transcript while rotating authorized quota-limited accounts.
++import fs from "node:fs/promises";
++import path from "node:path";
++import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++import { createDeferredCore } from "../shared/deferred.js";
++import { wrapRunWithTestPreparedAdmission } from "./admitted-run-context.test-support.js";
++import { ensureAuthProfileStore, saveAuthProfileStore } from "./auth-profiles/store-runtime.js";
++import type {
++  EmbeddedRunAttemptParams,
++  EmbeddedRunAttemptResult,
++} from "./embedded-agent-runner/run/types.js";
++import { resetFallbackSkipCacheForTest } from "./fallback-skip-cache.test-support.js";
++import {
++  makeModelFallbackConfig,
++  withModelFallbackWorkspace,
++  writeFallbackMultiProfileAuthStore,
++} from "./model-fallback.run-embedded.e2e.test-support.js";
++import {
++  buildEmbeddedRunnerAssistant,
++  createResolvedEmbeddedRunnerModel,
++  makeEmbeddedRunnerAttempt,
++} from "./test-helpers/embedded-agent-runner-e2e-fixtures.js";
++import {
++  installEmbeddedRunnerBackoffE2eMocks,
++  installEmbeddedRunnerBaseE2eMocks,
++  installEmbeddedRunnerFastRunE2eMocks,
++} from "./test-helpers/embedded-agent-runner-e2e-mocks.js";
++
++const runEmbeddedAttemptMock = vi.fn<(params: unknown) => Promise<EmbeddedRunAttemptResult>>();
++const suspendSessionMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
++const { computeBackoffMock, sleepWithAbortMock } = vi.hoisted(() => ({
++  computeBackoffMock: vi.fn<
++    Parameters<typeof installEmbeddedRunnerBackoffE2eMocks>[0]["computeBackoff"]
++  >(() => 321),
++  sleepWithAbortMock: vi.fn(async (_ms: number, _abortSignal?: AbortSignal) => undefined),
++}));
++vi.mock("./models-config.js", () => ({
++  ensureOpenClawModelsJson: vi.fn(async () => ({ wrote: false })),
++}));
++
++type ProductionRunEmbeddedAgent = typeof import("./embedded-agent-runner/run.js").runEmbeddedAgent;
++let runEmbeddedAgent: (
++  params: Omit<Parameters<ProductionRunEmbeddedAgent>[0], "admittedRunContext">,
++) => ReturnType<ProductionRunEmbeddedAgent>;
++type EmbeddedAttemptParams = EmbeddedRunAttemptParams;
++
++beforeAll(async () => {
++  // Install the runner mocks before importing runEmbeddedAgent so the e2e path
++  // exercises fallback orchestration without live model/provider calls.
++  vi.doMock("../plugins/runtime.js", () => ({
++    getActivePluginRegistry: () => null,
++    getActivePluginRegistryWorkspaceDir: () => undefined,
++    requireActivePluginRegistry: () => ({}),
++  }));
++  vi.doMock("./harness/runtime-plugin.js", () => ({
++    ensureSelectedAgentHarnessPlugin: vi.fn(async () => undefined),
++  }));
++  installEmbeddedRunnerBaseE2eMocks();
++  installEmbeddedRunnerFastRunE2eMocks({
++    runEmbeddedAttempt: (params) => runEmbeddedAttemptMock(params),
++  });
++  installEmbeddedRunnerBackoffE2eMocks({
++    computeBackoff: (policy, attempt) => computeBackoffMock(policy, attempt),
++    sleepWithAbort: (ms, abortSignal) => sleepWithAbortMock(ms, abortSignal),
++  });
++  vi.doMock("./embedded-agent-runner/model.js", () => ({
++    resolveModelAsync: async (provider: string, modelId: string) =>
++      createResolvedEmbeddedRunnerModel(provider, modelId),
++  }));
++  vi.doMock("./session-suspension.js", async () => {
++    const actual =
++      await vi.importActual<typeof import("./session-suspension.js")>("./session-suspension.js");
++    return { ...actual, suspendSession: suspendSessionMock };
++  });
++  runEmbeddedAgent = wrapRunWithTestPreparedAdmission(
++    (await import("./embedded-agent-runner/run.js")).runEmbeddedAgent,
++  );
++});
++
++beforeEach(() => {
++  resetFallbackSkipCacheForTest();
++  runEmbeddedAttemptMock.mockReset();
++  suspendSessionMock.mockClear();
++  computeBackoffMock.mockClear();
++  sleepWithAbortMock.mockClear();
++});
++
++describe("quota continuation through the embedded runner", () => {
++  it("continues two settled child transcripts when a later effect-free child rotates first", async () => {
++    await withModelFallbackWorkspace(async ({ agentDir, workspaceDir }) => {
++      await writeFallbackMultiProfileAuthStore(agentDir, { openAiProfileCount: 2 });
++      const earlyIds = ["quota-child-financial", "quota-child-sources"];
++      const lateId = "quota-child-documentation";
++      const effectsCommitted = createDeferredCore();
++      const thirdRotated = createDeferredCore();
++      const entered: Array<{
++        sessionId: string;
++        profileId: string | undefined;
++        prompt: string;
++        suppressPersistence?: boolean;
++      }> = [];
++      const writes = new Map<string, number>();
++      runEmbeddedAttemptMock.mockImplementation(async (raw) => {
++        const attempt = raw as EmbeddedAttemptParams;
++        const id = attempt.sessionId;
++        const early = id !== lateId;
++        const first = attempt.authProfileId === "openai:p1";
++        entered.push({
++          sessionId: id,
++          profileId: attempt.authProfileId,
++          prompt: attempt.prompt,
++          suppressPersistence: attempt.suppressNextUserMessagePersistence,
++        });
++        if (first && early) {
++          await fs.appendFile(path.join(workspaceDir, id), "one effect\n");
++          writes.set(id, (writes.get(id) ?? 0) + 1);
++          if (writes.size === 2) {
++            effectsCommitted.resolve();
++          }
++          await thirdRotated.promise;
++        } else if (!first && !early) {
++          thirdRotated.resolve();
++        }
++        const assistant = buildEmbeddedRunnerAssistant({
++          stopReason: first ? "error" : "stop",
++          errorMessage: first ? "Codex error: The usage limit has been reached" : undefined,
++          content: first ? [] : [{ type: "text", text: "Verified " + id }],
++        });
++        const effected = first && early;
++        return makeEmbeddedRunnerAttempt({
++          sessionIdUsed: id,
++          lastAssistant: assistant,
++          assistantTexts: first ? [] : ["Verified " + id],
++          messagesSnapshot: [
++            { role: "user", content: "Complete the child assignment.", timestamp: 1 },
++            ...(early
++              ? [
++                  buildEmbeddedRunnerAssistant({
++                    stopReason: "toolUse",
++                    content: [
++                      { type: "toolCall", id: "write-" + id, name: "write", arguments: {} },
++                    ],
++                  }),
++                  {
++                    role: "toolResult" as const,
++                    toolCallId: "write-" + id,
++                    toolName: "write",
++                    isError: false,
++                    content: [{ type: "text" as const, text: "committed once" }],
++                    timestamp: 2,
++                  },
++                ]
++              : []),
++            assistant,
++          ],
++          toolMetas: effected
++            ? [{ toolCallId: "write-" + id, toolName: "write", replaySafe: false, isError: false }]
++            : [],
++          itemLifecycle: {
++            startedCount: Number(effected),
++            completedCount: Number(effected),
++            activeCount: 0,
++          },
++          replayMetadata: { hadPotentialSideEffects: early, replaySafe: !early },
++          currentAttemptReplayMetadata: {
++            hadPotentialSideEffects: effected,
++            replaySafe: !effected,
++          },
++        });
++      });
++      const run = (sessionId: string) =>
++        runEmbeddedAgent({
++          agentDir,
++          workspaceDir,
++          config: makeModelFallbackConfig(),
++          sessionId,
++          sessionKey: "agent:test:subagent:" + sessionId,
++          runId: "run:" + sessionId,
++          prompt: "Complete the child assignment.",
++          provider: "openai",
++          model: "mock-1",
++          timeoutMs: 10000,
++          authProfileId: "openai:p1",
++          authProfileIdSource: "auto",
++          enqueue: async (task) => task(),
++        });
++      const earlyRuns = earlyIds.map(run);
++      try {
++        await Promise.race([
++          effectsCommitted.promise,
++          ...earlyRuns.map((promise) =>
++            promise.then(() => {
++              throw new Error("child finished before its controlled failure");
++            }),
++          ),
++        ]);
++        const late = await run(lateId);
++        expect(late.payloads?.[0]?.text).toBe("Verified " + lateId);
++        const results = await Promise.all(earlyRuns);
++        for (const [index, id] of earlyIds.entries()) {
++          expect(await fs.readFile(path.join(workspaceDir, id), "utf8")).toBe("one effect\n");
++          expect(results[index]?.payloads?.[0]?.text).toBe("Verified " + id);
++          expect(
++            entered.filter((call) => call.sessionId === id).map((call) => call.profileId),
++          ).toEqual(["openai:p1", "openai:p2"]);
++          expect(
++            entered.find((call) => call.sessionId === id && call.profileId === "openai:p2"),
++          ).toMatchObject({
++            prompt: expect.stringContaining(
++              "Continue the current task from the existing transcript",
++            ),
++            suppressPersistence: true,
++          });
++        }
++        expect(entered.find((call) => call.profileId === "openai:p2")?.sessionId).toBe(lateId);
++        expect(
++          entered.filter((call) => call.sessionId === lateId).map((call) => call.prompt),
++        ).toEqual(["Complete the child assignment.", "Complete the child assignment."]);
++      } finally {
++        thirdRotated.resolve();
++        await Promise.allSettled(earlyRuns);
++      }
++    });
++  });
++
++  it.each([
++    "backup succeeds",
++    "profiles exhausted",
++    "user pinned",
++    "remaining profiles cooling down",
++    "prompt failures exhaust",
++  ])("continues quota-limited work after one committed mutation: %s", async (outcome) => {
++    await withModelFallbackWorkspace(async ({ agentDir, workspaceDir }) => {
++      await writeFallbackMultiProfileAuthStore(agentDir, { openAiProfileCount: 3 });
++      if (outcome === "remaining profiles cooling down") {
++        const store = ensureAuthProfileStore(agentDir, { syncExternalCli: false });
++        for (const profileId of ["openai:p2", "openai:p3"]) {
++          store.usageStats ??= {};
++          store.usageStats[profileId] = {
++            disabledUntil: Date.now() + 60_000,
++            disabledReason: "rate_limit",
++          };
++        }
++        saveAuthProfileStore(store, agentDir);
++      }
++      const artifact = path.join(workspaceDir, "committed-operation.txt");
++      let writes = 0;
++      const toolCall = buildEmbeddedRunnerAssistant({
++        stopReason: "toolUse",
++        content: [{ type: "toolCall", id: "one-write", name: "write", arguments: {} }],
++      });
++      runEmbeddedAttemptMock.mockImplementation(async (params) => {
++        const attempt = params as EmbeddedAttemptParams;
++        const first = runEmbeddedAttemptMock.mock.calls.length === 1;
++        if (first) {
++          expect(attempt.prompt).toBe("Apply exactly one mutation, then report.");
++          await fs.appendFile(artifact, "committed once\n");
++          writes += 1;
++        } else {
++          expect(attempt.prompt).toContain(
++            "Continue the current task from the existing transcript",
++          );
++          expect(attempt.suppressNextUserMessagePersistence).toBe(true);
++          expect(await fs.readFile(artifact, "utf8")).toBe("committed once\n");
++        }
++        expect(attempt.provider).toBe("openai");
++        expect(attempt.modelId).toBe("mock-1");
++        const success = outcome === "backup succeeds" && attempt.authProfileId === "openai:p3";
++        const promptFailure = outcome === "prompt failures exhaust" && !first;
++        const assistant = buildEmbeddedRunnerAssistant({
++          stopReason: success ? "stop" : "error",
++          content: success ? [{ type: "text", text: "Verified one committed mutation." }] : [],
++          errorMessage: success ? undefined : "Codex error: The usage limit has been reached",
++        });
++        return makeEmbeddedRunnerAttempt({
++          sessionIdUsed: attempt.sessionId,
++          assistantTexts: success ? ["Verified one committed mutation."] : [],
++          lastAssistant: assistant,
++          currentAttemptAssistant: promptFailure ? undefined : assistant,
++          ...(promptFailure
++            ? {
++                terminal: {
++                  kind: "failed" as const,
++                  source: "prompt" as const,
++                  error: new Error("Codex error: The usage limit has been reached"),
++                },
++              }
++            : {}),
++          messagesSnapshot: [
++            { role: "user", content: "Apply exactly one mutation, then report.", timestamp: 1 },
++            toolCall,
++            {
++              role: "toolResult",
++              toolCallId: "one-write",
++              toolName: "write",
++              isError: false,
++              content: [{ type: "text", text: "committed once" }],
++              timestamp: 2,
++            },
++            assistant,
++          ],
++          toolMetas: first
++            ? [{ toolCallId: "one-write", toolName: "write", replaySafe: false, isError: false }]
++            : [],
++          itemLifecycle: first
++            ? { startedCount: 1, completedCount: 1, activeCount: 0 }
++            : { startedCount: 0, completedCount: 0, activeCount: 0 },
++          replayMetadata: { hadPotentialSideEffects: true, replaySafe: false },
++          currentAttemptReplayMetadata: { hadPotentialSideEffects: first, replaySafe: !first },
++        });
++      });
++      const result = await runEmbeddedAgent({
++        sessionId: `quota-${outcome}`,
++        sessionKey: `agent:test:quota-${outcome}`,
++        workspaceDir,
++        agentDir,
++        config: makeModelFallbackConfig(),
++        prompt: "Apply exactly one mutation, then report.",
++        provider: "openai",
++        model: "mock-1",
++        authProfileId: "openai:p1",
++        authProfileIdSource: outcome === "user pinned" ? "user" : "auto",
++        timeoutMs: 5000,
++        runId: `run:quota-${outcome}`,
++        enqueue: async (task) => task(),
++      });
++      expect(writes).toBe(1);
++      expect(await fs.readFile(artifact, "utf8")).toBe("committed once\n");
++      expect(
++        runEmbeddedAttemptMock.mock.calls.map(
++          ([params]) => (params as EmbeddedAttemptParams).authProfileId,
++        ),
++      ).toEqual(
++        outcome === "user pinned" || outcome === "remaining profiles cooling down"
++          ? ["openai:p1"]
++          : ["openai:p1", "openai:p2", "openai:p3"],
++      );
++      expect(result.meta.replayInvalid).toBe(true);
++      if (outcome === "backup succeeds") {
++        expect(result.payloads?.[0]?.text).toBe("Verified one committed mutation.");
++        expect(result.meta.error).toBeUndefined();
++      } else {
++        expect(result.payloads).toContainEqual(
++          expect.objectContaining({
++            isError: true,
++            text:
++              outcome === "prompt failures exhaust"
++                ? "⚠️ The AI service needs a short break. Please try again in a few minutes. Note: some tool actions may have already been executed — please verify before retrying."
++                : "⚠️ Agent couldn't generate a response. Note: some tool actions may have already been executed — please verify before retrying.",
++          }),
++        );
++      }
++    });
++  });
++});

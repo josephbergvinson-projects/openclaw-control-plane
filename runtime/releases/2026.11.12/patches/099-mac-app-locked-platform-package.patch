@@ -1,0 +1,288 @@
+diff --git a/scripts/build-mac-sqlite.sh b/scripts/build-mac-sqlite.sh
+index 7a6da750d08f892907b8f083cb9762889e84a00d..36f056ca80651b349dffbf762d8b6b2ed32cb68c 100755
+--- a/scripts/build-mac-sqlite.sh
++++ b/scripts/build-mac-sqlite.sh
+@@ -50,7 +50,7 @@ if [[ "$ARCH" == universal ]]; then
+ fi
+ # Match Homebrew's library features, including its session and URI support.
+ # JSON is built in on this SQLite line; OMIT_LOAD_EXTENSION must remain unset.
+-xcrun clang -O2 -dynamiclib -fPIC "-mmacosx-version-min=$DEPLOYMENT_TARGET" \
++xcrun --sdk macosx clang -O2 -dynamiclib -fPIC "-mmacosx-version-min=$DEPLOYMENT_TARGET" \
+   "${ARCH_FLAGS[@]}" -install_name @loader_path/libsqlite3.dylib \
+   -DSQLITE_THREADSAFE=1 \
+   -DSQLITE_ENABLE_API_ARMOR=1 \
+diff --git a/scripts/lib/desktop-runtime-plugins.mjs b/scripts/lib/desktop-runtime-plugins.mjs
+index 8dd1e3025e76d262782285cad040f3a7c708f1a0..4f587751c0cda06e2c12a24d586f029eea74a845 100644
+--- a/scripts/lib/desktop-runtime-plugins.mjs
++++ b/scripts/lib/desktop-runtime-plugins.mjs
+@@ -1,7 +1,11 @@
+ import { execFileSync } from "node:child_process";
++import { createHash } from "node:crypto";
+ import fs from "node:fs";
+ import path from "node:path";
++import { Readable } from "node:stream";
++import { pipeline } from "node:stream/promises";
+ import { fileURLToPath } from "node:url";
++import { pnpmLockfileDocuments } from "./pnpm-lockfile-documents.mjs";
+ import { resolveReleaseTagPackageIdentity } from "./release-version.mjs";
+ import { collectRootPackageExcludedExtensionDirs } from "./root-package-bundled-plugin-excludes.mjs";
+ 
+@@ -172,6 +176,70 @@ export function planDesktopRuntimePlugins(root, { pluginIds: selectedIds } = {})
+   return { commit, releaseTag: null, pluginIds, allPluginBytes };
+ }
+ 
++/** npm installs the desktop runtime independently of pnpm's frozen platform selection. */
++export async function stageDesktopCodexPlatform(sourceRoot, packageRoot, arch, plan) {
++  if (!plan.pluginIds.includes("codex")) {
++    return;
++  }
++  const { parse } = await import("yaml");
++  const lock = parse(
++    pnpmLockfileDocuments(fs.readFileSync(path.join(sourceRoot, "pnpm-lock.yaml"), "utf8"))
++      .dependencies,
++  );
++  const installed = fs.realpathSync(packageRoot);
++  // Resolve from the plugin, then from its launcher. npm may nest either dependency.
++  function stagedDependency(from, name) {
++    const dir = dependencyRoot(from, name);
++    if (!dir?.startsWith(installed + path.sep)) {
++      throw new Error(`Missing packaged dependency ${name}`);
++    }
++    return dir;
++  }
++  const launcher = stagedDependency(path.join(installed, "dist/extensions/codex"), "@openai/codex");
++  const launcherVersion = readJson(path.join(launcher, "package.json")).version;
++  const alias = `@openai/codex-darwin-${arch === "x86_64" ? "x64" : arch}`;
++  const platform = stagedDependency(launcher, alias);
++  const selected =
++    lock.snapshots?.[`@openai/codex@${launcherVersion}`]?.optionalDependencies?.[alias];
++  const pin = lock.packages?.[selected];
++  if (!pin) {
++    throw new Error(`Missing frozen platform dependency for ${alias}`);
++  }
++  const current = readJson(path.join(platform, "package.json"));
++  const archive = pin.resolution?.tarball;
++  if (!archive?.startsWith("file:")) {
++    if (selected !== `${current.name}@${current.version}`) {
++      throw new Error(`Packaged ${alias} differs from the frozen selection`);
++    }
++    return;
++  }
++  const source = fs.realpathSync(sourceRoot);
++  const file = fs.realpathSync(path.resolve(source, archive.slice("file:".length)));
++  if (!file.startsWith(source + path.sep)) {
++    throw new Error(`Frozen ${alias} archive is outside its source checkout`);
++  }
++  const bytes = await fs.promises.readFile(file);
++  if (
++    `sha512-${createHash("sha512").update(bytes).digest("base64")}` !== pin.resolution.integrity
++  ) {
++    throw new Error(`Frozen ${alias} archive integrity mismatch`);
++  }
++  const temp = await fs.promises.mkdtemp(platform + ".stage-");
++  try {
++    const tar = await import("tar");
++    await pipeline(Readable.from([bytes]), tar.extract({ cwd: temp, strip: 1, strict: true }));
++    const manifest = readJson(path.join(temp, "package.json"));
++    if (manifest.name !== current.name || manifest.version !== pin.version) {
++      throw new Error(`Unexpected frozen platform package in ${alias}`);
++    }
++    // Both directories are in the unpublished app staging area; failure aborts packaging.
++    await fs.promises.rm(platform, { recursive: true });
++    await fs.promises.rename(temp, platform);
++  } finally {
++    await fs.promises.rm(temp, { force: true, recursive: true });
++  }
++}
++
+ /** Stamp installed artifacts only, preserving release source and build-info bytes. */
+ export function stampDesktopRuntimePlugins(packageRoot, plan) {
+   if (plan.pluginIds.length === 0) {
+@@ -199,11 +267,15 @@ export function stampDesktopRuntimePlugins(packageRoot, plan) {
+ // Importers may pass a non-path argv[1] (for example `node --eval ... <url>`).
+ const entry = process.argv[1];
+ if (entry && fs.existsSync(entry) && fs.realpathSync(entry) === fileURLToPath(import.meta.url)) {
+-  const [operation, root, planFile] = process.argv.slice(2);
++  const [operation, root, planFile, sourceRoot, arch] = process.argv.slice(2);
+   if (operation === "plan") {
+     console.log(JSON.stringify(planDesktopRuntimePlugins(root)));
+   } else if (operation === "stamp") {
+-    stampDesktopRuntimePlugins(root, readJson(planFile));
++    const plan = readJson(planFile);
++    if (sourceRoot && arch) {
++      await stageDesktopCodexPlatform(sourceRoot, root, arch, plan);
++    }
++    stampDesktopRuntimePlugins(root, plan);
+   } else {
+     throw new Error(
+       "Usage: desktop-runtime-plugins.mjs plan <source> | stamp <installed-package> <plan.json>",
+diff --git a/scripts/stage-mac-runtime.sh b/scripts/stage-mac-runtime.sh
+index b96a8a241db15ceb98007a876412575b023a5a8f..526f354fb078e0b721085626d7a1565604a2e44d 100755
+--- a/scripts/stage-mac-runtime.sh
++++ b/scripts/stage-mac-runtime.sh
+@@ -70,21 +70,14 @@ env -i HOME="$SCRATCH/home" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+ 
+ for arch in "$@"; do
+ node "$ROOT_DIR/scripts/lib/desktop-runtime-plugins.mjs" stamp \
+-  "$STAGE/installed-$arch/lib/node_modules/openclaw" "$SCRATCH/plugins.json"
++  "$STAGE/installed-$arch/lib/node_modules/openclaw" "$SCRATCH/plugins.json" "$ROOT_DIR" "$arch"
+ node - "$STAGE/installed-$arch/lib/node_modules/openclaw" "$arch" "$SCRATCH/plugins.json" <<'JS'
+ const fs = require("node:fs");
+ const path = require("node:path");
+ const [root, arch, planFile] = process.argv.slice(2);
+ const cpu = arch === "x86_64" ? "x64" : arch;
+-const omittedDirectories = new Set();
+-if (JSON.parse(fs.readFileSync(planFile, "utf8")).pluginIds.includes("codex")) {
+-  // Only the Codex TUI uses the voice helper, whose published Mach-O carries
+-  // Bazel build-tree rpaths. Match only the two npm layouts in this private install.
+-  const target = arch === "x86_64" ? "x86_64-apple-darwin" : "aarch64-apple-darwin";
+-  const voice = `@openai/codex-darwin-${cpu}/vendor/${target}/codex-resources/voice`;
+-  omittedDirectories.add(path.join(root, "node_modules", voice));
+-  omittedDirectories.add(path.join(root, "node_modules/@openai/codex/node_modules", voice));
+-}
++const bundledCodex = JSON.parse(fs.readFileSync(planFile, "utf8")).pluginIds.includes("codex");
++const target = arch === "x86_64" ? "x86_64-apple-darwin" : "aarch64-apple-darwin";
+ function supports(values, target) {
+   return !Array.isArray(values) || (!values.includes(`!${target}`) &&
+     (!values.some(value => !value.startsWith("!")) || values.includes(target) || values.includes("any")));
+@@ -97,6 +90,12 @@ function visit(dir, packageDirectory = false) {
+       if (!supports(pkg.os, "darwin") || !supports(pkg.cpu, cpu)) {
+         fs.rmSync(dir, { recursive: true }); return;
+       }
++      // Only the Codex TUI uses the voice helper with Bazel build-tree rpaths.
++      // npm can hoist the native package or nest it below a plugin or launcher.
++      if (bundledCodex && pkg.name === "@openai/codex" &&
++          dir.endsWith(`/node_modules/@openai/codex-darwin-${cpu}`)) {
++        fs.rmSync(path.join(dir, "vendor", target, "codex-resources/voice"), { force: true, recursive: true });
++      }
+       if (pkg.name === "npm") {
+         // OpenClaw invokes npm-cli.js with Bun, never npm's Node shell shims.
+         for (const command of ["npm", "npx"]) {
+@@ -110,7 +109,6 @@ function visit(dir, packageDirectory = false) {
+   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+     if (!entry.isDirectory()) continue;
+     const child = path.join(dir, entry.name);
+-    if (omittedDirectories.has(child)) { fs.rmSync(child, { recursive: true }); continue; }
+     // Executables are invoked explicitly with Bun. Do not retain npm's Node
+     // shebang launchers, especially links to removed platform packages.
+     const inModules = path.basename(dir) === "node_modules";
+diff --git a/test/scripts/desktop-runtime-plugins.test.ts b/test/scripts/desktop-runtime-plugins.test.ts
+index 2af3fddef9905abda41c842843a27aecd68d3118..707cf0263f8b2c5eb8512b2e374a982be5874eb9 100644
+--- a/test/scripts/desktop-runtime-plugins.test.ts
++++ b/test/scripts/desktop-runtime-plugins.test.ts
+@@ -1,11 +1,14 @@
+ import { execFileSync } from "node:child_process";
++import { createHash } from "node:crypto";
+ import { mkdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+ import path from "node:path";
+ import { pathToFileURL } from "node:url";
++import * as tar from "tar";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import {
+   desktopRuntimeReleaseTag,
+   planDesktopRuntimePlugins,
++  stageDesktopCodexPlatform,
+   stampDesktopRuntimePlugins,
+ } from "../../scripts/lib/desktop-runtime-plugins.mjs";
+ import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
+@@ -175,6 +178,60 @@ it("stamps official plugins only in the installed build", () => {
+   expect(readJson(root, "dist/build-info.json")).not.toHaveProperty("stagedOfficialPlugins");
+ });
+ 
++it("ships the frozen Codex platform chosen for each Mac architecture", async () => {
++  const { root } = fixture();
++  const installed = path.join(root, "stage");
++  const pluginModules = "dist/extensions/codex/node_modules/@openai";
++  writeJson(installed, `${pluginModules}/codex/package.json`, {
++    name: "@openai/codex",
++    version: "1.0.0",
++  });
++  const platform = (arch: string) =>
++    `${pluginModules}/codex/node_modules/@openai/codex-darwin-${arch}/package.json`;
++  for (const arch of ["arm64", "x64"]) {
++    writeJson(installed, platform(arch), {
++      name: "@openai/codex",
++      version: `1.0.0-darwin-${arch}`,
++    });
++  }
++  const archive = path.join(root, "native.tgz");
++  const native = { name: "@openai/codex", version: "1.0.0-managed-darwin-arm64" };
++  writeJson(root, "package/package.json", native);
++  writeFileSync(path.join(root, "package/native"), "selected payload");
++  await tar.create({ file: archive, cwd: root, gzip: true }, ["package"]);
++  const arm = "@openai/codex@file:native.tgz";
++  const x64 = "@openai/codex@1.0.0-darwin-x64";
++  const integrity = "sha512-" + createHash("sha512").update(readFileSync(archive)).digest("base64");
++  writeJson(root, "pnpm-lock.yaml", {
++    snapshots: {
++      "@openai/codex@1.0.0": {
++        optionalDependencies: {
++          "@openai/codex-darwin-arm64": arm,
++          "@openai/codex-darwin-x64": x64,
++        },
++      },
++    },
++    packages: {
++      [arm]: { resolution: { tarball: "file:native.tgz", integrity }, version: native.version },
++      [x64]: { resolution: {} },
++    },
++  });
++  const plan = { pluginIds: ["codex"] };
++  await stageDesktopCodexPlatform(root, installed, "x86_64", plan);
++  await stageDesktopCodexPlatform(root, installed, "arm64", plan);
++  expect(readJson(installed, platform("arm64"))).toEqual(native);
++  expect(readFileSync(path.join(installed, platform("arm64"), "../native"), "utf8")).toBe(
++    "selected payload",
++  );
++  expect(readJson(installed, platform("x64")).version).toBe("1.0.0-darwin-x64");
++  writeFileSync(archive, "damaged");
++  await expect(stageDesktopCodexPlatform(root, installed, "arm64", plan)).rejects.toThrow(
++    "integrity mismatch",
++  );
++  expect(readJson(installed, platform("arm64"))).toEqual(native);
++  await stageDesktopCodexPlatform(root, installed, "arm64", { pluginIds: [] });
++});
++
+ it("lets a desktop stage only Codex without requiring other plugins' builds", () => {
+   const { root, commit } = fixture();
+   expect(planDesktopRuntimePlugins(root, { pluginIds: ["codex"] })).toMatchObject({
+diff --git a/test/scripts/mac-native-fixtures.test-support.ts b/test/scripts/mac-native-fixtures.test-support.ts
+index f0ae50c89060726f5571c6cdc093c08b35fe9dc3..ad5bdd9f0070c245b8a33dcecda6234e408dc447 100644
+--- a/test/scripts/mac-native-fixtures.test-support.ts
++++ b/test/scripts/mac-native-fixtures.test-support.ts
+@@ -124,6 +124,8 @@ async function compileMacNativeFixtures(root: string, mac: MacScriptFixture) {
+     for (const dynamic of [false, true]) {
+       const output = at(dynamic ? `${prefix}-library` : arch);
+       await tool("/usr/bin/xcrun", [
++        "--sdk",
++        "macosx",
+         "clang",
+         "-arch",
+         arch,
+diff --git a/test/scripts/mac-runtime.test.ts b/test/scripts/mac-runtime.test.ts
+index 32d53a8dfcf81860699f13db5e49157f0b3bbed8..c5a7a123e714ef266dc2518e191ba5eb8865f56c 100644
+--- a/test/scripts/mac-runtime.test.ts
++++ b/test/scripts/mac-runtime.test.ts
+@@ -630,8 +630,11 @@ describe.skipIf(process.platform !== "darwin")("Mac runtime materialization", ()
+         const intel = arch === "x86_64";
+         const cpu = intel ? "x64" : "arm64";
+         const machine = intel ? "x86_64" : "aarch64";
+-        // Exercise a hoisted arm64 package and an x64 optional package nested under the launcher.
+-        const platform = `${intel ? "@openai/codex/node_modules/" : ""}@openai/codex-darwin-${cpu}`;
++        // npm can also nest the launcher itself under the plugin.
++        const parent = intel
++          ? "../dist/extensions/codex/node_modules/@openai/codex/node_modules/"
++          : "";
++        const platform = `${parent}@openai/codex-darwin-${cpu}`;
+         const vendor = `${platform}/vendor/${machine}-apple-darwin`;
+         vendorPaths.push({ arch, vendor });
+         await write(
+@@ -646,6 +649,8 @@ describe.skipIf(process.platform !== "darwin")("Mac runtime materialization", ()
+         await runMacFixtureTool(
+           "/usr/bin/xcrun",
+           [
++            "--sdk",
++            "macosx",
+             "clang",
+             "-arch",
+             arch,

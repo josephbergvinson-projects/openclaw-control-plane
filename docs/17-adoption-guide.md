@@ -27,6 +27,16 @@ workspace, initialize one native state directory, connect the intended accounts,
 install a sealed release and test the actual interface. Optional maintenance and
 backup services are staged after the first working installation.
 
+## Choose what to adopt
+
+| If you want to… | Start with | What happens |
+| --- | --- | --- |
+| Review or build the gateway | [Runtime release packets](../runtime/README.md) | The source reader checks the upstream tag and reconstructs the selected release in your clone. |
+| Try the agent workspace | [Install a separate workspace](#2-install-a-separate-workspace) | The installer copies the workspace, examples and operating references into a new directory. The detailed tools reference lives under `runbook/` for on-demand reading. |
+| Connect an integration | [Bind integrations and device capabilities](#5-bind-integrations-and-device-capabilities) | Bind the account, route and permitted operations you intend to use. Wallet, ticketing, backup and calendar helpers take part when their corresponding routes are configured. |
+
+The runtime build can be evaluated on its own. For a working agent, begin with one model and one delivery surface. Exercise that path before enabling optional services. The [architecture](04-system-architecture.md) shows the relationships between routing, the gateway and the host.
+
 ## On this page
 
 - [1. Reconstruct and check the runtime](#1-reconstruct-and-check-the-runtime)
@@ -40,12 +50,13 @@ backup services are staged after the first working installation.
 
 ## 1. Reconstruct and check the runtime
 
-Follow [the runtime package](../runtime/README.md) to obtain the manifest's official
-tag, verify and apply the complete source patch, and record the resulting tree in
-a local commit. Compare with `source.normalizedTree` in the
-[current manifest](../runtime/manifest.json), not a tree copied from a dated guide.
-If adopting the optional native distribution, use its separate clean-clone command
-and compare with `nativeDistribution.normalizedTree` instead.
+Choose a version in the [runtime index](../runtime/README.md). For
+[OpenClaw 2026.11.12](../runtime/releases/2026.11.12/README.md), the reader
+checks each patch in order against its expected Git tree. For R96, the reader
+applies the reference patch pinned in the [R96 manifest](../runtime/manifest.json).
+Record the reconstructed source in a local commit and compare its tree with
+`source.normalizedTree` in the selected manifest. The Darwin-specific clean-clone
+command produces `nativeDistribution.normalizedTree`.
 
 Use the exact `toolchain.node` and `toolchain.pnpm` versions for the frozen
 dependency install, native changed-source checks and build. A new local commit

@@ -1,0 +1,41 @@
+# OpenClaw 2026.11.12
+
+This packet rebuilds the customized gateway from official OpenClaw `v2026.11.12`. The source changes are individually reviewable. Each patch in the manifest names its prerequisite position and the Git tree it must produce. The Darwin package adds the managed Codex 0.172 CLI for Apple Silicon. The Mac app and Darwin gateway use the same source tree. [Release manifest](manifest.json) · [Native package and rebuild guide](native172/README.md)
+
+## Reconstruct and build
+
+Run these commands from the control-plane checkout. Set `CHECKOUT` to the path for a new upstream clone. The source reader verifies the tag, each patch and the resulting tree. The final command stages the reviewed source in the clone.
+
+```sh
+PACKET="$PWD/runtime/releases/2026.11.12"
+git clone --depth 1 --branch v2026.11.12 https://github.com/openclaw/openclaw.git "$CHECKOUT"
+python3 scripts/reconstruct_runtime.py "$CHECKOUT" --package-dir "$PACKET"
+python3 scripts/reconstruct_runtime.py "$CHECKOUT" --package-dir "$PACKET" --apply
+```
+
+For an Apple Silicon gateway or app, use `--apply --native-distribution --native-companion` on the clean clone in the last command. The reader applies the distribution overlay, verifies the companion tree and obtains the archive pinned in the manifest. The archive contains the native CLI, code-mode host and stock support files.
+
+Use Node 24.22.1 and pnpm 12.15.0. Run `pnpm install --frozen-lockfile` and `pnpm build` in the reconstructed checkout. A release build records its source commit in `dist/build-info.json`. Commit the staged source locally first if you need that build receipt to identify the reconstructed tree.
+
+For a network-isolated release build, prepare the two Darwin worker dependencies while the build host can reach the package registry. OpenClaw's worker builder verifies the archives against the frozen lockfile and reuses them from the checkout's `.artifacts/worker-native-assets/` directory. Run this once in the reconstructed checkout after dependency installation.
+
+```sh
+node --import ./scripts/tsx.mjs --input-type=module <<'JS'
+import { prepareWorkerDarwinNativeAssets } from './scripts/lib/fs-safe-worker-native-assets.mts';
+import { resolveFsSafePackageManifest } from './scripts/lib/fs-safe-windows-helper-asset.mts';
+const root = process.cwd();
+await prepareWorkerDarwinNativeAssets(root, resolveFsSafePackageManifest(root));
+JS
+```
+
+## Follow a change
+
+| Question | Start here |
+| --- | --- |
+| Which source files changed, and in what order? | [Ordered patch series](manifest.json) |
+| Which dependencies distinguish the Apple Silicon release? | [Darwin distribution overlay](openclaw-2026.11.12-native-distribution.patch) |
+| Which source, compiler and vendor resources produced the CLI? | [Native source inputs](native172/source-inputs.json) · [Resources and notices](native172/selected-resources.json) |
+| Which archive and executable did installation select? | [Member digests](native172/native172-provenance.json) |
+| How do I qualify and promote this on my own host? | [Runtime releases and promotion](../../../docs/10-runtime-releases-and-promotion.md) |
+
+The R96 packet and its original download instructions remain available under the runtime index. [Reference and earlier native packages](../../README.md)

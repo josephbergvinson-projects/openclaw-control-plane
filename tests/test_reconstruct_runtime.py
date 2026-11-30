@@ -89,6 +89,12 @@ class RuntimeReconstructionTests(unittest.TestCase):
         self.assertEqual(self.run_git("write-tree"), applied["normalizedTree"])
         self.assertEqual((self.checkout / "runtime.txt").read_text(), "second\n")
 
+    def test_cli_reconstructs_selected_release_packet(self):
+        directory, manifest = self.write_source_series()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(RUNTIME.main([str(self.checkout), "--package-dir", str(directory), "--apply"]), 0)
+        self.assertEqual(self.run_git("write-tree"), manifest["source"]["normalizedTree"])
+
     def test_invalid_source_series_leaves_original_index_and_files(self):
         directory, manifest = self.write_source_series()
         first, second = manifest["patch"]["series"]

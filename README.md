@@ -41,9 +41,10 @@ boundaries, and the [calendar example](docs/07-worked-example.md) follows one ta
 
 ## What you can reproduce
 
-- **Runtime:** the maintained **R96** gateway source, reconstructed from official
-  OpenClaw **v2026.10.4**, with tests for supported upgrades and the managed
-  **Codex 0.160.0** native package.
+- **OpenClaw 2026.11.12** has an ordered source series, a Darwin ARM64 distribution
+  with managed Codex 0.172 and matching Mac companion source. [Build this version](runtime/releases/2026.11.12/README.md)
+- **R96** reconstructs the maintained OpenClaw 2026.10.4 gateway with its supported
+  upgrade paths and managed Codex 0.160.0. [Rebuild R96](runtime/README.md#source-identities)
 - **Workspace:** operating instructions, source/account routing, release
   activation, maintenance and recovery helpers.
 - **Integration patterns:** configuration and fictional company examples for
