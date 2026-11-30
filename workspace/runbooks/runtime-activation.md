@@ -201,35 +201,35 @@ installation-specific configuration.
 
 ## Bind the adopter's auth order without copying credentials
 
-The runtime exposes the read-only approvals/auth inspector through its declared
-`dist/plugin-sdk/exec-approvals-runtime.js` entrypoint. Run it against the initialized state
-before the stopped snapshot. In the snippet, `$NODE`, `$RELEASE`, `$STATE` and
-`$LEGACY_APPROVALS` are absolute paths read from the private operator contract.
-It emits counts, digests and validity flags, not profile names or credentials.
+Select the intended accounts with the native order command above. Bind the
+count and digest of that exact sequence in the private operator contract before
+capturing the first snapshot. The native command supplies the selected main
+agent order on both supported releases. This pipeline emits only the two values
+to put in the contract.
 
 ```sh
-OPENCLAW_STATE_DIR="$STATE" \
-OPENCLAW_LEGACY_EXEC_APPROVALS_PATH="$LEGACY_APPROVALS" \
-OPENCLAW_APPROVALS_INSPECTOR="$RELEASE/dist/plugin-sdk/exec-approvals-runtime.js" \
-"$NODE" --input-type=module <<'JS'
-import { pathToFileURL } from 'node:url';
-const { inspectExecApprovalsState } = await import(
-  pathToFileURL(process.env.OPENCLAW_APPROVALS_INSPECTOR).href
-);
-const report = inspectExecApprovalsState({
-  stateDir: process.env.OPENCLAW_STATE_DIR,
-  legacyPath: process.env.OPENCLAW_LEGACY_EXEC_APPROVALS_PATH,
-});
-process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-JS
+"$NODE" "$OPENCLAW" models auth order get --provider openai --agent main --json |
+  "$NODE" --input-type=module -e '
+    import { createHash } from "node:crypto";
+    import { readFileSync } from "node:fs";
+    const { agentId, provider, order } = JSON.parse(readFileSync(0, "utf8"));
+    if (agentId !== "main" || provider !== "openai" || !Array.isArray(order) ||
+        order.length === 0 || new Set(order).size !== order.length ||
+        !order.every(id => typeof id === "string" && id.trim())) process.exit(1);
+    const sha = createHash("sha256").update(JSON.stringify(order)).digest("hex");
+    console.log(JSON.stringify({ expected_auth_order_count: order.length, expected_auth_order_sha256: sha }));
+  '
 ```
 
-Review all validity flags, then bind `runtime.expected_auth_order_count` and
-`runtime.expected_auth_order_sha256` to that report's `openAIProfileOrderCount`
-and `openAIProfileOrderSha256`. The count must be positive. These are an
-attestation of the adopter's own accounts, never values copied from the reference
-host. Changing accounts requires deliberately refreshing this preservation
-binding; an observed login screen is not persistence proof.
+Set `runtime.expected_auth_order_count` and `runtime.expected_auth_order_sha256`
+to the reviewed values. Repeat enrollment when you deliberately change the
+account order. The activator independently reads the persisted policy, confirms
+every selected account is usable and checks the expected order. R96 supplies a
+combined inspection. Stable supplies an asynchronous policy snapshot, a native
+credential eligibility check and a separate local socket store. During a
+stopped upgrade, the activator checks credential and socket continuity across
+the Doctor write before it starts the candidate. Each installation keeps its own
+policy, account material and socket.
 
 ## Historical reservation state: required or explicitly absent
 
@@ -261,8 +261,23 @@ make all physical release contents non-writable, and retain the build's exact
 commit in `dist/build-info.json`. The activator checks these properties itself.
 Use the candidate and stopped-snapshot command sequence in the
 [adoption guide](../../docs/17-adoption-guide.md), with a unique snapshot directory.
-A version change also requires `--upgrade-config` naming a reviewed immutable
-mode-`0400` target config. A same-version change must omit that argument.
+When the package version or declared state or agent schema changes, pass the
+reviewed input file to `--upgrade-config`. If Doctor
+rewrites the configuration in rehearsal, also pass the reviewed output file to
+`--upgrade-config-after-doctor`. Use absolute paths to mode-`0400` files and
+translate any copy-only paths to their reviewed deployment values. The ordinary
+activation with unchanged version and schemas takes neither argument.
+
+The activator checks the actual root file against Doctor’s write receipt and
+carries its verified hash through the first start and subsequent readback.
+When Doctor writes a new `wizard.lastRunAt`, that timestamp must fall within
+the observed invocation. Substituting the reviewed timestamp must reproduce the
+entire reviewed file byte for byte. An unrelated edit, unexpected config write
+or inconsistent receipt stops the upgrade before the candidate starts.
+
+Size the maintenance interval using the measured drain, stopped snapshot,
+migration, startup and readmission on a representative copy. Recheck scheduled
+work against that duration before draining the live gateway.
 
 Before capture, inventory every actual external state owner. Include configured
 agent/plugin directories and config includes, native rollout/home and separately

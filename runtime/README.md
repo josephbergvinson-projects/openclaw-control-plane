@@ -5,10 +5,18 @@ OpenClaw release. Start with a separate upstream clone, verify and apply the pat
 then install dependencies and build. It does not copy an operator's account state
 or install a service on your behalf.
 
-The [manifest](manifest.json) is the current machine-readable authority. Use the
+Each version has a manifest. The [R96 manifest](manifest.json) pins the historical
+reference described below. Use the
 [source map](../docs/20-runtime-source-changes.md) to find the mechanisms and the
 [adoption guide](../docs/17-adoption-guide.md) for workspace and host setup.
 Earlier changes are summarized in the [history index](../docs/history/README.md).
+
+## Release packets
+
+| Gateway base | Managed Apple Silicon CLI | Package |
+| --- | --- | --- |
+| OpenClaw 2026.11.12 | Codex 0.172 | [Ordered source series, Darwin overlay and matching companion](releases/2026.11.12/README.md) |
+| OpenClaw 2026.10.4, R96 | Codex 0.160 | [R96 reference manifest](manifest.json) |
 
 ## Reviewing source changes
 

@@ -1,0 +1,794 @@
+diff --git a/extensions/codex/src/app-server/inference-context.ts b/extensions/codex/src/app-server/inference-context.ts
+index f12a9b665014c488cf12f54e2ef0beeb268b39e2..1cd9ea1dde67666f58bee0a133eb6e3e3a9c6513 100644
+--- a/extensions/codex/src/app-server/inference-context.ts
++++ b/extensions/codex/src/app-server/inference-context.ts
+@@ -6,12 +6,12 @@ import {
+ } from "openclaw/plugin-sdk/agent-harness-runtime";
+ import { toErrorObject } from "openclaw/plugin-sdk/error-runtime";
+ import { defineCodexBuildState } from "../build-state.js";
+-import { CodexInferenceRequestTooLargeError } from "./inference-dispatch.js";
+ import {
+   readCodexInferenceMetadata,
+   stripCodexPrivateInferenceMetadata,
+   type CodexInferenceMetadata,
+ } from "./inference-metadata.js";
++import { CodexInferenceRequestTooLargeError } from "./inference-upload.js";
+ import { isJsonObject, type JsonObject } from "./protocol.js";
+ 
+ type SourcePreservingContext = NonNullable<
+diff --git a/extensions/codex/src/app-server/inference-dispatch.ts b/extensions/codex/src/app-server/inference-dispatch.ts
+index 2788ea6f619e16f81e1f09b861309ef3f0a38455..96ddcb57ca9850a72e3c34a12aa8ac1b934efcd8 100644
+--- a/extensions/codex/src/app-server/inference-dispatch.ts
++++ b/extensions/codex/src/app-server/inference-dispatch.ts
+@@ -6,7 +6,12 @@ import type { CodexAppServerClient } from "./client.js";
+ import type { createCodexInferenceContext } from "./inference-context.js";
+ import { readCodexInferenceMetadata, type CodexInferenceMetadata } from "./inference-metadata.js";
+ import { CODEX_INFERENCE_TRANSPORT_FAILURE as FAILURE } from "./inference-transport.js";
+-import { createUploadBody, createRetryableUploadBody, MAX_BODY_BYTES } from "./inference-upload.js";
++import {
++  CodexInferenceRequestTooLargeError,
++  createUploadBody,
++  createRetryableUploadBody,
++  MAX_BODY_BYTES,
++} from "./inference-upload.js";
+ import type {
+   NativeModelSourceCapture,
+   NativeModelSourceRequest,
+@@ -79,20 +84,6 @@ export function authorizationFailure(error: unknown): string | undefined {
+   });
+ }
+ 
+-/**
+- * A request body over the relay limit is deterministic: replaying the same history on a
+- * fresh connection cannot make it fit, so it must not look like a transport failure.
+- */
+-export class CodexInferenceRequestTooLargeError extends Error {
+-  constructor(reason: "relay-size" | "model-context" = "relay-size") {
+-    super(
+-      reason === "model-context"
+-        ? "The prepared request exceeds the selected model's context allowance."
+-        : `Request exceeds the maximum size accepted by the Codex inference relay (${MAX_BODY_BYTES} bytes).`,
+-    );
+-  }
+-}
+-
+ /** Native Codex maps status 400 to a terminal invalid request; 5xx and other statuses replay. */
+ export function requestTooLargeFailure(error: unknown): string | undefined {
+   if (!(error instanceof CodexInferenceRequestTooLargeError)) {
+@@ -498,3 +489,5 @@ export function isTerminalResponse(bytes: Buffer): boolean {
+     return false;
+   }
+ }
++
++export { CodexInferenceRequestTooLargeError } from "./inference-upload.js";
+diff --git a/extensions/codex/src/app-server/inference-upload.ts b/extensions/codex/src/app-server/inference-upload.ts
+index 4a083a80bdcc44e310817a3039643f1b9ecae6c8..11539d13c7fc5384d021e8a46197d1fa1c4c4158 100644
+--- a/extensions/codex/src/app-server/inference-upload.ts
++++ b/extensions/codex/src/app-server/inference-upload.ts
+@@ -5,6 +5,20 @@ export const MAX_BODY_BYTES = 32 * 1024 * 1024;
+ export const MAX_UPLOADS = 16;
+ export const MAX_PENDING_REQUESTS = MAX_UPLOADS;
+ 
++/**
++ * A request body over the relay limit is deterministic: replaying the same history on a
++ * fresh connection cannot make it fit, so it must not look like a transport failure.
++ */
++export class CodexInferenceRequestTooLargeError extends Error {
++  constructor(reason: "relay-size" | "model-context" = "relay-size") {
++    super(
++      reason === "model-context"
++        ? "The prepared request exceeds the selected model's context allowance."
++        : `Request exceeds the maximum size accepted by the Codex inference relay (${MAX_BODY_BYTES} bytes).`,
++    );
++  }
++}
++
+ export function createUploadAdmission() {
+   const permits = createPermitPool(MAX_UPLOADS);
+   let outstanding = 0;
+diff --git a/extensions/discord/src/active-turn-thread-route.ts b/extensions/discord/src/active-turn-thread-route.ts
+index 5831969cd1bf720e761a33610908a5ac819e97bd..ff1bc701f018c0fbd91a2faaff39f7addfcdc2c8 100644
+--- a/extensions/discord/src/active-turn-thread-route.ts
++++ b/extensions/discord/src/active-turn-thread-route.ts
+@@ -1,10 +1,21 @@
+ import { normalizeOptionalString as normalizeId } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import { getChannelMessage } from "./internal/api.messages.js";
+ import type { Client, GatewayDispatchEvents, ListenerDataByEvent } from "./internal/discord.js";
+-import type { DiscordSourceMessageRevisions } from "./monitor/source-message-revisions.js";
++type DiscordSourceRevisionRoute = {
++  readonly client: Client;
++  readonly guildId?: string | null;
++  readonly authorId: string;
++  contains: (id: string) => boolean;
++  receive: (
++    id: string,
++    content: string,
++    editedAt: number,
++    ownsRoute: () => boolean,
++  ) => Promise<void>;
++};
+ 
+ type ActiveDiscordTurnThreadRoute = {
+-  sourceRevisions?: DiscordSourceMessageRevisions;
++  sourceRevisions?: DiscordSourceRevisionRoute;
+   accountId?: string;
+   sourceChannelId: string;
+   sourceMessageId: string;
+diff --git a/extensions/discord/src/monitor/source-message-revisions.ts b/extensions/discord/src/monitor/source-message-revisions.ts
+index 6b7e8694e0be089b28d7c4e3ff699cb02aaec346..35a581d5f930142c88ec721f7a285bffe32f4a3b 100644
+--- a/extensions/discord/src/monitor/source-message-revisions.ts
++++ b/extensions/discord/src/monitor/source-message-revisions.ts
+@@ -6,9 +6,6 @@ import type { DiscordMessagePreflightContext } from "./message-handler.preflight
+ import { resolveDiscordWebhookId } from "./sender-identity.js";
+ 
+ type Ready = NonNullable<GetReplyOptions["onSourceMessageRevisionReady"]>;
+-export type DiscordSourceMessageRevisions = NonNullable<
+-  ReturnType<typeof createDiscordSourceMessageRevisions>
+->;
+ 
+ function createDiscordSourceMessageRevisions(
+   ctx: DiscordMessagePreflightContext,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-result.ts b/src/agents/embedded-agent-runner/run/attempt-result.ts
+index a9db75d267309e75926820d674a3402ada126c77..96e08c64e2855b35dee408862501a06318a8312e 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-result.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-result.ts
+@@ -8,8 +8,6 @@ import {
+ } from "../../../shared/chat-message-content.js";
+ import { projectAgentRunAttemptTerminal } from "../../agent-run-terminal-outcome.js";
+ import { prepareTerminalAssistantReply } from "../../assistant-terminal-reply.js";
+-import type { CompletedAssistantAnswer } from "../../embedded-agent-subscribe.handlers.types.js";
+-import type { subscribeEmbeddedAgentSession } from "../../embedded-agent-subscribe.js";
+ import { isCloudCodeAssistFormatError } from "../../failover/classify-core.js";
+ import {
+   INCOMPLETE_ASSISTANT_STREAM_RE,
+@@ -37,12 +35,13 @@ import { isRunnerToolCallBlock } from "./attempt-tool-call-block-type.js";
+ import { resolveToolCallName } from "./attempt-tool-call-name-resolution.js";
+ import { hasComposedVisibleAnswerAfterSettledTools } from "./incomplete-turn-classification.js";
+ import { shouldTreatEmptyAssistantReplyAsSilent } from "./incomplete-turn-recovery.js";
+-import { normalizeEmbeddedRunAttemptResult } from "./run-attempt-result.js";
++import {
++  normalizeEmbeddedRunAttemptResult,
++  type EmbeddedRunAttemptWithReceiptEvidence,
++} from "./run-attempt-result.js";
+ import { readSubscriptionCompletionEvidence } from "./subscription-completion-evidence.js";
+ import type { EmbeddedRunAttemptResult } from "./types.js";
+ 
+-type EmbeddedAttemptSubscription = ReturnType<typeof subscribeEmbeddedAgentSession>;
+-
+ /** Keeps attempt-owned state available while retry attempts replace their result object. */
+ export function createAttemptCarryover(
+   previousGeneration?: { delivery: AttemptDeliveryState; sourceReplyRevision?: number },
+@@ -84,11 +83,7 @@ export function createAttemptCarryover(
+   };
+ }
+ 
+-export type EmbeddedRunAttemptWithReceiptEvidence = EmbeddedRunAttemptResult & {
+-  answerSegments?: EmbeddedAttemptSubscription["answerSegments"];
+-  keptAnswer?: CompletedAssistantAnswer;
+-  successfulNestedToolNames?: string[];
+-};
++export type { EmbeddedRunAttemptWithReceiptEvidence } from "./run-attempt-result.js";
+ 
+ /**
+  * Captures the settled transcript the tool-free finalizer needs when a settled
+diff --git a/src/agents/embedded-agent-runner/run/run-attempt-result.ts b/src/agents/embedded-agent-runner/run/run-attempt-result.ts
+index 0aebec7343f8b117a5f9086ddfb250fb0532873a..fa082994a69ff0d8f17c77a8ee3fcffa7a6d60f7 100644
+--- a/src/agents/embedded-agent-runner/run/run-attempt-result.ts
++++ b/src/agents/embedded-agent-runner/run/run-attempt-result.ts
+@@ -1,10 +1,19 @@
+ import { normalizeUniqueTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
++import type {
++  CompletedAssistantAnswer,
++  EmbeddedAgentSubscribeState,
++} from "../../embedded-agent-subscribe.run-state.js";
+ import { copyCoreTtsAttemptResultProvenance } from "../../tools/tts-tool-result-provenance.js";
+ import { hasOutboundDeliveryEvidence } from "../delivery-evidence.js";
+ import type { ToolSummaryTrace } from "../types.js";
+-import type { EmbeddedRunAttemptWithReceiptEvidence } from "./attempt-result.js";
+ import type { EmbeddedRunAttemptResult } from "./types.js";
+ 
++export type EmbeddedRunAttemptWithReceiptEvidence = EmbeddedRunAttemptResult & {
++  answerSegments?: EmbeddedAgentSubscribeState["answerSegments"];
++  keptAnswer?: CompletedAssistantAnswer;
++  successfulNestedToolNames?: string[];
++};
++
+ export function normalizeEmbeddedRunAttemptResult(
+   attempt: EmbeddedRunAttemptWithReceiptEvidence,
+ ): EmbeddedRunAttemptWithReceiptEvidence {
+diff --git a/src/agents/tools/gateway-caller-context.ts b/src/agents/tools/gateway-caller-context.ts
+index 2c9cafbcba43ab320f6adddff7525033975924e6..9c8c7164e7c94c5a2b608ee69318cef9bfd077b1 100644
+--- a/src/agents/tools/gateway-caller-context.ts
++++ b/src/agents/tools/gateway-caller-context.ts
+@@ -1,5 +1,4 @@
+ import { asNonArrayRecord } from "@openclaw/normalization-core/record-coerce";
+-import type { ExecutionIdentityAdmissionToken } from "../../audit/execution-identity-admission.js";
+ import {
+   inheritSessionEventToolPolicy,
+   narrowSessionEventSettings,
+@@ -9,38 +8,22 @@ import {
+   composeSessionSourceAssertion,
+   type SessionSourceAssertion,
+ } from "../../config/sessions/session-source-authority.js";
+-import type { SessionEntry } from "../../config/sessions/types.js";
+ import type { AgentRuntimeIdentity } from "../../gateway/agent-runtime-identity-token.js";
+-import type { CronCreatorAuthorityGrant } from "../../gateway/cron-creator-authority-grant.types.js";
+-import type { GatewayContextResolver } from "../../gateway/server-methods/types.js";
+-import type { GatewayUiCommandTarget } from "../../gateway/ui-command-target.types.js";
+-import type { WorkerSessionTurnClaim } from "../../gateway/worker-environments/placement-record.js";
+-import type { WorkerTurnExecutionIdentityCapability } from "../../gateway/worker-environments/placement-turn-claim-events.js";
+-import {
+-  validateAgentRunDelegatedAuthority,
+-  type AgentRunDelegatedAuthority,
+-} from "../../infra/agent-run-registry.js";
++import { validateAgentRunDelegatedAuthority } from "../../infra/agent-run-registry.js";
+ import {
+   captureGatewayContextResolver,
+   getGatewayContextResolver,
+ } from "../../plugins/runtime/gateway-context-binding.js";
+-import type { ReplyTurnParticipants } from "../../sessions/session-controller.contracts.js";
+-import type { SessionControllerWatchdogAttempt } from "../../sessions/session-controller.watchdog.js";
+ // Ambient trusted caller context for model-mediated Gateway tool calls.
+ import { runWithAsyncStore } from "../../shared/async-store.js";
+ import {
+   captureAdmittedRunActiveAssertion,
+   getAdmittedRunDelegatedAuthority,
+   readAdmittedRunOperatorAuthority,
+-  type AdmittedRunOperatorAuthority,
+   type AdmittedRunContext,
+-  type OperationalRunInstanceRef,
+ } from "../admitted-run-context.js";
+ import { wrapAgentToolExecutionContext } from "../agent-tool-metadata.js";
+-import {
+-  captureActiveEmbeddedRunPersonalToolParticipants,
+-  type EmbeddedRunToolAuthorityBinding,
+-} from "../embedded-agent-runner/run-state.js";
++import { captureActiveEmbeddedRunPersonalToolParticipants } from "../embedded-agent-runner/run-state.js";
+ import {
+   captureRequesterOrigin,
+   requesterCreatorProfileId,
+@@ -48,101 +31,19 @@ import {
+ } from "../requester-origin.js";
+ import { readToolStringParam, type AnyAgentTool } from "./common.js";
+ import type { GatewayToolCallerSource } from "./gateway-caller-context.types.js";
++import type {
++  GatewayToolCallerIdentity,
++  GatewayToolOperatorSelection,
++  ReceiptAuthority,
++} from "./gateway-caller-identity.types.js";
+ import type { GatewayToolCallerReceiptAdmission } from "./gateway-caller-receipt.types.js";
+ import { gatewayToolCallerStorage, receiptAdmissionStorage } from "./gateway-caller-scopes.js";
++export type {
++  GatewayToolCallerIdentity,
++  GatewayToolOperatorSelection,
++} from "./gateway-caller-identity.types.js";
+ export { evaluateGatewayToolCallerReceiptAdmission } from "./gateway-caller-scopes.js";
+ 
+-type ReceiptAuthority = (() => boolean | void) &
+-  Pick<SessionSourceAssertion, keyof SessionSourceAssertion>;
+-
+-export type GatewayToolCallerIdentity = {
+-  watchdogAttempt?: SessionControllerWatchdogAttempt;
+-  personalToolParticipants?: ReplyTurnParticipants;
+-  personalToolUser?: string;
+-  personalToolIdentityScoped?: true;
+-  personalToolSelection?: GatewayToolOperatorSelection;
+-  agentId: string;
+-  sessionKey: string;
+-  requesterOrigin?: RequesterOrigin;
+-  /** Restrict-only executable surface captured for internal follow-ups. */
+-  sessionEventToolsAllow?: readonly string[];
+-  /** The surface restates this caller session's own policy; follow-ups to that session skip it. */
+-  sessionEventToolsAllowSessionScoped?: true;
+-  /** An object with no mode retains the producer's default permission posture. */
+-  sessionEventSettings?: Readonly<Pick<SessionEntry, "permissionMode" | "toolOverrides">>;
+-  /** Follow-ups cannot add automatic delivery to a message-tool-only source. */
+-  sessionEventDelivery?: false;
+-  gatewayUiCommandTarget?: GatewayUiCommandTarget;
+-  /** Prepared requesting-tool posture; absent authority never bypasses approvals. */
+-  fullPermission?: boolean;
+-  /** Host-held current delegation grant. A posture boolean alone never authorizes a write. */
+-  assertAutoApproveChangesCurrent?: () => void;
+-  operationalRunInstance?: OperationalRunInstanceRef;
+-  embeddedRunToolAuthorityBinding?: EmbeddedRunToolAuthorityBinding;
+-  /** Exact run authority used to fence delegated system-agent approvals. */
+-  approvalAuthority?: AgentRunDelegatedAuthority;
+-  /** Original operator restriction, separate from this tool/turn's execution lifetime. */
+-  operatorAuthority?: AdmittedRunOperatorAuthority;
+-  approvalAuthorityCheck?: () => boolean | void;
+-  /** Exact host-resolved owner of this individual approval request. */
+-  approvalOwnerPluginId?: string;
+-  /** Host-owned tool/turn lifetimes; every same-run wrapper preserves earlier fences. */
+-  approvalSignals?: readonly AbortSignal[];
+-  /** Opaque already-signed identity used only by isolated worker transports. */
+-  signedAgentRuntimeIdentityToken?: string;
+-  executionIdentityToken?: ExecutionIdentityAdmissionToken;
+-  /** Synchronous host-owned fence for tool effects and decision receipts. */
+-  receiptAuthority?: ReceiptAuthority;
+-  receiptAdmissions?: readonly GatewayToolCallerReceiptAdmission[];
+-  /** Captured conversation policy for tools delegated through another tool's transport. */
+-  assertToolAllowed?: (toolName: string) => void;
+-  /** Exact Gateway-owned worker claim; never sourced from model or RPC arguments. */
+-  workerTurnClaim?: WorkerSessionTurnClaim;
+-  /** Prepared caller sandbox for the explicit current-workspace base refresh; never RPC data. */
+-  workspaceBaseRefreshSandbox?: import("../sandbox/types.js").SandboxContext;
+-  /** Host handoff selects the exact settled conversation; never accepted from RPC input. */
+-  workspacePrAdoptionSessionId?: string;
+-  /** Reporting attribution only; never restores the yielding turn's execution authority. */
+-  workspacePublicationRunId?: string;
+-  /** Effective requesting surface captured by local publication before yielding. */
+-  workspacePublicationPolicy?: {
+-    allow: string[];
+-    deny: string[];
+-    permissionMode?: SessionEntry["permissionMode"];
+-  };
+-  /** Current tool's filesystem owner for inspected PR evidence; never serialized in RPC data. */
+-  workspaceEvidenceSandbox?: import("../sandbox/types.js").SandboxContext;
+-  /** Closure-bound Gateway capability; revalidates both owners at child admission. */
+-  workerTurnExecutionIdentityCapability?: WorkerTurnExecutionIdentityCapability;
+-  /** Instance-bound routing only; delegated authority is revalidated separately. */
+-  gatewayContextResolver?: GatewayContextResolver;
+-  /** Host-signed capability for the scheduled run's existing self-management surface. */
+-  cronSelfManagementJobId?: string;
+-  cronToolsAllowCapture?: "final-executable-surface";
+-  /** Restrict-only policy enforced by exec on the captured creator surface. */
+-  cronExecToolTarget?: { host: "gateway"; ask?: "always" };
+-  /** One-shot Gateway-owned proof for a freshly resolved configured-MCP cap. */
+-  cronCreatorAuthorityGrant?: CronCreatorAuthorityGrant;
+-  /** Host-only native issuer retained by the current MCP grant; never serialized. */
+-  mintCronRequesterGrant?: (signal?: AbortSignal) => CronCreatorAuthorityGrant;
+-  cronManagementGrant?: CronCreatorAuthorityGrant;
+-  /** Cron permission can end while the admitted run retains its other tools. */
+-  cronAuthorityCheck?: () => boolean;
+-  // Trusted run context, carried separately from model-authored tool arguments.
+-  turnSourceChannel?: string;
+-  turnSourceLocal?: true;
+-  turnSourceTo?: string;
+-  turnSourceAccountId?: string;
+-  turnSourceThreadId?: string | number;
+-};
+-
+-export type GatewayToolOperatorSelection = Readonly<{
+-  /** Raw host-issued source; custody transfers must not retain the turn-bound assertion. */
+-  operatorAuthority?: AdmittedRunOperatorAuthority;
+-  requesterOrigin?: RequesterOrigin;
+-  assertCurrent: () => void;
+-}>;
+-
+ type AdmittedGatewayToolCallerParams = {
+   admittedRunContext: AdmittedRunContext;
+   requesterOrigin?: RequesterOrigin;
+diff --git a/src/agents/tools/gateway-caller-identity.types.ts b/src/agents/tools/gateway-caller-identity.types.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..add27eb1388a12b7bfab82202059a56bc616b6c5
+--- /dev/null
++++ b/src/agents/tools/gateway-caller-identity.types.ts
+@@ -0,0 +1,109 @@
++import type { ExecutionIdentityAdmissionToken } from "../../audit/execution-identity-admission.js";
++import type { SessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
++import type { SessionEntry } from "../../config/sessions/types.js";
++import type { CronCreatorAuthorityGrant } from "../../gateway/cron-creator-authority-grant.types.js";
++import type { GatewayContextResolver } from "../../gateway/server-methods/types.js";
++import type { GatewayUiCommandTarget } from "../../gateway/ui-command-target.types.js";
++import type { WorkerSessionTurnClaim } from "../../gateway/worker-environments/placement-record.js";
++import type { WorkerTurnExecutionIdentityCapability } from "../../gateway/worker-environments/placement-turn-claim-events.js";
++import type { AgentRunDelegatedAuthority } from "../../infra/agent-run-registry.js";
++import type { ReplyTurnParticipants } from "../../sessions/session-controller.contracts.js";
++import type { SessionControllerWatchdogAttempt } from "../../sessions/session-controller.watchdog.js";
++import type {
++  AdmittedRunOperatorAuthority,
++  OperationalRunInstanceRef,
++} from "../admitted-run-context.js";
++import type { EmbeddedRunToolAuthorityBinding } from "../embedded-agent-runner/run-state.js";
++import type { RequesterOrigin } from "../requester-origin.js";
++import type { GatewayToolCallerReceiptAdmission } from "./gateway-caller-receipt.types.js";
++
++export type ReceiptAuthority = (() => boolean | void) &
++  Pick<SessionSourceAssertion, keyof SessionSourceAssertion>;
++
++export type GatewayToolCallerIdentity = {
++  watchdogAttempt?: SessionControllerWatchdogAttempt;
++  personalToolParticipants?: ReplyTurnParticipants;
++  personalToolUser?: string;
++  personalToolIdentityScoped?: true;
++  personalToolSelection?: GatewayToolOperatorSelection;
++  agentId: string;
++  sessionKey: string;
++  requesterOrigin?: RequesterOrigin;
++  /** Restrict-only executable surface captured for internal follow-ups. */
++  sessionEventToolsAllow?: readonly string[];
++  /** The surface restates this caller session's own policy; follow-ups to that session skip it. */
++  sessionEventToolsAllowSessionScoped?: true;
++  /** An object with no mode retains the producer's default permission posture. */
++  sessionEventSettings?: Readonly<Pick<SessionEntry, "permissionMode" | "toolOverrides">>;
++  /** Follow-ups cannot add automatic delivery to a message-tool-only source. */
++  sessionEventDelivery?: false;
++  gatewayUiCommandTarget?: GatewayUiCommandTarget;
++  /** Prepared requesting-tool posture; absent authority never bypasses approvals. */
++  fullPermission?: boolean;
++  /** Host-held current delegation grant. A posture boolean alone never authorizes a write. */
++  assertAutoApproveChangesCurrent?: () => void;
++  operationalRunInstance?: OperationalRunInstanceRef;
++  embeddedRunToolAuthorityBinding?: EmbeddedRunToolAuthorityBinding;
++  /** Exact run authority used to fence delegated system-agent approvals. */
++  approvalAuthority?: AgentRunDelegatedAuthority;
++  /** Original operator restriction, separate from this tool/turn's execution lifetime. */
++  operatorAuthority?: AdmittedRunOperatorAuthority;
++  approvalAuthorityCheck?: () => boolean | void;
++  /** Exact host-resolved owner of this individual approval request. */
++  approvalOwnerPluginId?: string;
++  /** Host-owned tool/turn lifetimes; every same-run wrapper preserves earlier fences. */
++  approvalSignals?: readonly AbortSignal[];
++  /** Opaque already-signed identity used only by isolated worker transports. */
++  signedAgentRuntimeIdentityToken?: string;
++  executionIdentityToken?: ExecutionIdentityAdmissionToken;
++  /** Synchronous host-owned fence for tool effects and decision receipts. */
++  receiptAuthority?: ReceiptAuthority;
++  receiptAdmissions?: readonly GatewayToolCallerReceiptAdmission[];
++  /** Captured conversation policy for tools delegated through another tool's transport. */
++  assertToolAllowed?: (toolName: string) => void;
++  /** Exact Gateway-owned worker claim; never sourced from model or RPC arguments. */
++  workerTurnClaim?: WorkerSessionTurnClaim;
++  /** Prepared caller sandbox for the explicit current-workspace base refresh; never RPC data. */
++  workspaceBaseRefreshSandbox?: import("../sandbox/types.js").SandboxContext;
++  /** Host handoff selects the exact settled conversation; never accepted from RPC input. */
++  workspacePrAdoptionSessionId?: string;
++  /** Reporting attribution only; never restores the yielding turn's execution authority. */
++  workspacePublicationRunId?: string;
++  /** Effective requesting surface captured by local publication before yielding. */
++  workspacePublicationPolicy?: {
++    allow: string[];
++    deny: string[];
++    permissionMode?: SessionEntry["permissionMode"];
++  };
++  /** Current tool's filesystem owner for inspected PR evidence; never serialized in RPC data. */
++  workspaceEvidenceSandbox?: import("../sandbox/types.js").SandboxContext;
++  /** Closure-bound Gateway capability; revalidates both owners at child admission. */
++  workerTurnExecutionIdentityCapability?: WorkerTurnExecutionIdentityCapability;
++  /** Instance-bound routing only; delegated authority is revalidated separately. */
++  gatewayContextResolver?: GatewayContextResolver;
++  /** Host-signed capability for the scheduled run's existing self-management surface. */
++  cronSelfManagementJobId?: string;
++  cronToolsAllowCapture?: "final-executable-surface";
++  /** Restrict-only policy enforced by exec on the captured creator surface. */
++  cronExecToolTarget?: { host: "gateway"; ask?: "always" };
++  /** One-shot Gateway-owned proof for a freshly resolved configured-MCP cap. */
++  cronCreatorAuthorityGrant?: CronCreatorAuthorityGrant;
++  /** Host-only native issuer retained by the current MCP grant; never serialized. */
++  mintCronRequesterGrant?: (signal?: AbortSignal) => CronCreatorAuthorityGrant;
++  cronManagementGrant?: CronCreatorAuthorityGrant;
++  /** Cron permission can end while the admitted run retains its other tools. */
++  cronAuthorityCheck?: () => boolean;
++  // Trusted run context, carried separately from model-authored tool arguments.
++  turnSourceChannel?: string;
++  turnSourceLocal?: true;
++  turnSourceTo?: string;
++  turnSourceAccountId?: string;
++  turnSourceThreadId?: string | number;
++};
++
++export type GatewayToolOperatorSelection = Readonly<{
++  /** Raw host-issued source; custody transfers must not retain the turn-bound assertion. */
++  operatorAuthority?: AdmittedRunOperatorAuthority;
++  requesterOrigin?: RequesterOrigin;
++  assertCurrent: () => void;
++}>;
+diff --git a/src/agents/tools/gateway-caller-scopes.ts b/src/agents/tools/gateway-caller-scopes.ts
+index b2181cd4e01977066003617cbc079b31d0e2e6b7..222aa8659c4f539b7dd51fad3a84ed51d630584f 100644
+--- a/src/agents/tools/gateway-caller-scopes.ts
++++ b/src/agents/tools/gateway-caller-scopes.ts
+@@ -1,6 +1,6 @@
+ import { AsyncContext } from "../../shared/async-context.js";
+ import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
+-import type { GatewayToolCallerIdentity } from "./gateway-caller-context.js";
++import type { GatewayToolCallerIdentity } from "./gateway-caller-identity.types.js";
+ import type { GatewayToolCallerReceiptAdmission } from "./gateway-caller-receipt.types.js";
+ 
+ // A dynamically loaded harness and its host run in the same async frame.
+diff --git a/src/auto-reply/reply/queue/followup-run-payload.types.ts b/src/auto-reply/reply/queue/followup-run-payload.types.ts
+index 8643bde3eb6953f8147f5dfc3bd51d14972ddc88..653b3fee496f52b2d57b56f80d08493f3a212894 100644
+--- a/src/auto-reply/reply/queue/followup-run-payload.types.ts
++++ b/src/auto-reply/reply/queue/followup-run-payload.types.ts
+@@ -10,8 +10,10 @@ import type {
+   ReplyDeliveryObserver,
+ } from "../../../agents/reply-completion.js";
+ import type { InboundEventKind } from "../../../channels/inbound-event/kind.js";
+-import type { ChannelAdmissionEvidence } from "../../../channels/message-access/admission-evidence.types.js";
+-import type { VerifiedDiscordParticipant } from "../../../channels/message-access/verified-discord-participant.js";
++import type {
++  ChannelAdmissionEvidence,
++  DiscordParticipantReference,
++} from "../../../channels/message-access/admission-evidence.types.js";
+ import type { PrepareAssistantTranscriptMessage } from "../../../config/sessions/transcript-assistant-delivery.js";
+ import type { ReplyToMode } from "../../../config/types.base.js";
+ import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+@@ -19,7 +21,6 @@ import type { CronCreatorAuthorityRunScope as CronCreatorAuthorityCapability } f
+ import type { GatewayLocalUserIngress } from "../../../gateway/local-user-ingress.js";
+ import type { MediaFact } from "../../../media/media-facts.js";
+ import type { PromptImageOrderEntry } from "../../../media/prompt-image-order.js";
+-import type { ReplyOperation } from "../../../sessions/session-controller.contracts.js";
+ import type { UserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.types.js";
+ import type { ExplicitSkillSelection } from "../../../skills/types.js";
+ import type {
+@@ -79,13 +80,11 @@ export type FollowupRunPayload = ReplyCallbackCustodyBinding & {
+   transcriptPrompt?: string;
+   /** Shared lifecycle owner for the current user-turn transcript append. */
+   userTurnTranscriptRecorder?: UserTurnTranscriptRecorder;
+-  /** In-process source edits bind only when this exact input gets its own running operation. */
+-  bindSourceMessageRevision?: (operation: ReplyOperation, assertSourceCurrent: () => void) => void;
+   currentInboundEventKind?: InboundEventKind;
+   /** Whether the current inbound message contained audio for inbound-only TTS policy. */
+   currentInboundAudio?: boolean;
+   /** Host-minted participant evidence; raw channel identities never live on this object. */
+-  verifiedDiscordParticipant?: VerifiedDiscordParticipant;
++  verifiedDiscordParticipant?: DiscordParticipantReference;
+   channelAdmissionEvidence?: ChannelAdmissionEvidence;
+   /** Frozen original attach evidence; diagnostic only and never restored from durable queue state. */
+   gatewayLocalUserIngress?: GatewayLocalUserIngress;
+diff --git a/src/channels/message-access/admission-evidence.types.ts b/src/channels/message-access/admission-evidence.types.ts
+index cd978a81144b96d56f86182f036b396abf53fcfb..751e5eb241a55ec9403575888044ab88a5d735e5 100644
+--- a/src/channels/message-access/admission-evidence.types.ts
++++ b/src/channels/message-access/admission-evidence.types.ts
+@@ -1,3 +1,15 @@
+ export type ChannelAdmissionEvidence = Readonly<{
+   kind: "channel-admission-evidence";
+ }>;
++
++/** Opaque physical-participant evidence can cross the queue without exposing the ingress owner. */
++export declare const discordParticipantReference: unique symbol;
++export type DiscordParticipantReference = {
++  readonly [discordParticipantReference]: true;
++  isCurrent(): boolean;
++  matches(
++    other: DiscordParticipantReference | undefined,
++    originalId: string,
++    laterId: string,
++  ): boolean;
++};
+diff --git a/src/channels/message-access/verified-discord-participant.ts b/src/channels/message-access/verified-discord-participant.ts
+index 2b15ef8454ad91a085380dd352454ab525d7ab4f..76b91ba826d929eb69d5332c34175d85c3176a75 100644
+--- a/src/channels/message-access/verified-discord-participant.ts
++++ b/src/channels/message-access/verified-discord-participant.ts
+@@ -1,12 +1,17 @@
+ import type { MsgContext } from "../../auto-reply/templating.js";
+ import { DEFAULT_ACCOUNT_ID } from "../../routing/account-id.js";
+ import { finalizedContextScopeKey } from "./admission-evidence-scope-key.js";
++import type {
++  DiscordParticipantReference,
++  discordParticipantReference,
++} from "./admission-evidence.types.js";
+ import type { ChannelIngressHostOwner, ChannelParticipantInput } from "./ingress-host-owner.js";
+ 
+ const verifiedDiscordParticipant = Symbol("verifiedDiscordParticipant");
+ 
+ /** Physical ingress identity for the live turn. Private fields are never serialized. */
+-export class VerifiedDiscordParticipant {
++export class VerifiedDiscordParticipant implements DiscordParticipantReference {
++  declare readonly [discordParticipantReference]: true;
+   readonly #scope: string;
+   readonly #sender: string;
+   readonly #account: string;
+@@ -73,7 +78,7 @@ export class VerifiedDiscordParticipant {
+   }
+ 
+   matches(
+-    other: VerifiedDiscordParticipant | undefined,
++    other: DiscordParticipantReference | undefined,
+     originalId: string,
+     laterId: string,
+   ): boolean {
+diff --git a/src/commands/doctor/cron/legacy-repair-admission.ts b/src/commands/doctor/cron/legacy-repair-admission.ts
+index b9e258e445ea16c3a6181a0d49ff25a59a224be8..e9bb04bebd27cd3e42d19e8e946152c7a9f7ea64 100644
+--- a/src/commands/doctor/cron/legacy-repair-admission.ts
++++ b/src/commands/doctor/cron/legacy-repair-admission.ts
+@@ -1,4 +1,5 @@
+ import { isDeepStrictEqual } from "node:util";
++import { isValidatedCronJob } from "../../../cron/persisted-shape.js";
+ import {
+   assertCronJobsStoreUnchanged,
+   CronJobsStoreChangedError,
+@@ -13,10 +14,9 @@ import {
+   readCronQuarantinedJobsInDatabase,
+   registerCronQuarantineInDatabase,
+ } from "../../../cron/store/quarantine.kernel.js";
+-import type { CronJob } from "../../../cron/types.js";
+ import type { EngineConnection } from "../../../infra/sql-connection.js";
+ import { captureOpenClawStateReadContext } from "../../../state/openclaw-state-worker-context.js";
+-import type { LegacyCronRepairState } from "./legacy-repair.js";
++import type { LegacyCronRepairState } from "./legacy-repair.types.js";
+ import { inspectCronOwnerRowsForDoctor } from "./store-inventory.js";
+ import { backupCronStoreForDoctor, commitCronDoctorRepair } from "./store-repair.js";
+ 
+@@ -57,11 +57,10 @@ export async function commitLegacyCronRepair(params: {
+     }
+   };
+   if (storeChanged) {
+-    const store = {
+-      version: 1,
+-      // SAFETY: Doctor has normalized each authored job through the cron store migration above.
+-      jobs: state.rawJobs as unknown as CronJob[],
+-    } as const;
++    if (!state.rawJobs.every(isValidatedCronJob)) {
++      throw new Error("Cannot commit a normalized cron store with an invalid job");
++    }
++    const store = { version: 1, jobs: state.rawJobs } as const;
+     const saveOptions = {
+       ...(quarantine ? { quarantine } : {}),
+       ...(deleteQuarantineEntries.length > 0 ? { deleteQuarantineEntries } : {}),
+diff --git a/src/commands/doctor/cron/legacy-repair.ts b/src/commands/doctor/cron/legacy-repair.ts
+index 116eba3d17fdbb0da076a74a3755cd0b6177809e..33b69732edf7547d34bc054bc5b39f4d34a94f07 100644
+--- a/src/commands/doctor/cron/legacy-repair.ts
++++ b/src/commands/doctor/cron/legacy-repair.ts
+@@ -1,6 +1,5 @@
+-// Doctor cron storage repair mechanics for quarantine, payloads, and Codex refs.
+-
+ import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
++// Doctor cron storage repair mechanics for quarantine, payloads, and Codex refs.
+ import {
+   normalizeOptionalString,
+   normalizeOptionalStringifiedId,
+@@ -43,11 +42,9 @@ import {
+ import { readCronStoreSelectionForDoctor } from "./default-store-selection.js";
+ import { parseLegacyCronJobs } from "./legacy-json-shapes.js";
+ import { migrateLegacyNotifyFallback } from "./legacy-notify.js";
+-import {
+-  loadLegacyCronQuarantineForMigration,
+-  type LegacyCronQuarantine,
+-} from "./legacy-quarantine-migration.js";
++import { loadLegacyCronQuarantineForMigration } from "./legacy-quarantine-migration.js";
+ import { commitLegacyCronRepair } from "./legacy-repair-admission.js";
++import type { CronOwnerProjection, LegacyCronRepairState } from "./legacy-repair.types.js";
+ import { archiveLegacyCronFile } from "./quarantine-archive.js";
+ import { mergeRuntimeEntryIntoConfigJob } from "./repair-plan.js";
+ import { planCronCodexRefRewriteAgainstPersistedConfig } from "./runtime-policy-migration.js";
+@@ -65,22 +62,7 @@ import {
+ } from "./store-migration.js";
+ import { inspectCronJobOwnersForDoctor } from "./store-repair.js";
+ 
+-export type CronOwnerProjection =
+-  | { kind: "explicit"; agentId: string }
+-  | { kind: "runtime-default"; agentId: string }
+-  | { kind: "unresolved" };
+-
+-export type LegacyCronRepairState = {
+-  storePath: string;
+-  legacyQuarantine?: LegacyCronQuarantine;
+-  invalidConfigRows: QuarantinedCronConfigJob[];
+-  persistedQuarantine: CronQuarantinedJob[];
+-  projectedOwnersByJobId: ReadonlyMap<string, CronOwnerProjection>;
+-  rawJobs: Array<Record<string, unknown>>;
+-  jobsFingerprint: string | undefined;
+-  ownerRows: Awaited<ReturnType<typeof inspectCronJobOwnersForDoctor>>;
+-  legacyImport?: { count: number; assertCurrent: () => void };
+-};
++export type { CronOwnerProjection, LegacyCronRepairState } from "./legacy-repair.types.js";
+ 
+ export type LegacyCronRepairResult = {
+   changes: string[];
+diff --git a/src/commands/doctor/cron/legacy-repair.types.ts b/src/commands/doctor/cron/legacy-repair.types.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4145f4163b62efd08625148be1b7c2b93f35d95c
+--- /dev/null
++++ b/src/commands/doctor/cron/legacy-repair.types.ts
+@@ -0,0 +1,20 @@
++import type { CronQuarantinedJob, QuarantinedCronConfigJob } from "../../../cron/store.js";
++import type { LegacyCronQuarantine } from "./legacy-quarantine-migration.js";
++import type { inspectCronJobOwnersForDoctor } from "./store-repair.js";
++
++export type CronOwnerProjection =
++  | { kind: "explicit"; agentId: string }
++  | { kind: "runtime-default"; agentId: string }
++  | { kind: "unresolved" };
++
++export type LegacyCronRepairState = {
++  storePath: string;
++  legacyQuarantine?: LegacyCronQuarantine;
++  invalidConfigRows: QuarantinedCronConfigJob[];
++  persistedQuarantine: CronQuarantinedJob[];
++  projectedOwnersByJobId: ReadonlyMap<string, CronOwnerProjection>;
++  rawJobs: Array<Record<string, unknown>>;
++  jobsFingerprint: string | undefined;
++  ownerRows: Awaited<ReturnType<typeof inspectCronJobOwnersForDoctor>>;
++  legacyImport?: { count: number; assertCurrent: () => void };
++};
+diff --git a/src/cron/persisted-shape.ts b/src/cron/persisted-shape.ts
+index e92e2070784bed07c4b4872d20b3fa222464e139..4e1bcbfd86abf9febac970e7dfcee22a77b933ce 100644
+--- a/src/cron/persisted-shape.ts
++++ b/src/cron/persisted-shape.ts
+@@ -15,7 +15,7 @@ import { PLUGIN_COMMAND_SCHEDULE_MESSAGE } from "./plugin-command-schedule.types
+ import { isCronEventSchedule } from "./source-schedule.js";
+ import { decodeCronStreamOperatorSource } from "./stream-operator-source.js";
+ import { parseCronStreamSandboxTarget } from "./stream-sandbox-target.js";
+-import type { CronJobState } from "./types.js";
++import type { CronJob, CronJobState } from "./types.js";
+ 
+ const CRON_STATE_TIMESTAMP_FIELDS = [
+   "nextRunAtMs",
+@@ -327,3 +327,9 @@ export function getInvalidPersistedCronJobReason(
+   }
+   return null;
+ }
++
++export function isValidatedCronJob(
++  value: Record<string, unknown>,
++): value is CronJob & Record<string, unknown> {
++  return getInvalidPersistedCronJobReason(value) === null;
++}
+diff --git a/src/cron/service/store.ts b/src/cron/service/store.ts
+index 2c484b58a5c4c497278e423546828776b80147d0..4e7d4c0aee3ec765b303241e57156e9c19fe9b0f 100644
+--- a/src/cron/service/store.ts
++++ b/src/cron/service/store.ts
+@@ -7,7 +7,7 @@ import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-wo
+ import { describeUnavailableCronAgent } from "../agent-availability.js";
+ import { captureCronMutationCommit } from "../mutation-completion.js";
+ import { normalizeCronJobInput } from "../normalize.js";
+-import { getInvalidPersistedCronJobReason } from "../persisted-shape.js";
++import { getInvalidPersistedCronJobReason, isValidatedCronJob } from "../persisted-shape.js";
+ import { isInvalidCronSessionTargetIdError } from "../session-target.js";
+ import {
+   getCronJobsStoreRevision,
+@@ -179,12 +179,6 @@ function warnInvalidPersistedCronJob(params: {
+   );
+ }
+ 
+-function isValidatedCronJob(
+-  value: Record<string, unknown>,
+-): value is CronJob & Record<string, unknown> {
+-  return getInvalidPersistedCronJobReason(value) === null;
+-}
+-
+ /** Loads and normalizes the cron store, quarantining invalid persisted rows before runtime use. */
+ export async function ensureLoaded(
+   state: CronServiceState,
+diff --git a/src/infra/sqlite-user-version.ts b/src/infra/sqlite-user-version.ts
+index 2b4f7a04d89931955970d2a2b5f86eeaeb4d0d1c..21d84c8b2111313577d1b535dd6339599c8b1f9e 100644
+--- a/src/infra/sqlite-user-version.ts
++++ b/src/infra/sqlite-user-version.ts
+@@ -1,6 +1,6 @@
+ import type { DatabaseSync } from "node:sqlite";
+ import { compareReleaseVersions } from "../../scripts/lib/release-version.mjs";
+-import { OPENCLAW_DATABASE_SCHEMA_DOCS_URL } from "../state/openclaw-state-db-contract.js";
++import { OPENCLAW_DATABASE_SCHEMA_DOCS_URL } from "../state/openclaw-schema-versions.js";
+ import { resolveRuntimeServiceCommit, VERSION } from "../version.js";
+ import { executeWithCachedStatement } from "./kysely-sync-cache-state.js";
+ import { resolveOpenClawPackageRootSync } from "./openclaw-root.js";
+diff --git a/src/sessions/session-controller.contracts.ts b/src/sessions/session-controller.contracts.ts
+index 6ac9fc72e27cf1121e283a4fdb7785f6b7af8a95..3783800d8458cb1ced3fcdd1e10a3e6403d2cf31 100644
+--- a/src/sessions/session-controller.contracts.ts
++++ b/src/sessions/session-controller.contracts.ts
+@@ -673,6 +673,8 @@ export type SessionControllerWithdrawalHold = (() => void) & {
+ export const inputCancellation = Symbol.for("openclaw.sessionControllerInputCancellation");
+ 
+ export type FollowupRun = FollowupRunPayload & {
++  /** In-process source edits bind only when this exact input gets its own running operation. */
++  bindSourceMessageRevision?: (operation: ReplyOperation, assertSourceCurrent: () => void) => void;
+   /** @internal Host-only fallback eligibility; false preserves a caller without a profile grant. */
+   sessionPrincipalTurn?: boolean;
+   run: FollowupRunPayload["run"] & {
+diff --git a/src/state/openclaw-schema-versions.ts b/src/state/openclaw-schema-versions.ts
+index 69fd5f456b3d7360c97751a0ee0ce5f63ec372d0..e26b334eb8e041d394309312dfe7705709f653c4 100644
+--- a/src/state/openclaw-schema-versions.ts
++++ b/src/state/openclaw-schema-versions.ts
+@@ -109,3 +109,7 @@ export function parsePackageOpenClawSchemaVersions(
+   }
+   return { state: 1, agent: 1 };
+ }
++
++/** User-facing guide for schema refusals; lives here so error sites avoid import cycles. */
++export const OPENCLAW_DATABASE_SCHEMA_DOCS_URL =
++  "https://docs.openclaw.ai/reference/database-schemas";
+diff --git a/src/state/openclaw-state-db-contract.ts b/src/state/openclaw-state-db-contract.ts
+index 645dba21fa7b86558ea10088a35493ab95324914..d0ccfa3255f62dca701f5c1b400c4a626158f9e7 100644
+--- a/src/state/openclaw-state-db-contract.ts
++++ b/src/state/openclaw-state-db-contract.ts
+@@ -112,9 +112,7 @@ export const LAZY_ADDITIVE_STATE_INDEXES = [
+ ] as const;
+ /** Maximum time one synchronous SQLite call may wait for a lock. */
+ export const OPENCLAW_SQLITE_BUSY_TIMEOUT_MS = 5_000;
+-/** User-facing guide for schema refusals; lives here so error sites avoid import cycles. */
+-export const OPENCLAW_DATABASE_SCHEMA_DOCS_URL =
+-  "https://docs.openclaw.ai/reference/database-schemas";
++export { OPENCLAW_DATABASE_SCHEMA_DOCS_URL } from "./openclaw-schema-versions.js";
+ 
+ /** Open shared SQLite database handle plus WAL maintenance lifecycle. */
+ export type OpenClawStateDatabase = {

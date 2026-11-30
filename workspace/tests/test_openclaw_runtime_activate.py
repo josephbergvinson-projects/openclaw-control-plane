@@ -9,6 +9,7 @@ import io
 import json
 import os
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 import plistlib
 import re
@@ -2648,21 +2649,36 @@ class UpgradeBackend(FakeBackend):
         return {"schemaVersion": 1, "status": "completed", "stateSchemaVersion": 15,
                 "agentSchemaVersion": 19, "agentDatabaseCount": 1}
 
+    def inspect_migration_access(self, release):
+        assert release in (self.fixture.predecessor, self.fixture.candidate)
+        if self.migration_failure == "credential-drift" and release == self.fixture.candidate:
+            return "2" * 64
+        return "1" * 64
+
     def verify_candidate_discord(self, release, config_path):
         assert (self.fixture.paths.candidate_state_dir / "schema.version").read_text() == "19"
         return {"origin": "bundled", "configSha256": hashlib.sha256(config_path.read_bytes()).hexdigest()}
 
 
 @pytest.fixture
-def upgrade_fixture(fixture):
+def upgrade_fixture(fixture, request):
+    same_package = getattr(request, "param", None) == "schema-only"
     chmod_tree(fixture.predecessor, True)
+    if same_package:
+        package = fixture.predecessor / "package.json"
+        declaration = json.loads(package.read_bytes())
+        declaration["openclaw"] = {"schemaVersions": {"state": 14, "agent": 17}}
+        package.write_text(json.dumps(declaration) + "\n")
     inspector = fixture.predecessor / "dist" / "infra" / "exec-approvals-inspection.js"
     inspector.parent.mkdir(parents=True)
     inspector.write_text("export function inspectExecApprovalsState() {}\n")
     chmod_tree(fixture.predecessor, False)
     chmod_tree(fixture.candidate, True)
     package = fixture.candidate / "package.json"
-    package.write_text(json.dumps({"name": "openclaw", "version": "2026.9.2",
+    version = "2026.9.2"
+    if same_package:
+        version = json.loads((fixture.predecessor / "package.json").read_bytes())["version"]
+    package.write_text(json.dumps({"name": "openclaw", "version": version,
                                    "openclaw": {"schemaVersions": {"state": 15, "agent": 19}}}) + "\n")
     # The current candidate already carries its Doctor leaf; the existing
     # UpgradeBackend owns synthetic migration behavior, not a retired export.
@@ -2688,13 +2704,148 @@ def upgrade_fixture(fixture):
     return fixture, target
 
 
-def run_upgrade(fixture, target, backend):
+def run_upgrade(fixture, target, backend, *, after_doctor=None):
     return activate_module.activate(
         fixture.paths, fixture.candidate, CANDIDATE_COMMIT, fixture.seal,
-        fixture.snapshot, backend, upgrade_config=target,
+        fixture.snapshot, backend, upgrade_config=target, upgrade_config_after_doctor=after_doctor,
     )
 
 
+@pytest.mark.parametrize("incident", [None, "wrong-input", "unexpected-root", "extra-write", "missing-input"])
+def test_native_config_migration_binds_both_reviewed_files(upgrade_fixture, incident):
+    fixture, before = upgrade_fixture
+    after = fixture.root / "reviewed-after-doctor.json"
+    expected = json.loads(before.read_bytes())
+    expected["meta"] = {"lastTouchedVersion": "2026.9.2"}
+    after.write_bytes((json.dumps(expected, indent=2) + "\n").encode())
+    after.chmod(0o400)
+    input_hash = hashlib.sha256(before.read_bytes()).hexdigest()
+    output_hash = hashlib.sha256(after.read_bytes()).hexdigest()
+
+    class ConfigMigrator(UpgradeBackend):
+        def migrate_state_once(self, release):
+            receipt = super().migrate_state_once(release)
+            file = self.fixture.paths.candidate_state_dir / "openclaw.json"
+            assert file.read_bytes() == before.read_bytes()
+            file.write_bytes(after.read_bytes() + (b"\n" if incident == "unexpected-root" else b""))
+            write = {"inputHash": input_hash, "hash": output_hash}
+            report = {"configHash": output_hash, "configInputHash": input_hash,
+                      "configFileWrites": {str(file): write}}
+            if incident == "wrong-input":
+                report["configInputHash"] = "0" * 64
+            if incident == "missing-input":
+                del report["configInputHash"]
+            if incident == "extra-write":
+                report["configFileWrites"][str(file.with_name("unreviewed.json"))] = write
+            return {**receipt, "doctor": report}
+
+    backend = ConfigMigrator(fixture)
+    result = run_upgrade(fixture, before, backend, after_doctor=after)
+    assert backend.migrations == 1
+    assert result["upgrade"]["sha256"] == input_hash
+    assert result["upgrade"]["afterDoctor"]["sha256"] == output_hash
+    if incident:
+        assert result["outcome"] == "snapshot_restore_required"
+        assert backend.gateway_boots == backend.node_boots == 0
+        assert restore(fixture, UpgradeBackend(fixture))["outcome"] == "restored"
+        assert (fixture.paths.candidate_state_dir / "openclaw.json").read_bytes() == fixture.config_bytes
+    else:
+        assert result["outcome"] == "activated"
+        assert result["verification"]["recoveredInvariants"]["config"]["sha256"] == output_hash
+        repeated = UpgradeBackend(fixture)
+        assert run_upgrade(fixture, before, repeated, after_doctor=after) == result
+        assert repeated.migrations == repeated.gateway_boots == repeated.node_boots == 0
+        after.chmod(0o600)
+        after.write_bytes(after.read_bytes() + b"\n")
+        after.chmod(0o400)
+        with pytest.raises(activate_module.ActivationError, match="upgrade binding drift"):
+            run_upgrade(fixture, before, repeated, after_doctor=after)
+
+
+@pytest.mark.parametrize("incident", [None, "outside-run", "operator-setting", "false-receipt", "after-boot-edit"])
+def test_doctor_wizard_timestamp_stays_bound_to_the_native_write(upgrade_fixture, incident):
+    fixture, before = upgrade_fixture
+    config = json.loads(before.read_bytes())
+    config["wizard"] = {"lastRunAt": "2025-01-01T00:00:00.000Z", "lastRunCommand": "doctor"}
+    after = fixture.root / "reviewed-wizard-output.json"
+    after.write_bytes((json.dumps(config, indent=2) + "\n").encode())
+    after.chmod(0o400)
+    actual_file = fixture.paths.candidate_state_dir / "openclaw.json"
+
+    class WizardDoctor(UpgradeBackend):
+        def migrate_state_once(self, release):
+            result = super().migrate_state_once(release)
+            config["wizard"]["lastRunAt"] = (
+                "2025-02-01T00:00:00.000Z" if incident == "outside-run" else
+                datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            )
+            if incident == "operator-setting":
+                config["agents"] = {"defaults": {"ownerPermissionMode": "restricted"}}
+            actual_file.write_bytes((json.dumps(config, indent=2) + "\n").encode())
+            output_hash = hashlib.sha256((after if incident == "false-receipt" else actual_file).read_bytes()).hexdigest()
+            return {**result, "doctor": {"configInputHash": hashlib.sha256(before.read_bytes()).hexdigest(),
+                                        "configHash": output_hash}}
+
+    backend = WizardDoctor(fixture)
+    result = run_upgrade(fixture, before, backend, after_doctor=after)
+    if incident in {"outside-run", "operator-setting", "false-receipt"}:
+        assert result["outcome"] == "snapshot_restore_required"
+        assert backend.node_boots == backend.gateway_boots == 0
+        assert restore(fixture, UpgradeBackend(fixture))["outcome"] == "restored"
+        assert actual_file.read_bytes() == fixture.config_bytes
+        return
+    assert result["outcome"] == "activated"
+    assert result["verification"]["recoveredInvariants"]["config"]["sha256"] == hashlib.sha256(actual_file.read_bytes()).hexdigest()
+    assert actual_file.read_bytes() != after.read_bytes()
+    if incident == "after-boot-edit":
+        actual_file.write_bytes(actual_file.read_bytes() + b" ")
+        with pytest.raises(activate_module.ActivationError, match="other reviewed config bytes"):
+            run_upgrade(fixture, before, UpgradeBackend(fixture), after_doctor=after)
+    else:
+        repeat = UpgradeBackend(fixture)
+        assert run_upgrade(fixture, before, repeat, after_doctor=after) == result
+        assert repeat.migrations == repeat.gateway_boots == repeat.node_boots == 0
+
+
+@pytest.mark.parametrize("original,target,required", [
+    ({"state": 20, "agent": 24}, {"state": 20, "agent": 24}, False),
+    ({"state": 20, "agent": 24}, {"state": 20, "agent": 25}, True),
+    ({"state": 20, "agent": 24}, {"state": 21, "agent": 24}, True),
+    (None, None, False),
+    (None, {"state": 20, "agent": 25}, True),
+])
+def test_schema_upgrade_classification_preserves_legacy_and_same_schema(tmp_path, original, target, required):
+    records = []
+    for name, versions in (("original", original), ("target", target)):
+        root = tmp_path.resolve() / name
+        root.mkdir()
+        package = {"name": "openclaw", "version": "2026.10.4"}
+        if versions is not None:
+            package["openclaw"] = {"schemaVersions": versions}
+        file = root / "package.json"
+        file.write_text(json.dumps(package) + "\n")
+        file.chmod(0o444)
+        records.append({"path": str(root), "packageVersion": "2026.10.4"})
+    assert activate_module.requires_native_upgrade(records[1], records[0]) is required
+
+
+def test_same_package_schema_downgrade_requires_matching_snapshot_restore(tmp_path):
+    records = []
+    for name, agent in (("original", 25), ("target", 24)):
+        root = tmp_path.resolve() / name
+        root.mkdir()
+        file = root / "package.json"
+        file.write_text(json.dumps({
+            "name": "openclaw", "version": "2026.10.4",
+            "openclaw": {"schemaVersions": {"state": 20, "agent": agent}},
+        }) + "\n")
+        file.chmod(0o444)
+        records.append({"path": str(root), "packageVersion": "2026.10.4"})
+    with pytest.raises(activate_module.ActivationError, match="schema downgrade requires stopped snapshot"):
+        activate_module.requires_native_upgrade(records[1], records[0])
+
+
+@pytest.mark.parametrize("upgrade_fixture", ["package-version", "schema-only"], indirect=True)
 def test_upgrade_preserves_old_snapshot_and_uses_native_readers_in_schema_order(upgrade_fixture):
     fixture, target = upgrade_fixture
     backend = UpgradeBackend(fixture)
@@ -2702,6 +2853,7 @@ def test_upgrade_preserves_old_snapshot_and_uses_native_readers_in_schema_order(
     assert result["outcome"] == "activated"
     assert backend.migrations == backend.gateway_boots == backend.node_boots == 1
     assert backend.inspected_releases == [fixture.predecessor, fixture.candidate, fixture.candidate]
+    assert result["migration"]["stoppedAccessUnchanged"] is True
     assert result["snapshot"]["recoveredInvariants"]["config"]["sha256"] == hashlib.sha256(fixture.config_bytes).hexdigest()
     assert result["verification"]["recoveredInvariants"]["config"]["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
     assert result["firstBootAttempted"] is True
@@ -2711,7 +2863,7 @@ def test_upgrade_preserves_old_snapshot_and_uses_native_readers_in_schema_order(
     assert repeated.migrations == repeated.gateway_boots == repeated.node_boots == 0
 
 
-@pytest.mark.parametrize("failure", ["partial", "invalid-config", "config-drift", "auth-drift"])
+@pytest.mark.parametrize("failure", ["partial", "invalid-config", "config-drift", "auth-drift", "credential-drift"])
 def test_upgrade_migration_failure_is_fenced_before_boot_and_restorable(upgrade_fixture, failure):
     fixture, target = upgrade_fixture
     backend = UpgradeBackend(fixture, migration_failure=failure)
@@ -2750,6 +2902,7 @@ def test_upgrade_config_write_occurs_after_fence_and_failure_is_restorable(monke
 
 
 @pytest.mark.parametrize("after_success", [False, True])
+@pytest.mark.parametrize("upgrade_fixture", ["package-version", "schema-only"], indirect=True)
 def test_upgrade_restore_after_boot_preserves_effects_and_does_not_replay(upgrade_fixture, after_success):
     fixture, target = upgrade_fixture
     backend = UpgradeBackend(fixture, gateway_failure=not after_success)
@@ -2895,7 +3048,11 @@ def test_native_migration_invoker_uses_one_native_doctor_and_protected_result(mo
         assert env["OPENCLAW_CONFIG_PATH"] == str(fixture.paths.candidate_state_dir / "openclaw.json")
         assert env["XDG_CACHE_HOME"] == str(fixture.paths.candidate_state_dir / ".cache")
         assert env["OPENCLAW_LOG_LEVEL"] == "silent"
-        assert env["OPENCLAW_UPDATE_IN_PROGRESS"] == "1"
+        assert env["OPENCLAW_UPDATE_IN_PROGRESS"] == env["OPENCLAW_UPDATE_POST_CORE_CONVERGENCE"] == "1"
+        assert env["OPENCLAW_UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE"] == "1"
+        assert env["OPENCLAW_UPDATE_PARENT_SUPPORTS_GATEWAY_RESTART"] == "1"
+        assert env["OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_ACTIVATION"] == "0"
+        assert env["OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_SERVICE_REPAIR"] == "0"
         assert "OPENCLAW_MIGRATION_ENTRYPOINT" not in env
         assert env["OPENCLAW_SUPERVISOR_MODE"] == env["OPENCLAW_SERVICE_REPAIR_POLICY"] == "external"
         if "OPENCLAW_NATIVE_SECURITY_SDK" in env:
@@ -5797,3 +5954,27 @@ def test_legacy_node_precondition_fails_forward_cli_before_any_stop_or_write(
     assert before == (os.readlink(item.paths.node_alias), item.paths.gateway_plist.read_bytes(),
                       item.paths.node_plist.read_bytes(), os.readlink(item.paths.current_link))
     assert not activate_module._start_fence_path(item.paths).exists()
+
+
+@pytest.mark.parametrize("exit_code,stdout,stderr,fall_back", [
+    (78, b"", b"", True), (78, b"_", b"", False), (78, b"", b"_", False),
+    (1, b"", b"", False),
+])
+def test_stable_approval_reader_accepts_only_the_specific_native_dispatch(
+    fixture, monkeypatch, exit_code, stdout, stderr, fall_back,
+):
+    backend = activate_module.SystemBackend(fixture.paths, fixture.legacy_exec_approvals_path)
+    monkeypatch.setattr(activate_module, "run_bounded", lambda argv, *a, **kw:
+                        command_result(argv, returncode=exit_code, stdout=stdout, stderr=stderr))
+    seen = []
+    def read_stable(release, inspector):
+        seen.append((release, inspector))
+        return approval_report()
+    monkeypatch.setattr(backend, "_inspect_stable_approvals", read_stable)
+    if fall_back:
+        assert backend.inspect_exec_approvals(fixture.candidate) == approval_report()
+        assert seen == [(fixture.candidate, fixture.candidate / "dist/plugin-sdk/exec-approvals-runtime.js")]
+    else:
+        with pytest.raises(activate_module.ActivationError, match="candidate exec approvals inspection failed"):
+            backend.inspect_exec_approvals(fixture.candidate)
+        assert not seen

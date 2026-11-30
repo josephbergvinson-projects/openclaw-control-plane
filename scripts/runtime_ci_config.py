@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import re
@@ -25,6 +26,9 @@ def load_ci_config(manifest: dict) -> dict[str, str]:
 
 
 if __name__ == "__main__":
-    manifest = json.loads((Path(__file__).resolve().parents[1] / "runtime/manifest.json").read_text())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--package-dir", type=Path, default=Path(__file__).resolve().parents[1] / "runtime")
+    args = parser.parse_args()
+    manifest = json.loads((args.package_dir / "manifest.json").read_text(encoding="utf-8"))
     for key, value in load_ci_config(manifest).items():
         print(f"{key}={value}")

@@ -35,6 +35,19 @@ class RepositoryTests(unittest.TestCase):
         findings.extend(VALIDATOR.validate_headings())
         self.assertEqual([], [finding.render() for finding in findings])
 
+    def test_versioned_release_requires_its_own_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "scripts/reconstruct_runtime.py").write_bytes(
+                (ROOT / "scripts/reconstruct_runtime.py").read_bytes())
+            versioned = root / "runtime/releases/2026.11.12"
+            versioned.mkdir(parents=True)
+            with patch.object(VALIDATOR, "ROOT", root), patch.object(VALIDATOR, "REQUIRED", set()):
+                findings = VALIDATOR.validate_tree()
+            self.assertTrue(any(f.path == versioned / "manifest.json" and
+                                "invalid reconstruction package" in f.label for f in findings))
+
     def test_documentation_is_contiguously_numbered(self) -> None:
         numbers = sorted(
             int(match.group(1))

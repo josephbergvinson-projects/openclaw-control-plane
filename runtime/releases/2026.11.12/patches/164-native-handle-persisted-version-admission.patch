@@ -1,0 +1,770 @@
+diff --git a/src/infra/sqlite-clean-close-seal.ts b/src/infra/sqlite-clean-close-seal.ts
+index f9e1a361c887602350b751521b1bfe774393bc9a..787d158ce16febf64adf8b82a818725ef648a842 100644
+--- a/src/infra/sqlite-clean-close-seal.ts
++++ b/src/infra/sqlite-clean-close-seal.ts
+@@ -47,19 +47,6 @@ function hasNoJournal(pathname: string): boolean {
+   });
+ }
+ 
+-/** Verify the file state covered by a previously authenticated seal without rereading its facts. */
+-export function isSqliteSealedFileCurrent(
+-  pathname: string,
+-  file: BigIntStats,
+-  sealed: BigIntStats,
+-): boolean {
+-  try {
+-    return file.size === sealed.size && file.mtimeNs === sealed.mtimeNs && hasNoJournal(pathname);
+-  } catch {
+-    return false;
+-  }
+-}
+-
+ function decodeSeal(
+   bytes: string,
+   file: BigIntStats,
+diff --git a/src/infra/sqlite-database-admission-descriptor.ts b/src/infra/sqlite-database-admission-descriptor.ts
+index 1cb1882d2d1f7616ec66b9a83d1176fc3bb1c00d..ac1cab5901edc7262bbb0b6d2291f684fc7d6612 100644
+--- a/src/infra/sqlite-database-admission-descriptor.ts
++++ b/src/infra/sqlite-database-admission-descriptor.ts
+@@ -38,7 +38,7 @@ export function resolveSqliteDatabaseFilePath(location: string): string {
+ 
+ /** Physical admission uses the existing host registry and its single restart-proof owner. */
+ export function createSqliteDatabaseDescriptorOwner(
+-  seals: Pick<SqliteDatabaseCleanCloseSeals, "load" | "markLoaded" | "isLoaded" | "recheckFile">,
++  seals: Pick<SqliteDatabaseCleanCloseSeals, "load" | "markLoaded" | "isLoaded">,
+ ) {
+   /** Private staging owners await this before dispatching any native consumer of the file.
+    * Sync public/offline callers retain their existing entry; they must not open this private token
+@@ -97,7 +97,7 @@ export function createSqliteDatabaseDescriptorOwner(
+         params.assertCurrent();
+         const record = state.registry.retainDescriptor(canonical, descriptor, opened);
+         installed = true;
+-        seals.load(record, { seal, refusal, file: opened });
++        seals.load(record, { seal, refusal });
+       } catch (error) {
+         // Before publication, this private owner has not dispatched a native user.
+         // An unexpected inode keeps the existing retain path's no-close policy.
+@@ -266,7 +266,7 @@ export function createSqliteDatabaseDescriptorOwner(
+           : state.registry.retainDescriptor(physical.canonicalPath, descriptor, opened);
+       state.registry.observeLocation(filename, record.identity);
+       if (exists) {
+-        seals.load(record, { seal, refusal, file: opened });
++        seals.load(record, { seal, refusal });
+       } else {
+         seals.markLoaded(record);
+       }
+@@ -442,10 +442,6 @@ export function createSqliteDatabaseDescriptorOwner(
+         return undefined;
+       }
+       const observed = identity(file);
+-      const custody = state.registry.descriptors.get(observed);
+-      if (custody) {
+-        seals.recheckFile(custody, state.registry.records.get(observed), file);
+-      }
+       state.registry.observeLocation(filename, observed);
+       return observed;
+     } catch (error) {
+diff --git a/src/infra/sqlite-database-admission-seal.ts b/src/infra/sqlite-database-admission-seal.ts
+index bcdce7aaa86c2075224260437a2dbc6ebdee836d..44b501ced1da39f20fe4631c1d8b744ccedbc86d 100644
+--- a/src/infra/sqlite-database-admission-seal.ts
++++ b/src/infra/sqlite-database-admission-seal.ts
+@@ -1,12 +1,14 @@
+-import fs, { type BigIntStats } from "node:fs";
++import fs from "node:fs";
+ import type { DatabaseSync } from "node:sqlite";
+ import { threadId } from "node:worker_threads";
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import { hasPendingAgentStartupColumns } from "../state/openclaw-agent-db-additive-columns.js";
+-import { sqliteDatabaseSealSchemaFor } from "../state/openclaw-database-seal-schema.js";
++import {
++  matchesRetainedDatabaseVersions,
++  sqliteDatabaseSealSchemaFor,
++} from "../state/openclaw-database-seal-schema.js";
+ import {
+   invalidateSqliteCleanCloseSeal,
+-  isSqliteSealedFileCurrent,
+   readSqliteCleanCloseSeal,
+   writeSqliteCleanCloseSeal,
+ } from "./sqlite-clean-close-seal.js";
+@@ -105,32 +107,6 @@ export class SqliteDatabaseCleanCloseSeals {
+     SharedArrayBuffer
+   >();
+ 
+-  private readonly sealedFiles = new WeakMap<SqliteDatabaseDescriptorCustody, BigIntStats>();
+-
+-  recheckFile(
+-    custody: SqliteDatabaseDescriptorCustody,
+-    record: Admission | undefined,
+-    file: BigIntStats,
+-  ): void {
+-    const sealed = this.sealedFiles.get(custody);
+-    if (!sealed || isSqliteSealedFileCurrent(custody.location, file, sealed)) {
+-      return;
+-    }
+-    this.sealedFiles.delete(custody);
+-    const previous = this.loaded.get(custody);
+-    if (previous) {
+-      Atomics.store(new Int32Array(previous), SqliteDatabaseGenerationSlot.sealPresent, 0);
+-    }
+-    for (const fact of custody.facts.values()) {
+-      Atomics.store(new Int32Array(fact.current), 0, 0);
+-    }
+-    if (record) {
+-      Atomics.store(new Int32Array(record.generation), SqliteDatabaseGenerationSlot.sealPresent, 0);
+-      revokeSqliteDatabaseAdmissionFacts(record);
+-      record.cleanCloseRefusal = "file-mismatch";
+-    }
+-  }
+-
+   constructor(
+     private readonly publishFact: (
+       record: Admission,
+@@ -146,6 +122,25 @@ export class SqliteDatabaseCleanCloseSeals {
+     },
+   ) {}
+ 
++  recheckVersions(database: DatabaseSync, record: Admission): void {
++    if (matchesRetainedDatabaseVersions(database, record.facts)) {
++      return;
++    }
++    const custody = this.references.descriptor(record);
++    if (custody) {
++      const previous = this.loaded.get(custody);
++      if (previous) {
++        Atomics.store(new Int32Array(previous), SqliteDatabaseGenerationSlot.sealPresent, 0);
++      }
++      for (const fact of custody.facts.values()) {
++        Atomics.store(new Int32Array(fact.current), 0, 0);
++      }
++    }
++    Atomics.store(new Int32Array(record.generation), SqliteDatabaseGenerationSlot.sealPresent, 0);
++    revokeSqliteDatabaseAdmissionFacts(record);
++    record.cleanCloseRefusal = "file-mismatch";
++  }
++
+   isLoaded(custody: SqliteDatabaseDescriptorCustody): boolean {
+     return this.loaded.has(custody);
+   }
+@@ -167,7 +162,6 @@ export class SqliteDatabaseCleanCloseSeals {
+     record: Admission,
+     prepared?: {
+       seal: ReturnType<typeof readSqliteCleanCloseSeal>;
+-      file: BigIntStats;
+       refusal?: import("./sqlite-clean-close-seal.js").SqliteCleanCloseSealRefusal;
+     },
+   ): void {
+@@ -187,12 +181,15 @@ export class SqliteDatabaseCleanCloseSeals {
+       if (prepared?.refusal) {
+         record.cleanCloseRefusal = prepared.refusal;
+       }
+-      const file = prepared?.file ?? fs.fstatSync(record.descriptor, { bigint: true });
+       const seal = prepared
+         ? prepared.seal
+-        : readSqliteCleanCloseSeal(record.location, file, (reason) => {
+-            record.cleanCloseRefusal = reason;
+-          });
++        : readSqliteCleanCloseSeal(
++            record.location,
++            fs.fstatSync(record.descriptor, { bigint: true }),
++            (reason) => {
++              record.cleanCloseRefusal = reason;
++            },
++          );
+       if (!seal || typeof seal.facts !== "string") {
+         return;
+       }
+@@ -269,10 +266,6 @@ export class SqliteDatabaseCleanCloseSeals {
+         record.cleanCloseRefusal = "schema-mismatch";
+         return;
+       }
+-      const descriptor = this.references.descriptor(record);
+-      if (descriptor) {
+-        this.sealedFiles.set(descriptor, file);
+-      }
+       delete record.cleanCloseRefusal;
+       for (const [name, schemaDependent, value] of facts) {
+         this.publishFact(
+@@ -293,10 +286,6 @@ export class SqliteDatabaseCleanCloseSeals {
+   invalidate(location: string, record?: Admission): void {
+     invalidateSqliteCleanCloseSeal(record?.location ?? location);
+     if (record) {
+-      const descriptor = this.references.descriptor(record);
+-      if (descriptor) {
+-        this.sealedFiles.delete(descriptor);
+-      }
+       Atomics.store(new Int32Array(record.generation), SqliteDatabaseGenerationSlot.sealPresent, 0);
+     }
+   }
+@@ -376,10 +365,6 @@ export class SqliteDatabaseCleanCloseSeals {
+           SqliteDatabaseGenerationSlot.sealPresent,
+           written ? 1 : 0,
+         );
+-        const descriptor = this.references.descriptor(record);
+-        if (written && descriptor) {
+-          this.sealedFiles.set(descriptor, file);
+-        }
+         return written;
+       } catch {
+         // Sealing is an optimization after successful native disposal.
+diff --git a/src/infra/sqlite-database-admission.ts b/src/infra/sqlite-database-admission.ts
+index 51228771098892e4a941839484834c0bccf19b9a..9d3f4290ee96fa4137489cdc89189518865c3f03 100644
+--- a/src/infra/sqlite-database-admission.ts
++++ b/src/infra/sqlite-database-admission.ts
+@@ -259,6 +259,9 @@ function retainConnection(database: DatabaseSync, record: Admission): Admission
+         if (retirement === 0) {
+           state.connections.set(database, current);
+           retained = true;
++          // A cold descriptor may load its restart proof only on this first native read.
++          // Active handles return their admitted record without repeating the version read.
++          seals.recheckVersions(database, current);
+           return current;
+         }
+         if (retirement !== 2) {
+diff --git a/src/infra/sqlite-user-version.ts b/src/infra/sqlite-user-version.ts
+index 5b0f2ffc2f9e5cd22be599898ea983b3b2f7391b..2b4f7a04d89931955970d2a2b5f86eeaeb4d0d1c 100644
+--- a/src/infra/sqlite-user-version.ts
++++ b/src/infra/sqlite-user-version.ts
+@@ -32,6 +32,39 @@ export function readSqliteUserVersion(db: DatabaseSync): number {
+   return Number(row?.user_version ?? 0);
+ }
+ 
++/** Read the published header and owner row from the same physical snapshot. */
++export function readSqliteAgentVersionMarkers(database: DatabaseSync) {
++  return executeWithCachedStatement(
++    database,
++    "SELECT user_version, schema_version AS marker, agent_id, role FROM pragma_user_version, schema_meta WHERE meta_key = 'primary'",
++    [],
++    (statement) => statement.get(),
++  );
++}
++
++/** Earlier shared schemas can omit the content table or both metadata tables. */
++export function readSqliteStateVersionMarkers(
++  database: DatabaseSync,
++  layout: {
++    hasOwner: boolean;
++    hasContent: boolean;
++    contentKey: string;
++  },
++) {
++  const parameters = layout.hasContent ? [layout.contentKey] : [];
++  return executeWithCachedStatement(
++    database,
++    `SELECT user_version, catalog.schema_version AS cookie,
++       ${layout.hasOwner ? "owner.role, owner.schema_version AS marker" : "NULL AS role, NULL AS marker"},
++       ${layout.hasContent ? "content.state_key, content.value_json" : "NULL AS state_key, NULL AS value_json"}
++     FROM pragma_user_version CROSS JOIN pragma_schema_version AS catalog
++     ${layout.hasOwner ? "JOIN schema_meta AS owner ON owner.meta_key = 'primary'" : ""}
++     ${layout.hasContent ? "LEFT JOIN config_machine_state AS content ON content.state_key = ?" : ""}`,
++    parameters,
++    (statement) => statement.get(...parameters),
++  );
++}
++
+ export function readSqliteWriterAppVersion(database: EngineConnection): string | undefined {
+   try {
+     // Schema inspection stays independent of Kysely's runtime graph so even native startup can refuse.
+diff --git a/src/state/database-preflight-fixtures.test-support.ts b/src/state/database-preflight-fixtures.test-support.ts
+index fc77dc8a3dff460df7c88ff49a568b2501ec6ec6..4b006043642acc2dbdc68f05f60fbcb28b45c5de 100644
+--- a/src/state/database-preflight-fixtures.test-support.ts
++++ b/src/state/database-preflight-fixtures.test-support.ts
+@@ -44,6 +44,49 @@ export function databaseFixture(dir: string, extraEnv?: NodeJS.ProcessEnv) {
+   };
+ }
+ 
++export const unusableRestartProofs = ["missing", "incomplete", "unreadable"] as const;
++
++export function installUnusableRestartProof(
++  pathname: string,
++  kind: (typeof unusableRestartProofs)[number],
++): Disposable {
++  const sidecar = `${pathname}.seal`;
++  fs.rmSync(sidecar, { force: true });
++  if (kind !== "missing") {
++    fs.writeFileSync(sidecar, "{");
++  }
++  if (kind !== "unreadable") {
++    return { [Symbol.dispose]() {} };
++  }
++  const read = fs.readFileSync;
++  const mocked = vi.spyOn(fs, "readFileSync").mockImplementation(
++    new Proxy(read, {
++      apply(fn, receiver, args) {
++        if (args[0] === sidecar) {
++          throw Object.assign(new Error("seal read denied"), { code: "EACCES" });
++        }
++        return Reflect.apply(fn, receiver, args);
++      },
++    }),
++  );
++  if (process.platform !== "win32") {
++    fs.chmodSync(sidecar, 0);
++  }
++  let restored = false;
++  return {
++    [Symbol.dispose]() {
++      if (restored) {
++        return;
++      }
++      restored = true;
++      mocked.mockRestore();
++      if (process.platform !== "win32" && fs.existsSync(sidecar)) {
++        fs.chmodSync(sidecar, 0o600);
++      }
++    },
++  };
++}
++
+ export const supportedVersions = { state, agent };
+ export const compatible = { incompatible: [], indeterminate: [] };
+ 
+diff --git a/src/state/openclaw-database-preflight.startup-integrity.test.ts b/src/state/openclaw-database-preflight.startup-integrity.test.ts
+index a603d958dd2ce0d0ef0b8d6590796dcd12263ce4..53914758331efd6acc093e0364ef270e4fe1d7bf 100644
+--- a/src/state/openclaw-database-preflight.startup-integrity.test.ts
++++ b/src/state/openclaw-database-preflight.startup-integrity.test.ts
+@@ -34,6 +34,8 @@ import {
+   expectFiles,
+   openRawDatabase,
+   rejectSnapshot,
++  unusableRestartProofs,
++  installUnusableRestartProof,
+ } from "./database-preflight-fixtures.test-support.js";
+ import {
+   openOpenClawAgentDatabaseReadOnly,
+@@ -152,36 +154,40 @@ it("cold-loads a compatible storage seal without validation SQL or snapshots", a
+   expect(readSqliteDatabaseCleanClose(agentPath)).toBe(true);
+ });
+ 
+-it("checks an unsealed closed WAL agent at live startup without a private copy", async () => {
+-  const fixture = databaseFixture(tempDirs.make("openclaw-live-closed-wal-"));
+-  const { path: agentPath } = fixture.agent();
+-  closeDatabases();
+-  const mutation = openRawDatabase(agentPath);
+-  mutation.exec(`
++it.each(unusableRestartProofs)(
++  "checks a closed WAL agent with %s restart proof at live startup without a private copy",
++  async (proof) => {
++    const fixture = databaseFixture(tempDirs.make("openclaw-live-closed-wal-"));
++    const { path: agentPath } = fixture.agent();
++    closeDatabases();
++    const mutation = openRawDatabase(agentPath);
++    mutation.exec(`
+     CREATE TABLE integrity_probe_parent(id INTEGER PRIMARY KEY);
+     CREATE TABLE integrity_probe_child(parent_id INTEGER REFERENCES integrity_probe_parent(id));
+   `);
+-  mutation.close();
+-  retireSqliteDatabaseAdmissionForPath(agentPath);
+-  expect(readSqliteDatabaseCleanClose(agentPath)).toBe(false);
+-  expectFiles([`${agentPath}-wal`, `${agentPath}-shm`], false);
+-  const snapshot = rejectSnapshot(agentPath, "No space for a full agent database snapshot");
+-  const onAgentInspection = vi.fn();
+-  await expect(
+-    withLiveStateReads(() => fixture.ready(undefined, "gateway-startup", { onAgentInspection })),
+-  ).resolves.toBeUndefined();
+-  expect(onAgentInspection).toHaveBeenLastCalledWith(
+-    expect.objectContaining({ schemaSnapshotCount: 0 }),
+-  );
+-  const corrupt = openRawDatabase(agentPath);
+-  corrupt.exec("PRAGMA foreign_keys = OFF; INSERT INTO integrity_probe_child VALUES (42);");
+-  corrupt.close();
+-  await expect(withLiveStateReads(() => fixture.ready())).rejects.toMatchObject({
+-    name: "SqliteIntegrityError",
+-    message: expect.stringContaining(`foreign_key_check failed for ${agentPath}`),
+-  });
+-  expect(snapshot.mock.calls.filter(([pathname]) => pathname === agentPath)).toEqual([]);
+-});
++    mutation.close();
++    retireSqliteDatabaseAdmissionForPath(agentPath);
++    using _sidecar = installUnusableRestartProof(agentPath, proof);
++    expect(readSqliteDatabaseCleanClose(agentPath)).toBe(false);
++    expectFiles([`${agentPath}-wal`, `${agentPath}-shm`], false);
++    const snapshot = rejectSnapshot(agentPath, "No space for a full agent database snapshot");
++    const onAgentInspection = vi.fn();
++    await expect(
++      withLiveStateReads(() => fixture.ready(undefined, "gateway-startup", { onAgentInspection })),
++    ).resolves.toBeUndefined();
++    expect(onAgentInspection).toHaveBeenLastCalledWith(
++      expect.objectContaining({ schemaSnapshotCount: 0 }),
++    );
++    const corrupt = openRawDatabase(agentPath);
++    corrupt.exec("PRAGMA foreign_keys = OFF; INSERT INTO integrity_probe_child VALUES (42);");
++    corrupt.close();
++    await expect(withLiveStateReads(() => fixture.ready())).rejects.toMatchObject({
++      name: "SqliteIntegrityError",
++      message: expect.stringContaining(`foreign_key_check failed for ${agentPath}`),
++    });
++    expect(snapshot.mock.calls.filter(([pathname]) => pathname === agentPath)).toEqual([]);
++  },
++);
+ 
+ it("admits every previously sealed same-version agent before transcript readers run", async () => {
+   const fixture = databaseFixture(tempDirs.make("startup-additive-seal-"));
+diff --git a/src/state/openclaw-database-seal-schema.ts b/src/state/openclaw-database-seal-schema.ts
+index 2ba0581af08d5a6cc6d38a60fc288252d743683c..0abff2655a2b270ad4a697e03fd91dba5d19f660 100644
+--- a/src/state/openclaw-database-seal-schema.ts
++++ b/src/state/openclaw-database-seal-schema.ts
+@@ -1,13 +1,23 @@
+ import { createHash } from "node:crypto";
++import type { DatabaseSync } from "node:sqlite";
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import {
+   captureSqliteNativeRuntimeAdmission,
+   requireNodeSqlite,
+ } from "../infra/sqlite-native-runtime.js";
++import {
++  readSqliteAgentVersionMarkers,
++  readSqliteStateVersionMarkers,
++} from "../infra/sqlite-user-version.js";
+ import { OPENCLAW_AGENT_SCHEMA_SQL } from "./openclaw-agent-schema.js";
+ import {
+   OPENCLAW_AGENT_SCHEMA_VERSION,
+   OPENCLAW_STATE_SCHEMA_VERSION,
+ } from "./openclaw-schema-versions.js";
++import {
++  CONTENT_VERSION_KEY,
++  parseStateSchemaContentVersion,
++} from "./openclaw-state-schema-content-version.js";
+ import { OPENCLAW_STATE_SCHEMA_SQL } from "./openclaw-state-schema.js";
+ 
+ // Advance for code-only migrations, validation rules, or serialized fact changes.
+@@ -62,3 +72,71 @@ export function sqliteDatabaseSealSchemaFor(kind: "agent" | "state" | "other") {
+     },
+   };
+ }
++
++/** Trusted physical identity alone does not establish version compatibility across a native close. */
++export function matchesRetainedDatabaseVersions(
++  database: DatabaseSync,
++  facts: ReadonlyMap<string, { value: unknown }>,
++): boolean {
++  const schema = facts.get("sqlite-schema")?.value;
++  const agent = facts.get("agent.schema-metadata")?.value;
++  const state = facts.get("state.schema-version")?.value;
++  if (!isRecord(schema)) {
++    return true;
++  }
++  try {
++    // The header and each stored marker come from one native SQLite snapshot. A WAL
++    // commit that changes only a marker can leave both file timestamps and header bytes intact.
++    if (isRecord(agent)) {
++      const row = readSqliteAgentVersionMarkers(database);
++      return (
++        row !== undefined &&
++        row.user_version === schema.userVersion &&
++        row.marker === agent.schemaVersion &&
++        row.agent_id === agent.agentId &&
++        row.role === agent.role
++      );
++    }
++    if (isRecord(state)) {
++      if (!(schema.tables instanceof Set)) {
++        return false;
++      }
++      // Supported early and checkpoint-only stores can omit either metadata table.
++      // Compare the catalog cookie in the same snapshot before trusting its layout.
++      const hasOwner = schema.tables.has("schema_meta");
++      const hasContent = schema.tables.has("config_machine_state");
++      const row = readSqliteStateVersionMarkers(database, {
++        hasOwner,
++        hasContent,
++        contentKey: CONTENT_VERSION_KEY,
++      });
++      if (
++        !row ||
++        row.cookie !== schema.schemaVersion ||
++        typeof row.user_version !== "number" ||
++        row.user_version !== schema.userVersion ||
++        row.user_version !== state.userVersion ||
++        (hasOwner && (row.marker !== row.user_version || row.role !== "global")) ||
++        typeof state.contentVersion !== "number"
++      ) {
++        return false;
++      }
++      const marker =
++        row.state_key === null
++          ? undefined
++          : typeof row.value_json === "string"
++            ? row.value_json
++            : null;
++      // Shared state publishes an effective floor. A current header can legitimately
++      // have no content row, and publication may defer the header behind its content.
++      return (
++        Math.max(row.user_version, parseStateSchemaContentVersion(marker)) ===
++        Math.max(row.user_version, state.contentVersion)
++      );
++    }
++    return true;
++  } catch {
++    // The existing admission owner reads the layout and reports its canonical diagnostic.
++    return false;
++  }
++}
+diff --git a/src/state/openclaw-database-writer-reopen.test.ts b/src/state/openclaw-database-writer-reopen.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..16611443213c359b2cd52bf61ba5130597cd54a6
+--- /dev/null
++++ b/src/state/openclaw-database-writer-reopen.test.ts
+@@ -0,0 +1,140 @@
++import fs from "node:fs";
++import path from "node:path";
++import { afterEach, expect, it, vi } from "vitest";
++import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
++import * as nodeSqlite from "../infra/node-sqlite.js";
++import { retireSqliteDatabaseAdmissionForPath } from "../infra/sqlite-database-admission.js";
++import {
++  closeDatabases,
++  databaseFixture,
++  supportedVersions,
++  unusableRestartProofs,
++  installUnusableRestartProof,
++} from "./database-preflight-fixtures.test-support.js";
++import { closeOpenClawAgentDatabaseByPath } from "./openclaw-agent-db.js";
++import { closeOpenClawStateDatabaseByPath } from "./openclaw-state-db-cache.js";
++
++const dirs = useAutoCleanupTempDirTracker((clean) =>
++  afterEach(() => {
++    closeDatabases();
++    clean();
++  }),
++);
++const sqlite = nodeSqlite.requireNodeSqlite();
++
++function writer(kind: "state" | "agent") {
++  const base = databaseFixture(dirs.make("native-writer-proof-"));
++  return {
++    pathname: kind === "agent" ? base.agentPath() : base.statePath,
++    open: kind === "agent" ? base.agent : base.state,
++    close: kind === "agent" ? closeOpenClawAgentDatabaseByPath : closeOpenClawStateDatabaseByPath,
++  };
++}
++
++function observeNativeWriterReads(pathname: string) {
++  const full: string[] = [];
++  const versions: string[] = [];
++  // oxlint-disable-next-line typescript/unbound-method -- Forward the actual native receiver through the proxy.
++  const prepare = sqlite.DatabaseSync.prototype.prepare;
++  const preparing = vi.spyOn(sqlite.DatabaseSync.prototype, "prepare").mockImplementation(
++    new Proxy(prepare, {
++      apply(open, db, [sql]: [string]) {
++        const statement = Reflect.apply(open, db, [sql]);
++        const integrity = /^PRAGMA integrity_check(?:\(2147483647\))?;$/iu.test(sql);
++        if (
++          (integrity ||
++            (sql.startsWith("SELECT user_version,") && sql.includes("FROM pragma_user_version"))) &&
++          db.location() === pathname
++        ) {
++          if (integrity) {
++            statement.all = new Proxy(statement.all, {
++              apply(all, receiver, args) {
++                const rows = Reflect.apply(all, receiver, args);
++                full.push(sql);
++                return rows;
++              },
++            });
++          } else {
++            statement.get = new Proxy(statement.get, {
++              apply(get, receiver, args) {
++                const row = Reflect.apply(get, receiver, args);
++                versions.push(sql);
++                return row;
++              },
++            });
++          }
++        }
++        return statement;
++      },
++    }),
++  );
++  return { full, versions, [Symbol.dispose]: () => preparing.mockRestore() };
++}
++
++it.each(unusableRestartProofs)(
++  "checks a copied state store with %s restart proof before using it",
++  (proof) => {
++    const original = writer("state");
++    const pathname = original.open().path;
++    expect(original.close(pathname)).toBe(true);
++    const copied = writer("state");
++    fs.mkdirSync(path.dirname(copied.pathname), { recursive: true });
++    fs.copyFileSync(pathname, copied.pathname);
++    using sidecar = installUnusableRestartProof(copied.pathname, proof);
++    using reads = observeNativeWriterReads(copied.pathname);
++    const opened = copied.open();
++    expect(opened.db.isOpen).toBe(true);
++    opened.db.exec("INSERT INTO config_machine_state VALUES ('normal-use', '{}', 1)");
++    expect(reads.full).toHaveLength(1);
++    sidecar[Symbol.dispose]();
++    expect(copied.close(copied.pathname)).toBe(true);
++    expect(copied.open().db.isOpen).toBe(true);
++    expect(reads.full).toHaveLength(1);
++  },
++);
++
++for (const kind of ["state", "agent"] as const) {
++  it.each(["retained", "fresh"] as const)(
++    `checks ${kind} versions once on a physical reopen with %s descriptor custody`,
++    (custody) => {
++      const source = writer(kind);
++      const first = source.open().db;
++      using reads = observeNativeWriterReads(source.pathname);
++      expect(source.open().db).toBe(first);
++      expect(reads.versions).toHaveLength(0);
++      expect(source.close(source.pathname)).toBe(true);
++      if (custody === "fresh") {
++        expect(fs.existsSync(`${source.pathname}.seal`)).toBe(true);
++        retireSqliteDatabaseAdmissionForPath(source.pathname, { requireSoleDescriptor: true });
++      }
++      const reopened = source.open();
++      expect(Object.is(reopened.db, first)).toBe(false);
++      expect(reads.versions).toHaveLength(1);
++      expect(source.open().db).toBe(reopened.db);
++      expect(reads.versions).toHaveLength(1);
++      expect(reads.full).toHaveLength(0);
++    },
++  );
++
++  it(`sees an external upgrade after an uncheckpointed ${kind} writer close`, () => {
++    const source = writer(kind);
++    const owned = source.open();
++    using peer = new sqlite.DatabaseSync(source.pathname, { readOnly: true });
++    peer.exec("BEGIN");
++    peer.prepare("SELECT * FROM schema_meta").all();
++    owned.db.exec(
++      kind === "agent"
++        ? "INSERT INTO auth_profile_state VALUES ('kept', '{}', 1)"
++        : "INSERT INTO config_machine_state VALUES ('kept', '{}', 1)",
++    );
++    expect(source.close(source.pathname)).toBe(true);
++    expect(fs.statSync(`${source.pathname}-wal`).size).toBeGreaterThan(0);
++    expect(fs.existsSync(`${source.pathname}.seal`)).toBe(false);
++    const next = supportedVersions[kind] + 1;
++    {
++      using upgrading = new sqlite.DatabaseSync(source.pathname);
++      upgrading.exec(`PRAGMA user_version = ${next}`);
++    }
++    expect(() => source.open()).toThrow(`newer schema version ${next}`);
++  });
++}
+diff --git a/src/state/openclaw-state-db-schema-version.ts b/src/state/openclaw-state-db-schema-version.ts
+index a077abcd0d23ada8b80d0c64d740d8f294ca9841..91aa1e295b0532afd1f499e765ac1687f7615c29 100644
+--- a/src/state/openclaw-state-db-schema-version.ts
++++ b/src/state/openclaw-state-db-schema-version.ts
+@@ -7,7 +7,6 @@ import {
+ import type { EngineConnection } from "../infra/sql-connection.js";
+ import { isPostgresSqlConnection } from "../infra/sql-connection.js";
+ import { admitSqliteSchema, getAdmittedSqliteSchemaFacts } from "../infra/sqlite-schema-facts.js";
+-import { SqliteSchemaMismatchError } from "../infra/sqlite-schema-issues.js";
+ import {
+   createNewerSqliteSchemaVersionError,
+   readSqliteUserVersion,
+@@ -23,9 +22,16 @@ import { OPENCLAW_STATE_SCHEMA_VERSION } from "./openclaw-state-db-contract.js";
+ import { tableExists } from "./openclaw-state-db-schema-helpers.js";
+ import { normalizeOpenClawStateSchemaReadError } from "./openclaw-state-db-schema-migration-required.js";
+ import type { DB } from "./openclaw-state-db.generated.js";
++import {
++  CONTENT_VERSION_KEY,
++  parseStateSchemaContentVersion,
++} from "./openclaw-state-schema-content-version.js";
+ 
+ // Read-only clients need schema admission without loading updater publication policy.
+-export const CONTENT_VERSION_KEY = "state.schema.contentVersion";
++export {
++  CONTENT_VERSION_KEY,
++  parseStateSchemaContentVersion,
++} from "./openclaw-state-schema-content-version.js";
+ export class PostgresSchemaAdmissionUnavailableError extends Error {}
+ type StateSchemaVersionDatabase = Pick<DB, "config_machine_state">;
+ export type StateSchemaContentVersionRowReader = (
+@@ -84,31 +90,6 @@ export function readStateSchemaContentVersionRow(db: EngineConnection) {
+   return contentVersionQuery(db)().rows[0];
+ }
+ 
+-export function parseStateSchemaContentVersion(valueJson: string | null | undefined): number {
+-  if (valueJson === undefined) {
+-    return 0;
+-  }
+-  let contentVersion: unknown;
+-  try {
+-    contentVersion = valueJson === null ? null : JSON.parse(valueJson);
+-  } catch (cause) {
+-    throw new SqliteSchemaMismatchError(
+-      `Invalid shared state schema content version in ${CONTENT_VERSION_KEY}.`,
+-      { cause },
+-    );
+-  }
+-  if (
+-    typeof contentVersion !== "number" ||
+-    !Number.isSafeInteger(contentVersion) ||
+-    contentVersion < 0
+-  ) {
+-    throw new SqliteSchemaMismatchError(
+-      `Invalid shared state schema content version in ${CONTENT_VERSION_KEY}.`,
+-    );
+-  }
+-  return contentVersion;
+-}
+-
+ export type { StateSchemaVersionFacts } from "./openclaw-state-db-admission.js";
+ 
+ /** Refuse newer headers before catalog inspection, then share one physical schema capture. */
+diff --git a/src/state/openclaw-state-schema-content-version.ts b/src/state/openclaw-state-schema-content-version.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..941e1d77f5264aa52330fa717359db5a08df29a7
+--- /dev/null
++++ b/src/state/openclaw-state-schema-content-version.ts
+@@ -0,0 +1,28 @@
++import { SqliteSchemaMismatchError } from "../infra/sqlite-schema-issues.js";
++
++export const CONTENT_VERSION_KEY = "state.schema.contentVersion";
++
++export function parseStateSchemaContentVersion(valueJson: string | null | undefined): number {
++  if (valueJson === undefined) {
++    return 0;
++  }
++  let contentVersion: unknown;
++  try {
++    contentVersion = valueJson === null ? null : JSON.parse(valueJson);
++  } catch (cause) {
++    throw new SqliteSchemaMismatchError(
++      `Invalid shared state schema content version in ${CONTENT_VERSION_KEY}.`,
++      { cause },
++    );
++  }
++  if (
++    typeof contentVersion !== "number" ||
++    !Number.isSafeInteger(contentVersion) ||
++    contentVersion < 0
++  ) {
++    throw new SqliteSchemaMismatchError(
++      `Invalid shared state schema content version in ${CONTENT_VERSION_KEY}.`,
++    );
++  }
++  return contentVersion;
++}
+diff --git a/src/state/openclaw-state-schema-preflight.ts b/src/state/openclaw-state-schema-preflight.ts
+index 62de144cdb8aa6e19fa3de7b0f5a457baf52c9ae..9ae15fc3dd617e30dcc41c76c96c8d55bdf7e15b 100644
+--- a/src/state/openclaw-state-schema-preflight.ts
++++ b/src/state/openclaw-state-schema-preflight.ts
+@@ -89,7 +89,9 @@ export function inspectStateDatabaseSchema(
+       if (cleanClose) {
+         const admitted = getStateSchemaVersionAdmission(database);
+         cleanClose =
+-          admitted?.userVersion === stateVersion && admitted.contentVersion === storedContent;
++          storedContent !== undefined &&
++          admitted?.userVersion === stateVersion &&
++          Math.max(stateVersion, admitted.contentVersion) === Math.max(stateVersion, storedContent);
+       }
+     } else {
+       stateVersion =
+diff --git a/test/vitest/vitest.database-worker-core-paths.mjs b/test/vitest/vitest.database-worker-core-paths.mjs
+index 24b6207acc73303f5989fc23500564ed8db14f8d..30f3e8981d9e5959bfe876fea3f136c951b6b5aa 100644
+--- a/test/vitest/vitest.database-worker-core-paths.mjs
++++ b/test/vitest/vitest.database-worker-core-paths.mjs
+@@ -169,6 +169,7 @@ export const databaseWorkerCoreTestFiles = [
+   "src/trajectory/runtime-store.sqlite.test.ts",
+   "src/state/openclaw-agent-db.checkonce.test.ts",
+   "src/state/openclaw-agent-db.integrity-cache.test.ts",
++  "src/state/openclaw-database-writer-reopen.test.ts",
+   "src/state/openclaw-database-preflight.startup-integrity.test.ts",
+   "src/state/openclaw-database-preflight.startup-prepared.test.ts",
+   "src/state/openclaw-database-verify.test.ts",

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Activate one OpenClaw release from a stopped predecessor snapshot.
 
-Same-version activation changes only the selector unless an explicit Node
-security transition binds its toolchain to this same activation. Explicit version upgrades
-install reviewed config and invoke the candidate's native state migration under
+Matching package and schema versions allow a selector switch. An explicit Node
+security transition also binds its toolchain to this activation. A package or schema
+upgrade installs reviewed config and invokes the candidate's native state migration under
 the same start fence. The matching predecessor state and release remain the
 sole rollback target; this owner never retries migration or lifecycle work.
 """
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -643,6 +644,7 @@ class ActivationBackend(Protocol):
     def use_runtime_paths(self, paths: ActivationPaths) -> None: ...
     def assert_gateway_and_node_stopped(self) -> None: ...
     def inspect_exec_approvals(self, release: Path) -> dict[str, Any]: ...
+    def inspect_migration_access(self, release: Path) -> str: ...
     def verify_screen_capture_continuity(self) -> dict[str, Any] | None: ...
     def verify_candidate_discord(self, release: Path, config_path: Path) -> dict[str, Any]: ...
     def migrate_state_once(self, release: Path) -> dict[str, Any]: ...
@@ -1814,6 +1816,41 @@ def validate_exec_approvals_inspection(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
+def declared_release_schema_versions(
+    release: Path, expected_package_version: str | None = None,
+) -> dict[str, int] | None:
+    package, _, info = read_json(release / "package.json", "runtime schema package")
+    if (package.get("name") != "openclaw" or stat.S_IMODE(info.st_mode) & 0o222
+            or (expected_package_version is not None
+                and package.get("version") != expected_package_version)):
+        raise ActivationError("runtime schema package binding drift")
+    metadata = package.get("openclaw")
+    versions = metadata.get("schemaVersions") if isinstance(metadata, dict) else None
+    if versions is None:
+        # Historical releases predate this native package declaration.
+        return None
+    if (not isinstance(versions, dict)
+            or any(type(versions.get(key)) is not int or versions[key] < 1
+                   for key in ("state", "agent"))):
+        raise ActivationError("native state migration contract drift")
+    return {key: versions[key] for key in ("state", "agent")}
+
+
+def requires_native_upgrade(candidate: dict[str, Any], predecessor: dict[str, Any]) -> bool:
+    if candidate["packageVersion"] != predecessor.get("packageVersion"):
+        return True
+    target = declared_release_schema_versions(
+        Path(candidate["path"]), candidate["packageVersion"],
+    )
+    original = declared_release_schema_versions(
+        Path(predecessor["path"]), predecessor["packageVersion"],
+    )
+    if (target is not None and original is not None
+            and any(target[key] < original[key] for key in ("state", "agent"))):
+        raise ActivationError("schema downgrade requires stopped snapshot restoration")
+    return target != original
+
+
 def exec_approvals_inspector_binding(
     candidate: dict[str, Any], predecessor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1825,7 +1862,7 @@ def exec_approvals_inspector_binding(
         "candidateSealPath": candidate["sealPath"],
         "candidateSealSha256": candidate["sealSha256"],
     }
-    if predecessor is not None and candidate["packageVersion"] != predecessor.get("packageVersion"):
+    if predecessor is not None and requires_native_upgrade(candidate, predecessor):
         # The target reader may correctly reject the predecessor's old schema.
         # Bind its native reader to the already inventory-bound predecessor,
         # without relaxing either runtime's database guards.
@@ -1841,7 +1878,7 @@ def exec_approvals_inspector_binding(
 def stopped_inspection_release(candidate: dict[str, Any], predecessor: dict[str, Any]) -> Path:
     return Path(
         predecessor["path"]
-        if candidate["packageVersion"] != predecessor["packageVersion"]
+        if requires_native_upgrade(candidate, predecessor)
         else candidate["path"]
     )
 
@@ -2174,6 +2211,9 @@ def reviewed_upgrade_config(path: Path) -> tuple[dict[str, Any], bytes]:
 
 def install_upgrade_config(paths: ActivationPaths, binding: dict[str, Any]) -> None:
     observed, payload = reviewed_upgrade_config(Path(binding["path"]))
+    after = binding.get("afterDoctor")
+    if after is not None:
+        observed["afterDoctor"] = reviewed_upgrade_config(Path(after["path"]))[0]
     if observed != binding:
         raise ActivationError("reviewed upgrade config drift")
     target = paths.candidate_state_dir / "openclaw.json"
@@ -2196,29 +2236,87 @@ def activation_invariants(snapshot: dict[str, Any], upgrade: dict[str, Any] | No
     expected = snapshot["recoveredInvariants"]
     if upgrade is None:
         return expected
-    return {**expected, "config": {**expected["config"], "sha256": upgrade["sha256"]}}
+    final = upgrade.get("afterDoctor", upgrade)
+    return {**expected, "config": {**expected["config"], "sha256": upgrade.get("verifiedConfigSha256", final["sha256"])}}
 
 
 def resolve_upgrade_config(candidate: dict[str, Any], snapshot: dict[str, Any],
-                           config_path: Path | None) -> dict[str, Any] | None:
-    cross_version = candidate["packageVersion"] != snapshot["predecessor"]["packageVersion"]
+                           config_path: Path | None, after_path: Path | None = None) -> dict[str, Any] | None:
+    cross_version = requires_native_upgrade(candidate, snapshot["predecessor"])
     if cross_version != (config_path is not None):
         raise ActivationError("version upgrade requires its reviewed target config only")
-    return reviewed_upgrade_config(config_path)[0] if config_path is not None else None
+    if config_path is None:
+        if after_path is not None:
+            raise ActivationError("post-Doctor config requires a native version upgrade")
+        return None
+    binding, _ = reviewed_upgrade_config(config_path)
+    if after_path is not None:
+        binding["afterDoctor"] = reviewed_upgrade_config(after_path)[0]
+    return binding
+
+
+def verify_doctor_config_transition(paths: ActivationPaths, upgrade: dict[str, Any],
+                                    migration: dict[str, Any]) -> dict[str, Any]:
+    after = upgrade.get("afterDoctor")
+    if after is None:
+        return upgrade
+    # The native writer attributes the write; the protected invariant separately
+    # re-reads the physical root file. Both must agree before the first boot.
+    root_path = paths.candidate_state_dir / "openclaw.json"
+    actual, actual_bytes, actual_info = read_json(root_path, "Doctor-authored root config")
+    if stat.S_IMODE(actual_info.st_mode) != 0o600:
+        raise ActivationError("Doctor-authored config mode drift")
+    before_hash, after_hash = upgrade["sha256"], sha256_bytes(actual_bytes)
+    if after_hash != after["sha256"]:
+        # Doctor's wizard timestamp is produced during the invocation. Verify that
+        # substituting that single timestamp recreates the exact reviewed bytes.
+        observed_binding, template = reviewed_upgrade_config(Path(after["path"]))
+        wizard = actual.get("wizard") if isinstance(actual, dict) else None
+        actual_at = wizard.get("lastRunAt") if isinstance(wizard, dict) else None
+        template_wizard = json.loads(template).get("wizard")
+        reviewed_at = template_wizard.get("lastRunAt") if isinstance(template_wizard, dict) else None
+        date_format = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z"
+        if (observed_binding != after or not isinstance(reviewed_at, str) or not isinstance(actual_at, str)
+                or not re.fullmatch(date_format, reviewed_at) or not re.fullmatch(date_format, actual_at)
+                or wizard.get("lastRunCommand") != "doctor"):
+            raise ActivationError("Doctor-authored config differs from the reviewed output")
+        try:
+            instant = datetime.fromisoformat(actual_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ActivationError("invalid Doctor wizard timestamp") from exc
+        time_ms = round(instant.timestamp() * 1000)
+        window = migration.get("invocationWindowMs")
+        if (not isinstance(window, list) or len(window) != 2 or any(type(t) is not int for t in window)
+                or not window[0] <= time_ms <= window[1]):
+            raise ActivationError("wizard timestamp outside the observed Doctor invocation")
+        token = json.dumps(actual_at).encode()
+        if actual_bytes.count(token) != 1 or actual_bytes.replace(token, json.dumps(reviewed_at).encode()) != template:
+            raise ActivationError("Doctor changed other reviewed config bytes")
+    doctor = migration.get("doctor")
+    if not isinstance(doctor, dict):
+        raise ActivationError("native Doctor config transition lacks a receipt")
+    reported_hash, reported_input = doctor.get("configHash"), doctor.get("configInputHash")
+    unchanged = before_hash == after_hash and reported_hash == "unchanged"
+    if (not unchanged and (reported_hash != after_hash or reported_input != before_hash)
+            or unchanged and reported_input not in (None, before_hash)):
+        raise ActivationError("native Doctor config transition receipt drift")
+    writes = doctor.get("configFileWrites", {})
+    root_config = str(paths.candidate_state_dir / "openclaw.json")
+    if (not isinstance(writes, dict) or any(file != root_config for file in writes)
+            or root_config in writes and
+            (not isinstance(writes[root_config], dict) or writes[root_config].get("hash") != after_hash
+             or writes[root_config].get("inputHash") != before_hash)):
+        raise ActivationError("native Doctor changed an unreviewed config file")
+    return {**upgrade, "verifiedConfigSha256": after_hash}
 
 
 def native_migration_schema_versions(release: Path) -> dict[str, int]:
     entrypoint = release / "dist" / "commands" / "doctor.worker.js"
     payload, info = read_physical(entrypoint, "native Doctor entrypoint")
-    package, _, _ = read_json(release / "package.json", "migration package")
-    metadata = package.get("openclaw")
-    versions = metadata.get("schemaVersions") if isinstance(metadata, dict) else None
-    if (not payload or stat.S_IMODE(info.st_mode) & 0o222
-            or not isinstance(versions, dict)
-            or any(type(versions.get(key)) is not int or versions[key] < 1
-                   for key in ("state", "agent"))):
+    versions = declared_release_schema_versions(release)
+    if not payload or stat.S_IMODE(info.st_mode) & 0o222 or versions is None:
         raise ActivationError("native state migration contract drift")
-    return {key: versions[key] for key in ("state", "agent")}
+    return versions
 
 
 def validate_support_links(paths: ActivationPaths) -> None:
@@ -3126,6 +3224,42 @@ def process_start_time_us(start_token: str) -> int:
     return seconds * 1_000_000 + microseconds
 
 
+@contextmanager
+def stable_approval_sdk_state(state: Path):
+    """Keep native SQLite's journal sidecars outside a fully checkpointed source."""
+    database = state / "state" / "openclaw.sqlite"
+    wal = database.with_name(database.name + "-wal")
+    shm = database.with_name(database.name + "-shm")
+    journal = database.with_name(database.name + "-journal")
+
+    def stamp(file: Path):
+        try:
+            row = file.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(row.st_mode) or file.resolve(strict=True) != file:
+            raise ActivationError("approvals database locator drift")
+        return (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns)
+
+    initial = stamp(database)
+    if initial is None:
+        raise ActivationError("approvals database missing")
+    wal_before, shm_before, journal_before = stamp(wal), stamp(shm), stamp(journal)
+    if journal_before and journal_before[2] or wal_before and wal_before[2] and not shm_before:
+        raise ActivationError("approvals journal is incomplete")
+    if wal_before is not None and shm_before is not None:
+        yield state
+        return
+    # The native SQLite SDK captures and owns the inspection image. Its caller
+    # provides only a secure staging directory on the source volume.
+    with tempfile.TemporaryDirectory(prefix=".openclaw-approval-snapshot-", dir=state.parent) as temporary:
+        root = Path(temporary)
+        (root / "state").mkdir(mode=0o700)
+        yield root
+        if (stamp(database), stamp(wal), stamp(shm), stamp(journal)) != (initial, wal_before, shm_before, journal_before):
+            raise ActivationError("checkpointed approvals database changed during inspection")
+
+
 class SystemBackend:
     def __init__(
         self,
@@ -3180,6 +3314,13 @@ class SystemBackend:
             "XDG_CACHE_HOME": str(state / ".cache"),
             "OPENCLAW_LOG_LEVEL": "silent",
             "OPENCLAW_UPDATE_IN_PROGRESS": "1",
+            # This single pass runs against the fully installed target. The
+            # activator owns the later service start and verifies the checkpoint.
+            "OPENCLAW_UPDATE_POST_CORE_CONVERGENCE": "1",
+            "OPENCLAW_UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE": "1",
+            "OPENCLAW_UPDATE_PARENT_SUPPORTS_GATEWAY_RESTART": "1",
+            "OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_SERVICE_REPAIR": "0",
+            "OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_ACTIVATION": "0",
         }
         # Resolve the native receipt directory through its declared SDK owner.
         # Doctor's writer requires this exact secure root and an exclusive UUID
@@ -3325,6 +3466,7 @@ const module = await import(
   pathToFileURL(process.env.OPENCLAW_APPROVALS_INSPECTOR).href
 );
 if (typeof module.inspectExecApprovalsState !== "function") {
+  if (typeof module.readExecApprovalsSnapshotAsync === "function" && typeof module.resolveExecApprovalsFromFile === "function") process.exit(78);
   throw new Error("candidate exec approvals inspector export drift");
 }
 const report = module.inspectExecApprovalsState({
@@ -3347,6 +3489,8 @@ process.stdout.write(JSON.stringify(report));
             env=environment,
         )
         self.command_evidence.append(result.evidence("exec_approvals_inspection"))
+        if result.returncode == 78 and not result.timed_out and not result.stdout and not result.stderr:
+            return self._inspect_stable_approvals(release, inspector_path)
         if (
             result.returncode != 0
             or result.timed_out
@@ -3358,6 +3502,105 @@ process.stdout.write(JSON.stringify(report));
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ActivationError("candidate exec approvals receipt malformed") from exc
         return validate_exec_approvals_inspection(receipt)
+
+    @staticmethod
+    def _approvals_observer() -> Path:
+        directory = Path(__file__).parent
+        for filename, digest in {
+                "openclaw_runtime_auth_continuity.mjs": "93fb564c2318cccee7433e45f259bb39627ed23431b6d48321c9fed71189b59e",
+                "openclaw_runtime_stable_approvals.mjs": "789f52550bf817cdeebae24323bbacc53b5c7866b47e8b3893899061f8c889a8",
+        }.items():
+            payload, _ = read_physical(directory / filename, "activation observation source")
+            if sha256_bytes(payload) != digest:
+                raise ActivationError("activation observation source drift")
+        return directory / "openclaw_runtime_stable_approvals.mjs"
+
+    def inspect_migration_access(self, release: Path) -> str:
+        state = self.paths.candidate_state_dir
+        helper = self._approvals_observer()
+        program = r"""
+import { pathToFileURL } from "node:url";
+try {
+  const {inspectMigrationAccess} = await import(pathToFileURL(process.env.OPENCLAW_ACTIVATION_OBSERVER).href);
+  process.stdout.write(inspectMigrationAccess(process.env.OPENCLAW_STATE_DIR));
+} catch { process.exitCode = 1; }
+"""
+        sandbox = '(version 1)(allow default)(deny network*)(deny file-write* (subpath ' + json.dumps(str(state)) + '))'
+        result = run_bounded(("/usr/bin/sandbox-exec", "-p", sandbox, str(self.paths.node),
+                              "--disable-warning=ExperimentalWarning", "--input-type=module", "--eval", program),
+                             self.paths.command_timeout_seconds, cwd=release,
+                             env={"OPENCLAW_STATE_DIR": str(state), "OPENCLAW_ACTIVATION_OBSERVER": str(helper)})
+        self.command_evidence.append(result.evidence("stopped_upgrade_access"))
+        if result.returncode or result.timed_out or result.stderr or not re.fullmatch(rb"[0-9a-f]{64}", result.stdout):
+            raise ActivationError("stopped upgrade access observation failed")
+        return result.stdout.decode("ascii")
+
+    def _inspect_stable_approvals(self, release: Path, inspector: Path) -> dict[str, Any]:
+        """Join the official read-only policy snapshot to its native local socket and auth owners."""
+        state = self.paths.candidate_state_dir
+        versions = native_migration_schema_versions(release)
+        helper = self._approvals_observer()
+        auth_reader = release / "dist" / "plugin-sdk" / "agent-runtime.js"
+        auth_payload, auth_info = read_physical(auth_reader, "sealed OAuth eligibility reader")
+        if not auth_payload or stat.S_IMODE(auth_info.st_mode) & 0o222:
+            raise ActivationError("sealed OAuth eligibility reader unavailable")
+        program = r"""
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+try {
+  const load = (file) => import(pathToFileURL(file).href);
+  const { inspectStableApprovals } = await load(process.env.OPENCLAW_ACTIVATION_OBSERVER);
+  const sdk = await load(process.env.OPENCLAW_APPROVALS_INSPECTOR);
+  const { resolveAuthProfileEligibility: classify } = await load(process.env.OPENCLAW_NATIVE_AUTH_READER);
+  const state = process.env.OPENCLAW_INSPECTED_STATE, sdkRoot = process.env.OPENCLAW_STATE_DIR;
+  let prepared, link, result;
+  try {
+    if (state !== sdkRoot) {
+      const {prepareSqliteReadOnlyLocation} = await load(path.join(path.dirname(process.env.OPENCLAW_APPROVALS_INSPECTOR), "sqlite-runtime.js"));
+      const original = path.join(state, "state", "openclaw.sqlite");
+      prepared = await prepareSqliteReadOnlyLocation(original, {preserveSourceArtifacts:true,allowLiveOwner:false,shared:false,requireCleanup:true});
+      const image = fs.realpathSync(prepared.location);
+      if (!fs.realpathSync(prepared.cleanupRoot).startsWith(sdkRoot + path.sep) || !image.startsWith(fs.realpathSync(prepared.cleanupRoot) + path.sep)) throw Error("unowned image");
+      const source = fs.statSync(original), copy = fs.statSync(image);
+      if (!copy.isFile() || (source.dev === copy.dev && source.ino === copy.ino)) throw Error("source alias");
+      link = path.join(sdkRoot, "state", "openclaw.sqlite");
+      fs.linkSync(image, link);
+    }
+    result = await inspectStableApprovals({sdk, classify, stateDir:process.env.OPENCLAW_INSPECTED_STATE,
+      legacyPath:process.env.OPENCLAW_LEGACY_EXEC_APPROVALS_PATH, expectedCount:Number(process.env.EXPECTED_COUNT),
+      expectedOrder:process.env.EXPECTED_ORDER, schemaVersions:JSON.parse(process.env.EXPECTED_SCHEMAS)});
+  } finally {
+    try { if (link) fs.rmSync(link, {force:true}); }
+    finally { if (prepared && !(await prepared.cleanupAsync())) throw Error("inspection cleanup failed"); }
+  }
+  process.stdout.write(JSON.stringify(result), () => process.exit(0));
+} catch { process.exit(1); }
+"""
+        sandbox = '(version 1)(allow default)(deny network*)(deny file-write* (subpath ' + json.dumps(str(state)) + '))'
+        with stable_approval_sdk_state(state) as sdk_state:
+            result = run_bounded(("/usr/bin/sandbox-exec", "-p", sandbox, str(self.paths.node),
+                                  "--disable-warning=ExperimentalWarning", "--input-type=module", "--eval", program),
+                                 self.paths.command_timeout_seconds, cwd=release, env={
+                                     "OPENCLAW_STATE_DIR": str(sdk_state),
+                                     "OPENCLAW_INSPECTED_STATE": str(state),
+                                     **({"TMPDIR": str(sdk_state), "OPENCLAW_UPDATE_IN_PROGRESS": "1"}
+                                        if sdk_state != state else {}),
+                                     "OPENCLAW_APPROVALS_INSPECTOR": str(inspector),
+                                     "OPENCLAW_ACTIVATION_OBSERVER": str(helper),
+                                     "OPENCLAW_LEGACY_EXEC_APPROVALS_PATH": str(self._legacy_exec_approvals_path),
+                                     "OPENCLAW_NATIVE_AUTH_READER": str(auth_reader),
+                                     "EXPECTED_COUNT": str(expected_auth_order_count()),
+                                     "EXPECTED_ORDER": expected_auth_order_sha256(),
+                                     "EXPECTED_SCHEMAS": json.dumps(versions),
+                                 })
+        self.command_evidence.append(result.evidence("stable_exec_approvals_inspection"))
+        if result.returncode != 0 or result.timed_out or result.stderr:
+            raise ActivationError("candidate stable approvals observation failed")
+        try:
+            return validate_exec_approvals_inspection(json.loads(result.stdout))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ActivationError("candidate stable approvals receipt malformed") from error
 
     def verify_candidate_discord(self, release: Path, config_path: Path) -> dict[str, Any]:
         """Observe native registry provenance and the leased runtime inspection CLI."""
@@ -4152,7 +4395,8 @@ def terminal_restore_outcome(
     if not isinstance(candidate, dict) or not isinstance(snapshot, dict):
         raise ActivationError("terminal activation restore receipt binding drift")
     cross_version = (isinstance(snapshot.get("predecessor"), dict)
-                     and candidate.get("packageVersion") != snapshot["predecessor"].get("packageVersion"))
+                     and (candidate.get("packageVersion") != snapshot["predecessor"].get("packageVersion")
+                          or isinstance(result.get("upgrade"), dict)))
     node_transition = (isinstance(snapshot.get("nodeToolchain"), dict)
                        and result.get("nodeToolchain") == snapshot["nodeToolchain"])
     restored_successful_upgrade = (
@@ -4312,7 +4556,8 @@ def retire_terminal_receipts(
         cross_version = (
             isinstance(candidate, dict) and isinstance(snapshot, dict)
             and isinstance(snapshot.get("predecessor"), dict)
-            and candidate.get("packageVersion") != snapshot["predecessor"].get("packageVersion")
+            and (candidate.get("packageVersion") != snapshot["predecessor"].get("packageVersion")
+                 or isinstance(result.get("upgrade"), dict))
         )
         node_transition = (isinstance(snapshot, dict)
                            and isinstance(snapshot.get("nodeToolchain"), dict)
@@ -4806,7 +5051,7 @@ def restore_failed_activation(
         fence, fence_payload, fence_info = read_json(
             fence_path, "failed activation start fence"
         )
-        cross_version = candidate_record["packageVersion"] != snapshot["predecessor"]["packageVersion"]
+        cross_version = requires_native_upgrade(candidate_record, snapshot["predecessor"])
         successful_upgrade = (
             after_success and (cross_version or paths.node_toolchain_transition is not None)
             and result.get("outcome") == "activated"
@@ -5560,7 +5805,8 @@ def _finish(paths: ActivationPaths, result: dict[str, Any], backend: ActivationB
 
 def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
              candidate_seal: Path, snapshot_manifest: Path,
-             backend: ActivationBackend, *, upgrade_config: Path | None = None) -> dict[str, Any]:
+             backend: ActivationBackend, *, upgrade_config: Path | None = None,
+             upgrade_config_after_doctor: Path | None = None) -> dict[str, Any]:
     expected_commit = require_commit(expected_commit, "candidate commit")
     result = _result_base()
     candidate_paths = _candidate_runtime_paths(paths)
@@ -5577,7 +5823,7 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
                 candidate_record,
                 verify_predecessor_selector=False,
             )
-            upgrade = resolve_upgrade_config(candidate_record, snapshot, upgrade_config)
+            upgrade = resolve_upgrade_config(candidate_record, snapshot, upgrade_config, upgrade_config_after_doctor)
             if existing.get("candidate") != candidate_record or existing.get("snapshot") != snapshot:
                 raise ActivationError("existing activation result binding drift")
             if (existing.get("upgrade") != upgrade
@@ -5604,6 +5850,8 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
                     raise ActivationError("activated result verification binding drift")
                 if not paths.current_link.is_symlink() or os.readlink(paths.current_link) != str(candidate):
                     raise ActivationError("activated result no longer matches selector")
+                if upgrade is not None:
+                    upgrade = verify_doctor_config_transition(paths, upgrade, existing["migration"])
                 if validate_recovered_invariants(paths) != activation_invariants(snapshot, upgrade):
                     raise ActivationError("activated result protected invariant drift")
                 if paths.node_toolchain_transition is not None:
@@ -5647,7 +5895,7 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
                 candidate_record,
                 verify_predecessor_selector=False,
             )
-            upgrade = resolve_upgrade_config(candidate_record, snapshot, upgrade_config)
+            upgrade = resolve_upgrade_config(candidate_record, snapshot, upgrade_config, upgrade_config_after_doctor)
             result.update(
                 {
                     "candidate": candidate_record,
@@ -5697,7 +5945,7 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
             result.update({"candidate": candidate_record, "rollback": predecessor, "snapshot": snapshot})
             if snapshot.get("nodeToolchain") is not None:
                 result["nodeToolchain"] = snapshot["nodeToolchain"]
-            upgrade = resolve_upgrade_config(candidate_record, snapshot, upgrade_config)
+            upgrade = resolve_upgrade_config(candidate_record, snapshot, upgrade_config, upgrade_config_after_doctor)
             if upgrade is not None:
                 result["upgrade"] = upgrade
                 native_migration_schema_versions(candidate)
@@ -5710,6 +5958,8 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
             approvals = backend.inspect_exec_approvals(stopped_inspection_release(candidate_record, predecessor))
             if approvals != snapshot["execApprovals"]:
                 raise ActivationError("stopped exec approvals raw CAS drift")
+            if upgrade is not None:
+                stopped_access = backend.inspect_migration_access(Path(predecessor["path"]))
             validate_support_links(paths)
             plists = validate_plists(paths)
             if any(
@@ -5765,9 +6015,15 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
             if upgrade is not None:
                 install_upgrade_config(paths, upgrade)
                 result["migrationAttempted"] = True
+                started_ms = time.time_ns() // 1_000_000
                 result["migration"] = backend.migrate_state_once(candidate)
+                result["migration"]["invocationWindowMs"] = [started_ms, time.time_ns() // 1_000_000]
+                upgrade = verify_doctor_config_transition(paths, upgrade, result["migration"])
                 backend.assert_gateway_and_node_stopped()
                 migrated_approvals = backend.inspect_exec_approvals(candidate)
+                if backend.inspect_migration_access(candidate) != stopped_access:
+                    raise ActivationError("native Doctor changed protected socket credentials or OAuth store")
+                result["migration"]["stoppedAccessUnchanged"] = True
                 migrated_plists = validate_plists(candidate_paths)
                 if (
                     validate_recovered_invariants(paths) != activation_invariants(snapshot, upgrade)
@@ -6005,6 +6261,8 @@ def build_parser() -> argparse.ArgumentParser:
     activation.add_argument("--stopped-snapshot-manifest", type=Path, required=True)
     activation.add_argument("--upgrade-config", type=Path,
                             help="Reviewed immutable target config; required only for a version upgrade")
+    activation.add_argument("--upgrade-config-after-doctor", type=Path,
+                            help="Reviewed immutable root config expected after native migration")
     return parser
 
 
@@ -6081,7 +6339,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             receipt = activate(paths, args.candidate_release, args.expected_commit,
                                args.candidate_seal, args.stopped_snapshot_manifest,
-                               SystemBackend(paths), upgrade_config=args.upgrade_config)
+                               SystemBackend(paths), upgrade_config=args.upgrade_config,
+                               upgrade_config_after_doctor=args.upgrade_config_after_doctor)
     except (ActivationError, OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(receipt, indent=2, sort_keys=True))

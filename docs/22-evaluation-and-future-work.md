@@ -109,6 +109,22 @@ model and reasoning setting. Record the verbosity actually sent to the provider.
 Have a reviewer compare the answers without seeing the settings. Include an
 ordinary question whose best answer fits in one sentence.
 
+### When a correct source becomes a wrong headline
+
+A long report counted allocation rows and described the total as distinct
+recipients. Some recipients appeared on several rows. Two fresh tasks tested
+where the error recurred. In a short fund ledger, the serving assistant distinguished
+eight entries, six organizations, five recipients of a payment and four that
+retained funds. In a touring exhibition brief, it reconciled four files and
+corrected a draft claim of eight venues. Three venues had signed for deliveries
+by the publication cutoff.
+
+Both tasks passed on the existing release. To test an improvement, use another
+substantial report and follow a consequential figure from the source, through
+any worker summary, to the wording in the delivered document. Record the unit,
+grouping and cutoff used at each step. That comparison can locate where an
+accurate observation changed meaning during synthesis.
+
 ### How a resumed investigation lost scope
 
 In a field investigation, two workers returned and the assistant gave the

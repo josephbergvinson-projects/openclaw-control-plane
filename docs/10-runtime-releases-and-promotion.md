@@ -75,20 +75,30 @@ captured predecessor, and the support links and service definitions to match the
 recorded bindings. Runtime state, configuration and native execution approval records
 have their own checks.
 
+Doctor can move the local socket credential into its own client database. The
+activator checks that the approved policy still has the same meaning and the
+stopped account and socket credentials survive the move. The stable SDK reads a
+closed, checkpointed database from a temporary native snapshot so verification
+leaves the original database and its journal files intact.
+
 Provider authentication is persisted native state. The activator checks the expected
 profile-order count and digest and the usability of that order; these are
 **adopter-derived inputs**. Copying another operator's values would reject the adopter's
 valid accounts or falsely imply account equivalence. Secret token values do not belong
 in an activation receipt or public configuration.
 
-A same-version change preserves the protected runtime configuration and uses the same
-state root. A version upgrade additionally binds an explicitly reviewed configuration
+A change that keeps the package version and database schemas preserves the protected
+configuration and state root. A package or schema upgrade binds a reviewed configuration
 and invokes the candidate's native Doctor migration once. The helper uses the
 declared worker/SDK entrypoints and the native protected result-file contract;
 successful process exit alone is insufficient. Advisory results and native
 maintenance/config-write refusals remain failures. After migration it rechecks the
 protected state, service definitions and semantic approval/authentication bindings.
-The migration path is not a license to rewrite unrelated account state.
+When Doctor rewrites the configuration, the rehearsal supplies the reviewed output.
+The activator binds the actual file to Doctor’s receipt and uses its digest for
+post-start verification. A new wizard timestamp is accepted only within the observed
+migration interval and only when the remaining bytes match the reviewed output.
+[Upgrade inputs and rollback](../workspace/runbooks/runtime-activation.md#promotion-and-recovery)
 
 ## One start and an inspectable outcome
 

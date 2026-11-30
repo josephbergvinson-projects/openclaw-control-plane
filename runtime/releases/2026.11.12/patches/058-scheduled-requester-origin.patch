@@ -1,0 +1,150 @@
+diff --git a/src/cron/execution-context.test.ts b/src/cron/execution-context.test.ts
+index b791bbff80f5ce3a20ff0418cd35125567ea58b1..e27b13503538c89325823aa8936bf1f9b9c48b32 100644
+--- a/src/cron/execution-context.test.ts
++++ b/src/cron/execution-context.test.ts
+@@ -6,6 +6,7 @@ import {
+   type ScheduledExecutionFacts,
+ } from "./execution-context.js";
+ import { createTestCronOperatorSource } from "./execution-context.test-support.js";
++import { resolveCronAuthenticatedChannelRequester } from "./tools-allow-provenance.js";
+ import type { CronStoredJob } from "./types.js";
+ 
+ const PARENT_KEY = "agent:main:dashboard:parent";
+@@ -77,6 +78,44 @@ function ready(j: CronStoredJob, f: ScheduledAdmissionFacts): ScheduledExecution
+ }
+ 
+ describe("buildScheduledExecutionContext principals", () => {
++  const recordedRequester = {
++    version: 1,
++    channel: "discord",
++    accountId: "default",
++    senderId: "test-requester",
++  } as const;
++
++  it("keeps the authenticated source when a scheduled report has a different delivery channel", () => {
++    const stored = parentLinked({
++      delivery: { mode: "announce", channel: "slack", to: "channel:reports" },
++      toolsAllowProvenance: {
++        version: 1,
++        source: "authenticated-requester",
++        callerOrigin: { kind: "external", channel: "discord" },
++        channelRequester: recordedRequester,
++      },
++    });
++    const context = ready(stored, facts());
++    expect(context.principal).toMatchObject({
++      requester: { kind: "channel", requester: recordedRequester },
++    });
++    expect(context.resources.messageAccounts.channelRequester).toEqual(recordedRequester);
++    expect(resolveCronAuthenticatedChannelRequester(stored)).toEqual(recordedRequester);
++  });
++
++  it("reports inconsistent stored source metadata before scheduling a run", () => {
++    const stored = parentLinked({
++      toolsAllowProvenance: {
++        version: 1,
++        source: "authenticated-requester",
++        callerOrigin: { kind: "external", channel: "slack" },
++        channelRequester: recordedRequester,
++      },
++    });
++    expect(buildScheduledExecutionContext(stored, facts()).status).toBe("fail");
++    expect(resolveCronAuthenticatedChannelRequester(stored)).toBeUndefined();
++  });
++
+   it("makes an exactly linked isolated job a child of its creating conversation", () => {
+     const context = ready(parentLinked(), facts());
+     expect(context.principal).toEqual({
+diff --git a/src/cron/execution-context.ts b/src/cron/execution-context.ts
+index 147358399f28414e79020ae5abc236941104912b..f7d35ef0b6979b71ef96056fa10e4f446994282a 100644
+--- a/src/cron/execution-context.ts
++++ b/src/cron/execution-context.ts
+@@ -25,6 +25,7 @@ import {
+   resolveCronScheduledToolPolicy,
+ } from "./scheduled-tool-policy.js";
+ import { resolveCronSessionTargetSessionKey } from "./session-target.js";
++import { resolveStoredCronChannelRequester } from "./tools-allow-provenance.js";
+ import type { CronStoredJob } from "./types.js";
+ 
+ type ScheduledIngress = "webhook" | "plugin-hook" | "channel-join";
+@@ -198,7 +199,7 @@ type BuilderJob = Pick<
+ export function resolveScheduledRequester(
+   job: Pick<
+     CronStoredJob,
+-    "operatorSource" | "toolsAllowProvenance" | "createdActor" | "ownerProfileId"
++    "operatorSource" | "toolsAllowProvenance" | "createdActor" | "ownerProfileId" | "owner"
+   >,
+ ): ScheduledRequesterRef {
+   if (job.operatorSource) {
+@@ -207,9 +208,9 @@ export function resolveScheduledRequester(
+       source: decodeGatewayOperatorRecoverySource(job.operatorSource.source),
+     };
+   }
+-  const channelRequester = job.toolsAllowProvenance?.channelRequester;
+-  if (channelRequester) {
+-    return { kind: "channel", requester: channelRequester };
++  if (job.toolsAllowProvenance?.channelRequester) {
++    const requester = resolveStoredCronChannelRequester(job);
++    return requester ? { kind: "channel", requester } : { kind: "unknown" };
+   }
+   const profileId = job.ownerProfileId ?? profileIdOf(job.createdActor);
+   // The parent row's creator records who opened the conversation, not who
+@@ -248,6 +249,9 @@ export function resolveScheduledPrincipal(
+       requester: { kind: "operator-source", source },
+     };
+   }
++  if (job.toolsAllowProvenance?.channelRequester && !resolveStoredCronChannelRequester(job)) {
++    return { error: "stored scheduled requester disagrees with its recorded origin or account" };
++  }
+   const source = job.sourceConversation;
+   if (source) {
+     return {
+@@ -446,7 +450,7 @@ export function buildScheduledExecutionContext(
+     sandboxBasis.push("parent-row");
+   }
+ 
+-  const channelRequester = job.toolsAllowProvenance?.channelRequester;
++  const channelRequester = resolveStoredCronChannelRequester(job);
+   const ownerAccountId = policy?.mode === "account" ? policy.ownerAccountId : undefined;
+ 
+   return {
+diff --git a/src/cron/tools-allow-provenance.ts b/src/cron/tools-allow-provenance.ts
+index 9e669ac417abb17a55586899e463b85a0c639957..e0fcf88ef6df144939f75e728f0813eca0b56285 100644
+--- a/src/cron/tools-allow-provenance.ts
++++ b/src/cron/tools-allow-provenance.ts
+@@ -95,7 +95,26 @@ export function resolveCronAuthenticatedCallerOrigin(
+   return callerOrigin?.kind === "unknown" ? undefined : callerOrigin;
+ }
+ 
+-/** Requester facts are usable only within the existing job owner and account policy. */
++/** Read the recorded channel identity consistently at admission and at tool selection. */
++export function resolveStoredCronChannelRequester(
++  job: Pick<CronStoredJob, "owner" | "toolsAllowProvenance">,
++): CronAuthenticatedChannelRequester | undefined {
++  const provenance = normalizeCronToolsAllowProvenance(job.toolsAllowProvenance);
++  const requester = provenance?.channelRequester;
++  if (!requester) {
++    return undefined;
++  }
++  const ownerAccountId = normalizeOptionalAccountId(job.owner?.accountId);
++  if (ownerAccountId && requester.accountId !== ownerAccountId) {
++    return undefined;
++  }
++  const origin = provenance.callerOrigin;
++  return origin?.kind === "external" && origin.channel !== requester.channel
++    ? undefined
++    : requester;
++}
++
++/** Requester credentials additionally require the existing job's account tool policy. */
+ export function resolveCronAuthenticatedChannelRequester(
+   job: Pick<CronStoredJob, "payload" | "owner" | "scheduledToolPolicy" | "toolsAllowProvenance">,
+ ): CronAuthenticatedChannelRequester | undefined {
+@@ -107,6 +126,6 @@ export function resolveCronAuthenticatedChannelRequester(
+   if (policy?.mode !== "account") {
+     return undefined;
+   }
+-  const requester = normalizeCronToolsAllowProvenance(job.toolsAllowProvenance)?.channelRequester;
++  const requester = resolveStoredCronChannelRequester(job);
+   return requester?.accountId === policy.ownerAccountId ? requester : undefined;
+ }

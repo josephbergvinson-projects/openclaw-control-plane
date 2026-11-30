@@ -1,0 +1,202 @@
+diff --git a/docs/gateway/permission-modes.md b/docs/gateway/permission-modes.md
+index a1cbffe1f41a0885ce6b9f3be1bd602713bccf33..62be671beb165bd81c77e22d2d499d0018c4cde9 100644
+--- a/docs/gateway/permission-modes.md
++++ b/docs/gateway/permission-modes.md
+@@ -48,6 +48,7 @@ The preference follows the individual request through the queue. Other participa
+ background work in the same conversation keep their own permissions. A worker created
+ by the owner can inherit the effective parent mode through the normal spawn policy.
+ Sandbox requirements and separate provider and node authorizations still apply.
++Doctor preserves this setting in its original configuration file across upgrades.
+ 
+ For attended sessions created directly by a profiled operator, you can opt in to
+ an explicit per-agent default with `agents.entries.<agentId>.newSessionPermissionMode`.
+@@ -140,8 +141,6 @@ Session-wide exec policy belongs to the permission mode. When the mode is unset,
+ 
+ Before resuming sessions after upgrading a store with legacy session exec policy, run `openclaw doctor --fix`; the runtime no longer reads that policy. Missing policy values inherit the layered global and per-agent exec policy. When historical sandbox availability is unknown, migration uses the stricter sandbox base for automatic host selection. Restrictive policies migrate without broadening exec access to `read-only` or `guarded`. Existing permission modes remain unchanged. Legacy full-access policy is removed with a notice so configuration applies, never converted into a `full` permission grant.
+ 
+-Some earlier distributions support `agents.defaults.ownerPermissionMode` for a single authenticated owner's turn. Doctor preserves that setting for review during an upgrade. To adopt the configured agent tool policies, remove that one key from the file that owns it and run `openclaw config validate`. To select a different mode for a dedicated attended session, use the Control UI permission picker. This choice is stored on the session and applies to subsequent turns. Review any delegation that inherits session permissions before choosing Full. A per-agent new-session default also affects other eligible creators and applies only at creation.
+-
+ The retired `execSecurity` and `execAsk` fields remain in the wire schemas for `sessions.patch` and `sessions.patchMany`. Requests containing either field, including `null`, are rejected with `INVALID_REQUEST` and guidance to set `permissionMode` (`read-only`, `guarded`, `workspace`, or `full`) or use `/exec` for one run. Neither field is stored as runtime session policy.
+ 
+ An explicit `full` mode is the admin-authorized exception to host approval-file floors: its OpenClaw exec policy remains `full` with approvals off unless a turn-scoped override tightens it. Approval-file floors continue to tighten config-driven exec policy, unset modes, and every non-full session mode. Tightening a full session's security restores those floors; tightening only `ask` does not. Sandbox restrictions and tool allow/deny policy remain independent, and a harness may clamp an unsupported mode to a compatible safer policy tuple. Codex also continues to honor externally enforced `requirements.toml` constraints.
+diff --git a/src/auto-reply/reply/agent-runner-cli-candidate.ts b/src/auto-reply/reply/agent-runner-cli-candidate.ts
+index cff5fe5c4877fd351025c713095d73bfb259a0e1..8fe2e56cf65351e56a6d9c1ada6ed819e4845cfa 100644
+--- a/src/auto-reply/reply/agent-runner-cli-candidate.ts
++++ b/src/auto-reply/reply/agent-runner-cli-candidate.ts
+@@ -21,7 +21,10 @@ import {
+ } from "../../agents/media-generation-activity.js";
+ import { resolveCyberAccessProgramForProvider } from "../../agents/model-catalog-access-programs.js";
+ import { findModelByNativeAlias, findModelInCatalog } from "../../agents/model-catalog-lookup.js";
+-import { projectReplyPermissionEntry } from "../../agents/owner-permission-default.js";
++import {
++  projectReplyPermissionEntry,
++  readReplyOwnerPermission,
++} from "../../agents/owner-permission-default.js";
+ import { createUnrecordedScheduledAccountRefusal } from "../../agents/scheduled-unrecorded-account.js";
+ import { normalizeChatType } from "../../channels/chat-type.js";
+ import { resolveCollapsedSessionAuthPinSource } from "../../config/sessions/auth-profile-override-provenance.js";
+@@ -330,6 +333,11 @@ export async function runCliFallbackCandidate(
+         let droppedCliSessionReplacement = false;
+         await params.prepareAgentRunStart();
+         assertSettlementCurrent();
++        const permissionEntry = projectReplyPermissionEntry(turn.followupRun.run, sessionEntry);
++        const ownerPermission =
++          permissionEntry !== sessionEntry
++            ? readReplyOwnerPermission(turn.followupRun.run)
++            : undefined;
+         const candidateResult = await runCliAgentWithLifecycle({
+           runId: params.runId,
+           lifecycleGeneration: params.lifecycleGeneration,
+@@ -456,7 +464,7 @@ export async function runCliFallbackCandidate(
+             sessionId: turn.followupRun.run.sessionId,
+             sessionKey,
+             sessionTarget,
+-            sessionEntry: projectReplyPermissionEntry(turn.followupRun.run, sessionEntry),
++            sessionEntry: permissionEntry,
+             chatType:
+               normalizeChatType(turn.followupRun.originatingChatType) ??
+               normalizeChatType(turn.sessionCtx.ChatType) ??
+@@ -523,12 +531,14 @@ export async function runCliFallbackCandidate(
+                 }),
+             authProfileId,
+             // The CLI owner rechecks this after awaits and before credential/transport effects.
+-            assertCurrent: scheduledInference
+-              ? () => {
+-                  assertSettlementCurrent();
+-                  scheduledInference.assertCurrent(params.provider);
+-                }
+-              : undefined,
++            assertCurrent:
++              scheduledInference || ownerPermission
++                ? () => {
++                    assertSettlementCurrent();
++                    scheduledInference?.assertCurrent(params.provider);
++                    ownerPermission?.assertCurrent();
++                  }
++                : undefined,
+             nativeAuthOnly:
+               turn.followupRun.run.scheduledAutomation && !params.scheduledInference
+                 ? true
+diff --git a/src/auto-reply/reply/agent-runner-execution-cli-admission.test.ts b/src/auto-reply/reply/agent-runner-execution-cli-admission.test.ts
+index 28479f26aafb1065703ae150e1fe5916c2700b0e..8a89c69c6b2e6afb084fc00ecf614c125b8302c8 100644
+--- a/src/auto-reply/reply/agent-runner-execution-cli-admission.test.ts
++++ b/src/auto-reply/reply/agent-runner-execution-cli-admission.test.ts
+@@ -9,6 +9,7 @@ import { admitCliRunParams } from "../../agents/cli-runner/run-admission.js";
+ import { prepareCliRunTerminalReply } from "../../agents/cli-runner/terminal-reply.js";
+ import type { RunCliAgentParams } from "../../agents/cli-runner/types.js";
+ import { GENERIC_EXTERNAL_RUN_FAILURE_TEXT } from "../../agents/failover/user-copy.js";
++import { bindReplyOwnerPermission } from "../../agents/owner-permission-default.js";
+ import {
+   installSessionPlacementAdmissionProvider,
+   type SessionPlacementAdmissionProvider,
+@@ -20,6 +21,7 @@ import * as nodeRuntime from "../../gateway/node-agent-cli-runtime.js";
+ import { closeOpenClawAgentDatabaseByPathAsync } from "../../state/openclaw-agent-db-lifecycle.js";
+ import { resolveOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.paths.js";
+ import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
++import { bindCommandOwnerAuthority } from "../command-owner-authority.js";
+ import {
+   setupAgentRunnerExecutionTestState,
+   getExecuteAgentTurnForTest,
+@@ -117,6 +119,42 @@ function rejectUnexpectedCompactionSuccessor(): never {
+   throw new Error("Unexpected compaction successor during CLI admission test");
+ }
+ 
++it("rechecks an owner's temporary CLI permission after dispatch and leaves the stored session unchanged", async () => {
++  const sessionKey = "agent:main:owner-cli";
++  const { scope, turn, followupRun, entry } = await sessionFixture(sessionKey, {
++    lifecycleRevision: "current",
++  });
++  const config = { agents: { defaults: { ownerPermissionMode: "full" as const } } };
++  const senderId = "operator";
++  Object.assign(followupRun.run, {
++    config,
++    sessionId: entry.sessionId,
++    sessionKey,
++    senderId,
++    senderIsOwner: true,
++  });
++  followupRun.currentInboundEventKind = "user_request";
++  let current = true;
++  bindCommandOwnerAuthority(followupRun.run, {
++    channelPrincipal: { channelId: "discord", accountId: "default", senderId },
++    isCurrent: () => current,
++  });
++  bindReplyOwnerPermission(followupRun, () => config);
++  useCliFallback();
++  state.runCliAgentMock.mockImplementationOnce(async (run: RunCliAgentParams) => {
++    expect(run.sessionEntry?.permissionMode).toBe("full");
++    assert(run.assertCurrent);
++    run.assertCurrent();
++    current = false;
++    expect(run.assertCurrent).toThrow();
++    return boundReply({ sessionId: "verified-cli" });
++  });
++  const result = await executeAgentTurn(turn);
++  expect(result.kind).toBe("success");
++  expect(state.runCliAgentMock).toHaveBeenCalledOnce();
++  expect(loadSessionEntry(scope)?.permissionMode).toBeUndefined();
++});
++
+ it.each([true, false])(
+   "retains native context only after provider execution (started=%s)",
+   async (providerStarted) => {
+diff --git a/src/commands/doctor-config-preflight.recovery.test.ts b/src/commands/doctor-config-preflight.recovery.test.ts
+index 9cfdcc6637cb7f713bc057018d5d4fb64d3c5959..9c484d98f4d2ccb7d72f8fdf2495f180af4806a2 100644
+--- a/src/commands/doctor-config-preflight.recovery.test.ts
++++ b/src/commands/doctor-config-preflight.recovery.test.ts
+@@ -228,7 +228,7 @@ it.for([true, false])(
+ );
+ 
+ it.for(["direct", "included"] as const)(
+-  "preserves a %s legacy owner permission and the trusted backup until an operator chooses its replacement",
++  "validates the %s authenticated owner preference without rewriting its source",
+   async (source, { configPath }) => {
+     const backup = JSON.stringify({ gateway: { mode: "local" }, plugins: { enabled: false } });
+     await fs.writeFile(configPath, backup);
+@@ -238,7 +238,9 @@ it.for(["direct", "included"] as const)(
+     );
+ 
+     const policyPath = path.join(path.dirname(configPath), "agent-defaults.json");
+-    const policy = JSON.stringify({ ownerPermissionMode: source === "direct" ? "full" : "guarded" });
++    const policy = JSON.stringify({
++      ownerPermissionMode: source === "direct" ? "full" : "guarded",
++    });
+     const defaults =
+       source === "included" ? { $include: "./agent-defaults.json" } : JSON.parse(policy);
+     const original = JSON.stringify({ agents: { defaults }, plugins: { enabled: false } });
+@@ -247,10 +249,12 @@ it.for(["direct", "included"] as const)(
+     }
+     await fs.writeFile(configPath, original);
+ 
+-    await expect(runDoctorConfigPreflight(repairOptions)).rejects.toThrow(
+-      /agents\.defaults\.ownerPermissionMode.*explicit migration/,
++    const { snapshot } = await runDoctorConfigPreflight(repairOptions);
++    expect(snapshot.valid).toBe(true);
++    expect(snapshot.config.agents?.defaults?.ownerPermissionMode).toBe(
++      source === "direct" ? "full" : "guarded",
+     );
+-    await expectFiles({ [configPath]: original, [`${configPath}.last-good`]: backup });
++    await expectFiles({ [configPath]: original });
+     if (source === "included") {
+       await expectFiles({ [policyPath]: policy });
+     }
+diff --git a/src/commands/doctor/shared/retired-config-formats.ts b/src/commands/doctor/shared/retired-config-formats.ts
+index d6fdb0bca0a68707d206b09868b3772339dea74f..d0fcaa2a9f47f92c2b8b85d06e267b4191f8b4ef 100644
+--- a/src/commands/doctor/shared/retired-config-formats.ts
++++ b/src/commands/doctor/shared/retired-config-formats.ts
+@@ -11,15 +11,6 @@ export function findRetiredConfigUpgradeRequirement(
+   if (!isRecord(config)) {
+     return undefined;
+   }
+-  const defaults = isRecord(config.agents) ? config.agents.defaults : undefined;
+-  if (isRecord(defaults) && Object.hasOwn(defaults, "ownerPermissionMode")) {
+-    return {
+-      message:
+-        "Config sets agents.defaults.ownerPermissionMode. This per-request owner setting requires an explicit migration.",
+-      nextAction:
+-        "Review the setting in its source file before updating. To adopt the existing agent tool policies, remove only agents.defaults.ownerPermissionMode and validate the config. For a specific attended session, select the required permission mode in the Control UI. Full access requires operator.admin and persists for the session.",
+-    };
+-  }
+   const retired: string[] = [];
+   const checkKeys = (scope: unknown, configPath: string, keys: string[]) => {
+     if (!isRecord(scope)) {
