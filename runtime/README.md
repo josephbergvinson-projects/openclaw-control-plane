@@ -393,7 +393,7 @@ workflow exercises both the compatibility aliases and the strict resolvers.
 
 The December 1 review found two published callers of the credential prompt
 helper’s older tool-name argument. Both declare compatibility with the R96
-host. The SDK retains that call and marks its overload deprecated. Current
+host. The SDK retains that call and marks its tool-name argument deprecated. Current
 plugins can pass an availability object. The boundary report keeps the original
 November 30 date and names both remaining callers.
 [Copilot 2026.9.3](https://www.npmjs.com/package/@openclaw/copilot/v/2026.9.3) ·
