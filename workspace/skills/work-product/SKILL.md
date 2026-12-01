@@ -34,23 +34,9 @@ Then pick the working directory before writing. For a registered project, use it
 - Add no phase sequence, gate list, reserve bucket, governance body, registry, or module without naming the specific problem it solves and why extending something existing will not do.
 - Uncertainty is expressed the way an analyst expresses it — a stated assumption, a range, a sensitivity, a conditional recommendation. Not a classification, not a predicate, not a deferral.
 
-## Never in a deliverable
+## Reader-facing evidence and workbooks
 
-These belong in working artifacts and evidence, never in the document the reader opens:
-
-`control plane` · `unresolved predicate` · `claim registry` / claim classifications · `requirement coverage` / coverage matrix · `verification receipt` · `exit gate` / `decision gate` · `falsifier` · `counter-thesis` · `shadow mode` · `worker phase` · `lane` · `closeout` · `decision package` · `stop condition` · `acceptance predicate`
-
-The exception is narrow and literal: the deliverable's own subject is the control plane.
-
-Also never: a section describing the process that produced the document, a revision history, a confidence annotation on every paragraph, or a list of what was considered and rejected.
-
-## New analytical workbooks
-
-Use `templates/analytical-workbook.md` for a new standalone analysis when the requested structure is open. An established workflow supplies its own template and input format.
-
-- `Coverage`, `Claims`, `Requirements`, `Evidence`, `QA`, `Register`, `Provenance` tabs do not appear in a deliverable workbook. Separate file.
-- No hardcoded number inside a formula. Every literal lives on `Inputs`.
-- `Summary` opens on the recommendation as a full sentence, then the three numbers it depends on.
+Keep internal process notes in the working files. Include methods, evidence, alternatives or revision history when the reader needs them or the brief asks for them. Preserve the requested workbook structure and the fields, formulas and sheet names its downstream reader uses. The [analytical workbook template](../../../templates/analytical-workbook.md) offers a starting layout for a new decision model.
 
 ## The test
 
@@ -61,7 +47,7 @@ Check reader fit even for a short document, using a review proportionate to its 
 - Walk through one representative reader action using only the delivered content: can the reader understand the recommendation, find the needed material and know what to do next?
 - For visual or craft work, show the decisive examples beside the explanation of what to borrow or change. A list of links is not a visual comparison.
 - Check that the relevant existing brand guide, template or governing assets have been applied, with the applicable version established rather than merely listed.
-- Keep the main recommendation concise and supporting evidence easy to reach. Put detailed source notes, methodology and internal QA separately.
+- Verify that the reader can quickly find and apply the useful material without navigating your research history. Keep working notes separate. Include the source trail or method the reader needs to use the result.
 
 Then ask:
 
