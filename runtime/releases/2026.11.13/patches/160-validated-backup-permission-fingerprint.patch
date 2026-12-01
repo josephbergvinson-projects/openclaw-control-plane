@@ -1,0 +1,222 @@
+diff --git a/src/commands/doctor-config-preflight.recovery.test.ts b/src/commands/doctor-config-preflight.recovery.test.ts
+index 178f502a04ef18ff104ec07a20ae546c2889e36a..4260873e2ba69354d31bd867ae9ae84adb73a28b 100644
+--- a/src/commands/doctor-config-preflight.recovery.test.ts
++++ b/src/commands/doctor-config-preflight.recovery.test.ts
+@@ -301,6 +301,46 @@ it("restores the trusted config when a direct writer also removed its gateway mo
+   }
+ });
+ 
++it.for(["promoted", "newer-accepted-backup", "older-backup-only"] as const)(
++  "restores an authored owner grant only from eligible healthy config (%s)",
++  async (source, { configPath }) => {
++    const config = {
++      gateway: { mode: "local" as const },
++      plugins: { enabled: false },
++      agents: { defaults: { ownerPermissionMode: "full" as const } },
++    };
++    const previous = source === "promoted" ? config : { ...config, agents: { defaults: {} } };
++    const promoted = JSON.stringify(previous);
++    await fs.writeFile(configPath, promoted);
++    const io = createConfigIO({ configPath });
++    const prior = await io.readConfigFileSnapshot();
++    expect(await io.promoteConfigSnapshotToLastKnownGood(prior)).toBe(true);
++    if (source !== "promoted") {
++      await io.writeConfigFile(config, { baseSnapshot: prior });
++    }
++    expect((await io.readConfigFileSnapshot()).config.agents?.defaults?.ownerPermissionMode).toBe(
++      "full",
++    );
++    if (source === "newer-accepted-backup") {
++      await fs.copyFile(configPath, configPath + ".bak");
++    }
++    const damaged = JSON.parse(await fs.readFile(configPath, "utf8"));
++    delete damaged.gateway;
++    const rejected = JSON.stringify(damaged);
++    await fs.writeFile(configPath, rejected);
++    const { snapshot } = await runDoctorConfigPreflight(repairOptions);
++    const expected = source === "older-backup-only" ? undefined : "full";
++    expect(snapshot.valid).toBe(true);
++    expect(snapshot.config.gateway?.mode).toBe("local");
++    expect(snapshot.config.agents?.defaults?.ownerPermissionMode).toBe(expected);
++    expect(io.loadConfig().agents?.defaults?.ownerPermissionMode).toBe(expected);
++    const restored = JSON.parse(await fs.readFile(configPath, "utf8"));
++    expect(restored.agents?.defaults?.ownerPermissionMode).toBe(expected);
++    await expectFiles({ [configPath + ".last-good"]: promoted });
++    await expectClobbered(configPath, rejected);
++  },
++);
++
+ it.for([
+   ["guarded", "gateway-loss"],
+   ["removed", "gateway-loss"],
+@@ -418,14 +458,28 @@ it("records the resolved policy for a changed active include even if the root fi
+   expect((await io.readConfigFileSnapshot()).config.agents?.defaults?.ownerPermissionMode).toBe(
+     "guarded",
+   );
+-  const health = readConfigHealthStateFromStore({
+-    env: process.env,
+-    homedir: () => home,
+-    logger: { warn() {} },
+-  }).entries?.[configPath];
+-  expect(health?.lastKnownGood?.ownerPermissionMode).toBe("guarded");
+-  expect(health?.lastPromotedGood?.ownerPermissionMode).toBe("full");
++  const readHealth = () =>
++    readConfigHealthStateFromStore({
++      env: process.env,
++      homedir: () => home,
++      logger: { warn() {} },
++    }).entries?.[configPath];
++  expect(readHealth()?.lastKnownGood?.ownerPermissionMode).toBe("guarded");
++  expect(readHealth()?.lastPromotedGood?.ownerPermissionMode).toBe("full");
+   await expectFiles({ [configPath]: root });
++  // A genuine whole-file repair may reuse those root bytes. Its current health
++  // entry must describe the validated include, even before another ordinary read.
++  await fs.writeFile(configPath, "{");
++  expect(
++    await io.recoverConfigFromLastKnownGood({
++      snapshot: await io.readConfigFileSnapshot({ observe: false }),
++      reason: "invalid-config",
++    }),
++  ).toBe(true);
++  expect(readHealth()?.lastKnownGood?.ownerPermissionMode).toBe("guarded");
++  expect(readHealth()?.lastPromotedGood?.ownerPermissionMode).toBe("full");
++  expect(io.loadConfig().agents?.defaults?.ownerPermissionMode).toBe("guarded");
++  await expectFiles({ [configPath]: root, [configPath + ".last-good"]: root });
+ });
+ 
+ it("keeps config health evidence free of unrecognized values, source expressions and sibling settings", () => {
+diff --git a/src/config/io.observe-recovery.ts b/src/config/io.observe-recovery.ts
+index 01a52041053a0e6840ab4a8f244b08c812e282ec..97f09f7322a3d2c89e59b02dd78973c96d9372be 100644
+--- a/src/config/io.observe-recovery.ts
++++ b/src/config/io.observe-recovery.ts
+@@ -18,7 +18,7 @@ import {
+   readConfigHealthStateFromStore,
+   patchConfigHealthEntryToStore,
+ } from "./io.health-state.js";
+-import type { ConfigHealthSnapshot } from "./io.health-state.types.js";
++import type { ConfigHealthFingerprint, ConfigHealthSnapshot } from "./io.health-state.types.js";
+ import {
+   createConfigRecoveryStatEffect,
+   createConfigBackupMissingEffect,
+@@ -31,6 +31,7 @@ import {
+   createConfigHealthFingerprint,
+   extractRestoreErrorDetails,
+   readConfigHealthEntry,
++  sameAcceptedConfig,
+ } from "./io.observe-state.js";
+ import { resolveConfigObserveSuspiciousReasons } from "./io.observe-suspicious.js";
+ import { hashConfigRaw, resolveGatewayMode } from "./io.read-helpers.js";
+@@ -80,6 +81,21 @@ type ConfigReadRecoveryParams = {
+ 
+ type ConfigReadRecoveryResult = Pick<ConfigRecoveryCandidate, "raw" | "parsed">;
+ 
++function getRecoveredHealthFingerprint(
++  candidate: ConfigRecoveryCandidate,
++  promoted: ConfigHealthFingerprint | undefined,
++  observedAt: string,
++): ConfigHealthFingerprint {
++  const current = createConfigHealthFingerprint({
++    raw: candidate.raw,
++    parsed: candidate.parsed,
++    resolved: candidate.config,
++    stat: null,
++    observedAt,
++  });
++  return promoted && sameAcceptedConfig(promoted, current) ? promoted : current;
++}
++
+ function createRecoveryCommitEffect(params: {
+   deps: ObserveRecoveryDeps;
+   configPath: string;
+@@ -417,20 +433,16 @@ function* planSuspiciousConfigRead(
+     stat: backupStat,
+   });
+   const restoredHealth =
+-    preparedCandidate.raw !== backupRaw
++    preparedCandidate.raw !== backupRaw || backupPath === lastGoodPath
+       ? {
+-          lastKnownGood: createConfigHealthFingerprint({
+-            raw: preparedCandidate.raw,
+-            parsed: preparedCandidate.parsed,
+-            resolved: preparedCandidate.config,
+-            stat: null,
+-            observedAt: now,
+-          }),
++          lastKnownGood: getRecoveredHealthFingerprint(
++            preparedCandidate,
++            entry.lastPromotedGood,
++            now,
++          ),
+           lastObservedSuspiciousSignature: null,
+         }
+-      : backupPath === lastGoodPath
+-        ? { lastKnownGood: entry.lastPromotedGood, lastObservedSuspiciousSignature: null }
+-        : { lastObservedSuspiciousSignature: suspiciousSignature };
++      : { lastObservedSuspiciousSignature: suspiciousSignature };
+   const assertUnchanged = createConfigRecoverySourceGuard(
+     deps,
+     [
+@@ -687,16 +699,7 @@ export async function recoverConfigFromLastKnownGoodCore(params: {
+   );
+   await health.updateAfterFileCommit(
+     {
+-      lastKnownGood:
+-        recoveryCandidate.raw === backupRaw
+-          ? promoted
+-          : createConfigHealthFingerprint({
+-              raw: recoveryCandidate.raw,
+-              parsed: recoveryCandidate.parsed,
+-              resolved: recoveryCandidate.config,
+-              stat: null,
+-              observedAt: now,
+-            }),
++      lastKnownGood: getRecoveredHealthFingerprint(recoveryCandidate, promoted, now),
+       lastPromotedGood: promoted,
+       lastObservedSuspiciousSignature: null,
+     },
+diff --git a/src/config/io.observe-state.ts b/src/config/io.observe-state.ts
+index c746a36433a7ac6cf6b2e578642b87968e254b0e..fa25b18f78d1c7e6b0a9254004438496bcc0363a 100644
+--- a/src/config/io.observe-state.ts
++++ b/src/config/io.observe-state.ts
+@@ -17,6 +17,14 @@ import { resolveConfigStatMetadata } from "./io.write-safety.js";
+ 
+ type ConfigFingerprintDeps = Pick<NormalizedConfigIoDeps, "fs">;
+ 
++// A resolved include or environment setting can change while its root bytes stay identical.
++export function sameAcceptedConfig(
++  left: ConfigHealthFingerprint | undefined,
++  right: ConfigHealthFingerprint,
++): boolean {
++  return left?.hash === right.hash && left.ownerPermissionMode === right.ownerPermissionMode;
++}
++
+ export function readConfigHealthEntry(
+   state: ConfigHealthState,
+   configPath: string,
+diff --git a/src/config/io.observe.ts b/src/config/io.observe.ts
+index 6d5ec049bc9a022067cae61c1cccca12b1540f68..f141ff54cdf3a60a94413f5ba702d1286b6622dd 100644
+--- a/src/config/io.observe.ts
++++ b/src/config/io.observe.ts
+@@ -23,6 +23,7 @@ import {
+   readConfigFingerprintForPath,
+   readConfigFingerprintForPathSync,
+   readConfigHealthEntry,
++  sameAcceptedConfig,
+ } from "./io.observe-state.js";
+ import {
+   createInheritedConfigAnomalySignature,
+@@ -31,14 +32,6 @@ import {
+ import type { NormalizedConfigIoDeps } from "./io.read.types.js";
+ import type { ConfigFileSnapshot } from "./types.js";
+ 
+-// A resolved include or environment setting can change while its root bytes stay identical.
+-function sameAcceptedConfig(
+-  left: ConfigHealthFingerprint | undefined,
+-  right: ConfigHealthFingerprint,
+-): boolean {
+-  return left?.hash === right.hash && left.ownerPermissionMode === right.ownerPermissionMode;
+-}
+-
+ function sameFingerprint(
+   left: ConfigHealthFingerprint | undefined,
+   right: ConfigHealthFingerprint,

@@ -16,6 +16,7 @@ Earlier changes are summarized in the [history index](../docs/history/README.md)
 | Gateway base | Managed Apple Silicon CLI | Package |
 | --- | --- | --- |
 | OpenClaw 2026.11.12 | Codex 0.172 | [Ordered source series, Darwin overlay and matching companion](releases/2026.11.12/README.md) |
+| OpenClaw 2026.11.13 | Codex 0.172 | [Candidate gateway source, Darwin distribution and companion](releases/2026.11.13/README.md) |
 | OpenClaw 2026.10.4, R96 | Codex 0.160 | [R96 reference manifest](manifest.json) |
 
 ## Reviewing source changes

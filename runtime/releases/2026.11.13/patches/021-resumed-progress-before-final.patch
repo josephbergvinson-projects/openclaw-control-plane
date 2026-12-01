@@ -1,0 +1,584 @@
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
+index 0a0d57a3d3669d6b110529b8d3d4b762bcde94ad..4e0910d4691ff7264dd8b4ca16a1cdf0fe7e0df0 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
+@@ -228,6 +228,64 @@ function pushTool(
+ }
+ 
+ describe("Discord draft preview REST lifecycle", () => {
++  it("refuses a resumed checkpoint revoked while its PATCH waits for admission", async () => {
++    const harness = createContinuationHarness();
++    await stageDelegation(harness.controller);
++    await advancePreview(harness.controller);
++    await deliverWaitingReply(harness, harness.adopt, "The reviewer is working.");
++    const before = harness.visible.get("1");
++    let current = true;
++    const entered = createDeferred<void>();
++    const release = createDeferred<void>();
++    harness.admission.beforeCleanup = async () => {
++      release.resolve();
++    };
++    harness.admission.beforeRequest = async (method) => {
++      if (method === "PATCH") {
++        entered.resolve();
++        await release.promise;
++      }
++    };
++    const editing = harness.draft.checkpoint!(
++      {
++        kind: "preamble",
++        phase: "end",
++        progressText: "Revoked checkpoint",
++        itemId: "old",
++      },
++      assertAuthority("stale requester", () => current),
++    );
++    const advancing = vi.advanceTimersByTimeAsync(1_200);
++    await entered.promise;
++    current = false;
++    release.resolve();
++    await advancing;
++    await editing;
++    harness.draft.push(childProgress("completed"));
++    await advancePreview(harness.stream, 1_200);
++    expect([...harness.visible.entries()]).toEqual([["1", before]]);
++  });
++  it("edits the retained acknowledgment with the resumed parent's update before the final", async () => {
++    const harness = createContinuationHarness();
++    await stageDelegation(harness.controller);
++    await advancePreview(harness.controller);
++    await deliverWaitingReply(harness, harness.adopt, "Waiting for the reviewer.");
++    const item = {
++      kind: "preamble",
++      phase: "end" as const,
++      itemId: "parent",
++      progressText: "The reviewer located the missing receipt.",
++    };
++    await harness.draft.checkpoint!(item, () => {});
++    expect([...harness.visible.keys()]).toEqual(["1"]);
++    expect(harness.visible.get("1")).toContain(item.progressText);
++    await harness.rest.post(Routes.channelMessages("c1"), {
++      body: { content: "Review complete." },
++    });
++    harness.draft.retire();
++    expect(harness.visible.get("1")).toContain(item.progressText);
++    expect(harness.visible.get("2")).toBe("Review complete.");
++  });
+   it.each([true, false])(
+     "edits the original acknowledgment before a separate final when adoption is %s",
+     async (accepted) => {
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.ts b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+index 9d306723b96de5aecda8e1d2436d4c5ec7b0c587..4644aa3ba443f0539295d0c8debc416fa29f1f39 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+@@ -35,6 +35,12 @@ type DraftReplyReference = {
+ 
+ type DiscordConfig = NonNullable<OpenClawConfig["channels"]>["discord"];
+ 
++function visibleProgressText(text: string | undefined) {
++  return stripInlineDirectiveTagsForDelivery(
++    stripReasoningTagsFromText(text ?? "", { mode: "strict", trim: "both" }),
++  ).text.trim();
++}
++
+ export function createDiscordDraftPreviewController(params: {
+   cfg: OpenClawConfig;
+   discordConfig: DiscordConfig;
+@@ -253,7 +259,10 @@ export function createDiscordDraftPreviewController(params: {
+     async adoptProgressDraft(payload: ReplyPayload, info: ReplyDispatchRuntimeInfo) {
+       const stream = draftStream;
+       const adopt = info.adoptProgressDraft;
+-      const authored = info.continuationStatus?.authored === true && Boolean(payload.text?.trim());
++      const authoredText = info.continuationStatus?.authored
++        ? visibleProgressText(payload.text)
++        : "";
++      const authored = info.continuationStatus?.authored === true;
+       if (
+         !stream ||
+         discordStreamMode !== "progress" ||
+@@ -270,6 +279,9 @@ export function createDiscordDraftPreviewController(params: {
+       ) {
+         return false;
+       }
++      if (authored && !authoredText) {
++        throw new Error("Requester checkpoint contains no visible text");
++      }
+       // A generated placeholder may adopt an existing substantive card.
+       if (
+         !authored &&
+@@ -297,7 +309,7 @@ export function createDiscordDraftPreviewController(params: {
+             kind: "preamble",
+             phase: "end",
+             itemId: "requester-checkpoint",
+-            progressText: payload.text,
++            progressText: authoredText,
+           });
+           await progressDraft.noteActivity({ startImmediately: true });
+         }
+@@ -326,6 +338,7 @@ export function createDiscordDraftPreviewController(params: {
+       const retainedLog = params.log;
+       const retainedIsPolicyCurrent = params.isPolicyCurrent;
+       let retired = false;
++      const retainedId = stream.messageId();
+       const assertChannelCurrent = () => {
+         // Explicit flushes may run outside the captured async scope. The transport
+         // still revalidates its original channel owner at every admission.
+@@ -336,7 +349,7 @@ export function createDiscordDraftPreviewController(params: {
+       };
+       const assertRetainedCurrent = () => {
+         assertChannelCurrent();
+-        if (retired) {
++        if (retired || stream.messageId() !== retainedId) {
+           throw new Error("Discord retained progress authority is no longer current");
+         }
+       };
+@@ -356,7 +369,14 @@ export function createDiscordDraftPreviewController(params: {
+             return false;
+           }
+           // The REST scheduler rechecks this exact custody before admission/retries.
+-          stream.update(retainedText, { complete: true, assertCurrent: assertRetainedCurrent });
++          const assertSource = captureDiscordRequestAuthority();
++          stream.update(retainedText, {
++            complete: true,
++            assertCurrent: () => {
++              assertRetainedCurrent();
++              assertSource?.();
++            },
++          });
+           if (options.flush) {
+             await stream.flush();
+           }
+@@ -370,8 +390,22 @@ export function createDiscordDraftPreviewController(params: {
+             retainedLog("discord: retained progress failed (" + String(error) + ")");
+           }),
+         );
++        return queue;
+       };
+       let started = false;
++      const retire = () => {
++        if (retired) {
++          return;
++        }
++        retired = true;
++        retainedCompositor.markFinalReplyStarted();
++        enqueue(() =>
++          withDiscordRequestAuthority(assertChannelCurrent, async () => {
++            await stream.discardPending();
++            await stream.cleanupPendingMessages();
++          }),
++        );
++      };
+       if (
+         !adopt?.({
+           push: (item) =>
+@@ -385,19 +419,35 @@ export function createDiscordDraftPreviewController(params: {
+               }
+               await retainedCompositor.pushItemEvent(item);
+             }),
+-          retire: () => {
+-            if (retired) {
++          checkpoint: async (item, assertRequester) => {
++            const checkpointText = visibleProgressText(item.progressText);
++            if (!checkpointText) {
+               return;
+             }
+-            retired = true;
+-            retainedCompositor.markFinalReplyStarted();
+-            enqueue(() =>
+-              withDiscordRequestAuthority(assertChannelCurrent, async () => {
+-                await stream.discardPending();
+-                await stream.cleanupPendingMessages();
++            await enqueue(() =>
++              withDiscordRequestAuthority(assertRequester, async () => {
++                assertRetainedCurrent();
++                assertRequester();
++                try {
++                  if (!started) {
++                    started = true;
++                    await retainedCompositor.start();
++                  }
++                  await retainedCompositor.pushItemEvent({ ...item, progressText: checkpointText });
++                  await stream.flush();
++                  assertRequester();
++                  if (stream.lastDeliveredText() !== retainedCompositor.getText().trimEnd()) {
++                    throw new Error("Discord did not confirm the resumed requester checkpoint");
++                  }
++                } catch (error) {
++                  // A later tool update must never publish text left by a revoked edit.
++                  retire();
++                  throw error;
++                }
+               }),
+             );
+           },
++          retire,
+         })
+       ) {
+         // The checkpoint can be visible even when the registry no longer needs
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+index 844411a958d7bbcff63c2af6d2e6de085f651e75..847d2938244edf52aa93148c752eaae24d1a6566 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+@@ -552,6 +552,7 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+       });
+     }
+     let dispatchPrepared = false;
++    let requesterExecutionStarted = false;
+     const attemptCount =
+       state.status === "dispatching" ? state.attemptCount : Math.max(1, state.attemptCount + 1);
+     let delivery: Awaited<ReturnType<typeof deliverSubagentAnnouncement>>;
+@@ -601,6 +602,7 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+             },
+             onExecutionStarted: () => {
+               dispatchAccepted = true;
++              requesterExecutionStarted = true;
+               params.onAccepted?.();
+             },
+             onBeforeDispatch: async () => {
+@@ -636,17 +638,37 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+         );
+       };
+       try {
+-        delivery = await withSubagentProgressDraft(settledBatch, directIdempotencyKey, () =>
+-          followup
+-            ? withFollowupSuccessor(
+-                followup.successor(settledBatch, directIdempotencyKey, () => {
+-                  if (!isSourceSessionEffectsAllowed()) {
+-                    throw new Error("Followup completion cohort changed.");
+-                  }
+-                }),
+-                dispatch,
+-              )
+-            : dispatch(),
++        delivery = await withSubagentProgressDraft(
++          settledBatch,
++          directIdempotencyKey,
++          () =>
++            followup
++              ? withFollowupSuccessor(
++                  followup.successor(settledBatch, directIdempotencyKey, () => {
++                    if (!isSourceSessionEffectsAllowed()) {
++                      throw new Error("Followup completion cohort changed.");
++                    }
++                  }),
++                  dispatch,
++                )
++              : dispatch(),
++          !privateRows.length &&
++            !parentOnly &&
++            !pauseNotice &&
++            requesterDepth === 0 &&
++            directOrigin?.channel === "discord" &&
++            directOrigin.to &&
++            directOrigin.accountId &&
++            requesterAgentId &&
++            requesterEntry.sessionId
++            ? {
++                origin: directOrigin,
++                agentId: requesterAgentId,
++                sessionKey: requesterSessionKey,
++                sessionId: requesterEntry.sessionId,
++                isExecuting: () => requesterExecutionStarted && isSourceSessionEffectsAllowed(),
++              }
++            : undefined,
+         );
+       } finally {
+         await waitForRequesterDelivery?.();
+diff --git a/src/agents/subagents/registry/subagent-control.worker.test.ts b/src/agents/subagents/registry/subagent-control.worker.test.ts
+index 961915fca10aa134ccf294d354b4c65c56ff5d8b..5213b8c2289e7ae9fe7bcdde0d1731054c33f141 100644
+--- a/src/agents/subagents/registry/subagent-control.worker.test.ts
++++ b/src/agents/subagents/registry/subagent-control.worker.test.ts
+@@ -20,7 +20,11 @@ import { resolveSessionStorePathCore } from "../../../config/sessions/paths.js";
+ import * as sessions from "../../../config/sessions/session-accessor.js";
+ import type { SessionEntry } from "../../../config/sessions/types.js";
+ import { abortControlledSubagents } from "../../../gateway/server-methods/chat-abort-descendants.js";
+-import { emitAgentEvent } from "../../../infra/agent-events.js";
++import { captureAgentRunLifecycleGeneration, emitAgentEvent } from "../../../infra/agent-events.js";
++import {
++  registerAgentRunContext,
++  clearAgentRunContext,
++} from "../../../infra/agent-run-registry.js";
+ import { resetSystemEventsForTest } from "../../../infra/system-events.js";
+ import * as pluginHooks from "../../../plugins/hook-runner-global.js";
+ import { createMockPluginRegistry } from "../../../plugins/hooks.test-helpers.js";
+@@ -47,7 +51,10 @@ import { resolveStoredSubagentCapabilities } from "../spawn/subagent-capabilitie
+ import { withPreparedSessionCapabilityRead } from "../spawn/subagent-session-store.js";
+ import { holdQueuedSwarmRun, releaseSwarmRun, reserveSwarmRun } from "../swarm/swarm-scheduler.js";
+ import { killSessionSubagentRuns } from "./subagent-control-kill.js";
+-import { adoptSubagentProgressDraft } from "./subagent-progress-draft.js";
++import {
++  adoptSubagentProgressDraft,
++  drainRequesterProgressCheckpoint,
++} from "./subagent-progress-draft.js";
+ import {
+   childKey,
+   requesterKey,
+@@ -603,8 +610,8 @@ describe("subagent progress drafts", () => {
+     return wakes;
+   }
+ 
+-  type TestDraft = { push: Mock; retire: Mock };
+-  const newDraft = (): TestDraft => ({ push: vi.fn(), retire: vi.fn() });
++  type TestDraft = { push: Mock; retire: Mock; checkpoint: Mock };
++  const newDraft = (): TestDraft => ({ push: vi.fn(), retire: vi.fn(), checkpoint: vi.fn() });
+ 
+   it("keeps child labels and distinct short references without changing full identities", async () => {
+     const first = "00000000-0000-4000-8000-000000002633";
+@@ -642,6 +649,59 @@ describe("subagent progress drafts", () => {
+   }
+ 
+   const stopParams = () => ({ cfg: getRuntimeConfig(), sessionKey: requesterKey, agentId: "main" });
++  it("publishes only the active external requester's completed commentary and waits for its edit", async () => {
++    const origin = { channel: "discord", to: "channel:12345", accountId: "default" };
++    const draft = await adoptCohort(["a"], origin);
++    let confirm!: () => void;
++    draft.checkpoint.mockImplementation((_item, assertCurrent: () => void) => {
++      assertCurrent();
++      return new Promise<void>((resolve) => {
++        confirm = resolve;
++      });
++    });
++    answerWakes(draft, [DONE], async (request) => {
++      const runId = String(request?.idempotencyKey);
++      const identity = {
++        runId,
++        sessionKey: requesterKey,
++        agentId: "main",
++        sessionId: "requester-session",
++        lifecycleGeneration: captureAgentRunLifecycleGeneration(runId),
++      };
++      registerAgentRunContext(runId, identity);
++      const item = {
++        kind: "preamble",
++        phase: "end",
++        itemId: "p1",
++        progressText: "The draft is ready for review.",
++      };
++      const send = (overrides: Partial<typeof identity>, data: Record<string, unknown>) =>
++        emitAgentEvent({ ...identity, ...overrides, stream: "item", data });
++      send({ runId: "a" }, item);
++      send({ sessionId: "another-incarnation" }, item);
++      send({ sessionKey: "agent:other:main" }, item);
++      send({ agentId: "other" }, item);
++      send({}, { ...item, phase: "update" });
++      send({}, { ...item, hideFromChannelProgress: true });
++      expect(draft.checkpoint).not.toHaveBeenCalled();
++      // The provider projects commentary without repeating the session incarnation on the wire.
++      emitAgentEvent({ runId, stream: "item", data: item });
++      expect(draft.checkpoint).toHaveBeenCalledTimes(1);
++      let delivered = false;
++      const final = drainRequesterProgressCheckpoint(runId).then(() => {
++        delivered = true;
++      });
++      await Promise.resolve();
++      expect(delivered).toBe(false);
++      confirm();
++      await final;
++      expect(delivered).toBe(true);
++      clearAgentRunContext(runId, identity.lifecycleGeneration);
++    });
++    await endRun("a");
++    expect(draft.checkpoint).toHaveBeenCalledTimes(1);
++    expect(JSON.stringify(draft.checkpoint.mock.calls)).not.toContain(CHILD_RESULT);
++  });
+   const storePath = () =>
+     resolveSessionStorePathCore(getRuntimeConfig().session?.store, { agentId: "main" });
+ 
+diff --git a/src/agents/subagents/registry/subagent-progress-draft.ts b/src/agents/subagents/registry/subagent-progress-draft.ts
+index 62f0bfc3ec2dcb2b533e7b0f14a28376b9895c79..a3077a55abf14d1f407cb5287ffa1d91688d4ada 100644
+--- a/src/agents/subagents/registry/subagent-progress-draft.ts
++++ b/src/agents/subagents/registry/subagent-progress-draft.ts
+@@ -1,6 +1,15 @@
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import type { ProgressContinuationDraft } from "../../../channels/progress-continuation.js";
+-import { onAgentEventForRun, type AgentEventPayload } from "../../../infra/agent-events.js";
++import {
++  captureAgentRunLifecycleGeneration,
++  onAgentEventForRun,
++  type AgentEventPayload,
++} from "../../../infra/agent-events.js";
++import { getAgentRunContext } from "../../../infra/agent-run-registry.js";
++import {
++  deliveryContextKey,
++  type DeliveryContext,
++} from "../../../utils/delivery-context.shared.js";
+ import type { AcceptedSessionSpawn } from "../../accepted-session-spawn.js";
+ import { formatSubagentProgressReference } from "../../agent-activity-presentation.js";
+ import { getSubagentRunsForChildSession } from "./subagent-registry-memory.js";
+@@ -28,7 +37,11 @@ type LiveDraft = {
+ // Process-local: the channel transport cannot outlive this Gateway, so a
+ // replacement never revives a card from stored state.
+ const liveByTask = new Map<string, LiveDraft>();
+-const liveByWake = new Map<string, LiveDraft>();
++type ProgressWake = {
++  live: LiveDraft;
++  pending?: Promise<void>;
++};
++const liveByWake = new Map<string, ProgressWake>();
+ 
+ const taskId = (entry: SubagentRunRecord) => entry.taskRunId ?? entry.runId;
+ 
+@@ -210,27 +223,107 @@ export async function withSubagentProgressDraft<T>(
+   batch: readonly SubagentRunRecord[],
+   wakeRunId: string,
+   run: () => Promise<T>,
++  requester?: {
++    origin: DeliveryContext;
++    agentId: string;
++    sessionKey: string;
++    sessionId: string;
++    isExecuting: () => boolean;
++  },
+ ): Promise<T> {
+-  const live = batch.map((entry) => liveByTask.get(taskId(entry))).find(Boolean);
+-  if (!live) {
++  const live = batch[0] && liveByTask.get(taskId(batch[0]));
++  if (
++    !live ||
++    !batch.every((entry) => liveByTask.get(taskId(entry)) === live) ||
++    liveByWake.has(wakeRunId)
++  ) {
+     return await run();
+   }
+-  liveByWake.set(wakeRunId, live);
+-  const stopEvents = follow(live, wakeRunId, "requester:tool");
++  const wake: ProgressWake = { live };
++  liveByWake.set(wakeRunId, wake);
++  const generation = captureAgentRunLifecycleGeneration(wakeRunId);
++  const route = deliveryContextKey(requester?.origin);
++  const canPublish =
++    requester !== undefined &&
++    route !== undefined &&
++    batch.every(
++      (entry) =>
++        entry.requesterAgentId === requester.agentId &&
++        entry.requesterSessionKey === requester.sessionKey &&
++        deliveryContextKey(entry.progressOrigin ?? entry.requesterOrigin) === route,
++    );
++  const isCurrent = () =>
++    canPublish &&
++    requester.isExecuting() &&
++    liveByWake.get(wakeRunId) === wake &&
++    batch.every((entry) => liveByTask.get(taskId(entry)) === live);
++  const stopEvents = onAgentEventForRun(wakeRunId, (event) => {
++    const tool = projectActivity(event, "requester:tool");
++    if (tool) {
++      live.draft.push(tool);
++      return;
++    }
++    const { data } = event;
++    const owner = getAgentRunContext(wakeRunId);
++    if (
++      !requester ||
++      !live.draft.checkpoint ||
++      event.stream !== "item" ||
++      data.kind !== "preamble" ||
++      data.phase !== "end" ||
++      data.hideFromChannelProgress === true ||
++      data.suppressChannelProgress === true ||
++      typeof data.progressText !== "string" ||
++      !data.progressText.trim() ||
++      owner?.agentId !== requester.agentId ||
++      owner.sessionKey !== requester.sessionKey ||
++      owner.sessionId !== requester.sessionId ||
++      owner.lifecycleGeneration !== generation ||
++      (event.agentId !== undefined && event.agentId !== owner.agentId) ||
++      (event.sessionKey !== undefined && event.sessionKey !== owner.sessionKey) ||
++      (event.sessionId !== undefined && event.sessionId !== owner.sessionId) ||
++      event.lifecycleGeneration !== generation ||
++      !isCurrent()
++    ) {
++      return;
++    }
++    wake.pending = live.draft.checkpoint(
++      {
++        kind: "preamble",
++        phase: "end",
++        progressText: data.progressText,
++        itemId: typeof data.itemId === "string" ? data.itemId : "requester-checkpoint",
++      },
++      () => {
++        if (!isCurrent()) {
++          throw new Error("Requester checkpoint lost its delivery owner");
++        }
++      },
++    );
++  });
+   try {
+     return await run();
+   } finally {
+     stopEvents();
+-    liveByWake.delete(wakeRunId);
++    try {
++      await wake.pending;
++    } finally {
++      liveByWake.delete(wakeRunId);
++    }
+   }
+ }
+ 
++/** A requested edit already in the channel queue precedes the separate terminal reply. */
++export async function drainRequesterProgressCheckpoint(wakeRunId: string): Promise<void> {
++  await liveByWake.get(wakeRunId)?.pending;
++}
++
+ /** A resumed requester that yields again hands its committed cohort to the same card. */
+ export function trackSubagentProgressYield(
+   requesterTurnRunId: string,
+   entries: readonly SubagentRunRecord[],
+ ): void {
+-  const live = liveByWake.get(requesterTurnRunId);
++  const live = liveByWake.get(requesterTurnRunId)?.live;
+   if (live && live.members.size > 0) {
+     track(live, entries);
+   }
+diff --git a/src/agents/tools/message-tool-execution.ts b/src/agents/tools/message-tool-execution.ts
+index 7865106aef0619c253ca12cf746f388991deda48..03477e6cc026c0a133a4c3d6eae0887055c31f7d 100644
+--- a/src/agents/tools/message-tool-execution.ts
++++ b/src/agents/tools/message-tool-execution.ts
+@@ -555,6 +555,16 @@ function* createMessageToolSteps(
+           );
+           let result: MessageActionResult;
+           try {
++            if (
++              action === "send" &&
++              deliveryRunId &&
++              options?.inputProvenance?.sourceTool === "subagent_settle"
++            ) {
++              const { drainRequesterProgressCheckpoint } =
++                await import("../subagents/registry/subagent-progress-draft.js");
++              await drainRequesterProgressCheckpoint(deliveryRunId);
++              assertActionCurrent();
++            }
+             result = await runWithAgentToolSourceExecutionScope(assertActionCurrent, () =>
+               groupThread.run(() =>
+                 runMessageAction({
+diff --git a/src/channels/progress-continuation.ts b/src/channels/progress-continuation.ts
+index cb4b872bd633903aade5a135fc5d745cfe520ea7..68ef8c7f22309fc3979d934d40fb3edeac9c3aa1 100644
+--- a/src/channels/progress-continuation.ts
++++ b/src/channels/progress-continuation.ts
+@@ -23,6 +23,8 @@ export type ProgressContinuationState = {
+  */
+ export type ProgressContinuationDraft = {
+   push: (item: ItemProgressPayload) => void;
++  /** Edit the confirmed card with public requester commentary; resolve after transport settles. */
++  checkpoint?: (item: ItemProgressPayload, assertCurrent: () => void) => Promise<void>;
+   retire: () => void;
+ };
+ 
+diff --git a/src/gateway/agent-turn/agent-run-dispatch.ts b/src/gateway/agent-turn/agent-run-dispatch.ts
+index 74f0d7c763ab1977de626dc829829e8b9b1e08e1..ea541f8ce3dcdd857be7b000e19c5876ccca11ba 100644
+--- a/src/gateway/agent-turn/agent-run-dispatch.ts
++++ b/src/gateway/agent-turn/agent-run-dispatch.ts
+@@ -323,6 +323,11 @@ export function dispatchAgentRunFromGateway(params: {
+           : {}),
+         beforeTerminalDelivery: async (reply, producerError) => {
+           try {
++            if (params.ingressOpts.inputProvenance?.sourceTool === "subagent_settle") {
++              const { drainRequesterProgressCheckpoint } =
++                await import("../../agents/subagents/registry/subagent-progress-draft.js");
++              await drainRequesterProgressCheckpoint(params.runId);
++            }
+             await media?.finalize(reply);
+           } finally {
+             await terminalProducer.complete(producerError);

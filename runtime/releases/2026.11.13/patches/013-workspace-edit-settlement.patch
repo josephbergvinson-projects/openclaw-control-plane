@@ -1,0 +1,1824 @@
+diff --git a/docs/concepts/memory-provenance.md b/docs/concepts/memory-provenance.md
+index 29b5d7ccb2262d3f340665402d44d69645628bb3..1ecde1775ea14b4445475cefee97bbeeb206517d 100644
+--- a/docs/concepts/memory-provenance.md
++++ b/docs/concepts/memory-provenance.md
+@@ -192,6 +192,17 @@ remove or move that profile through those tools. The shared profile and each
+ personal profile retain their prior content. A newly created untrusted profile
+ stays excluded, including after a later ordinary agent edit.
+ 
++A signed-in operator can recover a quarantined profile by saving a revised
++edition in its workspace or personal file editor. The gateway checks the
++version and reads the saved document back. Saving the original quarantined
++contents retains their classification. The previous tracked writer remains
++available to provenance inspection. Further edits to an eligible profile use
++the ordinary workspace-file workflow.
++
++On this runtime, an external editor can update an eligible profile directly.
++A direct filesystem replacement alone does not recover a quarantined profile.
++Daily note quarantine survives editorial updates and automatic maintenance. While a curated write is pending, the reader excludes the file. If publication ends uncertainly or its gateway exits, review the current contents in the normal file editor and save the intended edition.
++
+ ## Deletion: purging what a session produced
+ 
+ Selectors identify **sessions**, not individual facts about a person.
+@@ -285,10 +296,12 @@ Root `MEMORY.md` and `USER.md` keep one trust record per file with the file
+ hash, origin class, time, and session of the latest tracked write (`write`,
+ `edit`, `apply_patch`). A tracked write records `untrusted` when the turn is
+ not an owner turn, when the turn is tainted by network-sourced tool results, or
+-when the file no longer matches the recorded hash. A shell or external edit does
+-not update the record, so the next tracked write after it compares against a
+-stale hash and records `untrusted`. Once a file is `untrusted`, later tracked
+-writes keep it `untrusted` and only refresh the time, session, and hash.
++when an edit carries forward a quarantined edition. On a curated document with
++a trusted history, an independent edit can start a new edition. Classification
++checks the actual bytes read against the current document and its tracked
++record. An untrusted tracked edition stays excluded until a versioned save
++through the authenticated native editor restores eligibility. A concurrent
++or incomplete publication stays excluded during settlement.
+ 
+ Automatic context excludes an `untrusted` root `MEMORY.md` or `USER.md`. To
+ detect this:
+diff --git a/extensions/memory-core/src/memory-forget.ts b/extensions/memory-core/src/memory-forget.ts
+index 570179184c03f5e1bcf7126106a0a425b72a664c..6737cf4f9e48b635ececff471fc6fff8e74d5083 100644
+--- a/extensions/memory-core/src/memory-forget.ts
++++ b/extensions/memory-core/src/memory-forget.ts
+@@ -45,6 +45,7 @@ import { collectTranscriptWrites } from "./memory-forget-curated-writes.js";
+ import { planMemoryIndex } from "./memory-forget-index-sources.js";
+ import { summarizeParticipantMatches, type MemoryForgetReport } from "./memory-forget-report.js";
+ import { withMemoryForgetWorker } from "./memory-forget-worker.js";
++import { commitMemoryRewrite } from "./memory-rewrite.js";
+ import {
+   listWorkspaceDirectory,
+   listWorkspaceMemoryFiles,
+@@ -53,7 +54,7 @@ import {
+ import { withMemoryWorkspaceLock } from "./memory-workspace-lock.js";
+ import { isMemorySessionIndexable } from "./memory/manager-session-sync-state.js";
+ import { SESSION_CORPUS_RELATIVE_DIR } from "./session-ingestion.js";
+-import { commitMemoryContent, hashMemoryContent } from "./short-term-promotion-memory-write.js";
++import { hashMemoryContent } from "./short-term-promotion-memory-write.js";
+ import { readPhaseSignalStore, writePhaseSignalStore } from "./short-term-promotion-store.js";
+ import type { ShortTermRecallEntry } from "./short-term-promotion-types.js";
+ 
+@@ -484,9 +485,10 @@ async function forgetWorkspaceMemory(
+     });
+   }
+   for (const rewrite of [...memoryRewrites, ...corpusRewrites]) {
+-    await commitMemoryContent({
++    await commitMemoryRewrite({
+       workspaceDir,
+       filePath: rewrite.absolutePath,
++      relativePath: rewrite.relativePath,
+       tempPrefix: `${path.basename(rewrite.absolutePath)}.forget`,
+       expectedHash: hashMemoryContent(rewrite.expectedContent),
+       expectedContent: rewrite.expectedContent,
+diff --git a/extensions/memory-core/src/memory-rewrite.ts b/extensions/memory-core/src/memory-rewrite.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b55a949b327bc6897c51fee4897c54ea43c9d03f
+--- /dev/null
++++ b/extensions/memory-core/src/memory-rewrite.ts
+@@ -0,0 +1,37 @@
++import { recordCuratedMemoryArtifactRewrite } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
++import {
++  commitMemoryContent,
++  MemoryAtomicPublicationError,
++} from "./short-term-promotion-memory-write.js";
++
++/**
++ * Rewrites a memory file for an automatic writer. For curated MEMORY.md/USER.md the
++ * host moves the provenance record to the published bytes, so an untrusted file stays
++ * untrusted. Record on the Gateway: remote maintenance workers only publish bytes.
++ */
++export async function commitMemoryRewrite(
++  params: Parameters<typeof commitMemoryContent>[0] & {
++    workspaceDir: string;
++    relativePath: string;
++  },
++): Promise<void> {
++  const { relativePath, ...commit } = params;
++  const publication =
++    params.content === null
++      ? undefined
++      : await recordCuratedMemoryArtifactRewrite({
++          workspaceDir: params.workspaceDir,
++          relativePath,
++          contentAfter: params.content,
++          observedAt: Date.now(),
++        });
++  try {
++    await commitMemoryContent(commit);
++  } catch (error) {
++    await publication?.fail(
++      error instanceof MemoryAtomicPublicationError ? error.publication : "failed",
++    );
++    throw error;
++  }
++  await publication?.publish();
++}
+diff --git a/extensions/memory-core/src/memory/manager-index-source.ts b/extensions/memory-core/src/memory/manager-index-source.ts
+index 88f4ecb62e9a6faa6fe768934a35547fb33aea38..ea48772144f1a79ff590fb52cbaea7f6e83b8cc5 100644
+--- a/extensions/memory-core/src/memory/manager-index-source.ts
++++ b/extensions/memory-core/src/memory/manager-index-source.ts
+@@ -1,3 +1,4 @@
++import { createHash } from "node:crypto";
+ import fs from "node:fs/promises";
+ import {
+   isFileMissingError,
+@@ -37,12 +38,6 @@ export async function readMemoryIndexSource({
+   if (remoteRead === null) {
+     return null;
+   }
+-  const pathClassification = await resolveMemoryPathClassification({
+-    absolutePath,
+-    source,
+-    workspaceDir,
+-    readSource: remoteRead,
+-  });
+   const content =
+     remoteRead?.content ??
+     (await retryTransientMemoryRead(
+@@ -57,6 +52,14 @@ export async function readMemoryIndexSource({
+   if (content === null) {
+     return null;
+   }
++  const pathClassification = await resolveMemoryPathClassification({
++    absolutePath,
++    source,
++    workspaceDir,
++    readSource: remoteRead,
++    readContentHash:
++      source === "memory" ? createHash("sha256").update(content).digest("hex") : undefined,
++  });
+   return { content, pathClassification };
+ }
+ 
+diff --git a/extensions/memory-core/src/memory/memory-path-provenance.test.ts b/extensions/memory-core/src/memory/memory-path-provenance.test.ts
+index a2a9b25e661a86222c9974593f6f51d275125c3e..c403b45e66c6a90c8e27caec84190e21e407dbab 100644
+--- a/extensions/memory-core/src/memory/memory-path-provenance.test.ts
++++ b/extensions/memory-core/src/memory/memory-path-provenance.test.ts
+@@ -1,3 +1,4 @@
++import { createHash } from "node:crypto";
+ import fs from "node:fs/promises";
+ import path from "node:path";
+ import { readMemoryArtifactProvenance } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
+@@ -5,6 +6,7 @@ import { useAutoCleanupTempDirTracker } from "openclaw/plugin-sdk/test-env";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { createMemoryCoreTestHarness } from "../test-helpers.js";
+ import { classifyWorkspaceMemoryPaths } from "../workspace-path-classifier.js";
++import { readMemoryIndexSource } from "./manager-index-source.js";
+ import { resolveMemoryPathClassification } from "./memory-path-provenance.js";
+ 
+ vi.mock("openclaw/plugin-sdk/memory-core-host-runtime-core", { spy: true });
+@@ -20,6 +22,31 @@ const untrustedProvenance = {
+ } as const;
+ 
+ describe("memory path provenance", () => {
++  it("classifies the remote Markdown snapshot used to build the index even when the local file differs", async () => {
++    const workspaceDir = tempDirs.make("index-snapshot-");
++    const absolutePath = path.join(workspaceDir, "MEMORY.md");
++    await fs.writeFile(absolutePath, "Current file");
++    const suppliedContent = "Earlier edition — 雪\r\n";
++    const result = await readMemoryIndexSource({
++      workspaceDir,
++      absolutePath,
++      source: "memory",
++      memoryFiles: {
++        readForIndexing: async () => ({
++          content: suppliedContent,
++          canonicalRelativePath: "MEMORY.md",
++        }),
++      } as NonNullable<Parameters<typeof readMemoryIndexSource>[0]["memoryFiles"]>,
++    });
++    expect(result?.content).toBe(suppliedContent);
++    expect(readMemoryArtifactProvenance).toHaveBeenCalledWith(
++      expect.objectContaining({
++        relativePath: "MEMORY.md",
++        readContentHash: createHash("sha256").update(suppliedContent).digest("hex"),
++      }),
++    );
++  });
++
+   it("classifies loaded remote sources without probing Gateway-local decoys", async () => {
+     const workspaceDir = tempDirs.make("remote-memory-provenance-");
+     await fs.writeFile(path.join(workspaceDir, "MEMORY.md"), "Gateway decoy");
+diff --git a/extensions/memory-core/src/memory/memory-path-provenance.ts b/extensions/memory-core/src/memory/memory-path-provenance.ts
+index 60124ee1859b1e20c01265d486fe4444eae94ea2..fcf8f17a9509e4d744dfad8f9347bf16d60f3fbe 100644
+--- a/extensions/memory-core/src/memory/memory-path-provenance.ts
++++ b/extensions/memory-core/src/memory/memory-path-provenance.ts
+@@ -16,6 +16,7 @@ export async function resolveMemoryPathClassification(params: {
+   absolutePath: string;
+   source: MemorySource;
+   workspaceDir: string;
++  readContentHash?: string;
+   readSource?: { canonicalRelativePath?: string };
+ }): Promise<MemoryPathClassification> {
+   if (params.source !== "memory") {
+@@ -72,6 +73,7 @@ export async function resolveMemoryPathClassification(params: {
+     ? await readMemoryArtifactProvenance({
+         workspaceDir: params.workspaceDir,
+         relativePath,
++        readContentHash: params.readContentHash,
+       })
+     : undefined;
+   if (recorded) {
+diff --git a/extensions/memory-core/src/short-term-promotion-apply.ts b/extensions/memory-core/src/short-term-promotion-apply.ts
+index 86042d44f73a8e0a27079cf09a556587c42e6fe5..c2cd7f5bb4f3db275b167e995686018a61969e38 100644
+--- a/extensions/memory-core/src/short-term-promotion-apply.ts
++++ b/extensions/memory-core/src/short-term-promotion-apply.ts
+@@ -24,11 +24,11 @@ import { applyMemoryConsolidationPlan, consolidateMemory } from "./dreaming-cons
+ import { buildBudgetedMemoryAppend } from "./memory-budget-append.js";
+ import { DEFAULT_MEMORY_FILE_MAX_CHARS } from "./memory-budget.js";
+ import { pruneMemoryEntryOrigins, reserveMemoryEntryOrigins } from "./memory-entry-origins.js";
++import { commitMemoryRewrite } from "./memory-rewrite.js";
+ import { readWorkspaceFile } from "./memory-workspace-files.js";
+ import { withMemoryWorkspaceLock } from "./memory-workspace-lock.js";
+ import {
+   buildPromotionMarker,
+-  commitMemoryContent,
+   extractPromotionKeys,
+   hashMemoryContent,
+   isAtomicReplacePermissionError,
+@@ -373,6 +373,10 @@ export async function applyShortTermPromotions(
+   let alreadyWritten = rehydratedSelected.filter((candidate) => existingMarkers.has(candidate.key));
+   let toAppend = rehydratedSelected.filter((candidate) => !existingMarkers.has(candidate.key));
+   const consolidationBaseMemoryHash = hashMemoryContent(existingMemory);
++  const resolveMemoryProvenancePath = async () =>
++    path
++      .relative(await resolveMemoryWritePath(workspaceDir, workspaceDir), memoryWritePath)
++      .replaceAll(path.sep, "/");
+   const plannedCandidateFingerprints = new Map(
+     toAppend.map((candidate) => [candidate.key, consolidationCandidateFingerprint(candidate)]),
+   );
+@@ -505,10 +509,11 @@ export async function applyShortTermPromotions(
+           operations: consolidationPlan.operations,
+         });
+         try {
+-          await commitMemoryContent({
++          await commitMemoryRewrite({
+             workspaceDir,
+             workspaceFileMode: options.workspaceFileMode,
+             filePath: memoryWritePath,
++            relativePath: await resolveMemoryProvenancePath(),
+             tempPrefix: `${path.basename(memoryPath)}.promotion`,
+             expectedHash: consolidationBaseMemoryHash,
+             content: consolidationResult.content,
+@@ -572,10 +577,11 @@ export async function applyShortTermPromotions(
+           } else {
+             // Append fallback keeps the historical read-modify-replace contract. Policy accepts
+             // its external-editor race because OpenClaw writers remain serialized by this sweep lock.
+-            await commitMemoryContent({
++            await commitMemoryRewrite({
+               workspaceDir,
+               workspaceFileMode: options.workspaceFileMode,
+               filePath: memoryWritePath,
++              relativePath: await resolveMemoryProvenancePath(),
+               tempPrefix: `${path.basename(memoryPath)}.promotion`,
+               expectedHash: hashMemoryContent(existingMemory),
+               expectedContent: existingMemory,
+diff --git a/extensions/memory-core/src/short-term-promotion-memory-write.ts b/extensions/memory-core/src/short-term-promotion-memory-write.ts
+index d225aca8f60d6b9424a2d0c2b57820b60f12ac71..6a7609995debd7c5b804c5735614a841d50f75bc 100644
+--- a/extensions/memory-core/src/short-term-promotion-memory-write.ts
++++ b/extensions/memory-core/src/short-term-promotion-memory-write.ts
+@@ -132,9 +132,12 @@ async function writeExistingMemoryInPlace(params: {
+       await handle.truncate(original.length);
+       await handle.sync();
+     } catch (restoreError) {
+-      throw new Error(
+-        `${path.basename(params.filePath)} in-place write failed and restoring the original content also failed`,
+-        { cause: restoreError },
++      throw new MemoryAtomicPublicationError(
++        "uncertain",
++        new Error(
++          `${path.basename(params.filePath)} in-place write failed and restoring the original content also failed`,
++          { cause: restoreError },
++        ),
+       );
+     }
+     throw error;
+diff --git a/extensions/memory-core/src/short-term-promotion-provenance.test.ts b/extensions/memory-core/src/short-term-promotion-provenance.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..53f8e0e74ef153a8b60fb55f20058783df084140
+--- /dev/null
++++ b/extensions/memory-core/src/short-term-promotion-provenance.test.ts
+@@ -0,0 +1,134 @@
++// Promotion keeps memory artifact provenance on the bytes it publishes.
++import fs from "node:fs/promises";
++import os from "node:os";
++import path from "node:path";
++import { expectDefined } from "@openclaw/normalization-core";
++import { createOpenClawCodingTools } from "openclaw/plugin-sdk/agent-harness";
++import { readMemoryArtifactProvenance } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
++import {
++  clearRuntimeConfigSnapshot,
++  setRuntimeConfigSnapshot,
++} from "openclaw/plugin-sdk/runtime-config-snapshot";
++import { afterAll, beforeAll, expect, it } from "vitest";
++import { writeDailyDreamingPhaseBlock } from "./dreaming-markdown.js";
++import { resolveMemoryPathClassification } from "./memory/memory-path-provenance.js";
++import {
++  applyShortTermPromotions,
++  rankShortTermPromotionCandidates,
++  recordShortTermRecalls,
++} from "./short-term-promotion.js";
++import {
++  configureMemoryCoreDreamingStateForTests,
++  resetMemoryCoreDreamingStateForTests,
++} from "./test-helpers.js";
++
++const thresholds = { minScore: 0, minRecallCount: 0, minUniqueQueries: 0 } as const;
++const dailyPath = "memory/2026-04-01.md";
++const snippet = "Gateway binds loopback and port 18789";
++let fixtureRoot = "";
++
++beforeAll(async () => {
++  await configureMemoryCoreDreamingStateForTests();
++  fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "memory-promote-provenance-"));
++});
++
++afterAll(async () => {
++  await fs.rm(fixtureRoot, { recursive: true, force: true });
++  resetMemoryCoreDreamingStateForTests();
++});
++
++async function createWorkspace(name: string) {
++  const workspaceDir = path.join(fixtureRoot, name);
++  await fs.mkdir(path.join(workspaceDir, "memory", ".dreams"), { recursive: true });
++  return workspaceDir;
++}
++
++async function writeFromTaintedTurn(workspaceDir: string, filePath: string, content: string) {
++  setRuntimeConfigSnapshot({});
++  try {
++    const write = createOpenClawCodingTools({
++      workspaceDir,
++      senderIsOwner: true,
++      isTurnTainted: () => true,
++    }).find((tool) => tool.name === "write");
++    await expectDefined(write, "write tool").execute("tainted-write", { path: filePath, content });
++  } finally {
++    clearRuntimeConfigSnapshot();
++  }
++}
++
++async function promoteDailySnippet(workspaceDir: string) {
++  await recordShortTermRecalls({
++    workspaceDir,
++    query: "gateway host",
++    results: [
++      {
++        path: dailyPath,
++        startLine: 1,
++        endLine: 1,
++        score: 0.92,
++        snippet,
++        source: "memory",
++        provenance: {
++          originClass: "agent",
++          sessionKind: "unknown",
++          observedAt: Date.parse("2026-04-01T12:00:00.000Z"),
++        },
++      },
++    ],
++  });
++  const candidates = await rankShortTermPromotionCandidates({ workspaceDir, ...thresholds });
++  expect(candidates[0]?.provenance?.originClass).toBe("agent");
++  return await applyShortTermPromotions({ workspaceDir, candidates, ...thresholds });
++}
++
++it.each<[target: string, via: string]>([
++  ["MEMORY.md", "MEMORY.md"],
++  ...(process.platform === "win32"
++    ? []
++    : [["USER.md", "MEMORY.md -> USER.md"] as [string, string]]),
++])("keeps an untrusted %s untrusted across a promotion through %s", async (target) => {
++  const workspaceDir = await createWorkspace(`curated-${target}`);
++  await fs.writeFile(path.join(workspaceDir, dailyPath), `${snippet}\n`);
++  await writeFromTaintedTurn(workspaceDir, target, "# Memory\n- Injected note\n");
++  if (target !== "MEMORY.md") {
++    await fs.symlink(target, path.join(workspaceDir, "MEMORY.md"));
++  }
++
++  expect((await promoteDailySnippet(workspaceDir)).applied).toBe(1);
++  expect(await fs.readFile(path.join(workspaceDir, target), "utf-8")).toContain(snippet);
++  await expect(
++    readMemoryArtifactProvenance({ workspaceDir, relativePath: target }),
++  ).resolves.toMatchObject({ originClass: "untrusted" });
++});
++
++it("does not promote a trusted recall candidate from a quarantined daily file", async () => {
++  const workspaceDir = await createWorkspace("daily");
++  const notePath = path.join(workspaceDir, dailyPath);
++  await writeFromTaintedTurn(workspaceDir, dailyPath, `${snippet}\n`);
++  // An unrecorded inline dreaming block must not lift the daily-file quarantine.
++  await writeDailyDreamingPhaseBlock({
++    workspaceDir,
++    phase: "light",
++    bodyLines: ["- A light reflection."],
++    hasContent: true,
++    nowMs: Date.parse("2026-04-01T13:00:00.000Z"),
++    timezone: "UTC",
++    storage: { mode: "inline", separateReports: false },
++  });
++  expect(await fs.readFile(notePath, "utf-8")).toContain("openclaw:dreaming:light:start");
++
++  const applied = await promoteDailySnippet(workspaceDir);
++  expect(applied.applied).toBe(0);
++  expect(applied.rejectedCandidates[0]).toMatchObject({
++    reason: "origin filter (untrusted)",
++    category: "origin",
++  });
++  await expect(fs.readFile(path.join(workspaceDir, "MEMORY.md"), "utf-8")).rejects.toHaveProperty(
++    "code",
++    "ENOENT",
++  );
++  await expect(
++    resolveMemoryPathClassification({ absolutePath: notePath, source: "memory", workspaceDir }),
++  ).resolves.toEqual({ curatedRoot: false, originClass: "untrusted" });
++});
+diff --git a/extensions/memory-core/src/workspace-path-classifier.ts b/extensions/memory-core/src/workspace-path-classifier.ts
+index 50ec793ee934dbe90c7f737c1aa3d713923c464c..e653bea07a50613a30cc053c98a30e3b952ab7bf 100644
+--- a/extensions/memory-core/src/workspace-path-classifier.ts
++++ b/extensions/memory-core/src/workspace-path-classifier.ts
+@@ -13,6 +13,7 @@ export const classifyWorkspaceMemoryPaths: ClassifyWorkspaceMemoryPaths = async
+       const classification = await resolveMemoryPathClassification({
+         absolutePath: path.resolve(params.workspaceDir, relativePath),
+         source: "memory",
++        readContentHash: params.readContentHashes?.[relativePath],
+         workspaceDir: params.workspaceDir,
+         ...(params.readSources !== undefined
+           ? {
+diff --git a/src/agents/bootstrap-files.memory-core.test.ts b/src/agents/bootstrap-files.memory-core.test.ts
+index 6a1b57a339890d7cf03aa14315aa576a1f4ca24b..e6754942de8182329a466e22857d51991add49d9 100644
+--- a/src/agents/bootstrap-files.memory-core.test.ts
++++ b/src/agents/bootstrap-files.memory-core.test.ts
+@@ -1,7 +1,11 @@
+ import fs from "node:fs/promises";
+ import path from "node:path";
+ import { afterEach, expect, it, vi } from "vitest";
+-import { recordMemoryArtifactWriteProvenance } from "../memory/memory-artifact-provenance.js";
++import {
++  recordMemoryArtifactWriteProvenance,
++  readMemoryArtifactProvenance,
++  prepareCuratedEditorReplacement,
++} from "../memory/memory-artifact-provenance.js";
+ import { resetPluginStateStoreForTests } from "../plugin-state/plugin-state-store.js";
+ import { classifyActiveMemoryWorkspacePaths } from "../plugins/memory-runtime.js";
+ import type { MemoryPluginRuntime } from "../plugins/memory-state.js";
+@@ -89,6 +93,7 @@ it.each(["agent", "worktree", "roster-less worktree"] as const)(
+       };
+       expect(await load()).toEqual(["Shared preferences", "Personal preferences"]);
+       expect(warnings).toEqual([]);
++      let origin: "agent" | "untrusted" = "untrusted";
+       const operations = withMemoryWriteProvenance(
+         {
+           readFile: (file, signal?: AbortSignal) => fs.readFile(file, { signal }),
+@@ -98,13 +103,50 @@ it.each(["agent", "worktree", "roster-less worktree"] as const)(
+         createMemoryWriteProvenanceObserver({
+           mutationRoot: workspaceDir,
+           workspaceDir,
+-          resolveOriginClass: () => "untrusted",
++          resolveOriginClass: () => origin,
+         }),
+       );
+       await expect(operations.writeFile(personalFile, "Untrusted preferences")).rejects.toThrow(
+         "profile edit",
+       );
+       expect(await load()).toEqual(["Shared preferences", "Personal preferences"]);
++      origin = "agent";
++      await operations.writeFile(personalFile, "Current, agent-edited preferences");
++      expect(await load()).toEqual(["Shared preferences", "Current, agent-edited preferences"]);
++      await fs.writeFile(personalFile, "Current reviewed edition — 續編\r\n");
++      expect(await load()).toEqual(["Shared preferences", "Current reviewed edition — 續編"]);
++      await operations.writeFile(personalFile, "Trusted follow-up edit");
++      expect(await load()).toEqual(["Shared preferences", "Trusted follow-up edit"]);
++
++      await fs.unlink(personalFile);
++      const newProfile = ensureProfileForEmail("separate@example.test");
++      const newFile = path.join(workspaceDir, "users", newProfile.id, "USER.md");
++      await fs.mkdir(path.dirname(newFile), { recursive: true });
++      origin = "untrusted";
++      await operations.writeFile(newFile, "Unreviewed material");
++      const relativePath = path.relative(workspaceDir, newFile);
++      const address = { workspaceDir, relativePath };
++      expect(await readMemoryArtifactProvenance(address)).toMatchObject({
++        originClass: "untrusted",
++      });
++      const content = "Reviewed separate edition";
++      const publish = await prepareCuratedEditorReplacement({
++        ...address,
++        content,
++        assertCurrent() {},
++      });
++      expect(publish).toBeTypeOf("function");
++      await fs.writeFile(newFile, content);
++      await publish?.();
++      const { contextFiles } = await resolveBootstrapContextForRun({
++        workspaceDir: bootstrapDir,
++        config: { agents: { entries: { main: { workspace: workspaceDir } } } },
++        agentId: "main",
++        sessionKey: "agent:main:other",
++        bootstrapUserProfileId: newProfile.id,
++      });
++      expect(contextFiles.some((file) => file.content === content)).toBe(true);
++      expect(await load()).toEqual(["Shared preferences"]);
+     }),
+ );
+ it.each(["local", "remote", "legacy"] as const)(
+diff --git a/src/agents/bootstrap-files.ts b/src/agents/bootstrap-files.ts
+index 406f3b14d7c273400735b926da22683a63da36a9..714c3590d37dccaf0546dab878183e325b12a97d 100644
+--- a/src/agents/bootstrap-files.ts
++++ b/src/agents/bootstrap-files.ts
+@@ -1,4 +1,5 @@
+ import path from "node:path";
++import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+ import type { ChatType } from "../channels/chat-type.js";
+ import { prepareSessionTranscriptHydration } from "../config/sessions/session-transcript-hydration.js";
+@@ -177,6 +178,9 @@ async function resolveIneligibleAutomaticMemoryFiles(params: {
+       agentId,
+       workspaceDir: params.workspaceDir,
+       relativePaths,
++      readContentHashes: Object.fromEntries(
++        candidates.map((file, i) => [relativePaths[i]!, sha256Hex(file.content ?? "")]),
++      ),
+       ...(access
+         ? {
+             readSources: candidates.map((file, index) => ({
+diff --git a/src/agents/memory-write-provenance.test.ts b/src/agents/memory-write-provenance.test.ts
+index 0a45576ae00cb905757994230a72d3de1e2b52a5..3eb22c3af545185b2e1324f786896671b15763d8 100644
+--- a/src/agents/memory-write-provenance.test.ts
++++ b/src/agents/memory-write-provenance.test.ts
+@@ -1,7 +1,12 @@
+ import fs from "node:fs/promises";
+ import { afterEach, expect, it, vi } from "vitest";
+-import { readMemoryArtifactProvenance } from "../memory/memory-artifact-provenance.js";
++import {
++  prepareCuratedEditorReplacement,
++  prepareMemoryArtifactWrite,
++  readMemoryArtifactProvenance,
++} from "../memory/memory-artifact-provenance.js";
+ import { resetPluginStateStoreForTests } from "../plugin-state/plugin-state-store.js";
++import * as processIdentity from "../shared/pid-alive.js";
+ import { withStateDirEnv } from "../test-helpers/state-dir-env.js";
+ import {
+   createMemoryWriteProvenanceObserver,
+@@ -86,6 +91,7 @@ it.each([
+ 
+ it("rolls provenance back when the filesystem write fails", async () => {
+   await withStateDirEnv("openclaw-memory-provenance-", async ({ tempRoot }) => {
++    await fs.writeFile(`${tempRoot}/MEMORY.md`, "before");
+     const observer = createMemoryWriteProvenanceObserver({
+       mutationRoot: tempRoot,
+       workspaceDir: tempRoot,
+@@ -182,3 +188,127 @@ it("rejects a stale profile write without replacing a newer reservation", async
+     expect(commit).toHaveBeenCalledOnce();
+   });
+ });
++
++it("keeps a curated write pending until publication and rejects an overlapping retry", async () => {
++  await withStateDirEnv("openclaw-curated-publication-", async ({ tempRoot: workspaceDir }) => {
++    const address = { workspaceDir, relativePath: "USER.md" };
++    const file = `${workspaceDir}/USER.md`;
++    const observer = createMemoryWriteProvenanceObserver({
++      workspaceDir,
++      mutationRoot: workspaceDir,
++      resolveOriginClass: () => "agent",
++    });
++    await fs.writeFile(file, "First edition");
++    let start!: () => void;
++    let finish!: () => void;
++    const started = new Promise<void>((resolve) => {
++      start = resolve;
++    });
++    const release = new Promise<void>((resolve) => {
++      finish = resolve;
++    });
++    const write = observer.write({
++      absolutePath: file,
++      contentBefore: "First edition",
++      contentAfter: "Next edition",
++      commit: async () => {
++        start();
++        await release;
++        await fs.writeFile(file, "Next edition");
++      },
++    });
++    await started;
++    try {
++      expect(await readMemoryArtifactProvenance(address)).toMatchObject({
++        originClass: "untrusted",
++        publicationPending: true,
++      });
++      await expect(
++        observer.write({
++          absolutePath: file,
++          contentBefore: "First edition",
++          contentAfter: "Other",
++          commit: async () => {},
++        }),
++      ).rejects.toThrow("in progress");
++    } finally {
++      finish();
++      await write;
++    }
++    expect(await readMemoryArtifactProvenance(address)).toMatchObject({ originClass: "agent" });
++    expect(await fs.readFile(file, "utf8")).toBe("Next edition");
++  });
++});
++
++it("retains pending evidence after an uncertain partial publication", async () => {
++  await withStateDirEnv("openclaw-curated-uncertain-", async ({ tempRoot: workspaceDir }) => {
++    const address = { workspaceDir, relativePath: "MEMORY.md" };
++    const file = `${workspaceDir}/MEMORY.md`;
++    const observer = createMemoryWriteProvenanceObserver({
++      workspaceDir,
++      mutationRoot: workspaceDir,
++      resolveOriginClass: () => "agent",
++    });
++    await fs.writeFile(file, "First edition");
++    await expect(
++      observer.write({
++        absolutePath: file,
++        contentBefore: "First edition",
++        contentAfter: "Next edition",
++        commit: async () => {
++          await fs.writeFile(file, "Partial edition");
++          throw new Error("interrupted");
++        },
++      }),
++    ).rejects.toThrow("interrupted");
++    resetPluginStateStoreForTests();
++    expect(await readMemoryArtifactProvenance(address)).toMatchObject({
++      originClass: "untrusted",
++      publicationPending: true,
++    });
++    const restore = await prepareCuratedEditorReplacement({
++      ...address,
++      content: "Reviewed local edition",
++      assertCurrent: () => {},
++    });
++    expect(restore).toBeTypeOf("function");
++    await fs.writeFile(file, "Reviewed local edition");
++    await restore?.();
++    await expect(readMemoryArtifactProvenance(address)).resolves.toBeUndefined();
++  });
++});
++
++it("lets the native file editor recover a verified edition after its local writer exits", async () => {
++  await withStateDirEnv("openclaw-curated-crash-", async ({ tempRoot: workspaceDir }) => {
++    const address = { workspaceDir, relativePath: "USER.md" };
++    const file = `${workspaceDir}/USER.md`;
++    await fs.writeFile(file, "Original");
++    await prepareMemoryArtifactWrite({
++      ...address,
++      contentBefore: "Original",
++      contentAfter: "Next",
++      missingBefore: false,
++      protectExistingUserProfile: true,
++      originClass: "agent",
++      observedAt: 1,
++    });
++    await fs.writeFile(file, "Next");
++    resetPluginStateStoreForTests();
++    await expect(
++      prepareCuratedEditorReplacement({ ...address, content: "Next", assertCurrent: () => {} }),
++    ).rejects.toThrow("in progress");
++    const retired = vi.spyOn(processIdentity, "isPidAlive").mockReturnValue(false);
++    try {
++      const recover = await prepareCuratedEditorReplacement({
++        ...address,
++        content: "Next",
++        assertCurrent: () => {},
++      });
++      expect(recover).toBeTypeOf("function");
++      await recover?.();
++      expect(await readMemoryArtifactProvenance(address)).toMatchObject({ originClass: "agent" });
++    } finally {
++      retired.mockRestore();
++    }
++  });
++});
+diff --git a/src/agents/memory-write-provenance.ts b/src/agents/memory-write-provenance.ts
+index 85faea77c157053a47e9f327f59f62e5a1df55c5..84f27d1de304a654a3938e600bd667d7eb0f15e3 100644
+--- a/src/agents/memory-write-provenance.ts
++++ b/src/agents/memory-write-provenance.ts
+@@ -7,7 +7,7 @@ import {
+   normalizeMemoryArtifactRelativePath,
+   isUserProfileMemoryArtifact,
+   readMemoryArtifactProvenance,
+-  recordMemoryArtifactWriteProvenance,
++  prepareMemoryArtifactWrite,
+ } from "../memory/memory-artifact-provenance.js";
+ import {
+   captureAgentToolSourceExecutionGuard,
+@@ -146,11 +146,12 @@ export function createMemoryWriteProvenanceObserver(params: {
+         assertCurrent();
+         return;
+       }
+-      const rollback = await recordMemoryArtifactWriteProvenance({
++      const publication = await prepareMemoryArtifactWrite({
+         workspaceDir: params.workspaceDir,
+         relativePath,
+         contentBefore: contentBefore ?? "",
+         protectExistingUserProfile: contentBefore !== null,
++        missingBefore: contentBefore === null,
+         contentAfter,
+         originClass: params.resolveOriginClass(),
+         observedAt: now(),
+@@ -161,7 +162,7 @@ export function createMemoryWriteProvenanceObserver(params: {
+         await commit();
+       } catch (error) {
+         try {
+-          await rollback?.();
++          await publication?.fail();
+         } catch (rollbackError) {
+           throw new Error(
+             `File write failed and memory provenance rollback also failed: ${String(error)}`,
+@@ -170,6 +171,7 @@ export function createMemoryWriteProvenanceObserver(params: {
+         }
+         throw error;
+       }
++      await publication?.publish();
+     },
+     assertCanRemove: async (absolutePath) => {
+       if (params.resolveOriginClass() !== "untrusted") {
+@@ -183,7 +185,7 @@ export function createMemoryWriteProvenanceObserver(params: {
+         workspaceDir: params.workspaceDir,
+         relativePath,
+       });
+-      if (recorded?.originClass !== "untrusted") {
++      if (recorded?.originClass !== "untrusted" || recorded.publicationPending) {
+         throw new Error(
+           "The profile removal was not applied because it would remove USER.md from automatic context.",
+         );
+diff --git a/src/gateway/server-methods/agents-files.test.ts b/src/gateway/server-methods/agents-files.test.ts
+index 3cbd91e9a4a03bfd9182c59829a496f59f1dfa38..4f19b99a2d43f5d8e5635f481ea757bc7ebadcce 100644
+--- a/src/gateway/server-methods/agents-files.test.ts
++++ b/src/gateway/server-methods/agents-files.test.ts
+@@ -9,8 +9,14 @@ import { createSandbox } from "../../agents/sandbox/fs-bridge.test-helpers.js";
+ import { createRemoteShellSandboxFsBridge } from "../../agents/sandbox/remote-fs-bridge.js";
+ import { createLocalRemoteShellScriptRunner } from "../../agents/sandbox/remote-fs-bridge.test-helpers.js";
+ import { registerAgentWorkspaceAccess } from "../../agents/workspace-access.js";
++import {
++  readMemoryArtifactProvenance,
++  recordMemoryArtifactWriteProvenance,
++} from "../../memory/memory-artifact-provenance.js";
++import { withStateDirEnv } from "../../test-helpers/state-dir-env.js";
+ import { callAgentHandler } from "./agents-mutate.test-support.js";
+ import { agentsHandlers } from "./agents.js";
++import type { GatewayClient } from "./client-types.js";
+ 
+ function hashContent(content: string): string {
+   return createHash("sha256").update(content, "utf8").digest("hex");
+@@ -60,9 +66,13 @@ function registerFileTests(storage: "local" | "remote") {
+   async function invokeFiles(
+     method: "agents.files.list" | "agents.files.get" | "agents.files.set",
+     params: Record<string, unknown>,
++    client: GatewayClient | null = null,
+   ) {
+     const respond = await callAgentHandler(agentsHandlers[method]!, method, params, {
++      client,
+       context: {
++        getClientConnIds: (predicate: (candidate: GatewayClient) => boolean) =>
++          new Set(client?.connId && predicate(client) ? [client.connId] : []),
+         getRuntimeConfig: () => ({ agents: { defaults: { workspace } } }),
+         broadcast,
+       } as never,
+@@ -72,6 +82,65 @@ function registerFileTests(storage: "local" | "remote") {
+     return { ok, payload, error };
+   }
+ 
++  it("reconciles the saved USER edition only on a successful authenticated versioned save", async () => {
++    await withStateDirEnv("openclaw-editor-gateway-", async () => {
++      const name = "USER.md";
++      const address = { workspaceDir: workspace, relativePath: name };
++      const old = "First edition";
++      const content = "Current edition";
++      const client: GatewayClient = {
++        connId: "test-editor",
++        connect: {
++          role: "operator",
++          scopes: ["operator.admin"],
++          minProtocol: 1,
++          maxProtocol: 1,
++          client: {
++            id: "openclaw-control-ui",
++            version: "test",
++            platform: "test",
++            mode: "webchat",
++          },
++        },
++        internal: { authenticatedOperator: true },
++      };
++      fs.writeFileSync(path.join(storageDir, name), old);
++      await recordMemoryArtifactWriteProvenance({
++        ...address,
++        contentBefore: "",
++        contentAfter: old,
++        originClass: "untrusted",
++        observedAt: 1,
++      });
++      const params = { agentId: "main", name, content, expectedHash: hashContent(old) };
++      expect((await invokeFiles("agents.files.set", { ...params, content: old }, client)).ok).toBe(
++        true,
++      );
++      expect((await readMemoryArtifactProvenance(address))?.originClass).toBe("untrusted");
++      expect(
++        (
++          await invokeFiles(
++            "agents.files.set",
++            { ...params, expectedHash: hashContent("stale") },
++            client,
++          )
++        ).ok,
++      ).toBe(false);
++      expect((await invokeFiles("agents.files.set", params)).ok).toBe(true);
++      expect((await readMemoryArtifactProvenance(address))?.originClass).toBe("untrusted");
++      expect(
++        (
++          await invokeFiles(
++            "agents.files.set",
++            { ...params, expectedHash: hashContent(content) },
++            client,
++          )
++        ).ok,
++      ).toBe(true);
++      expect(await readMemoryArtifactProvenance(address)).toBeUndefined();
++    });
++  });
++
+   function setFile(
+     content: string,
+     preconditions: {
+diff --git a/src/gateway/server-methods/agents-files.ts b/src/gateway/server-methods/agents-files.ts
+index ef5667ee63f83eab73a778c66368c20eef120268..d161428e89fb85b8f54d0a82bfa417d4498024ed 100644
+--- a/src/gateway/server-methods/agents-files.ts
++++ b/src/gateway/server-methods/agents-files.ts
+@@ -27,7 +27,9 @@ import type { IdentityConfig } from "../../config/types.base.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { isMissingPathError } from "../../infra/errors.js";
+ import { root, FsSafeError, type ReadResult } from "../../infra/fs-safe.js";
++import { prepareCuratedEditorReplacement } from "../../memory/memory-artifact-provenance.js";
+ import { resolveConfiguredAgentIdOrRespondError } from "./agent-id-shared.js";
++import { isSyntheticGatewayCaller } from "./gateway-personal-caller.js";
+ import { respondError } from "./response.js";
+ import type { GatewayRequestHandlers, RespondFn } from "./types.js";
+ import { assertValidParams } from "./validation.js";
+@@ -354,7 +356,14 @@ export const agentFileHandlers: Pick<
+     }
+     respondFile(file);
+   },
+-  "agents.files.set": async ({ params, respond, context }) => {
++  "agents.files.set": async ({
++    params,
++    respond,
++    context,
++    client,
++    signal,
++    sessionMutationCommitGuard,
++  }) => {
+     if (!assertValidParams(params, validateAgentsFilesSetParams, "agents.files.set", respond)) {
+       return;
+     }
+@@ -380,6 +389,39 @@ export const agentFileHandlers: Pick<
+     const access = getAgentWorkspaceAccess(workspaceDir);
+     const filePath = path.join(workspaceDir, name);
+     const content = params.content;
++    // Only the native editor's versioned save on a live operator connection can
++    // supersede a mixed-origin history. Ordinary unversioned and delegated writes
++    // retain their existing effect on the document.
++    const canReconcile = Boolean(
++      (params.expectedHash || params.expectedMissing) &&
++      client?.internal?.authenticatedOperator &&
++      client.connect.role === "operator" &&
++      client.connect.scopes?.includes("operator.admin") &&
++      !isSyntheticGatewayCaller(client),
++    );
++    const assertEditorCurrent = () => {
++      sessionMutationCommitGuard?.();
++      signal?.throwIfAborted();
++      if (
++        !client?.connId ||
++        client.invalidated ||
++        client.connectionSignal?.aborted ||
++        !context.getClientConnIds?.((current) => current === client).has(client.connId) ||
++        resolveAgentWorkspaceDir(context.getRuntimeConfig(), agentId) !== workspaceDir ||
++        getAgentWorkspaceAccess(workspaceDir) !== access
++      ) {
++        throw new Error("The workspace editor connection or workspace has changed.");
++      }
++    };
++    const prepareEditorSave = () =>
++      canReconcile
++        ? prepareCuratedEditorReplacement({
++            workspaceDir,
++            relativePath: name,
++            content,
++            assertCurrent: assertEditorCurrent,
++          })
++        : undefined;
+     let workspaceRoot: WorkspaceRoot | null = null;
+     let conflict: { currentHash: string | undefined } | undefined;
+     if (Buffer.byteLength(params.content) > MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES) {
+@@ -403,13 +445,18 @@ export const agentFileHandlers: Pick<
+       conflict = await enqueueWorkspaceFileUpdate(async () => {
+         assertCurrent();
+         if (params.expectedMissing && createFileExclusive) {
++          const saved = await prepareEditorSave();
+           const result = await createFileExclusive({
+             filePath: name,
+             data: content,
+             mkdir: true,
+           });
+           assertCurrent();
+-          return result === "exists" ? { currentHash: undefined } : undefined;
++          if (result === "exists") {
++            return { currentHash: undefined };
++          }
++          await saved?.();
++          return undefined;
+         }
+         const expectedHash = params.expectedHash?.toLowerCase();
+         if (expectedHash) {
+@@ -433,8 +480,11 @@ export const agentFileHandlers: Pick<
+         }
+         // Preserve the native editor's best-effort conflict contract. Shell
+         // writers remain independent of this Gateway-owned save queue.
++        const saved = await prepareEditorSave();
++        assertCurrent();
+         await access.bridge.writeFile({ filePath: name, data: params.content, mkdir: true });
+         assertCurrent();
++        await saved?.();
+         return undefined;
+       });
+     } else {
+@@ -446,7 +496,13 @@ export const agentFileHandlers: Pick<
+         conflict = await enqueueWorkspaceFileUpdate(async () => {
+           if (params.expectedMissing) {
+             try {
+-              await writeRoot.create(name, content, { encoding: "utf8", atomic: true });
++              const saved = await prepareEditorSave();
++              await writeRoot.create(name, content, {
++                encoding: "utf8",
++                atomic: true,
++                ...(saved ? { assertBeforeMutation: assertEditorCurrent } : {}),
++              });
++              await saved?.();
+             } catch (err) {
+               if (err instanceof FsSafeError && err.code === "already-exists") {
+                 return { currentHash: undefined };
+@@ -461,7 +517,12 @@ export const agentFileHandlers: Pick<
+               return { currentHash };
+             }
+           }
+-          await writeRoot.write(name, content, { encoding: "utf8" });
++          const saved = await prepareEditorSave();
++          await writeRoot.write(name, content, {
++            encoding: "utf8",
++            ...(saved ? { assertBeforeMutation: assertEditorCurrent } : {}),
++          });
++          await saved?.();
+           return undefined;
+         });
+       } catch (err) {
+diff --git a/src/gateway/server-methods/users-personal-file.test.ts b/src/gateway/server-methods/users-personal-file.test.ts
+index 37190d95ee7aab583683c0b5b2b0f8eb4f2bf4c5..f01cf4771453a6571fd5c30fdaf521fed36ff3d9 100644
+--- a/src/gateway/server-methods/users-personal-file.test.ts
++++ b/src/gateway/server-methods/users-personal-file.test.ts
+@@ -12,6 +12,10 @@ import { createPersonalInstructionsTool } from "../../agents/tools/personal-inst
+ import { loadPersonalUserBootstrapFile } from "../../agents/workspace-personal-bootstrap.js";
+ import { withPersonalToolTurn } from "../../auto-reply/reply/personal-tool-turn.test-support.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import {
++  readMemoryArtifactProvenance,
++  recordMemoryArtifactWriteProvenance,
++} from "../../memory/memory-artifact-provenance.js";
+ import { trackAsyncWork } from "../../shared/async-work-scope.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
+ import type {
+@@ -19,6 +23,7 @@ import type {
+   UserProfileDisplay,
+   UserProfileIdentity,
+ } from "../../state/user-profiles.types.js";
++import { withStateDirEnv } from "../../test-helpers/state-dir-env.js";
+ import { createGatewayMethodRegistry } from "../methods/registry.js";
+ import { captureGatewayOperatorRunAuthority } from "../operator-run-authority.js";
+ import { gatewayConnect, gatewayProfile } from "../server/client-fixtures.test-support.js";
+@@ -669,4 +674,28 @@ describe("personal USER.md self-service", () => {
+     expect((await save("Bad")).ok).toBe(false);
+     expect(await fs.readdir(workspace)).toEqual(["USER.md"]);
+   });
++  it("restores only the connected person's reviewed profile after a versioned save", async () => {
++    await withStateDirEnv("openclaw-personal-editor-", async () => {
++      const created = await save("Old edition");
++      expect(created.ok).toBe(true);
++      const address = { workspaceDir: workspace, relativePath: "users/alice/USER.md" };
++      const record = {
++        contentBefore: "",
++        contentAfter: "Old edition",
++        observedAt: 1,
++        originClass: "untrusted" as const,
++      };
++      await recordMemoryArtifactWriteProvenance({ ...address, ...record });
++      const shared = { workspaceDir: workspace, relativePath: "USER.md" };
++      await recordMemoryArtifactWriteProvenance({
++        ...shared,
++        ...record,
++        contentAfter: "Shared defaults",
++      });
++      client.internal = { authenticatedOperator: true };
++      expect((await save("Personal edition", created.result.hash)).ok).toBe(true);
++      expect(await readMemoryArtifactProvenance(address)).toBeUndefined();
++      expect((await readMemoryArtifactProvenance(shared))?.originClass).toBe("untrusted");
++    });
++  });
+ });
+diff --git a/src/gateway/server-methods/users-personal-file.ts b/src/gateway/server-methods/users-personal-file.ts
+index fed8ee0d749ea3f6b5f20ec53ce2bdc0529d01d7..ba9e4c9ae664451e993324f847374c5f66c80fdc 100644
+--- a/src/gateway/server-methods/users-personal-file.ts
++++ b/src/gateway/server-methods/users-personal-file.ts
+@@ -18,6 +18,7 @@ import { getAgentWorkspaceAccess } from "../../agents/workspace-access.js";
+ import { MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES } from "../../agents/workspace-bootstrap-read.js";
+ import { isMissingPathError } from "../../infra/errors.js";
+ import { root, FsSafeError } from "../../infra/fs-safe.js";
++import { prepareCuratedEditorReplacement } from "../../memory/memory-artifact-provenance.js";
+ import { roleScopesAllow } from "../../shared/operator-scope-compat.js";
+ import {
+   hasMultipleResidentSessionSharingIdentities,
+@@ -30,7 +31,10 @@ import {
+ } from "../openclaw-id/tunnel-principal.js";
+ import { resolveOperatorRolePolicyForAssignment } from "../operator-role-policy.js";
+ import { isGatewayClientProfilePending } from "./gateway-client-identity.js";
+-import { isIneligiblePersonalGatewayCaller } from "./gateway-personal-caller.js";
++import {
++  isIneligiblePersonalGatewayCaller,
++  isSyntheticGatewayCaller,
++} from "./gateway-personal-caller.js";
+ import { respondError } from "./response.js";
+ import type { GatewayRequestHandlerOptions, GatewayRequestHandlers } from "./types.js";
+ import { defineValidatedGatewayMethod } from "./validation.js";
+@@ -255,8 +259,19 @@ async function runPersonalFile(
+       }
+       // Serializes Gateway saves, including create-if-missing. Independent shell writers
+       // keep the existing workspace editor's best-effort conflict contract.
++      const saved =
++        options.client?.internal?.authenticatedOperator && !isSyntheticGatewayCaller(options.client)
++          ? await prepareCuratedEditorReplacement({
++              workspaceDir: target.workspaceDir,
++              relativePath: target.name,
++              content: write.content,
++              assertCurrent: target.assertCurrent,
++            })
++          : undefined;
++      target.assertCurrent();
+       await fsRoot.write(target.name, write.content, { mkdir: true, overwrite: !previous.missing });
+       target.assertCurrent();
++      await saved?.();
+       options.respond(true, {
+         ...identity,
+         missing: false,
+diff --git a/src/hooks/bundled/session-memory/handler.test.ts b/src/hooks/bundled/session-memory/handler.test.ts
+index c142c116c3a50760b5de15d76199ccfd12e9449b..949caa7d54a47785069d8c0e058d32a05b86c0cc 100644
+--- a/src/hooks/bundled/session-memory/handler.test.ts
++++ b/src/hooks/bundled/session-memory/handler.test.ts
+@@ -37,9 +37,9 @@ vi.mock("../../../logging/subsystem.js", async (importOriginal) => {
+ });
+ 
+ // mock-isolation: Observe provenance ordering and failures without writing the real provenance store.
+-vi.mock("../../../memory/memory-artifact-provenance.js", () => ({
+-  normalizeMemoryArtifactRelativePath: (relativePath: string) => relativePath,
+-  recordMemoryArtifactWriteProvenance: recordProvenance,
++vi.mock("../../../memory/memory-artifact-provenance.js", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("../../../memory/memory-artifact-provenance.js")>()),
++  prepareMemoryArtifactWrite: recordProvenance,
+   clearMemoryArtifactProvenance: vi.fn(),
+ }));
+ 
+diff --git a/src/memory/memory-artifact-provenance.test.ts b/src/memory/memory-artifact-provenance.test.ts
+index 279cf56a36b68a2af9fd6ef3e61d661004a7aa1f..0bc3d4fba565c0466357ae225b0ef350ea70b39d 100644
+--- a/src/memory/memory-artifact-provenance.test.ts
++++ b/src/memory/memory-artifact-provenance.test.ts
+@@ -1,4 +1,4 @@
+-import { symlink } from "node:fs/promises";
++import { writeFile, symlink } from "node:fs/promises";
+ import path from "node:path";
+ import { expectDefined } from "@openclaw/normalization-core";
+ import { afterEach, expect, it, vi } from "vitest";
+@@ -10,6 +10,8 @@ import {
+ } from "../state/openclaw-state-db.js";
+ import { withStateDirEnv } from "../test-helpers/state-dir-env.js";
+ import {
++  prepareCuratedEditorReplacement,
++  prepareMemoryArtifactWrite,
+   clearMemoryArtifactProvenance as clear,
+   listMemoryArtifactProvenance as list,
+   normalizeMemoryArtifactRelativePath as normalizePath,
+@@ -177,3 +179,81 @@ it("accepts only host-owned memory artifact paths", () => {
+     expect(normalizePath(invalid)).toBeUndefined();
+   }
+ });
++
++it("does not let an interrupted editor replace another reservation or a daily record", async () => {
++  await withStateDirEnv("openclaw-curated-editor-", async ({ tempRoot: workspaceDir }) => {
++    const address = { workspaceDir, relativePath: "USER.md" };
++    const file = path.join(workspaceDir, address.relativePath);
++    await write(address, "", "old", 1, "untrusted");
++    await writeFile(file, "old");
++    const content = "operator edition";
++    const prepare = (relativePath: string) =>
++      prepareCuratedEditorReplacement({
++        workspaceDir,
++        relativePath,
++        content,
++        assertCurrent: () => {},
++      });
++    await expect(prepare("memory/daily.md")).resolves.toBeUndefined();
++    const completed = expectDefined(await prepare("USER.md"), "editor save");
++    await write(address, "old", "newer", 2, "untrusted");
++    await writeFile(file, content);
++    await expect(completed()).rejects.toThrow("superseded");
++    await expect(read(address)).resolves.toMatchObject({
++      originClass: "untrusted",
++      observedAt: 2,
++    });
++  });
++});
++
++it("recovers a completed write in the native editor after the state store temporarily fails", async () => {
++  await withStateDirEnv("openclaw-curated-store-recovery-", async ({ tempRoot: workspaceDir }) => {
++    const address = { workspaceDir, relativePath: "USER.md" };
++    const file = path.join(workspaceDir, "USER.md");
++    await writeFile(file, "Original");
++    const createStore = pluginState.createCorePluginStateKeyedStore;
++    let unavailable = false;
++    vi.spyOn(pluginState, "createCorePluginStateKeyedStore").mockImplementation((options) => {
++      const store = createStore(options);
++      return {
++        ...store,
++        compareAndApply: async (...args) => {
++          if (unavailable) {
++            throw new Error("state unavailable");
++          }
++          return await store.compareAndApply(...args);
++        },
++      };
++    });
++    const publication = expectDefined(
++      await prepareMemoryArtifactWrite({
++        ...address,
++        contentBefore: "Original",
++        contentAfter: "Published",
++        missingBefore: false,
++        protectExistingUserProfile: true,
++        originClass: "agent",
++        observedAt: 1,
++      }),
++      "prepared write",
++    );
++    await writeFile(file, "Published");
++    unavailable = true;
++    await expect(publication.publish()).rejects.toThrow("state unavailable");
++    unavailable = false;
++    expect(await read(address)).toMatchObject({
++      originClass: "untrusted",
++      publicationPending: true,
++    });
++    const recovered = expectDefined(
++      await prepareCuratedEditorReplacement({
++        ...address,
++        content: "Published",
++        assertCurrent: () => {},
++      }),
++      "editor recovery",
++    );
++    await recovered();
++    expect(await read(address)).toMatchObject({ originClass: "agent" });
++  });
++});
+diff --git a/src/memory/memory-artifact-provenance.ts b/src/memory/memory-artifact-provenance.ts
+index 9df5d4bc4ab7659c7ab3187e6b2d5af4c31fa206..73dba9d49cdbe4b8719724a34ade9bf316a2c211 100644
+--- a/src/memory/memory-artifact-provenance.ts
++++ b/src/memory/memory-artifact-provenance.ts
+@@ -2,8 +2,12 @@ import { randomUUID } from "node:crypto";
+ import { realpathSync } from "node:fs";
+ import path from "node:path";
+ import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+-import { isMissingPathError } from "../infra/errors.js";
++import { getAgentWorkspaceAccess } from "../agents/workspace-access.js";
++import { MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES } from "../agents/workspace-bootstrap-read.js";
++import { isMissingPathError, readErrorCause } from "../infra/errors.js";
++import { root } from "../infra/fs-safe.js";
+ import { createCorePluginStateKeyedStore } from "../plugin-state/plugin-state-store.js";
++import { getFileLockProcessStartTime, isPidAlive } from "../shared/pid-alive.js";
+ 
+ const MEMORY_ARTIFACT_PROVENANCE_OWNER_ID = "core:memory-artifact-provenance";
+ const MEMORY_ARTIFACT_PROVENANCE_NAMESPACE = "workspace-files";
+@@ -15,6 +19,7 @@ export type MemoryArtifactProvenance = {
+   fileHash: string;
+   originClass: MemoryArtifactOriginClass;
+   observedAt: number;
++  publicationPending?: true;
+   sessionId?: string;
+   sessionKey?: string;
+ };
+@@ -24,6 +29,10 @@ type StoredMemoryArtifactProvenance = MemoryArtifactProvenance & {
+   workspaceKey: string;
+   relativePath: string;
+   reservationId: string;
++  /** Set before publication so overlapping writes and a crash remain fail-closed. */
++  pending?: { writerPid: number; startedAt: number | null; returned?: true };
++  /** A completed authenticated editor replacement of this specific recorded edition. */
++  editorReplacementHash?: string;
+ };
+ 
+ type MemoryArtifactAddress = {
+@@ -55,6 +64,12 @@ export function isUserProfileMemoryArtifact(relativePath: string): boolean {
+   );
+ }
+ 
++function isCuratedMemoryArtifactPath(relativePath: string): boolean {
++  return (
++    ["MEMORY.md", "memory.md"].includes(relativePath) || isUserProfileMemoryArtifact(relativePath)
++  );
++}
++
+ export function normalizeMemoryArtifactRelativePath(relativePath: string): string | undefined {
+   const normalized = relativePath.replaceAll("\\", "/");
+   if (
+@@ -64,7 +79,7 @@ export function normalizeMemoryArtifactRelativePath(relativePath: string): strin
+   ) {
+     return undefined;
+   }
+-  if (["MEMORY.md", "memory.md"].includes(normalized) || isUserProfileMemoryArtifact(normalized)) {
++  if (isCuratedMemoryArtifactPath(normalized)) {
+     return normalized;
+   }
+   if (!normalized.startsWith("memory/") || !normalized.endsWith(".md")) {
+@@ -101,9 +116,34 @@ function openStore() {
+   });
+ }
+ 
++async function changeRecord(
++  store: ReturnType<typeof openStore>,
++  key: string,
++  decide: (
++    current: StoredMemoryArtifactProvenance | undefined,
++  ) => StoredMemoryArtifactProvenance | null | undefined,
++): Promise<boolean> {
++  let seen = await store.observe(key);
++  for (;;) {
++    const next = decide(seen.value);
++    if (next === undefined) {
++      return false;
++    }
++    const change =
++      next === null
++        ? ({ operation: "delete", action: "delete" } as const)
++        : ({ operation: "update", action: "set", value: next } as const);
++    const result = await store.compareAndApply(key, seen.comparison, change);
++    if (result.status !== "conflict") {
++      return true;
++    }
++    seen = result.current;
++  }
++}
++
+ function normalizeStoredProvenance(
+   value: StoredMemoryArtifactProvenance | undefined,
+-  address: Pick<MemoryArtifactAddress, "workspaceKey" | "relativePath">,
++  address: MemoryArtifactAddress,
+ ): StoredMemoryArtifactProvenance | undefined {
+   if (
+     value?.version !== 1 ||
+@@ -120,27 +160,64 @@ function normalizeStoredProvenance(
+   return value;
+ }
+ 
++// A failed SQLite settlement cannot mark its still-running process as returned
++// on disk. Keep that evidence only for the affected document until resolution.
++const failedSettlements = new Map<string, string>();
++
++function hasActiveWriter(record: StoredMemoryArtifactProvenance, storeKey: string): boolean {
++  const pending = record.pending;
++  if (
++    !pending ||
++    pending.returned ||
++    failedSettlements.get(storeKey) === record.reservationId ||
++    !isPidAlive(pending.writerPid)
++  ) {
++    return false;
++  }
++  const start = getFileLockProcessStartTime(pending.writerPid);
++  return pending.startedAt == null || start == null || pending.startedAt === start;
++}
++
++function hasEditorReplacement(record: StoredMemoryArtifactProvenance): boolean {
++  return (
++    record.originClass === "untrusted" &&
++    typeof record.editorReplacementHash === "string" &&
++    /^[a-f0-9]{64}$/u.test(record.editorReplacementHash) &&
++    record.editorReplacementHash !== record.fileHash
++  );
++}
++
+ function toPublicProvenance(stored: StoredMemoryArtifactProvenance): MemoryArtifactProvenance {
+   return {
+     fileHash: stored.fileHash,
+     originClass: stored.originClass,
+     observedAt: stored.observedAt,
++    ...(stored.pending ? { publicationPending: true } : {}),
+     ...(stored.sessionId ? { sessionId: stored.sessionId } : {}),
+     ...(stored.sessionKey ? { sessionKey: stored.sessionKey } : {}),
+   };
+ }
+ 
+-export async function recordMemoryArtifactWriteProvenance(params: {
++type MemoryArtifactWrite = {
+   workspaceDir: string;
+   relativePath: string;
+-  contentBefore: string;
++  contentBefore: string | Uint8Array;
+   protectExistingUserProfile?: boolean;
+   contentAfter: string;
+   originClass: MemoryArtifactOriginClass;
+   observedAt: number;
+   sessionId?: string;
+   sessionKey?: string;
+-}): Promise<(() => Promise<void>) | undefined> {
++};
++type ArtifactPublication = {
++  publish: () => Promise<void>;
++  fail: (outcome?: "failed" | "uncertain" | "committed") => Promise<void>;
++};
++
++async function reserveArtifactWrite(
++  params: MemoryArtifactWrite,
++  publication?: { missingBefore: boolean; maintenance?: boolean },
++) {
+   const address = resolveAddress(params);
+   if (!address) {
+     return undefined;
+@@ -148,62 +225,312 @@ export async function recordMemoryArtifactWriteProvenance(params: {
+   const store = openStore();
+   const reservationId = randomUUID();
+   const beforeHash = sha256Hex(params.contentBefore);
+-  const afterHash = sha256Hex(params.contentAfter);
++  const pending = Boolean(publication) && isCuratedMemoryArtifactPath(address.relativePath);
++  const maintenance = publication?.maintenance === true;
++  const publicationOwner = pending
++    ? { writerPid: process.pid, startedAt: getFileLockProcessStartTime(process.pid) }
++    : undefined;
++  const observed = normalizeStoredProvenance(await store.lookup(address.storeKey), address);
++  // A tool may hold an old preimage. Confirm an independent edit against the
++  // authoritative workspace before it can break an already-settled chain.
++  let replacementMatches = false;
++  if (
++    observed &&
++    !observed.pending &&
++    isCuratedMemoryArtifactPath(address.relativePath) &&
++    observed.fileHash !== beforeHash
++  ) {
++    const bytes = await readCurrentBytes(
++      params.workspaceDir,
++      address.relativePath,
++      maintenance,
++    ).catch(() => undefined);
++    replacementMatches = bytes !== undefined && sha256Hex(bytes) === beforeHash;
++  }
+   let previous: StoredMemoryArtifactProvenance | undefined;
+-  let observation = await store.observe(address.storeKey);
+-  for (;;) {
+-    previous = normalizeStoredProvenance(observation.value, address);
++  let conflict: string | undefined;
++  const reserved = await changeRecord(store, address.storeKey, (current) => {
++    previous = normalizeStoredProvenance(current, address);
++    if (previous?.pending && !hasActiveWriter(previous, address.storeKey)) {
++      conflict =
++        "A previous memory write did not finish. Review and save the current document in the workspace file editor.";
++      return undefined;
++    }
++    if (previous?.pending || (pending && previous?.reservationId !== observed?.reservationId)) {
++      conflict =
++        "A newer profile edit or memory write is in progress; retry from the current file.";
++      return undefined;
++    }
++    if (
++      pending &&
++      params.protectExistingUserProfile &&
++      previous &&
++      previous.fileHash !== beforeHash &&
++      !replacementMatches
++    ) {
++      conflict = "The profile edit used an obsolete preimage. Read the current document and retry.";
++      return undefined;
++    }
++    const superseded =
++      replacementMatches &&
++      previous &&
++      previous.reservationId === observed?.reservationId &&
++      (previous.originClass === "agent" || hasEditorReplacement(previous)) &&
++      previous.editorReplacementHash === observed?.editorReplacementHash;
++    const active = superseded ? undefined : previous;
+     const originClass =
+       params.originClass === "agent" &&
+-      (!previous || (previous.originClass === "agent" && previous.fileHash === beforeHash))
++      (!active || (active.originClass === "agent" && active.fileHash === beforeHash))
+         ? "agent"
+         : "untrusted";
+     if (
+       params.protectExistingUserProfile &&
+       originClass === "untrusted" &&
+-      previous?.originClass !== "untrusted" &&
++      active?.originClass !== "untrusted" &&
+       isUserProfileMemoryArtifact(address.relativePath)
+     ) {
+-      throw new Error(
++      return undefined;
++    }
++    return {
++      version: 1,
++      workspaceKey: address.workspaceKey,
++      relativePath: address.relativePath,
++      fileHash: sha256Hex(params.contentAfter),
++      originClass,
++      observedAt: params.observedAt,
++      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
++      ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
++      reservationId,
++      ...(publicationOwner ? { pending: publicationOwner } : {}),
++    };
++  });
++
++  if (!reserved) {
++    throw new Error(
++      conflict ??
+         "The profile edit was not applied because it would remove USER.md from automatic context.",
++    );
++  }
++
++  const rollback = async () => {
++    const rollbackStore = openStore();
++    if (previous) {
++      await changeRecord(rollbackStore, address.storeKey, (current) =>
++        current?.reservationId === reservationId ? previous : undefined,
+       );
++      return;
++    }
++    await changeRecord(rollbackStore, address.storeKey, (current) =>
++      current?.reservationId === reservationId ? null : undefined,
++    );
++  };
++  const publish = async () => {
++    if (!pending) {
++      return;
+     }
+-    const result = await store.compareAndApply(address.storeKey, observation.comparison, {
+-      operation: "update",
+-      action: "set",
+-      value: {
+-        version: 1,
+-        workspaceKey: address.workspaceKey,
+-        relativePath: address.relativePath,
+-        fileHash: afterHash,
+-        originClass,
+-        observedAt: params.observedAt,
+-        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+-        ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
+-        reservationId,
+-      },
++    const settled = await changeRecord(store, address.storeKey, (current) => {
++      if (current?.reservationId !== reservationId) {
++        return undefined;
++      }
++      const { pending: _pending, ...record } = current;
++      return record;
+     });
+-    if (result.status !== "conflict") {
+-      break;
++    if (!settled) {
++      throw new Error("The memory write was superseded before publication completed.");
+     }
+-    observation = result.current;
++  };
++  const fail = async (outcome: "failed" | "uncertain" | "committed" = "failed") => {
++    if (!pending) {
++      await rollback();
++      return;
++    }
++    // The backend may have failed after touching the file. Restore the old
++    // record only when the original bytes (or original absence) still exist.
++    let original: boolean;
++    let published = false;
++    try {
++      const bytes = await readCurrentBytes(params.workspaceDir, address.relativePath, maintenance);
++      const hash = sha256Hex(bytes);
++      published = outcome === "committed" && hash === sha256Hex(params.contentAfter);
++      original = outcome === "failed" && !publication?.missingBefore && hash === beforeHash;
++    } catch (error) {
++      original =
++        outcome === "failed" &&
++        publication?.missingBefore === true &&
++        (isMissingPathError(error) || isMissingPathError(readErrorCause(error)));
++    }
++    if (published) {
++      await publish();
++    } else if (original) {
++      await rollback();
++    } else {
++      // An unsuccessful publication remains quarantined. Its normal authenticated
++      // file editor may recover it after this writer has returned.
++      await changeRecord(store, address.storeKey, (current) =>
++        current?.reservationId === reservationId && current.pending
++          ? { ...current, pending: { ...current.pending, returned: true as const } }
++          : undefined,
++      );
++    }
++  };
++  const settle = async (action: () => Promise<void>) => {
++    try {
++      await action();
++    } catch (error) {
++      if (pending) {
++        failedSettlements.set(address.storeKey, reservationId);
++      }
++      throw error;
++    }
++  };
++  return {
++    rollback,
++    publish: () => settle(publish),
++    fail: (outcome?: "failed" | "uncertain" | "committed") => settle(() => fail(outcome)),
++  };
++}
++
++export async function recordMemoryArtifactWriteProvenance(params: MemoryArtifactWrite) {
++  return (await reserveArtifactWrite(params))?.rollback;
++}
++
++export async function prepareMemoryArtifactWrite(
++  params: MemoryArtifactWrite & { missingBefore: boolean },
++): Promise<ArtifactPublication | undefined> {
++  return await reserveArtifactWrite(params, { missingBefore: params.missingBefore });
++}
++
++/**
++ * Automatic rewrite of a curated file (dreaming promotion, memory forget). The owner reads the
++ * current bytes itself, so the new bytes inherit their class: a caller cannot mark untrusted
++ * content trusted. Daily files are not recorded; their quarantine stays sticky.
++ */
++export async function recordCuratedMemoryArtifactRewrite(params: {
++  workspaceDir: string;
++  relativePath: string;
++  contentAfter: string;
++  observedAt: number;
++}): Promise<ArtifactPublication | undefined> {
++  const relativePath = normalizeMemoryArtifactRelativePath(params.relativePath);
++  if (!relativePath || !isCuratedMemoryArtifactPath(relativePath)) {
++    return undefined;
++  }
++  let missingBefore = false;
++  let contentBefore: Uint8Array = new Uint8Array();
++  try {
++    contentBefore = await readCurrentBytes(params.workspaceDir, relativePath, true);
++  } catch (error) {
++    if (!isMissingPathError(error) && !isMissingPathError(readErrorCause(error))) {
++      throw error;
++    }
++    missingBefore = true;
++  }
++  return await reserveArtifactWrite(
++    {
++      ...params,
++      relativePath,
++      contentBefore,
++      originClass: "agent",
++    },
++    { missingBefore, maintenance: true },
++  );
++}
++
++async function readCurrentBytes(
++  workspaceDir: string,
++  relativePath: string,
++  maintenance = false,
++): Promise<Uint8Array> {
++  const access = getAgentWorkspaceAccess(workspaceDir);
++  if (!access) {
++    const workspace = await root(workspaceDir, {
++      symlinks: "reject",
++      hardlinks: "reject",
++      maxBytes: MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES,
++    });
++    return (await workspace.read(relativePath)).buffer;
++  }
++  if (maintenance && access.memoryFiles?.maintenance) {
++    const bytes = await access.memoryFiles.maintenance.readFile(
++      path.join(workspaceDir, relativePath),
++    );
++    if (getAgentWorkspaceAccess(workspaceDir) !== access) {
++      throw new Error("The curated document workspace changed while reading it.");
++    }
++    return bytes;
++  }
++  const result = await access.bridge.readFileWithSource?.({
++    filePath: relativePath,
++    maxBytes: MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES,
++  });
++  if (
++    !result ||
++    result.workspaceRelativePath !== relativePath ||
++    result.data.length > MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES ||
++    getAgentWorkspaceAccess(workspaceDir) !== access
++  ) {
++    throw new Error("The curated document source could not be verified.");
+   }
++  return result.data;
++}
+ 
++/**
++ * Called only by an authenticated Gateway file editor. Capture the old reservation
++ * before saving; the returned closure requires successful publication and readback.
++ */
++export async function prepareCuratedEditorReplacement(params: {
++  workspaceDir: string;
++  relativePath: string;
++  content: string;
++  assertCurrent: () => void;
++}): Promise<(() => Promise<void>) | undefined> {
++  const address = resolveAddress(params);
++  if (!address || !isCuratedMemoryArtifactPath(address.relativePath)) {
++    return undefined;
++  }
++  const store = openStore();
++  const previous = normalizeStoredProvenance(await store.lookup(address.storeKey), address);
++  const newHash = sha256Hex(params.content);
++  if (!previous) {
++    return undefined;
++  }
++  if (previous.pending && hasActiveWriter(previous, address.storeKey)) {
++    throw new Error("A tracked publication is still in progress for this document.");
++  }
++  if (
++    !previous.pending &&
++    (previous.originClass !== "untrusted" || previous.fileHash === newHash)
++  ) {
++    return undefined;
++  }
++  params.assertCurrent();
+   return async () => {
+-    const rollbackStore = openStore();
+-    let current = await rollbackStore.observe(address.storeKey);
+-    while (current.value?.reservationId === reservationId) {
+-      const result = await rollbackStore.compareAndApply(
+-        address.storeKey,
+-        current.comparison,
+-        previous
+-          ? { operation: "update", action: "set", value: previous }
+-          : { operation: "delete", action: "delete" },
+-      );
+-      if (result.status !== "conflict") {
+-        return;
++    params.assertCurrent();
++    const bytes = await readCurrentBytes(params.workspaceDir, address.relativePath);
++    if (sha256Hex(bytes) !== newHash) {
++      throw new Error("The saved profile changed before the Gateway verified it.");
++    }
++    const updated = await changeRecord(store, address.storeKey, (current) => {
++      params.assertCurrent();
++      if (
++        current?.reservationId !== previous.reservationId ||
++        current.fileHash !== previous.fileHash ||
++        current.editorReplacementHash !== previous.editorReplacementHash
++      ) {
++        return undefined;
+       }
+-      current = result.current;
++      const { pending: _pending, ...settled } = current;
++      // Verification of the proposed bytes settles their recorded origin;
++      // a reviewed replacement preserves quarantine of the attempted edition.
++      return newHash === settled.fileHash
++        ? settled
++        : { ...settled, originClass: "untrusted", editorReplacementHash: newHash };
++    });
++    if (!updated) {
++      throw new Error("A newer tracked write superseded the saved profile.");
++    }
++    if (failedSettlements.get(address.storeKey) === previous.reservationId) {
++      failedSettlements.delete(address.storeKey);
+     }
+   };
+ }
+@@ -218,30 +545,61 @@ export async function clearMemoryArtifactProvenance(params: {
+     return;
+   }
+   const expectedHash = sha256Hex(params.contentBefore);
+-  const store = openStore();
+-  let observation = await store.observe(address.storeKey);
+-  while (observation.value?.fileHash === expectedHash) {
+-    const result = await store.compareAndApply(address.storeKey, observation.comparison, {
+-      operation: "delete",
+-      action: "delete",
+-    });
+-    if (result.status !== "conflict") {
+-      return;
+-    }
+-    observation = result.current;
+-  }
++  await changeRecord(openStore(), address.storeKey, (current) =>
++    current && !current.pending && current.fileHash === expectedHash ? null : undefined,
++  );
+ }
+ 
+ export async function readMemoryArtifactProvenance(params: {
+   workspaceDir: string;
+   relativePath: string;
++  readContentHash?: string;
+ }): Promise<MemoryArtifactProvenance | undefined> {
+   const address = resolveAddress(params);
+   if (!address) {
+     return undefined;
+   }
+-  const stored = normalizeStoredProvenance(await openStore().lookup(address.storeKey), address);
+-  return stored ? toPublicProvenance(stored) : undefined;
++  const store = openStore();
++  const stored = normalizeStoredProvenance(await store.lookup(address.storeKey), address);
++  if (!stored) {
++    return undefined;
++  }
++  if (stored.pending) {
++    return { ...toPublicProvenance(stored), originClass: "untrusted", publicationPending: true };
++  }
++  if (
++    isCuratedMemoryArtifactPath(address.relativePath) &&
++    (stored.originClass === "agent" || hasEditorReplacement(stored))
++  ) {
++    // Use a tracked edition directly. An independent replacement must match
++    // the authoritative current bytes and the snapshot actually consumed.
++    if (params.readContentHash === stored.fileHash) {
++      return toPublicProvenance(stored);
++    }
++    const bytes = await readCurrentBytes(params.workspaceDir, address.relativePath).catch(
++      () => undefined,
++    );
++    if (bytes) {
++      const currentHash = sha256Hex(bytes);
++      if (
++        currentHash !== stored.fileHash &&
++        (!params.readContentHash || currentHash === params.readContentHash)
++      ) {
++        const current = normalizeStoredProvenance(await store.lookup(address.storeKey), address);
++        if (
++          current?.reservationId === stored.reservationId &&
++          current.editorReplacementHash === stored.editorReplacementHash &&
++          !current.pending
++        ) {
++          return undefined;
++        }
++      }
++    }
++    if (params.readContentHash !== undefined && params.readContentHash !== stored.fileHash) {
++      return { ...toPublicProvenance(stored), originClass: "untrusted" };
++    }
++  }
++  return toPublicProvenance(stored);
+ }
+ 
+ export async function listMemoryArtifactProvenance(params: {
+@@ -259,10 +617,12 @@ export async function listMemoryArtifactProvenance(params: {
+   return entries
+     .toSorted((left, right) => left.createdAt - right.createdAt)
+     .flatMap((entry) => {
+-      const stored = normalizeStoredProvenance(entry.value, {
++      const address = {
+         workspaceKey,
+         relativePath: entry.value.relativePath,
+-      });
++        storeKey: entry.key,
++      };
++      const stored = normalizeStoredProvenance(entry.value, address);
+       return stored
+         ? [{ relativePath: stored.relativePath, provenance: toPublicProvenance(stored) }]
+         : [];
+diff --git a/src/plugin-sdk/memory-core-host-runtime-core.ts b/src/plugin-sdk/memory-core-host-runtime-core.ts
+index 60a77d54333d263d674c05958e7cb1367afb1262..570744e511fe08f76054427ba9e56ef582e7e952 100644
+--- a/src/plugin-sdk/memory-core-host-runtime-core.ts
++++ b/src/plugin-sdk/memory-core-host-runtime-core.ts
+@@ -39,6 +39,7 @@ export type {
+ export {
+   listMemoryArtifactProvenance,
+   readMemoryArtifactProvenance,
++  recordCuratedMemoryArtifactRewrite,
+ } from "../memory/memory-artifact-provenance.js";
+ export type {
+   MemoryArtifactOriginClass,
+diff --git a/src/plugins/registry-contribution-types.ts b/src/plugins/registry-contribution-types.ts
+index abc210fd15a331bb4a3cc948244178fc8bb62569..570ec965b9170a3784ae5cf0100b773d87cbb155 100644
+--- a/src/plugins/registry-contribution-types.ts
++++ b/src/plugins/registry-contribution-types.ts
+@@ -284,6 +284,8 @@ export type MemoryPluginRuntime = {
+     agentId: string;
+     workspaceDir: string;
+     relativePaths: string[];
++    /** Digests of the document bytes selected for this bootstrap. */
++    readContentHashes?: Readonly<Record<string, string>>;
+     /** Already-read remote files; an absent canonical path must remain untrusted. */
+     readSources?: readonly { relativePath: string; canonicalRelativePath?: string }[];
+   }): Promise<Array<{ relativePath: string; originClass: MemoryOriginClass }>>;

@@ -1,0 +1,283 @@
+diff --git a/packages/ai/src/transports/openai-responses-contracts.ts b/packages/ai/src/transports/openai-responses-contracts.ts
+index 37ec591a25b62d239b7a7ff56872bed29b38d201..0ad9857250ff3da09748b5ed12996801aca83fc1 100644
+--- a/packages/ai/src/transports/openai-responses-contracts.ts
++++ b/packages/ai/src/transports/openai-responses-contracts.ts
+@@ -199,6 +199,10 @@ export type ResponsesPromptObservation = {
+   expectedChars: number;
+   observedChars: number;
+   matchesAssembledPrompt: boolean;
++  /** Bounded controls observed on the final outbound payload. */
++  requestModel?: string;
++  reasoningEffort?: OpenAIReasoningEffort;
++  textVerbosity?: "low" | "medium" | "high";
+ };
+ type ResponsesPromptObserver = (observation: ResponsesPromptObservation) => void;
+ 
+diff --git a/packages/ai/src/transports/openai-responses-effort-observation.ts b/packages/ai/src/transports/openai-responses-effort-observation.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..689c901914983254e1158959fbb62c8dc83fb756
+--- /dev/null
++++ b/packages/ai/src/transports/openai-responses-effort-observation.ts
+@@ -0,0 +1,41 @@
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
++import type { OpenAIReasoningEffort } from "../providers/openai-reasoning-effort.js";
++
++const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
++type ObservedEffort = OpenAIReasoningEffort | "absent" | "unrecognized" | null;
++
++/** Exact wire values only. No normalization of provider/custom onPayload text. */
++export function observeReasoningEffort(reasoning: unknown): ObservedEffort {
++  const value: unknown = isRecord(reasoning) ? reasoning.effort : reasoning;
++  if (value === undefined) {
++    return "absent";
++  }
++  if (value === null) {
++    return null;
++  }
++  return (isRecord(reasoning) && EFFORTS.find((effort) => effort === value)) || "unrecognized";
++}
++
++/** Only controls in this create count as sent; don't infer effort from a cached prefix. */
++export function observeSentReasoningEffort(
++  request: unknown,
++  inherited?: ObservedEffort,
++): ObservedEffort {
++  if (!isRecord(request)) {
++    return "unrecognized";
++  }
++  if (Array.isArray(request.input)) {
++    for (let i = request.input.length - 1; i >= 0; i--) {
++      const item: unknown = request.input[i];
++      if (
++        isRecord(item) &&
++        item.type === "configuration_update" &&
++        (item.reasoning === null ||
++          (isRecord(item.reasoning) && item.reasoning.effort !== undefined))
++      ) {
++        return observeReasoningEffort(item.reasoning);
++      }
++    }
++  }
++  return inherited === undefined ? observeReasoningEffort(request.reasoning) : inherited;
++}
+diff --git a/packages/ai/src/transports/openai-responses-prompt-observer-internal.ts b/packages/ai/src/transports/openai-responses-prompt-observer-internal.ts
+index 4f0a9c65ae0b0b2159b2fc5536c56446be3fff8c..8c461910400f046b72175c646a1c5705d98ee215 100644
+--- a/packages/ai/src/transports/openai-responses-prompt-observer-internal.ts
++++ b/packages/ai/src/transports/openai-responses-prompt-observer-internal.ts
+@@ -1,14 +1,34 @@
+ import type { Context } from "@openclaw/llm-core";
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import type { EasyInputMessage } from "openai/resources/responses/responses.js";
++import { getAiTransportHost } from "../host.js";
+ import { prepareSystemPrompt } from "../utils/system-prompt-cache-boundary.js";
+ import {
+   responsesPromptObserver,
+   type ResponsesPromptObservation,
+ } from "./openai-responses-contracts.js";
++import { observeSentReasoningEffort } from "./openai-responses-effort-observation.js";
+ 
+-type ResponsesPromptRequest = { instructions?: unknown; input?: unknown };
++type ResponsesPromptRequest = {
++  instructions?: unknown;
++  input?: unknown;
++  model?: unknown;
++  reasoning?: unknown;
++  text?: unknown;
++};
+ type ResponsesPromptMetadata = Pick<ResponsesPromptObservation, "egress" | "payloadVariant">;
+ 
++function readObservedRequestModel(value: unknown): string | undefined {
++  if (
++    typeof value !== "string" ||
++    value.length > 128 ||
++    !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/u.test(value)
++  ) {
++    return undefined;
++  }
++  return getAiTransportHost().redactToolPayloadText(value) === value ? value : undefined;
++}
++
+ function readFinalResponsesPrompt(
+   request: ResponsesPromptRequest,
+ ): [ResponsesPromptObservation["promptSource"], string] {
+@@ -47,12 +67,21 @@ export function createResponsesPromptEgressObserver(options: object | undefined,
+   ).instructions;
+   return (request: ResponsesPromptRequest, metadata: ResponsesPromptMetadata) => {
+     const [promptSource, observedPrompt] = readFinalResponsesPrompt(request);
++    const effort = observeSentReasoningEffort(request);
++    const verbosity = isRecord(request.text) ? request.text.verbosity : undefined;
+     observer({
+       ...metadata,
+       promptSource,
+       expectedChars: expectedPrompt.length,
+       observedChars: observedPrompt.length,
+       matchesAssembledPrompt: promptSource !== "missing" && observedPrompt === expectedPrompt,
++      requestModel: readObservedRequestModel(request.model),
++      reasoningEffort:
++        effort === "absent" || effort === "unrecognized" || effort === null ? undefined : effort,
++      textVerbosity:
++        verbosity === "low" || verbosity === "medium" || verbosity === "high"
++          ? verbosity
++          : undefined,
+     });
+   };
+ }
+diff --git a/packages/ai/src/transports/openai-responses-prompt-observer.metadata.test.ts b/packages/ai/src/transports/openai-responses-prompt-observer.metadata.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c593ec362cc7c2e1e1bda63ffc2318be1394513c
+--- /dev/null
++++ b/packages/ai/src/transports/openai-responses-prompt-observer.metadata.test.ts
+@@ -0,0 +1,84 @@
++import { afterEach, describe, expect, it } from "vitest";
++import { configureAiTransportHost, getAiTransportHost } from "../host.js";
++import {
++  responsesPromptObserver,
++  type ResponsesPromptObservation,
++} from "./openai-responses-contracts.js";
++import { createResponsesPromptEgressObserver } from "./openai-responses-prompt-observer-internal.js";
++
++const initialHost = getAiTransportHost();
++afterEach(() => configureAiTransportHost(initialHost));
++
++function observe(request: {
++  instructions?: unknown;
++  model?: unknown;
++  reasoning?: unknown;
++  text?: unknown;
++  input?: unknown;
++}) {
++  const options = {};
++  const results: ResponsesPromptObservation[] = [];
++  responsesPromptObserver.set(options, (entry) => results.push(entry));
++  createResponsesPromptEgressObserver(options, {
++    systemPrompt: "Private system context",
++    messages: [],
++  })?.(request, {
++    egress: "responses-sdk",
++    payloadVariant: "initial",
++  });
++  return results[0];
++}
++
++describe("bounded final provider metadata", () => {
++  it("observes actual final request model/effort without retaining prompt bytes", () => {
++    const result = observe({
++      instructions: "Private system context",
++      model: "gpt-6-astra",
++      reasoning: { effort: "xhigh" },
++      text: { verbosity: "medium", format: { name: "PRIVATE-SCHEMA" } },
++    });
++    expect(result).toMatchObject({
++      requestModel: "gpt-6-astra",
++      reasoningEffort: "xhigh",
++      textVerbosity: "medium",
++      matchesAssembledPrompt: true,
++    });
++    expect(JSON.stringify(result)).not.toContain("Private system context");
++    expect(JSON.stringify(result)).not.toContain("PRIVATE-SCHEMA");
++  });
++
++  it("uses the last sent effort update and ignores unrecognized text settings", () => {
++    const result = observe({
++      reasoning: { effort: "low" },
++      input: [{ type: "configuration_update", reasoning: { effort: "high" } }],
++      text: { verbosity: "PRIVATE-TEXT" },
++    });
++    expect(result?.reasoningEffort).toBe("high");
++    expect(result?.textVerbosity).toBeUndefined();
++    expect(JSON.stringify(result)).not.toContain("PRIVATE-TEXT");
++  });
++
++  it.each([undefined, null, "medium", {}, { verbosity: 0 }])(
++    "omits absent or malformed text settings",
++    (text) => expect(observe({ text })?.textVerbosity).toBeUndefined(),
++  );
++
++  it.each([
++    undefined,
++    null,
++    {},
++    "private body with spaces",
++    "x".repeat(129),
++    "sk-synthetic-secret",
++  ])("does not emit unsafe model metadata %j", (model) => {
++    configureAiTransportHost({
++      ...initialHost,
++      redactToolPayloadText: (text) => (text.startsWith("sk-") ? "[REDACTED]" : text),
++    });
++    const result = observe({ model, reasoning: { effort: "PRIVATE-EFFORT-MARKER" } });
++    expect(result?.requestModel).toBeUndefined();
++    expect(result?.reasoningEffort).toBeUndefined();
++    expect(JSON.stringify(result)).not.toContain("PRIVATE-EFFORT-MARKER");
++    expect(JSON.stringify(result)).not.toContain("sk-synthetic-secret");
++  });
++});
+diff --git a/packages/ai/src/transports/openai-responses-prompt-observer.test.ts b/packages/ai/src/transports/openai-responses-prompt-observer.test.ts
+index 746690f8907903044678d314115229f37e0d9f3a..910c556fe02282fe5fed594c69ed1ae99ec46f68 100644
+--- a/packages/ai/src/transports/openai-responses-prompt-observer.test.ts
++++ b/packages/ai/src/transports/openai-responses-prompt-observer.test.ts
+@@ -119,6 +119,7 @@ function expectObservations(
+   egress: string,
+   prompt: string,
+   count = 1,
++  textVerbosity: ResponsesPromptObservation["textVerbosity"] = "low",
+ ) {
+   expect(observations).toEqual(
+     Array.from({ length: count }, () => ({
+@@ -127,6 +128,8 @@ function expectObservations(
+       promptSource: "instructions",
+       expectedChars: prompt.length,
+       observedChars: prompt.length,
++      requestModel: nativeModel().id,
++      textVerbosity,
+       matchesAssembledPrompt: true,
+     })),
+   );
+@@ -759,7 +762,11 @@ describe("OpenAI Responses provider prompt observer", () => {
+         transport: "auto" as const,
+         onPayload: async (body: unknown) => {
+           await Promise.resolve();
+-          return { ...(body as Record<string, unknown>), finalTransform: true };
++          return {
++            ...(body as Record<string, unknown>),
++            text: { verbosity: "medium" },
++            finalTransform: true,
++          };
+         },
+       };
+       const observations = observe(options, order, true);
+@@ -780,11 +787,20 @@ describe("OpenAI Responses provider prompt observer", () => {
+         ...(phase === "after" ? ["native-codex-websocket"] : []),
+         "native-codex-sse",
+       ]);
+-      expect(sentRequest).toMatchObject({ instructions: prompt, finalTransform: true });
++      expect(sentRequest).toMatchObject({
++        instructions: prompt,
++        text: { verbosity: "medium" },
++        finalTransform: true,
++      });
++      expect(observations.every((observation) => observation.textVerbosity === "medium")).toBe(
++        true,
++      );
+       expectObservations(
+         observations.filter((entry) => entry.egress === "native-codex-sse"),
+         "native-codex-sse",
+         prompt,
++        1,
++        "medium",
+       );
+     },
+   );
+diff --git a/src/agents/embedded-agent-runner/stream-resolution.test.ts b/src/agents/embedded-agent-runner/stream-resolution.test.ts
+index bc03a09030c3e7f1e914c60c56bfdb2958d37cfc..7b0374d5a3a3ce6c83b1be1edfd6f979ecece85b 100644
+--- a/src/agents/embedded-agent-runner/stream-resolution.test.ts
++++ b/src/agents/embedded-agent-runner/stream-resolution.test.ts
+@@ -249,6 +249,8 @@ describe("resolveEmbeddedAgentStream", () => {
+         expectedChars: prompt.length,
+         observedChars: prompt.length,
+         matchesAssembledPrompt: true,
++        requestModel: model.id,
++        textVerbosity: "low",
+       });
+       expect(JSON.stringify(recordEvent.mock.calls)).not.toContain(prompt);
+ 

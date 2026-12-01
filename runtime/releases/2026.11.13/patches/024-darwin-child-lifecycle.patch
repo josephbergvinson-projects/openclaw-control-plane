@@ -1,0 +1,3005 @@
+diff --git a/package.json b/package.json
+index f7a41bd3472fd3099d7f26ec818c2bd943c444df..d7349db604831cddc46be239332690a0d79c3e02 100644
+--- a/package.json
++++ b/package.json
+@@ -2548,6 +2548,7 @@
+     "ipaddr.js": "2.5.0",
+     "jscpd": "5.4.2",
+     "jsdom": "30.1.3",
++    "koffi": "3.3.3",
+     "markdown-it": "15.0.3",
+     "markdown-it-anchor": "10.0.0",
+     "marked": "18.1.2",
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index e4dc56c734e9e35f440a1a63a2e6fe798fa1d2a9..34e9ed60bd1ad92706d5d2bd0733fd53939e6669 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -559,6 +559,9 @@ importers:
+       jsdom:
+         specifier: 30.1.3
+         version: 30.1.3(@noble/hashes@2.4.0)
++      koffi:
++        specifier: 3.3.3
++        version: 3.3.3
+       markdown-it:
+         specifier: 15.0.3
+         version: 15.0.3
+diff --git a/scripts/lib/local-check-runtime.mts b/scripts/lib/local-check-runtime.mts
+index b4bafa2b8b4d9f6d2254da70ecf96a0b00e2a500..b537511ace00c8f61ace3b698ce178a35758e022 100644
+--- a/scripts/lib/local-check-runtime.mts
++++ b/scripts/lib/local-check-runtime.mts
+@@ -105,6 +105,79 @@ export function resolveLocalCheckEnv(env: Env = process.env) {
+   };
+ }
+ 
++/** Constrained local hosts admit one native checker/build across all checkouts. */
++export function resolveLocalCheckAdmission(
++  env: Env,
++  hostResources: Resources,
++  platform = process.platform,
++) {
++  if (
++    isCiLikeEnv(env) ||
++    platform === "win32" ||
++    (resolveCheckMemoryCapacityBytes(hostResources) >= DEFAULT_FAST_LOCAL_CHECK_MIN_MEMORY_BYTES &&
++      hostResources.logicalCpuCount >= DEFAULT_FAST_LOCAL_CHECK_MIN_CPUS)
++  ) {
++    return undefined;
++  }
++  return path.join(os.homedir(), ".cache", "openclaw-local-checks");
++}
++
++export type LocalCheckLifecycle = { spawnAttempted: boolean; terminated: boolean };
++
++/** Release admission only after its existing process owner certifies extinction. */
++export async function withLocalCheckAdmission<T>(
++  directory: string | undefined,
++  operation: (lifecycle?: LocalCheckLifecycle) => Promise<T>,
++  signal?: AbortSignal,
++): Promise<T> {
++  signal?.throwIfAborted();
++  if (!directory) {
++    return await operation();
++  }
++  const [{ acquireFileLock }, { root: openLockRoot }] = await Promise.all([
++    import("@openclaw/fs-safe/file-lock"),
++    import("@openclaw/fs-safe/root"),
++  ]);
++  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
++  const ownerPath = path.join(directory, "owner.json");
++  let lock;
++  try {
++    lock = await acquireFileLock(ownerPath, {
++      lockPath: ownerPath,
++      lockRoot: await openLockRoot(directory),
++      payload: () => ({ pid: process.pid, startedAt: new Date().toISOString() }),
++      retainOnExit: true,
++      staleRecovery: "fail-closed",
++      shouldReclaim: () => false,
++      timeoutMs: 0,
++      retry: { retries: 0 },
++    });
++  } catch (cause) {
++    const busy =
++      cause && typeof cause === "object" && "code" in cause && cause.code === "file_lock_timeout";
++    throw Object.assign(
++      new Error(
++        busy
++          ? `[local check] Native validation is busy: ${ownerPath}. Retry after its process tree has finished; an abandoned lease requires verified process cleanup before recovery.`
++          : `[local check] Could not acquire native validation ownership: ${ownerPath}.`,
++        { cause },
++      ),
++      { code: busy ? "ELOCAL_CHECK_BUSY" : "ELOCAL_CHECK_ADMISSION" },
++    );
++  }
++  const lifecycle = { spawnAttempted: false, terminated: false };
++  try {
++    signal?.throwIfAborted();
++    return await operation(lifecycle);
++  } finally {
++    if (!lifecycle.spawnAttempted || lifecycle.terminated) {
++      await lock.release();
++    } else {
++      console.error(`[local check] Process cleanup unverified; retained ${ownerPath}`);
++    }
++  }
++}
++
+ const withinRoot = (root: string, file: string) => {
+   const relative = path.relative(root, file);
+   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+diff --git a/scripts/lib/managed-child-process.mts b/scripts/lib/managed-child-process.mts
+index 5276748161910e645aea3229d0cd0b7c34b8a0de..3fac13077b25c273ee2e1ceef211f48160697edc 100644
+--- a/scripts/lib/managed-child-process.mts
++++ b/scripts/lib/managed-child-process.mts
+@@ -12,6 +12,7 @@ import { constants as osConstants, tmpdir } from "node:os";
+ import path from "node:path";
+ import { Writable, type Readable } from "node:stream";
+ import { buildCmdExeCommandLine, resolveWindowsCmdExePath } from "../windows-cmd-helpers.mjs";
++import { withLocalCheckAdmission, type LocalCheckLifecycle } from "./local-check-runtime.mts";
+ import {
+   acquireManagedCleanup,
+   hasManagedCleanupParent,
+@@ -19,6 +20,7 @@ import {
+   prepareManagedCleanupHandoff,
+   type ManagedCleanupHandoff,
+ } from "./managed-cleanup-handoff.mts";
++import type { ManagedDarwinSession, createDarwinProcessApi } from "./managed-darwin-session.mts";
+ import type { ManagedWindowsJob } from "./managed-windows-job.mts";
+ import { findVitestResourceOwner } from "./vitest-resource-ownership.mts";
+ import { resolveWindowsTaskkillPath } from "./windows-taskkill.mjs";
+@@ -100,6 +102,7 @@ export type ManagedCommandTimeoutObservation = {
+ };
+ 
+ export type RunManagedCommandOptions = ManagedCommandOptions & {
++  localCheckAdmission?: string;
+   memoryLimitBytes?: number;
+   onMemoryScope?: (unit: string) => void;
+   timeoutMs?: number;
+@@ -107,6 +110,7 @@ export type RunManagedCommandOptions = ManagedCommandOptions & {
+   signalKillGraceMs?: number;
+   timeoutForceKillOnLeaderExit?: boolean;
+   requireProcessTreeExit?: boolean;
++  darwinProcessApi?: ReturnType<typeof createDarwinProcessApi>;
+   runTaskkill?: TaskkillRunner;
+   onReady?: (child: ChildProcess) => void;
+   /** Synchronous, scalar-only observation before timeout cancellation. Consumes piped output. */
+@@ -117,6 +121,8 @@ export type RunManagedCommandOptions = ManagedCommandOptions & {
+   onSignal?: (signal: NodeJS.Signals) => void;
+   /** For callers that immediately terminate themselves after receiving the result. */
+   waitForCleanupRelease?: boolean;
++  /** Observe a signal attempted by the existing process-tree finalizer. */
++  onTerminationSignal?: (signal: NodeJS.Signals) => void;
+ };
+ 
+ type ManagedCommandOutcome =
+@@ -141,6 +147,7 @@ const signalHandlers = new Map<NodeJS.Signals, () => void>();
+ const windowsJobs = new WeakMap<object, ManagedWindowsJob>();
+ const windowsTerminations = new WeakMap<object, ManagedChildTermination>();
+ const cleanupHandoffs = new WeakMap<ChildProcess, ManagedCleanupHandoff>();
++const darwinSessions = new WeakMap<object, ManagedDarwinSession>();
+ 
+ /** Resolve platform code before spawning so callers can attach listeners synchronously. */
+ export function loadManagedChildSpawner(platform = process.platform) {
+@@ -542,20 +549,26 @@ export async function waitForManagedProcessGroupExit(
+     clampPollToDeadline = false,
+     pollIntervalMs = PROCESS_GROUP_POLL_MS,
+     signal,
++    session,
+     ...groupOptions
+   }: ManagedProcessGroupOptions & {
+     clampPollToDeadline?: boolean;
++    session?: ManagedDarwinSession;
+     pollIntervalMs?: number;
+     signal?: AbortSignal;
+   },
+ ): Promise<boolean> {
+   const deadlineAt = Math.min(Date.now() + timeoutMs, groupOptions.deadlineAt ?? Infinity);
+   const boundedGroupOptions = { ...groupOptions, deadlineAt };
++  const isDead = () =>
++    (session
++      ? session.inspect(deadlineAt).state
++      : inspectManagedProcessGroup(child, boundedGroupOptions)) === "dead";
+   while (Date.now() < deadlineAt) {
+     if (signal?.aborted) {
+       return false;
+     }
+-    if (inspectManagedProcessGroup(child, boundedGroupOptions) === "dead") {
++    if (isDead()) {
+       return true;
+     }
+     const remainingMs = deadlineAt - Date.now();
+@@ -576,7 +589,7 @@ export async function waitForManagedProcessGroupExit(
+       }
+     });
+   }
+-  return !signal?.aborted && inspectManagedProcessGroup(child, boundedGroupOptions) === "dead";
++  return !signal?.aborted && isDead();
+ }
+ 
+ /** Run a child command while forwarding termination signals to its process group. */
+@@ -663,7 +676,25 @@ export async function runManagedCommand({
+   return receivedSignal ? signalExitCode(receivedSignal) : outcome.status;
+ }
+ 
+-async function runOwnedManagedCommand(options: RunManagedCommandOptions): Promise<number> {
++async function runOwnedManagedCommand({
++  localCheckAdmission,
++  ...options
++}: RunManagedCommandOptions): Promise<number> {
++  if (!localCheckAdmission) {
++    return await runManagedCommandWithMemory(options);
++  }
++  return await withLocalCheckAdmission(
++    localCheckAdmission,
++    (lifecycle) =>
++      runManagedCommandWithMemory({ ...options, requireProcessTreeExit: true }, lifecycle),
++    options.signal,
++  );
++}
++
++async function runManagedCommandWithMemory(
++  options: RunManagedCommandOptions,
++  lifecycle?: LocalCheckLifecycle,
++): Promise<number> {
+   const { memoryLimitBytes } = options;
+   if (memoryLimitBytes !== undefined) {
+     if (!Number.isSafeInteger(memoryLimitBytes) || memoryLimitBytes <= 0) {
+@@ -708,6 +739,9 @@ async function runOwnedManagedCommand(options: RunManagedCommandOptions): Promis
+       installSignalHandlers();
+       managedChildren.add(rememberSignal);
+       try {
++        if (lifecycle) {
++          lifecycle.spawnAttempted = true;
++        }
+         const status = await runLinuxMemoryCommand(command, async (scopedCommand) => {
+           leafActive = true;
+           try {
+@@ -729,6 +763,9 @@ async function runOwnedManagedCommand(options: RunManagedCommandOptions): Promis
+       } finally {
+         try {
+           if (joined) {
++            if (lifecycle) {
++              lifecycle.terminated = true;
++            }
+             releaseClaim?.();
+           }
+         } finally {
+@@ -741,7 +778,7 @@ async function runOwnedManagedCommand(options: RunManagedCommandOptions): Promis
+       "Semantic checks require verified kernel memory containment. Run this command through Crabbox or a memory-limited Linux VM; native containment is not qualified on this platform.",
+     );
+   }
+-  return await runManagedCommandInner(options);
++  return await runManagedCommandInner(options, true, lifecycle);
+ }
+ 
+ async function runManagedCommandInner(
+@@ -755,6 +792,7 @@ async function runManagedCommandInner(
+     signalKillGraceMs,
+     timeoutForceKillOnLeaderExit = false,
+     requireProcessTreeExit = false,
++    darwinProcessApi,
+     runTaskkill = spawnSync,
+     onReady,
+     onTimeout,
+@@ -762,9 +800,11 @@ async function runManagedCommandInner(
+     abortKillGraceMs,
+     cleanupDrainTimeoutMs,
+     onSignal,
++    onTerminationSignal,
+     ...commandOptions
+   }: RunManagedCommandOptions,
+   claimResources = true,
++  lifecycle?: LocalCheckLifecycle,
+ ) {
+   if (platform === "win32" && requireProcessTreeExit) {
+     throw Object.assign(
+@@ -806,6 +846,11 @@ async function runManagedCommandInner(
+   });
+   const loading = loadManagedChildSpawner(platform);
+   const spawnManagedChild = typeof loading === "function" ? loading : await loading;
++  const darwin =
++    platform === "darwin" && requireProcessTreeExit
++      ? await import("./managed-darwin-session.mts")
++      : undefined;
++  const darwinApi = darwin ? (darwinProcessApi ?? darwin.loadDarwinProcessApi()) : undefined;
+   signal?.throwIfAborted();
+   let releaseClaim = claimResources
+     ? findVitestResourceOwner(
+@@ -813,6 +858,9 @@ async function runManagedCommandInner(
+       )?.claim()
+     : undefined;
+   const releaseOwnership = () => {
++    if (lifecycle) {
++      lifecycle.terminated = true;
++    }
+     releaseClaim?.();
+     releaseClaim = undefined;
+   };
+@@ -821,12 +869,21 @@ async function runManagedCommandInner(
+   let child: ChildProcess;
+   const startedAt = onTimeout ? Date.now() : 0;
+   try {
++    if (lifecycle) {
++      lifecycle.spawnAttempted = true;
++    }
+     child = spawnManagedChild(spawnSpec.command, spawnSpec.args, spawnSpec.options);
+   } catch (error) {
+     removeSignalHandlersIfIdle();
+     releaseOwnership();
+     throw error;
+   }
++  if (darwin && darwinApi) {
++    darwinSessions.set(
++      child,
++      darwin.captureManagedDarwinSession(darwinApi, child.pid ?? 0, process.pid),
++    );
++  }
+   let childClosed = false;
+   child.once("close", () => {
+     childClosed = true;
+@@ -906,6 +963,7 @@ async function runManagedCommandInner(
+       isChildClosed: () => childClosed,
+       onTerminated: releaseOwnership,
+       stopControl,
++      onTerminationSignal,
+     }).then(
+       () => undefined,
+       (error: unknown) => ({ type: "failed" as const, error }),
+@@ -929,7 +987,7 @@ async function runManagedCommandInner(
+   try {
+     child.once("error", (error) => {
+       clearTimeout(timeoutTimer);
+-      if (windowsJobs.has(child)) {
++      if (windowsJobs.has(child) || (darwinSessions.has(child) && child.pid)) {
+         void stop({ type: "failed", error }, "SIGKILL");
+       } else {
+         notifyOutcome({ type: "failed", error });
+@@ -1052,6 +1110,7 @@ export async function finalizeManagedChild(
+     isChildClosed = () => true,
+     onTerminated = () => {},
+     stopControl,
++    onTerminationSignal,
+   }: {
+     platform: NodeJS.Platform;
+     runTaskkill: TaskkillRunner;
+@@ -1063,6 +1122,7 @@ export async function finalizeManagedChild(
+     isChildClosed?: () => boolean;
+     onTerminated?: () => void;
+     stopControl?: ManagedChildStopControl;
++    onTerminationSignal?: (signal: NodeJS.Signals) => void;
+   },
+ ) {
+   let signal = initialSignal;
+@@ -1092,6 +1152,41 @@ export async function finalizeManagedChild(
+     onProcessGroupSignalError: recordSignalError,
+   };
+   const job = windowsJobs.get(child);
++  const darwinSession = darwinSessions.get(child);
++  const signaledSessionPids = new Set<number>();
++  const signalOwned = (
++    received: NodeJS.Signals,
++    deadlineAt: number,
++  ): ManagedChildTermination | undefined => {
++    const notifySignal = () => {
++      try {
++        onTerminationSignal?.(received);
++      } catch (error) {
++        // An observer cannot prevent the process owner from terminating children.
++        recordSignalError(error);
++      }
++    };
++    if (!darwinSession) {
++      const result = terminateManagedChild(child, received, { ...terminationOptions, deadlineAt });
++      notifySignal();
++      return result;
++    }
++    const observed = darwinSession.signal(received, deadlineAt);
++    notifySignal();
++    for (const pid of observed.signaledPids ?? []) {
++      signaledSessionPids.add(pid);
++    }
++    return {
++      processTreeState:
++        observed.state === "dead"
++          ? "terminated"
++          : observed.state === "live"
++            ? "signaled"
++            : "indeterminate",
++      error: observed.error,
++      survivingPids: observed.survivingPids,
++    };
++  };
+   const normalJobExit = !signal && job !== undefined;
+   const outputClosed =
+     areOutputPipesClosed ??
+@@ -1120,10 +1215,7 @@ export async function finalizeManagedChild(
+     );
+     forced = false;
+     stopForwarded = true;
+-    termination = terminateManagedChild(child, signal, {
+-      ...terminationOptions,
+-      deadlineAt: Date.now(),
+-    });
++    termination = signalOwned(signal, deadline);
+   };
+   const interruptSignal = !signal && platform !== "win32" ? stopControl?.signal : undefined;
+   interruptSignal?.addEventListener("abort", interruptNaturalDrain, { once: true });
+@@ -1161,12 +1253,13 @@ export async function finalizeManagedChild(
+             errorPolicy: "indeterminate",
+             platform,
+             signal: interruptSignal,
++            session: darwinSession,
+           }));
+     if (!stopForwarded) {
+       naturalCleanupRequired = !signal && !exitedNaturally;
+       termination = exitedNaturally
+         ? { processTreeState: "terminated" }
+-        : terminateManagedChild(child, signal ?? "SIGKILL", terminationOptions);
++        : signalOwned(signal ?? "SIGKILL", deadline);
+     }
+     if (platform === "win32" && termination?.processTreeState !== "terminated" && !job) {
+       throw createManagedCommandCleanupError(
+@@ -1258,6 +1351,11 @@ export async function finalizeManagedChild(
+             ),
+           );
+         }
++      } else if (darwinSession) {
++        const observed = darwinSession.inspect(probeDeadline);
++        groupState = observed.state;
++        survivingPids = observed.survivingPids;
++        observationError = observed.error;
+       } else {
+         groupState = inspectManagedProcessGroup(child, {
+           deadlineAt: probeDeadline,
+@@ -1274,18 +1372,27 @@ export async function finalizeManagedChild(
+       ) {
+         joined = true;
+         // A missing group at signal time supersedes the earlier racy liveness probe.
+-        if (!signal && platform !== "win32" && termination?.processTreeState !== "terminated") {
++        if (
++          !signal &&
++          platform !== "win32" &&
++          (darwinSession
++            ? signaledSessionPids.size > 0
++            : termination?.processTreeState !== "terminated")
++        ) {
+           const cleanupErrors = [termination?.error, ...signalErrors].filter(
+             (error) => error !== undefined,
+           );
+-          throw createManagedCommandCleanupError(
+-            "Managed command exited while its process group remained active",
+-            child,
+-            platform,
+-            "terminated",
+-            cleanupErrors.length > 0
+-              ? new AggregateError(cleanupErrors, "Managed process termination failed")
+-              : undefined,
++          throw Object.assign(
++            createManagedCommandCleanupError(
++              "Managed command exited while its process group remained active",
++              child,
++              platform,
++              "terminated",
++              cleanupErrors.length > 0
++                ? new AggregateError(cleanupErrors, "Managed process termination failed")
++                : undefined,
++            ),
++            darwinSession ? { termination, signaledPids: [...signaledSessionPids] } : {},
+           );
+         }
+         break;
+@@ -1296,7 +1403,7 @@ export async function finalizeManagedChild(
+       if (!forced && (now >= forceAt || (forceKillOnLeaderExit && exited))) {
+         forced = true;
+         if (groupState !== "dead") {
+-          terminateManagedChild(child, "SIGKILL", { ...terminationOptions, deadlineAt: deadline });
++          signalOwned("SIGKILL", deadline);
+         }
+       }
+       if (now >= deadline) {
+@@ -1326,7 +1433,10 @@ export async function finalizeManagedChild(
+             "Managed process termination or observation failed",
+           ),
+         ),
+-        { survivingPids },
++        {
++          survivingPids,
++          ...(darwinSession ? { termination, signaledPids: [...signaledSessionPids] } : {}),
++        },
+       );
+     }
+     const ownershipFailure = cleanupHandoff?.failure() ?? delegatedOwnerFailure;
+diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
+new file mode 100644
+index 0000000000000000000000000000000000000000..84a258c450599251f4c45b3eaab1895e2211974e
+--- /dev/null
++++ b/scripts/lib/managed-darwin-session.mts
+@@ -0,0 +1,490 @@
++import { createRequire } from "node:module";
++
++const BSD_INFO_BYTES = 136;
++const KINFO_PROC_BYTES = 648;
++const MAX_PROCESS_IDS = 4096;
++const MISSING_PROCESS = 3; // Darwin ESRCH; other failures never certify absence.
++const PERMISSION_DENIED = 1;
++const BSD_EXITING = 4; // PROC_FLAG_INEXIT
++const PUBLIC_EXITING = 0x2000; // P_WEXIT
++
++function hasTerminalState(status: number, flags: number, exitingFlag: number) {
++  return status === 5 || (status >= 1 && status < 5 && (flags & exitingFlag) !== 0);
++}
++
++export type DarwinProcessIdentity = {
++  pid: number;
++  ppid: number;
++  pgid: number;
++  sid: number;
++  startSec: bigint;
++  startUsec: bigint;
++};
++type DarwinTerminalIdentity = Omit<DarwinProcessIdentity, "sid">;
++type IdentityResult =
++  | { state: "live"; identity: DarwinProcessIdentity }
++  | { state: "missing"; terminalIdentity?: DarwinTerminalIdentity }
++  | { state: "indeterminate"; error: Error };
++type DarwinSessionObservation = {
++  state: "dead" | "live" | "indeterminate";
++  survivingPids?: number[];
++  signaledPids?: number[];
++  error?: Error;
++};
++export type ManagedDarwinSession = {
++  inspect: (deadlineAt: number) => DarwinSessionObservation;
++  signal: (signal: NodeJS.Signals, deadlineAt: number) => DarwinSessionObservation;
++};
++type DarwinProcessApi = {
++  identity: (pid: number) => IdentityResult;
++  census: (deadlineAt: number, sessionId: number) => number[];
++  signal: (pid: number, signal: NodeJS.Signals) => boolean;
++};
++
++function sameInstance(
++  a: Pick<DarwinProcessIdentity, "pid" | "startSec" | "startUsec">,
++  b: Pick<DarwinProcessIdentity, "pid" | "startSec" | "startUsec">,
++) {
++  return a.pid === b.pid && a.startSec === b.startSec && a.startUsec === b.startUsec;
++}
++
++/** The detached spawn owns one fresh session; process groups may change inside it. */
++export function captureManagedDarwinSession(
++  api: DarwinProcessApi,
++  pid: number,
++  parentPid: number,
++): ManagedDarwinSession {
++  let retired = false;
++  let captureError: Error | undefined;
++  let captured: IdentityResult;
++  try {
++    captured = api.identity(pid);
++  } catch (error) {
++    captured = {
++      state: "indeterminate",
++      error: error instanceof Error ? error : new Error(String(error)),
++    };
++  }
++  const root = captured.state === "live" ? captured.identity : undefined;
++  const terminalRoot = captured.state === "missing" ? captured.terminalIdentity : undefined;
++  const expectedBirth = root ?? terminalRoot;
++  if (
++    root &&
++    (root.ppid !== parentPid || root.pid !== pid || root.pgid !== pid || root.sid !== pid)
++  ) {
++    captureError = new Error("Managed Darwin spawn does not own the captured detached session");
++  } else if (
++    terminalRoot &&
++    (terminalRoot.pid !== pid || terminalRoot.ppid !== parentPid || terminalRoot.pgid !== pid)
++  ) {
++    captureError = new Error("Managed Darwin terminal root does not match the trusted spawn");
++  } else if (captured.state === "indeterminate") {
++    captureError = captured.error;
++  }
++
++  const snapshot = (deadlineAt: number): DarwinProcessIdentity[] => {
++    if (captureError) {
++      throw captureError;
++    }
++    const currentRoot = api.identity(pid);
++    if (currentRoot.state === "indeterminate") {
++      throw currentRoot.error;
++    }
++    if (
++      currentRoot.state === "live" &&
++      (!root || !sameInstance(root, currentRoot.identity) || currentRoot.identity.sid !== pid)
++    ) {
++      throw new Error("Managed Darwin session leader incarnation changed");
++    }
++    if (
++      currentRoot.state === "missing" &&
++      currentRoot.terminalIdentity &&
++      (!expectedBirth || !sameInstance(expectedBirth, currentRoot.terminalIdentity))
++    ) {
++      throw new Error("Managed Darwin terminal leader incarnation changed");
++    }
++    const members: DarwinProcessIdentity[] = [];
++    for (const memberPid of api.census(deadlineAt, pid)) {
++      if (Date.now() >= deadlineAt) {
++        throw new Error("Managed Darwin session census exhausted its cleanup deadline");
++      }
++      const observed = api.identity(memberPid);
++      if (observed.state === "indeterminate") {
++        throw observed.error;
++      }
++      if (observed.state === "missing") {
++        // This candidate belonged to the session during enumeration. It may
++        // have forked after that census and before this identity query.
++        throw new Error("Managed Darwin session census changed during identity query");
++      }
++      if (observed.identity.sid !== pid) {
++        throw new Error("Managed Darwin session membership changed during identity query");
++      }
++      if (!root) {
++        throw new Error("Managed Darwin session members outlived an uncaptured leader");
++      }
++      if (
++        observed.identity.startSec < root.startSec ||
++        (observed.identity.startSec === root.startSec &&
++          observed.identity.startUsec < root.startUsec)
++      ) {
++        throw new Error("Managed Darwin session contains an earlier process incarnation");
++      }
++      members.push(observed.identity);
++    }
++    return members;
++  };
++  const inspect = (deadlineAt: number): DarwinSessionObservation => {
++    if (retired) {
++      return { state: "dead" };
++    }
++    try {
++      const members = snapshot(deadlineAt);
++      if (members.length) {
++        return { state: "live", survivingPids: members.map((member) => member.pid) };
++      }
++      // A parent can fork after the first PID enumeration and exit before its
++      // identity query. A second complete census closes that disappearing-parent gap.
++      const remaining = snapshot(deadlineAt);
++      if (remaining.length) {
++        return { state: "live", survivingPids: remaining.map((member) => member.pid) };
++      }
++      retired = true;
++      return { state: "dead" };
++    } catch (error) {
++      return {
++        state: "indeterminate",
++        error: error instanceof Error ? error : new Error(String(error)),
++      };
++    }
++  };
++  return {
++    inspect,
++    signal: (signal, deadlineAt) => {
++      if (retired) {
++        return { state: "dead" };
++      }
++      const signaledPids: number[] = [];
++      const delivery = () => (signaledPids.length ? { signaledPids } : {});
++      try {
++        // Keep the leader last so ordinary wrappers can propagate their signal.
++        const members = snapshot(deadlineAt).toSorted(
++          (a, b) => Number(a.pid === pid) - Number(b.pid === pid),
++        );
++        for (const member of members) {
++          if (Date.now() >= deadlineAt) {
++            throw new Error("Managed Darwin session signaling exhausted its cleanup deadline");
++          }
++          const current = api.identity(member.pid);
++          if (current.state === "indeterminate") {
++            throw current.error;
++          }
++          if (current.state === "missing") {
++            continue;
++          }
++          if (!sameInstance(member, current.identity) || current.identity.sid !== pid) {
++            throw new Error("Managed Darwin process incarnation changed before signaling");
++          }
++          if (api.signal(member.pid, signal)) {
++            signaledPids.push(member.pid);
++          }
++        }
++        return { ...inspect(deadlineAt), ...delivery() };
++      } catch (error) {
++        return {
++          state: "indeterminate",
++          ...delivery(),
++          error: error instanceof Error ? error : new Error(String(error)),
++        };
++      }
++    },
++  };
++}
++
++/** Public libproc ABI, loaded before spawn through the existing pinned FFI dependency. */
++export function createDarwinProcessApi(koffi: typeof import("koffi").default): DarwinProcessApi {
++  if (process.platform !== "darwin" || !["arm64", "x64"].includes(process.arch)) {
++    throw new Error("Managed Darwin sessions require the arm64 or x64 Darwin ABI");
++  }
++  const libproc = koffi.load("/usr/lib/libproc.dylib");
++  const libc = koffi.load("/usr/lib/libSystem.B.dylib");
++  const query: (pid: number, flavor: number, arg: bigint, data: Buffer, size: number) => number =
++    libproc.func("proc_pidinfo", "int", ["int", "int", "uint64_t", "void *", "int"]);
++  const list: (data: Buffer | null, size: number) => number = libproc.func(
++    "proc_listallpids",
++    "int",
++    ["void *", "int"],
++  );
++  const getSid: (pid: number) => number = libc.func("getsid", "int", ["int"]);
++  const sysctl: (
++    name: Buffer,
++    nameLength: number,
++    data: Buffer,
++    dataLength: Buffer,
++    newData: null,
++    newDataLength: number,
++  ) => number = libc.func("sysctl", "int", [
++    "void *",
++    "uint",
++    "void *",
++    "void *",
++    "void *",
++    "size_t",
++  ]);
++  const unknown = (message: string): IdentityResult => ({
++    state: "indeterminate",
++    error: new Error(message),
++  });
++  const terminalBirths = new Map<number, DarwinTerminalIdentity>();
++  const confirmedTerminalIdentity = (
++    identity: DarwinTerminalIdentity,
++    status: number,
++  ): IdentityResult => {
++    if (status !== 5) {
++      // XNU moves exiting processes to zombproc before p_stat becomes SZOMB.
++      // The exit marker alone precedes that move: ordinary lookup must also
++      // confirm absence, so a still-live/reused PID cannot be excluded.
++      const bytes = Buffer.alloc(BSD_INFO_BYTES);
++      koffi.errno(0);
++      const size = query(identity.pid, 3, 0n, bytes, bytes.length);
++      const error = koffi.errno();
++      if (size !== 0 || error !== MISSING_PROCESS) {
++        return unknown(
++          `Darwin exiting identity is not absent: pid=${identity.pid}, bytes=${size}, errno=${error}`,
++        );
++      }
++    }
++    return { state: "missing", terminalIdentity: identity };
++  };
++  const publicTerminalIdentity = (pid: number): IdentityResult => {
++    // The public 64-bit kinfo_proc ABI supplies the same birth tuple when
++    // libproc denies a terminal row. The native SDK fixture verifies its layout.
++    const name = Buffer.alloc(16);
++    [1, 14, 1, pid].forEach((value, index) => name.writeInt32LE(value, index * 4));
++    const bytes = Buffer.alloc(KINFO_PROC_BYTES);
++    const length = Buffer.alloc(8);
++    length.writeBigUInt64LE(BigInt(bytes.length));
++    koffi.errno(0);
++    const result = sysctl(name, 4, bytes, length, null, 0);
++    const error = koffi.errno();
++    const size = length.readBigUInt64LE();
++    if (
++      result !== 0 ||
++      error !== 0 ||
++      size !== BigInt(KINFO_PROC_BYTES) ||
++      bytes.readInt32LE(40) !== pid ||
++      !hasTerminalState(bytes.readUInt8(36), bytes.readUInt32LE(32), PUBLIC_EXITING)
++    ) {
++      return unknown(
++        `Darwin public terminal identity unavailable: pid=${pid}, result=${result}, bytes=${size}, errno=${error}`,
++      );
++    }
++    const ppid = bytes.readInt32LE(560);
++    const pgid = bytes.readInt32LE(564);
++    const startSec = bytes.readBigInt64LE(0);
++    const startUsec = BigInt(bytes.readInt32LE(8));
++    if (ppid < 1 || pgid < 1 || startSec <= 0n || startUsec < 0n || startUsec >= 1_000_000n) {
++      return unknown(`Invalid Darwin public terminal identity ABI: pid=${pid}`);
++    }
++    return confirmedTerminalIdentity({ pid, ppid, pgid, startSec, startUsec }, bytes.readUInt8(36));
++  };
++  const terminalIdentity = (pid: number): IdentityResult => {
++    // arg=1 includes zombproc. getsid/ordinary BSDINFO exclude those rows.
++    const bytes = Buffer.alloc(BSD_INFO_BYTES);
++    koffi.errno(0);
++    const size = query(pid, 3, 1n, bytes, bytes.length);
++    const error = koffi.errno();
++    if (size === 0 && error === PERMISSION_DENIED) {
++      return publicTerminalIdentity(pid);
++    }
++    if (size === 0 && error === MISSING_PROCESS) {
++      return { state: "missing" };
++    }
++    if (
++      size !== BSD_INFO_BYTES ||
++      error !== 0 ||
++      bytes.readUInt32LE(12) !== pid ||
++      !hasTerminalState(bytes.readUInt32LE(4), bytes.readUInt32LE(0), BSD_EXITING)
++    ) {
++      return unknown(
++        `Darwin terminal identity unavailable: pid=${pid}, bytes=${size}, errno=${error}`,
++      );
++    }
++    const pgid = bytes.readUInt32LE(100);
++    const startSec = bytes.readBigUInt64LE(120);
++    const startUsec = bytes.readBigUInt64LE(128);
++    if (pgid < 1 || pgid > 0x7fffffff || startSec === 0n || startUsec >= 1_000_000n) {
++      return unknown(`Invalid Darwin terminal identity ABI: pid=${pid}`);
++    }
++    return confirmedTerminalIdentity(
++      { pid, ppid: bytes.readUInt32LE(16), pgid, startSec, startUsec },
++      bytes.readUInt32LE(4),
++    );
++  };
++  const missingAfter = (pid: number, expected?: DarwinTerminalIdentity): IdentityResult => {
++    const observed = terminalIdentity(pid);
++    if (
++      expected &&
++      observed.state === "missing" &&
++      observed.terminalIdentity &&
++      !sameInstance(expected, observed.terminalIdentity)
++    ) {
++      return unknown(`Darwin terminal incarnation changed during session query: pid=${pid}`);
++    }
++    return observed;
++  };
++  return {
++    identity: (pid) => {
++      if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) {
++        return unknown("Invalid managed Darwin PID");
++      }
++      const bytes = Buffer.alloc(BSD_INFO_BYTES);
++      koffi.errno(0);
++      const size = query(pid, 3, 0n, bytes, bytes.length);
++      const queryError = koffi.errno();
++      if (size === 0 && queryError === MISSING_PROCESS) {
++        return missingAfter(pid);
++      }
++      // Public proc_bsdinfo offsets are identical on Darwin arm64 and x64.
++      // Existing Python libproc parity tests independently verify this ABI.
++      if (size !== BSD_INFO_BYTES || queryError !== 0 || bytes.readUInt32LE(12) !== pid) {
++        return unknown(`Darwin process identity unavailable: bytes=${size}, errno=${queryError}`);
++      }
++      const status = bytes.readUInt32LE(4);
++      const pgid = bytes.readUInt32LE(100);
++      const startSec = bytes.readBigUInt64LE(120);
++      const startUsec = bytes.readBigUInt64LE(128);
++      if (
++        status < 1 ||
++        status > 5 ||
++        pgid <= 1 ||
++        pgid > 0x7fffffff ||
++        startSec === 0n ||
++        startUsec >= 1_000_000n
++      ) {
++        return unknown("Invalid Darwin process identity ABI or state");
++      }
++      koffi.errno(0);
++      const sid = getSid(pid);
++      const sidError = koffi.errno();
++      if (sid === -1 && sidError === MISSING_PROCESS) {
++        return missingAfter(pid, { pid, ppid: bytes.readUInt32LE(16), pgid, startSec, startUsec });
++      }
++      if (sid <= 1 || sidError !== 0) {
++        return unknown(`Darwin process session unavailable: errno=${sidError}`);
++      }
++      const rechecked = Buffer.alloc(BSD_INFO_BYTES);
++      koffi.errno(0);
++      const recheckedSize = query(pid, 3, 0n, rechecked, rechecked.length);
++      const recheckedError = koffi.errno();
++      if (recheckedSize === 0 && recheckedError === MISSING_PROCESS) {
++        return missingAfter(pid, { pid, ppid: bytes.readUInt32LE(16), pgid, startSec, startUsec });
++      }
++      if (
++        recheckedSize !== BSD_INFO_BYTES ||
++        recheckedError !== 0 ||
++        rechecked.readUInt32LE(12) !== pid ||
++        rechecked.readUInt32LE(100) !== pgid ||
++        rechecked.readBigUInt64LE(120) !== startSec ||
++        rechecked.readBigUInt64LE(128) !== startUsec
++      ) {
++        return unknown("Darwin process incarnation changed during session query");
++      }
++      return {
++        state: "live",
++        identity: { pid, ppid: bytes.readUInt32LE(16), pgid, sid, startSec, startUsec },
++      };
++    },
++    census: (deadlineAt, sessionId) => {
++      if (Date.now() >= deadlineAt) {
++        throw new Error("Managed Darwin census deadline elapsed");
++      }
++      // Only terminal incarnations positively observed before this enumeration
++      // cannot fork after it. A newly seen terminal row dirties the whole scan.
++      const priorTerminalBirths = new Map(terminalBirths);
++      const bytes = Buffer.alloc(MAX_PROCESS_IDS * 4);
++      koffi.errno(0);
++      const count = list(bytes, bytes.length);
++      const error = koffi.errno();
++      if (count <= 0 || count >= MAX_PROCESS_IDS || error !== 0) {
++        throw new Error(
++          `Darwin process census unavailable or truncated: count=${count}, errno=${error}`,
++        );
++      }
++      const listed: number[] = [];
++      for (let i = 0; i < count; i++) {
++        const pid = bytes.readInt32LE(i * 4);
++        if (pid < 0) {
++          throw new Error("Invalid Darwin process census PID");
++        }
++        if (pid > 1) {
++          listed.push(pid);
++        }
++      }
++      const present = new Set(listed);
++      for (const pid of terminalBirths.keys()) {
++        if (!present.has(pid)) {
++          terminalBirths.delete(pid);
++        }
++      }
++      const pids: number[] = [];
++      const newlyTerminal: number[] = [];
++      for (const pid of listed) {
++        if (Date.now() >= deadlineAt) {
++          throw new Error("Managed Darwin census deadline elapsed");
++        }
++        koffi.errno(0);
++        const sid = getSid(pid);
++        const sidError = koffi.errno();
++        if (sid === -1 && sidError === MISSING_PROCESS) {
++          const terminal = terminalIdentity(pid);
++          if (terminal.state !== "missing" || !terminal.terminalIdentity) {
++            throw new Error(
++              `Darwin process census changed during session query: pid=${pid}, errno=${sidError}, ${terminal.state === "indeterminate" ? terminal.error.message : "terminal identity missing"}`,
++            );
++          }
++          terminalBirths.set(pid, terminal.terminalIdentity);
++          const prior = priorTerminalBirths.get(pid);
++          if (!prior || !sameInstance(prior, terminal.terminalIdentity)) {
++            newlyTerminal.push(pid);
++          }
++          continue;
++        }
++        terminalBirths.delete(pid);
++        if (sid <= 0 || sidError !== 0) {
++          throw new Error(`Darwin census session query unavailable: pid=${pid}, errno=${sidError}`);
++        }
++        if (sid === sessionId) {
++          pids.push(pid);
++        }
++      }
++      if (newlyTerminal.length) {
++        throw new Error(
++          `Darwin process census changed during session query: newly terminal PIDs=${newlyTerminal.join(",")}`,
++        );
++      }
++      return pids;
++    },
++    signal: (pid, signal) => {
++      try {
++        process.kill(pid, signal);
++        return true;
++      } catch (error) {
++        if (!(error && typeof error === "object" && "code" in error && error.code === "ESRCH")) {
++          throw error;
++        }
++        return false;
++      }
++    },
++  };
++}
++
++let nativeApi: DarwinProcessApi | undefined;
++export function loadDarwinProcessApi() {
++  if (nativeApi) {
++    return nativeApi;
++  }
++  const require = createRequire(import.meta.url);
++  const koffi: typeof import("koffi").default = require("koffi");
++  return (nativeApi = createDarwinProcessApi(koffi));
++}
+diff --git a/scripts/run-oxlint.mts b/scripts/run-oxlint.mts
+index 07d57ff77e5db4b6368a9ab864e1392db92adab6..f6018e767a88d230f1d89f9da4b505d8b052f100 100644
+--- a/scripts/run-oxlint.mts
++++ b/scripts/run-oxlint.mts
+@@ -24,7 +24,11 @@ import {
+   withDistArtifactOwnership,
+ } from "./lib/dist-artifact-ownership.mts";
+ import { checkLintParity } from "./lib/lint-parity.mts";
+-import { applyLocalOxlintPolicy, resolveLocalCheckEnv } from "./lib/local-check-runtime.mts";
++import {
++  applyLocalOxlintPolicy,
++  resolveLocalCheckAdmission,
++  resolveLocalCheckEnv,
++} from "./lib/local-check-runtime.mts";
+ import { createManagedCommandInvocation, runManagedCommand } from "./lib/managed-child-process.mts";
+ import { resolveUntouchedOxlintExclusions } from "./lib/oxlint-changed-scope.mts";
+ import { isCiEnvironment } from "./lib/pinned-bun.mts";
+@@ -173,6 +177,11 @@ async function runWithAdvisoryLimits(
+     bin,
+     args,
+     env,
++    localCheckAdmission: resolveLocalCheckAdmission(env, {
++      logicalCpuCount: os.availableParallelism(),
++      totalMemoryBytes: os.totalmem(),
++      memoryCapacityBytes: readProcessMemoryCapacity({}).capacityBytes,
++    }),
+     requireProcessTreeExit: process.platform !== "win32",
+   };
+   const writesOutput = args.some((arg) =>
+diff --git a/scripts/run-tsgo.mts b/scripts/run-tsgo.mts
+index cd7f4d8b7953e78c03998352d72ee99d2ed4f7af..7199698ea38de57bef0080f3dc58fcf8ed62fd82 100644
+--- a/scripts/run-tsgo.mts
++++ b/scripts/run-tsgo.mts
+@@ -13,6 +13,7 @@ import { parseStaticDiagnostics } from "./lib/ci-static-check-evidence.mjs";
+ import { isDirectRunUrl } from "./lib/direct-run.mjs";
+ import {
+   applyLocalTsgoPolicy,
++  resolveLocalCheckAdmission,
+   resolveLocalCheckEnv,
+   resolveRepoToolBinPath,
+   resolveTypeCheckTool,
+@@ -89,6 +90,7 @@ export function prepareTsgoCommand(
+     cwd,
+     env,
+     shell: process.platform === "win32",
++    localCheckAdmission: resolveLocalCheckAdmission(env, hostResources),
+     timeoutMs,
+   };
+ }
+diff --git a/scripts/tsdown-build.mts b/scripts/tsdown-build.mts
+index caac86f70aad466a078c4cdbb4e81cd88b5b8675..6a5cb93bb51e31a1a8bb7b1f1281d15536dd3823 100644
+--- a/scripts/tsdown-build.mts
++++ b/scripts/tsdown-build.mts
+@@ -3,7 +3,6 @@
+ // Runs the tsdown build with output cleanup, stale chunk pruning, and bounded
+ // child-process diagnostics.
+ import {
+-  spawn,
+   spawnSync,
+   type SpawnSyncOptionsWithStringEncoding,
+   type SpawnSyncReturns,
+@@ -22,13 +21,8 @@ import {
+   withDistArtifactOwnership,
+ } from "./lib/dist-artifact-ownership.mts";
+ import { toErrorObject } from "./lib/error-format.mts";
+-import { applyLocalTsgoPolicy } from "./lib/local-check-runtime.mts";
+-import {
+-  inspectManagedProcessGroup,
+-  signalExitCode,
+-  terminateManagedChild,
+-  waitForManagedProcessGroupExit,
+-} from "./lib/managed-child-process.mts";
++import { applyLocalTsgoPolicy, resolveLocalCheckAdmission } from "./lib/local-check-runtime.mts";
++import { hasUnjoinedWork, runManagedCommand } from "./lib/managed-child-process.mts";
+ import { parsePositiveInt } from "./lib/numeric-options.mjs";
+ import { assertRealOutputRoot, controlUiBuildSiblingPid } from "./lib/output-root-guard.mjs";
+ import { sanitizeBundlerHelperDtsExportTree } from "./lib/sanitize-bundler-helper-dts-exports.mts";
+@@ -979,7 +973,8 @@ export async function runTsdownBuildInvocation(
+     env?: NodeJS.ProcessEnv;
+     scanner?: ReturnType<typeof createTsdownOutputScanner>;
+     platform?: NodeJS.Platform;
+-    runTaskkill?: NonNullable<Parameters<typeof terminateManagedChild>[2]>["runTaskkill"];
++    runTaskkill?: Parameters<typeof runManagedCommand>[0]["runTaskkill"];
++    signal?: AbortSignal;
+   } = {},
+ ): Promise<TsdownBuildResult> {
+   const stdout = params.stdout ?? process.stdout;
+@@ -993,219 +988,149 @@ export async function runTsdownBuildInvocation(
+   const heartbeatMs =
+     parseNonNegativeIntegerEnv(env.OPENCLAW_TSDOWN_HEARTBEAT_MS, "OPENCLAW_TSDOWN_HEARTBEAT_MS") ??
+     DEFAULT_HEARTBEAT_MS;
+-  let timedOut = false;
+-  let parentSignal: NodeJS.Signals | undefined;
+-  let settled = false;
+-  let lastOutputAt = Date.now();
+-  let forceKillAt: number | null = null;
+-
+   const platform = params.platform ?? process.platform;
+-  const runTaskkill = params.runTaskkill ?? spawnSync;
+-  const useProcessGroup = platform !== "win32";
+   const [stdin, stdoutPipe, stderrPipe] = invocation.options.stdio;
+   if (stdin !== "ignore" || stdoutPipe !== "pipe" || stderrPipe !== "pipe") {
+     throw new Error("tsdown invocation stdio must be ignore/pipe/pipe");
+   }
+-  const child = spawn(invocation.command, invocation.args, {
+-    ...invocation.options,
+-    stdio: tsdownStdio(),
+-    detached: useProcessGroup,
+-  });
+-  const pidText = child.pid ? ` pid=${child.pid}` : "";
+-
+-  function markOutput() {
+-    lastOutputAt = Date.now();
+-  }
+-
+-  function signalChild(signal: NodeJS.Signals) {
+-    terminateManagedChild(child, signal, {
+-      platform,
+-      runTaskkill,
+-      useProcessGroup,
+-    });
+-  }
+-
+-  const parentSignalHandlers: { signal: NodeJS.Signals; handler: () => void }[] = [];
+-  function cleanupParentSignalHandlers() {
+-    for (const { signal, handler } of parentSignalHandlers) {
+-      process.off(signal, handler);
+-    }
+-    parentSignalHandlers.length = 0;
+-  }
+-
+-  function relayParentSignal(signal: NodeJS.Signals) {
+-    const handler = () => {
+-      parentSignal ??= signal;
+-      signalChild(signal);
+-      signalChild("SIGKILL");
+-    };
+-    parentSignalHandlers.push({ signal, handler });
+-    process.once(signal, handler);
+-  }
+-
+-  if (useProcessGroup) {
+-    relayParentSignal("SIGINT");
+-    relayParentSignal("SIGTERM");
+-    relayParentSignal("SIGHUP");
+-  }
+-
+-  let observedProcessState: ReturnType<typeof inspectManagedProcessGroup> | undefined;
+-  const processTreeAlive = () => {
+-    observedProcessState = inspectManagedProcessGroup(child, {
+-      errorPolicy: "alive-on-eperm",
+-      inspectLeaderWhenNoGroup: true,
+-      platform,
+-    });
+-    return observedProcessState === "live";
+-  };
+-  const waitForProcessTreeExit = (timeoutMsToWait: number) =>
+-    waitForManagedProcessGroupExit(child, timeoutMsToWait, {
+-      errorPolicy: "alive-on-eperm",
+-      inspectLeaderWhenNoGroup: true,
+-      platform,
+-    });
+-
+-  async function finishTimedOutProcessTree() {
+-    const graceRemainingMs =
+-      forceKillAt === null ? TERMINATION_GRACE_MS : Math.max(0, forceKillAt - Date.now());
+-    if (graceRemainingMs > 0) {
+-      await waitForProcessTreeExit(graceRemainingMs);
+-    }
+-    if (processTreeAlive()) {
+-      signalChild("SIGKILL");
+-      await waitForProcessTreeExit(POST_FORCE_KILL_WAIT_MS);
+-    }
+-  }
+-
+-  child.stdout?.on("data", (chunk) => {
+-    markOutput();
+-    scanner.append(chunk);
+-    stdout.write(chunk);
+-  });
+-  child.stderr?.on("data", (chunk) => {
+-    markOutput();
+-    scanner.append(chunk);
+-    stderr.write(chunk);
+-  });
+-
++  let lastOutputAt = Date.now();
++  let pidText = "";
++  let childStatus: number | null = null;
++  let childSignal: NodeJS.Signals | null = null;
++  let parentSignal: NodeJS.Signals | undefined;
+   const heartbeat =
+     heartbeatMs > 0
+       ? setInterval(() => {
+-          if (settled) {
+-            return;
+-          }
+           const silentForMs = Date.now() - lastOutputAt;
+-          if (silentForMs < heartbeatMs) {
+-            return;
++          if (silentForMs >= heartbeatMs) {
++            stderr.write(
++              `[tsdown-build] still running${pidText}; no output for ${Math.round(silentForMs / 1000)}s\n`,
++            );
++            lastOutputAt = Date.now();
+           }
+-          stderr.write(
+-            `[tsdown-build] still running${pidText}; no output for ${Math.round(
+-              silentForMs / 1000,
+-            )}s\n`,
+-          );
+-          lastOutputAt = Date.now();
+         }, heartbeatMs).unref()
+-      : null;
+-
+-  const timeout =
+-    timeoutMs !== null
+-      ? setTimeout(() => {
+-          timedOut = true;
+-          stderr.write(`[tsdown-build] timeout after ${timeoutMs}ms${pidText}; sending SIGTERM\n`);
+-          signalChild("SIGTERM");
+-          forceKillAt = Date.now() + TERMINATION_GRACE_MS;
+-          setTimeout(() => {
+-            if (!settled) {
+-              stderr.write(`[tsdown-build] forcing SIGKILL${pidText}\n`);
+-              signalChild("SIGKILL");
+-            }
+-          }, TERMINATION_GRACE_MS).unref();
+-        }, timeoutMs).unref()
+-      : null;
+-
+-  function stopObserving() {
+-    settled = true;
+-    cleanupParentSignalHandlers();
+-    clearInterval(heartbeat ?? undefined);
+-    clearTimeout(timeout ?? undefined);
+-  }
+-
+-  return new Promise<TsdownBuildResult>((resolve) => {
+-    child.once("error", (error) => {
+-      stopObserving();
+-      stderr.write(`[tsdown-build] failed to start: ${String(error)}\n`);
+-      resolve({
+-        status: 1,
+-        signal: null,
+-        timedOut,
+-        error,
+-        ...scanner.finish(),
+-      });
+-    });
+-    child.once("close", (status, signal) => {
+-      let exitStatus = status;
+-      let cleanup = parentSignal ? "parent-signal" : timedOut ? "timeout" : "none";
+-      const reportFailure = (finalStatus: number | null) => {
+-        // Cleanup can reject a successful compiler. Preserve both outcomes so a
+-        // failed build does not look like a compiler error with missing output.
+-        stderr.write(
+-          `[tsdown-build] child result${pidText}: ${JSON.stringify({
+-            status,
+-            signal,
+-            parentSignal: parentSignal ?? null,
+-            timedOut,
+-            cleanup,
+-            observedProcessState: observedProcessState ?? "not-observed",
+-            observationScope: useProcessGroup ? "process-group" : "leader",
+-            finalStatus,
+-          })}\n`,
+-        );
+-      };
+-      function finish() {
+-        stopObserving();
+-        const finalStatus = parentSignal ? signalExitCode(parentSignal) : exitStatus;
+-        if (finalStatus !== 0 || timedOut) {
+-          reportFailure(finalStatus);
++      : undefined;
++  try {
++    // The shared child owner joins signals, native Darwin session custody and
++    // output closure before its cross-checkout compiler lease can be released.
++    const status = await runManagedCommand({
++      bin: invocation.command,
++      args: invocation.args,
++      ...invocation.options,
++      stdio: tsdownStdio(),
++      platform,
++      runTaskkill: params.runTaskkill ?? spawnSync,
++      requireProcessTreeExit: platform !== "win32",
++      localCheckAdmission: resolveLocalCheckAdmission(
++        env,
++        {
++          logicalCpuCount: os.availableParallelism(),
++          totalMemoryBytes: os.totalmem(),
++          memoryCapacityBytes: readProcessMemoryCapacity({}).capacityBytes,
++        },
++        platform,
++      ),
++      signal: params.signal,
++      timeoutMs: timeoutMs ?? undefined,
++      timeoutKillGraceMs: TERMINATION_GRACE_MS,
++      signalKillGraceMs: TERMINATION_GRACE_MS,
++      timeoutForceKillOnLeaderExit: false,
++      cleanupDrainTimeoutMs: POST_FORCE_KILL_WAIT_MS,
++      onTerminationSignal: (signal) => {
++        if (signal === "SIGKILL") {
++          stderr.write(`[tsdown-build] forcing SIGKILL${pidText}\n`);
+         }
+-        resolve({
+-          status: finalStatus,
+-          signal: parentSignal ?? signal,
+-          timedOut,
+-          error: null,
+-          ...scanner.finish(),
++      },
++      onSignal: (signal) => {
++        parentSignal ??= signal;
++      },
++      onReady: (child) => {
++        pidText = child.pid ? ` pid=${child.pid}` : "";
++        child.once("exit", (exitStatus, signal) => {
++          childStatus = exitStatus;
++          childSignal = signal;
+         });
+-      }
+-
+-      void (async () => {
+-        if (timedOut || parentSignal) {
+-          await finishTimedOutProcessTree();
+-        } else if (processTreeAlive()) {
+-          cleanup = "remaining-descendants";
+-          signalChild("SIGKILL");
+-          await waitForProcessTreeExit(POST_FORCE_KILL_WAIT_MS);
+-          exitStatus = 1;
+-        }
+-        if (processTreeAlive()) {
+-          // Keep ownership when the group could still mutate output after close.
+-          throw Object.assign(new Error("tsdown process group did not exit"), {
+-            code: "EPROCESSGROUP_CLEANUP_FAILED",
+-            processTreeState: "live",
++        for (const [index, source] of [child.stdout, child.stderr].entries()) {
++          source?.on("data", (chunk) => {
++            lastOutputAt = Date.now();
++            scanner.append(chunk);
++            (index === 0 ? stdout : stderr).write(chunk);
+           });
+         }
+-        finish();
+-      })().catch((error: unknown) => {
+-        stopObserving();
+-        reportFailure(1);
+-        resolve({
+-          status: 1,
+-          signal,
+-          timedOut,
+-          error: toErrorObject(error, "tsdown cleanup failed"),
+-          ...scanner.finish(),
+-        });
+-      });
++      },
+     });
+-  });
++    if (status !== 0) {
++      stderr.write(
++        `[tsdown-build] child result${pidText}: ${JSON.stringify({
++          status: childStatus,
++          signal: childSignal,
++          parentSignal: parentSignal ?? null,
++          timedOut: false,
++          cleanup: parentSignal ? "parent-signal" : "none",
++          observedProcessState: "dead",
++          observationScope:
++            platform === "win32"
++              ? "leader"
++              : platform === "darwin"
++                ? "darwin-session"
++                : "process-group",
++          finalStatus: status,
++        })}\n`,
++      );
++    }
++    return {
++      status,
++      signal: parentSignal ?? childSignal,
++      timedOut: false,
++      error: null,
++      ...scanner.finish(),
++    };
++  } catch (cause) {
++    const error = toErrorObject(cause, "tsdown cleanup failed");
++    const timedOut = "code" in error && error.code === "ETIMEDOUT";
++    const retiredDescendants =
++      "code" in error &&
++      error.code === "EPROCESSGROUP_CLEANUP_FAILED" &&
++      "processTreeState" in error &&
++      error.processTreeState === "terminated";
++    // Preserve the actual compiler exit separately from its timeout/cleanup result.
++    // executeTsdownInvocation maps a timed-out command to 124 even if its leader
++    // handled TERM and returned zero. Unverified cleanup always remains an error.
++    const finalStatus = timedOut ? childStatus : 1;
++    if (timedOut) {
++      stderr.write(`[tsdown-build] timeout after ${timeoutMs}ms${pidText}\n`);
++    }
++    stderr.write(
++      `[tsdown-build] child result${pidText}: ${JSON.stringify({
++        status: childStatus,
++        signal: childSignal,
++        parentSignal: parentSignal ?? null,
++        timedOut,
++        cleanup: timedOut
++          ? "timeout"
++          : retiredDescendants
++            ? "remaining-descendants"
++            : "shared-managed-owner",
++        observedProcessState: timedOut || retiredDescendants ? "dead" : "indeterminate",
++        observationScope:
++          platform === "win32"
++            ? "leader"
++            : platform === "darwin"
++              ? "darwin-session"
++              : "process-group",
++        finalStatus,
++      })}\n`,
++    );
++    return {
++      status: finalStatus,
++      signal: parentSignal ?? childSignal,
++      timedOut,
++      error: timedOut || retiredDescendants ? null : error,
++      ...scanner.finish(),
++    };
++  } finally {
++    clearInterval(heartbeat);
++  }
+ }
+ 
+ async function executeTsdownInvocation(
+@@ -1215,10 +1140,15 @@ async function executeTsdownInvocation(
+ ): Promise<number> {
+   const startedAt = performance.now();
+   const pendingRoot = createTsdownCachePendingRoot(invocation);
++  let joined = true;
+   try {
+     return await executeValidatedTsdownInvocation(invocation, index, count, startedAt, pendingRoot);
++  } catch (error) {
++    // An unjoined compiler can still be writing its pending cache.
++    joined = !hasUnjoinedWork(error);
++    throw error;
+   } finally {
+-    if (pendingRoot) {
++    if (pendingRoot && joined) {
+       fs.rmSync(pendingRoot, { recursive: true, force: true });
+     }
+   }
+@@ -1351,8 +1281,16 @@ export async function executeTsdownBuildPlan(
+   };
+   // A failed sibling stops admission, not the lifetime of an already admitted compiler.
+   // Join every result before the writer may seal, publish, or release its private stages.
++  const localHost = {
++    logicalCpuCount: os.availableParallelism(),
++    totalMemoryBytes: os.totalmem(),
++    memoryCapacityBytes: readProcessMemoryCapacity({}).capacityBytes,
++  };
++  const constrained = plan.invocations.some(
++    (invocation) => resolveLocalCheckAdmission(invocation.options.env, localHost) !== undefined,
++  );
+   const results = await Promise.allSettled(
+-    Array.from({ length: Math.min(concurrency, plan.invocations.length) }, run),
++    Array.from({ length: Math.min(constrained ? 1 : concurrency, plan.invocations.length) }, run),
+   );
+   const failures = results.flatMap((result) =>
+     result.status === "rejected" ? [result.reason] : [],
+diff --git a/test/scripts/local-check-runtime.test.ts b/test/scripts/local-check-runtime.test.ts
+index 4172ae34b70fa6fbd9d7bbf56ed07b4d7fa9a137..c53bf2bb50c1a21ca44cfed4ac7d9925cfaaedf2 100644
+--- a/test/scripts/local-check-runtime.test.ts
++++ b/test/scripts/local-check-runtime.test.ts
+@@ -8,6 +8,7 @@ import {
+   applyLocalOxlintPolicy,
+   applyLocalTsgoPolicy,
+   ensureRepoNodeModulesLink,
++  resolveLocalCheckAdmission,
+   resolveLocalCheckEnv,
+   resolveRepoToolBinPath,
+   resolveTypeCheckTool,
+@@ -401,3 +402,25 @@ it("loads the explicitly configured npm toolchain", () => {
+   expect(resolveTsxImport(checkout)).toBe(entry);
+   expect(fs.realpathSync(path.join(checkout, "node_modules"))).toBe(modules);
+ });
++
++it("shares constrained-host native admission across worktrees while retaining capacity limits", () => {
++  const constrainedHost = { totalMemoryBytes: 16 * GIB, logicalCpuCount: 8 };
++  const env = makeEnv({ CI: undefined, GITHUB_ACTIONS: undefined });
++  const expected = path.join(os.homedir(), ".cache", "openclaw-local-checks");
++  expect(resolveLocalCheckAdmission(env, constrainedHost, "darwin")).toBe(expected);
++  expect(
++    resolveLocalCheckAdmission(
++      { ...env, TMPDIR: "/different-checkout/tmp" },
++      constrainedHost,
++      "darwin",
++    ),
++  ).toBe(expected);
++  expect(
++    resolveLocalCheckAdmission(env, { ...ROOMY_HOST, memoryCapacityBytes: 16 * GIB }, "linux"),
++  ).toBe(expected);
++  expect(resolveLocalCheckAdmission(env, ROOMY_HOST, "darwin")).toBeUndefined();
++  expect(
++    resolveLocalCheckAdmission({ ...env, CI: "true" }, constrainedHost, "linux"),
++  ).toBeUndefined();
++  expect(resolveLocalCheckAdmission(env, constrainedHost, "win32")).toBeUndefined();
++});
+diff --git a/test/scripts/managed-child-process.admission.test.ts b/test/scripts/managed-child-process.admission.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..18ad9da433538656e36fea49887b8774061800bb
+--- /dev/null
++++ b/test/scripts/managed-child-process.admission.test.ts
+@@ -0,0 +1,145 @@
++import fs from "node:fs";
++import path from "node:path";
++import { pathToFileURL } from "node:url";
++import { describe, expect, it, vi } from "vitest";
++import { runManagedCommand } from "../../scripts/lib/managed-child-process.mts";
++import { resolveTestNodeExecPath } from "../../src/test-utils/node-process.js";
++import { createDeferred } from "../helpers/promise.js";
++import { createScriptTestHarness } from "./test-helpers.js";
++
++const { createTempDir } = createScriptTestHarness();
++const node = resolveTestNodeExecPath();
++const managedUrl = pathToFileURL(path.resolve("scripts/lib/managed-child-process.mts")).href;
++const tsxUrl = pathToFileURL(path.resolve("scripts/tsx.mjs")).href;
++
++describe.skipIf(process.platform === "win32")("native local check admission", () => {
++  it("refuses a competing process in another checkout before spawning and releases after abort joins", async () => {
++    const root = createTempDir("managed-host-admission-");
++    const admission = path.join(root, "host");
++    const checkouts: readonly [string, string] = [
++      path.join(root, "first"),
++      path.join(root, "second"),
++    ];
++    for (const checkout of checkouts) {
++      fs.mkdirSync(checkout);
++    }
++    const ready = createDeferred();
++    const abort = new AbortController();
++    const first = runManagedCommand({
++      bin: node,
++      args: ["-e", "setInterval(() => {}, 1000)"],
++      cwd: checkouts[0],
++      localCheckAdmission: admission,
++      signal: abort.signal,
++      timeoutMs: 10_000,
++      stdio: "ignore",
++      onReady: () => ready.resolve(),
++    }).catch((error: unknown) => error);
++    try {
++      await Promise.race([
++        ready.promise,
++        first.then((error) => {
++          throw new Error("first check ended before admission", { cause: error });
++        }),
++      ]);
++      const localSpawned = vi.fn();
++      await expect(
++        runManagedCommand({ bin: node, localCheckAdmission: admission, onReady: localSpawned }),
++      ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
++      expect(localSpawned).not.toHaveBeenCalled();
++      const marker = path.join(checkouts[1], "spawned");
++      const contender = path.join(checkouts[1], "contender.mts");
++      fs.writeFileSync(
++        contender,
++        `import { runManagedCommand } from ${JSON.stringify(managedUrl)};
++try {
++  await runManagedCommand({
++    bin: process.execPath,
++    args: ["-e", ${JSON.stringify(`require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'spawned')`)}],
++    localCheckAdmission: ${JSON.stringify(admission)},
++    stdio: "ignore",
++  });
++} catch (error) {
++  console.error(error.code);
++  process.exitCode = 1;
++}
++`,
++      );
++      let output = "";
++      const status = await runManagedCommand({
++        bin: node,
++        args: ["--import", tsxUrl, contender],
++        cwd: checkouts[1],
++        stdio: ["ignore", "pipe", "pipe"],
++        requireProcessTreeExit: true,
++        timeoutMs: 10_000,
++        onReady(child) {
++          child.stderr!.on("data", (chunk) => (output += String(chunk)));
++        },
++      });
++      expect(status, output).toBe(1);
++      expect(output).toContain("ELOCAL_CHECK_BUSY");
++      expect(fs.existsSync(marker)).toBe(false);
++      expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
++    } finally {
++      abort.abort();
++      await expect(first).resolves.toMatchObject({ code: "ABORT_ERR" });
++    }
++    expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++    await expect(
++      runManagedCommand({
++        bin: node,
++        args: ["-e", ""],
++        localCheckAdmission: admission,
++        stdio: "ignore",
++      }),
++    ).resolves.toBe(0);
++  });
++
++  it("keeps an abandoned lease without relying on PID death or elapsed time", async () => {
++    const directory = createTempDir("managed-abandoned-admission-");
++    const owner = path.join(directory, "owner.json");
++    const bytes = '{"pid":2147483647,"startedAt":"2000-01-01T00:00:00.000Z"}\n';
++    fs.writeFileSync(owner, bytes);
++    const spawned = vi.fn();
++    await expect(
++      runManagedCommand({ bin: node, localCheckAdmission: directory, onReady: spawned }),
++    ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
++    expect(spawned).not.toHaveBeenCalled();
++    expect(fs.readFileSync(owner, "utf8")).toBe(bytes);
++  });
++
++  it("releases a lease when the child could not spawn", async () => {
++    const directory = createTempDir("managed-spawn-admission-");
++    await expect(
++      runManagedCommand({ bin: path.join(directory, "missing"), localCheckAdmission: directory }),
++    ).rejects.toMatchObject({ code: "ENOENT" });
++    expect(fs.existsSync(path.join(directory, "owner.json"))).toBe(false);
++  });
++
++  it("releases after a watchdog joins the terminated native process tree", async () => {
++    const directory = createTempDir("managed-timeout-admission-");
++    await expect(
++      runManagedCommand({
++        bin: node,
++        args: ["-e", "setInterval(() => {}, 1000)"],
++        localCheckAdmission: directory,
++        timeoutMs: 100,
++        timeoutKillGraceMs: 50,
++        stdio: "ignore",
++      }),
++    ).rejects.toMatchObject({ code: "ETIMEDOUT" });
++    expect(fs.existsSync(path.join(directory, "owner.json"))).toBe(false);
++  });
++
++  it("refuses an already canceled check without creating a lease", async () => {
++    const root = createTempDir("managed-canceled-admission-");
++    const directory = path.join(root, "absent");
++    const abort = new AbortController();
++    abort.abort();
++    await expect(
++      runManagedCommand({ bin: node, localCheckAdmission: directory, signal: abort.signal }),
++    ).rejects.toMatchObject({ name: "AbortError" });
++    expect(fs.existsSync(directory)).toBe(false);
++  });
++});
+diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c741c366b8e7e9731bed3d56c7e65716b9da6cbd
+--- /dev/null
++++ b/test/scripts/managed-child-process.darwin.test.ts
+@@ -0,0 +1,1290 @@
++import { execFileSync, spawn, type ChildProcess } from "node:child_process";
++import { once } from "node:events";
++import fs from "node:fs";
++import { createRequire } from "node:module";
++import path from "node:path";
++import { describe, expect, it, vi } from "vitest";
++import { runManagedCommand } from "../../scripts/lib/managed-child-process.mts";
++import * as darwinSession from "../../scripts/lib/managed-darwin-session.mts";
++import {
++  captureManagedDarwinSession,
++  createDarwinProcessApi,
++  loadDarwinProcessApi,
++  type DarwinProcessIdentity,
++} from "../../scripts/lib/managed-darwin-session.mts";
++import { createVitestResourceOwner } from "../../scripts/lib/vitest-resource-ownership.mts";
++import { waitForFile } from "../helpers/process-wait.js";
++import { createScriptTestHarness } from "./test-helpers.js";
++
++const { createTempDir } = createScriptTestHarness();
++
++it.skipIf(process.platform !== "darwin")(
++  "uses a caller's verified native API without loading the source checkout addon",
++  async () => {
++    const api = loadDarwinProcessApi();
++    const fallback = vi.spyOn(darwinSession, "loadDarwinProcessApi").mockImplementation(() => {
++      throw new Error("source native addon must not load in a signed package proof");
++    });
++    const identity = vi.spyOn(api, "identity");
++    let output = "";
++    try {
++      const exit = await runManagedCommand({
++        bin: process.execPath,
++        args: ["-e", "process.stdout.write('caller-native-api-ready')"],
++        requireProcessTreeExit: true,
++        darwinProcessApi: api,
++        stdio: ["ignore", "pipe", "pipe"],
++        onReady(child) {
++          child.stdout?.on("data", (data) => {
++            output += data.toString();
++          });
++        },
++      });
++      expect(exit).toBe(0);
++      expect(output).toBe("caller-native-api-ready");
++      expect(identity).toHaveBeenCalled();
++      expect(fallback).not.toHaveBeenCalled();
++    } finally {
++      identity.mockRestore();
++      fallback.mockRestore();
++    }
++  },
++);
++
++const rootIdentity: DarwinProcessIdentity = {
++  pid: 200,
++  ppid: 100,
++  pgid: 200,
++  sid: 200,
++  startSec: 1000n,
++  startUsec: 123n,
++};
++const leafIdentity: DarwinProcessIdentity = {
++  pid: 300,
++  ppid: 200,
++  pgid: 300,
++  sid: 200,
++  startSec: 1000n,
++  startUsec: 124n,
++};
++
++function fakeApi() {
++  const identities = new Map([
++    [200, rootIdentity],
++    [300, leafIdentity],
++  ]);
++  return {
++    identities,
++    identity: vi.fn((pid: number) => {
++      const identity = identities.get(pid);
++      return identity ? { state: "live" as const, identity } : { state: "missing" as const };
++    }),
++    census: vi.fn(() => [...identities.keys()]),
++    signal: vi.fn((pid: number) => {
++      return identities.delete(pid);
++    }),
++  };
++}
++
++describe("owned Darwin sessions", () => {
++  it("signals a reparented same-session child in another group before certifying retirement", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.identities.delete(200);
++    api.identities.set(300, { ...leafIdentity, ppid: 1 });
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "live", survivingPids: [300] });
++    expect(session.signal("SIGKILL", Date.now() + 1000)).toEqual({
++      state: "dead",
++      signaledPids: [300],
++    });
++    expect(api.signal).toHaveBeenCalledExactlyOnceWith(300, "SIGKILL");
++  });
++
++  it("latches an empty certificate instead of signaling a reused numeric session/group", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.identities.clear();
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
++    api.identities.set(200, { ...rootIdentity, startUsec: 999n });
++    expect(session.signal("SIGKILL", Date.now() + 1000)).toEqual({ state: "dead" });
++    expect(api.signal).not.toHaveBeenCalled();
++  });
++
++  it("refuses a changed root incarnation before any session signal", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.identities.set(200, { ...rootIdentity, startUsec: 999n });
++    expect(session.signal("SIGTERM", Date.now() + 1000).state).toBe("indeterminate");
++    expect(api.signal).not.toHaveBeenCalled();
++  });
++
++  it("revalidates a child incarnation immediately before its exact PID signal", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    let leafQueries = 0;
++    api.identity.mockImplementation((pid) => {
++      const identity = api.identities.get(pid);
++      if (pid === 300 && ++leafQueries === 2) {
++        return { state: "live", identity: { ...leafIdentity, startUsec: 999n } };
++      }
++      return identity ? { state: "live", identity } : { state: "missing" };
++    });
++    expect(session.signal("SIGKILL", Date.now() + 1000).state).toBe("indeterminate");
++    expect(api.signal).not.toHaveBeenCalled();
++  });
++
++  it("retains successful signal delivery when a later member signal fails", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.signal.mockImplementation((pid) => {
++      if (pid === 200) {
++        throw new Error("EPERM");
++      }
++      return api.identities.delete(pid);
++    });
++    expect(session.signal("SIGKILL", Date.now() + 1000)).toMatchObject({
++      state: "indeterminate",
++      signaledPids: [300],
++    });
++  });
++
++  it("retains successful signal delivery when its later census is indeterminate", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.census.mockReturnValueOnce([200, 300]).mockImplementationOnce(() => {
++      throw new Error("Transient census uncertainty");
++    });
++    expect(session.signal("SIGKILL", Date.now() + 1000)).toMatchObject({
++      state: "indeterminate",
++      signaledPids: [300, 200],
++    });
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
++  });
++
++  it("does not record an ESRCH signal race as successful cleanup delivery", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.signal.mockImplementation((pid) => {
++      api.identities.delete(pid);
++      return false;
++    });
++    expect(session.signal("SIGKILL", Date.now() + 1000)).toEqual({ state: "dead" });
++  });
++
++  it.each(["capture", "census", "member"])(
++    "keeps %s observation failures unverified and unsignaled",
++    (failure) => {
++      const api = fakeApi();
++      if (failure === "capture") {
++        api.identity.mockImplementation(() => {
++          throw new Error("EPERM");
++        });
++      }
++      const session = captureManagedDarwinSession(api, 200, 100);
++      if (failure === "census") {
++        api.census.mockImplementation(() => {
++          throw new Error("truncated census");
++        });
++      }
++      if (failure === "member") {
++        api.identity.mockImplementation((pid) => {
++          if (pid === 300) {
++            throw new Error("short identity query");
++          }
++          return { state: "live", identity: rootIdentity };
++        });
++      }
++      expect(session.signal("SIGKILL", Date.now() + 1000).state).toBe("indeterminate");
++      expect(api.signal).not.toHaveBeenCalled();
++    },
++  );
++
++  it("does not use members of an uncaptured exited leader as signaling authority", () => {
++    const api = fakeApi();
++    api.identities.delete(200);
++    const session = captureManagedDarwinSession(api, 200, 100);
++    expect(session.signal("SIGKILL", Date.now() + 1000).state).toBe("indeterminate");
++    expect(api.signal).not.toHaveBeenCalled();
++    api.identities.clear();
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
++  });
++
++  it("uses an initially terminal root birth only to reject reuse, never as live authority", () => {
++    const api = fakeApi();
++    const { sid: _sid, ...terminalIdentity } = rootIdentity;
++    const identity: Parameters<typeof captureManagedDarwinSession>[0]["identity"] = (pid) =>
++      pid === 200 ? { state: "missing", terminalIdentity } : api.identity(pid);
++    api.identities.delete(200);
++    const session = captureManagedDarwinSession({ ...api, identity }, 200, 100);
++    expect(session.signal("SIGKILL", Date.now() + 1000).state).toBe("indeterminate");
++    expect(api.signal).not.toHaveBeenCalled();
++    api.identities.clear();
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
++  });
++
++  it.each(["live capture", "missing capture", "terminal capture"])(
++    "refuses a new terminal root birth after %s",
++    (captureState) => {
++      const api = fakeApi();
++      const { sid: _sid, ...terminalIdentity } = rootIdentity;
++      let replacement = false;
++      const identity: Parameters<typeof captureManagedDarwinSession>[0]["identity"] = (pid) => {
++        if (pid !== 200) {
++          return api.identity(pid);
++        }
++        if (replacement) {
++          return { state: "missing", terminalIdentity: { ...terminalIdentity, startUsec: 999n } };
++        }
++        if (captureState === "missing capture") {
++          return { state: "missing" };
++        }
++        if (captureState === "terminal capture") {
++          return { state: "missing", terminalIdentity };
++        }
++        return api.identity(pid);
++      };
++      const session = captureManagedDarwinSession({ ...api, identity }, 200, 100);
++      replacement = true;
++      api.identities.clear();
++      expect(session.signal("SIGKILL", Date.now() + 1000).state).toBe("indeterminate");
++      expect(api.signal).not.toHaveBeenCalled();
++    },
++  );
++
++  it.each(["pid", "ppid", "pgid"])("rejects a terminal capture with a mismatched %s", (field) => {
++    const api = fakeApi();
++    const { sid: _sid, ...terminalIdentity } = rootIdentity;
++    const identity: Parameters<typeof captureManagedDarwinSession>[0]["identity"] = () => ({
++      state: "missing",
++      terminalIdentity: { ...terminalIdentity, [field]: 999 },
++    });
++    api.identities.clear();
++    const session = captureManagedDarwinSession({ ...api, identity }, 200, 100);
++    expect(session.inspect(Date.now() + 1000).state).toBe("indeterminate");
++    expect(api.signal).not.toHaveBeenCalled();
++  });
++
++  it("rescans an empty census so a fork during the first enumeration is not missed", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.identities.delete(200);
++    api.census.mockReturnValueOnce([]).mockReturnValueOnce([300]);
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "live", survivingPids: [300] });
++  });
++
++  it("does not certify disappearing census candidates as an empty session", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.identities.clear();
++    api.census.mockReturnValueOnce([301]).mockReturnValueOnce([302]);
++    expect(session.inspect(Date.now() + 1000).state).toBe("indeterminate");
++    expect(session.inspect(Date.now() + 1000).state).toBe("indeterminate");
++    expect(api.signal).not.toHaveBeenCalled();
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
++    api.identities.set(200, { ...rootIdentity, startUsec: 999n });
++    expect(session.signal("SIGKILL", Date.now() + 1000)).toEqual({ state: "dead" });
++    expect(api.signal).not.toHaveBeenCalled();
++  });
++
++  it("does not certify a census candidate whose session changed during identity lookup", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.identities.delete(200);
++    api.identities.set(300, { ...leafIdentity, sid: 300 });
++    api.census.mockReturnValueOnce([300]);
++    expect(session.inspect(Date.now() + 1000).state).toBe("indeterminate");
++    expect(api.signal).not.toHaveBeenCalled();
++    api.census.mockReturnValue([]);
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
++    expect(api.signal).not.toHaveBeenCalled();
++  });
++});
++
++const kernelQuery = `import ctypes,importlib.util,json,os,sys
++s=importlib.util.spec_from_file_location('existing_identity',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
++pid=int(sys.argv[2]);lib=ctypes.CDLL('/usr/lib/libproc.dylib',use_errno=True);q=lib.proc_pidinfo;q.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];q.restype=ctypes.c_int
++b=m.BsdInfo();ctypes.set_errno(0);n=q(pid,3,0,ctypes.byref(b),ctypes.sizeof(b));err=ctypes.get_errno()
++if n==0 and err==3: print(json.dumps({'missing':True,'bytes':n,'errno':err}))
++else:
++ m.decode_info(pid,b,n,err)
++ print(json.dumps({'pid':pid,'ppid':b.ppid,'pgid':b.pgid,'sid':os.getsid(pid),'startSec':str(b.start_sec),'startUsec':str(b.start_usec),'bytes':n,'errno':err}))
++`;
++function queryKernel(pid: number) {
++  return JSON.parse(
++    execFileSync(
++      "/usr/bin/python3",
++      [
++        "-I",
++        "-S",
++        "-B",
++        "-c",
++        kernelQuery,
++        path.resolve("scripts/pr-lib/darwin-process-identity.py"),
++        String(pid),
++      ],
++      { encoding: "utf8", timeout: 2000 },
++    ),
++  );
++}
++
++function queryTerminalKernel(pid: number) {
++  return JSON.parse(
++    execFileSync(
++      "/usr/bin/python3",
++      [
++        "-I",
++        "-S",
++        "-B",
++        "-c",
++        `import ctypes,json,sys
++q=ctypes.CDLL('/usr/lib/libproc.dylib',use_errno=True).proc_pidinfo
++q.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];q.restype=ctypes.c_int
++b=ctypes.create_string_buffer(136);ctypes.set_errno(0);n=q(int(sys.argv[1]),3,1,b,136);e=ctypes.get_errno()
++print(json.dumps({'bytes':n,'errno':e,**({'pid':int.from_bytes(b.raw[12:16],'little'),'ppid':int.from_bytes(b.raw[16:20],'little'),'pgid':int.from_bytes(b.raw[100:104],'little'),'status':int.from_bytes(b.raw[4:8],'little'),'startSec':str(int.from_bytes(b.raw[120:128],'little')),'startUsec':str(int.from_bytes(b.raw[128:136],'little'))} if n==136 else {})}))`,
++        String(pid),
++      ],
++      { encoding: "utf8", timeout: 2000 },
++    ),
++  );
++}
++
++async function retireOwnedFixture(leaf: DarwinProcessIdentity) {
++  const api = loadDarwinProcessApi();
++  const current = api.identity(leaf.pid);
++  if (current.state === "live") {
++    expect(current.identity.startSec).toBe(leaf.startSec);
++    expect(current.identity.startUsec).toBe(leaf.startUsec);
++    expect(current.identity.sid).toBe(leaf.sid);
++    api.signal(leaf.pid, "SIGKILL");
++    const deadline = Date.now() + 2000;
++    while (api.identity(leaf.pid).state !== "missing") {
++      if (Date.now() >= deadline) {
++        throw new Error("Owned fixture rescue did not retire");
++      }
++      await new Promise((resolve) => {
++        setTimeout(resolve, 10);
++      });
++    }
++  } else {
++    expect(current.state).toBe("missing");
++  }
++}
++
++const publicTerminalProbe = String.raw`#include <sys/types.h>
++#include <sys/proc.h>
++#include <sys/proc_info.h>
++#include <sys/sysctl.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <errno.h>
++int main(int argc, char **argv) {
++ if (argc == 1) {
++  printf("{\"bytes\":%zu,\"startSec\":%zu,\"startUsec\":%zu,\"startSecBytes\":%zu,\"startUsecBytes\":%zu,\"flags\":%zu,\"publicExitFlag\":%d,\"bsdFlags\":%zu,\"bsdExitFlag\":%d,\"status\":%zu,\"pid\":%zu,\"ppid\":%zu,\"pgid\":%zu}\n",
++   sizeof(struct kinfo_proc), offsetof(struct kinfo_proc,kp_proc.p_starttime.tv_sec), offsetof(struct kinfo_proc,kp_proc.p_starttime.tv_usec),
++   sizeof(((struct kinfo_proc *)0)->kp_proc.p_starttime.tv_sec), sizeof(((struct kinfo_proc *)0)->kp_proc.p_starttime.tv_usec),
++   offsetof(struct kinfo_proc,kp_proc.p_flag), P_WEXIT, offsetof(struct proc_bsdinfo,pbi_flags), PROC_FLAG_INEXIT,
++   offsetof(struct kinfo_proc,kp_proc.p_stat), offsetof(struct kinfo_proc,kp_proc.p_pid),
++   offsetof(struct kinfo_proc,kp_eproc.e_ppid), offsetof(struct kinfo_proc,kp_eproc.e_pgid));
++  return 0;
++ }
++ struct kinfo_proc p = {0};
++ int mib[] = {CTL_KERN,KERN_PROC,KERN_PROC_PID,atoi(argv[1])};
++ size_t bytes = sizeof(p);
++ errno = 0;
++ int result = sysctl(mib,4,&p,&bytes,NULL,0);
++ int error = errno;
++ printf("{\"result\":%d,\"errno\":%d,\"bytes\":%zu,\"pid\":%d,\"ppid\":%d,\"pgid\":%d,\"status\":%d,\"startSec\":\"%lld\",\"startUsec\":\"%d\"}\n",
++  result,error,bytes,p.kp_proc.p_pid,p.kp_eproc.e_ppid,p.kp_eproc.e_pgid,p.kp_proc.p_stat,(long long)p.kp_proc.p_starttime.tv_sec,p.kp_proc.p_starttime.tv_usec);
++ return 0;
++}
++`;
++
++function compilePublicTerminalProbe(directory: string) {
++  const source = path.join(directory, "public-terminal.c");
++  const binary = path.join(directory, "public-terminal");
++  fs.writeFileSync(source, publicTerminalProbe);
++  const sdk = execFileSync("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"], {
++    encoding: "utf8",
++    timeout: 2000,
++  }).trim();
++  execFileSync(
++    "/usr/bin/xcrun",
++    [
++      "--sdk",
++      "macosx",
++      "clang",
++      "-isysroot",
++      sdk,
++      "-Wall",
++      "-Wextra",
++      "-Werror",
++      source,
++      "-o",
++      binary,
++    ],
++    { timeout: 10000 },
++  );
++  expect(JSON.parse(execFileSync(binary, { encoding: "utf8", timeout: 2000 }))).toEqual({
++    bytes: 648,
++    startSec: 0,
++    startUsec: 8,
++    startSecBytes: 8,
++    startUsecBytes: 4,
++    flags: 32,
++    publicExitFlag: 0x2000,
++    bsdFlags: 0,
++    bsdExitFlag: 4,
++    status: 36,
++    pid: 40,
++    ppid: 560,
++    pgid: 564,
++  });
++  return binary;
++}
++
++function fakeNativeProcessApi() {
++  const state = {
++    rows: new Map<
++      number,
++      (DarwinProcessIdentity | Omit<DarwinProcessIdentity, "sid">) & {
++        flags?: number;
++        status?: number;
++      }
++    >([[200, rootIdentity]]),
++    listed: [200],
++    count: undefined as number | undefined,
++    terminalBytes: 136,
++    terminalError: 0,
++    publicResult: -1,
++    publicError: 1,
++    publicBytes: 648,
++    publicRow: undefined as
++      | {
++          pid: number;
++          ppid: number;
++          pgid: number;
++          status: number;
++          flags?: number;
++          startSec: bigint;
++          startUsec: bigint;
++        }
++      | undefined,
++    publicQueries: 0,
++    sidErrorPid: undefined as number | undefined,
++    errno: 0,
++    afterList: undefined as (() => void) | undefined,
++  };
++  const koffi = {
++    errno: (value?: number) => (value === undefined ? state.errno : (state.errno = value)),
++    load: () => ({
++      func: (name: string) => {
++        if (name === "sysctl") {
++          return (
++            mib: Buffer,
++            count: number,
++            bytes: Buffer,
++            length: Buffer,
++            newData: null,
++            newLength: number,
++          ) => {
++            expect([0, 4, 8, 12].map((offset) => mib.readInt32LE(offset))).toEqual([1, 14, 1, 300]);
++            expect([count, length.readBigUInt64LE(), newData, newLength]).toEqual([
++              4,
++              648n,
++              null,
++              0,
++            ]);
++            state.publicQueries++;
++            length.writeBigUInt64LE(BigInt(state.publicBytes));
++            const row = state.publicRow;
++            if (row) {
++              bytes.writeInt32LE(row.pid, 40);
++              bytes.writeInt32LE(row.ppid, 560);
++              bytes.writeInt32LE(row.pgid, 564);
++              bytes.writeUInt8(row.status, 36);
++              bytes.writeUInt32LE(row.flags ?? 0, 32);
++              bytes.writeBigInt64LE(row.startSec, 0);
++              bytes.writeInt32LE(Number(row.startUsec), 8);
++            }
++            state.errno = state.publicError;
++            return state.publicResult;
++          };
++        }
++        if (name === "proc_pidinfo") {
++          return (pid: number, _flavor: number, arg: bigint, bytes: Buffer) => {
++            const row = state.rows.get(pid);
++            if (!row || (arg === 0n && !("sid" in row))) {
++              state.errno = 3;
++              return 0;
++            }
++            bytes.writeUInt32LE(row.flags ?? 0, 0);
++            bytes.writeUInt32LE(row.status ?? ("sid" in row ? 2 : 5), 4);
++            bytes.writeUInt32LE(row.pid, 12);
++            bytes.writeUInt32LE(row.ppid, 16);
++            bytes.writeUInt32LE(row.pgid, 100);
++            bytes.writeBigUInt64LE(row.startSec, 120);
++            bytes.writeBigUInt64LE(row.startUsec, 128);
++            state.errno = arg === 1n ? state.terminalError : 0;
++            return arg === 1n ? state.terminalBytes : 136;
++          };
++        }
++        if (name === "getsid") {
++          return (pid: number) => {
++            const row = state.rows.get(pid);
++            state.errno = pid !== state.sidErrorPid && row && "sid" in row ? 0 : 3;
++            return pid !== state.sidErrorPid && row && "sid" in row ? row.sid : -1;
++          };
++        }
++        return (bytes: Buffer) => {
++          state.listed.forEach((pid, i) => bytes.writeInt32LE(pid, i * 4));
++          state.afterList?.();
++          return state.count ?? state.listed.length;
++        };
++      },
++    }),
++  } as unknown as Parameters<typeof createDarwinProcessApi>[0];
++  return { state, api: createDarwinProcessApi(koffi) };
++}
++
++describe.runIf(process.platform === "darwin")("Darwin kernel ownership", () => {
++  it.for([false, true])(
++    "retires a managed exit with a held zombie (BSDINFO denied=%s)",
++    async (denied, { signal }) => {
++      const directory = createTempDir("darwin-held-zombie-");
++      const ready = path.join(directory, "ready.json");
++      const admission = path.join(directory, "admission");
++      let api = loadDarwinProcessApi();
++      const parent = spawn(
++        "/usr/bin/python3",
++        [
++          "-I",
++          "-S",
++          "-B",
++          "-u",
++          "-c",
++          `import ctypes,json,os,sys,time
++q=ctypes.CDLL('/usr/lib/libproc.dylib',use_errno=True).proc_pidinfo
++q.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];q.restype=ctypes.c_int
++pid=os.fork()
++if pid==0: os._exit(0)
++try:
++ deadline=time.monotonic()+3
++ while True:
++  b=ctypes.create_string_buffer(136);n=q(pid,3,1,b,136)
++  if n==136 and int.from_bytes(b.raw[4:8],'little')==5: break
++  if time.monotonic()>=deadline: raise RuntimeError('owned zombie readiness deadline')
++  time.sleep(.005)
++ with open(sys.argv[1]+'.tmp','w') as f: json.dump({'parentPid':os.getpid(),'zombiePid':pid,'sid':os.getsid(0)},f)
++ os.rename(sys.argv[1]+'.tmp',sys.argv[1])
++ sys.stdin.readline()
++finally:
++ actual,status=os.waitpid(pid,0)
++ print(json.dumps({'reapedPid':actual,'status':status}),flush=True)
++`,
++          ready,
++        ],
++        { detached: true, stdio: ["pipe", "pipe", "pipe"] },
++      );
++      const closed = once(parent, "close");
++      let output = "";
++      parent.stdout.on("data", (bytes: Buffer) => {
++        output += bytes.toString();
++      });
++      parent.stderr.on("data", (bytes: Buffer) => {
++        output += bytes.toString();
++      });
++      let fixture: { parentPid: number; zombiePid: number; sid: number } | undefined;
++      let managedPid: number | undefined;
++      try {
++        await waitForFile(ready, AbortSignal.any([signal, AbortSignal.timeout(4000)]));
++        fixture = JSON.parse(fs.readFileSync(ready, "utf8"));
++        expect(fixture!.parentPid).toBe(parent.pid);
++        const parentIdentity = api.identity(parent.pid!);
++        expect(parentIdentity.state).toBe("live");
++        if (parentIdentity.state !== "live") {
++          throw new Error("Owned zombie parent identity unavailable");
++        }
++        expect(parentIdentity.identity.ppid).toBe(process.pid);
++        expect(parentIdentity.identity.sid).toBe(parent.pid);
++        expect(parentIdentity.identity.pgid).toBe(parent.pid);
++        expect(queryTerminalKernel(fixture!.zombiePid)).toMatchObject({
++          bytes: 136,
++          errno: 0,
++          status: 5,
++          ppid: parent.pid,
++        });
++        const publicProbe = compilePublicTerminalProbe(directory);
++        const terminal = queryTerminalKernel(fixture!.zombiePid);
++        const expectedPublic = { ...terminal, result: 0, bytes: 648 };
++        expect(
++          JSON.parse(
++            execFileSync(publicProbe, [String(fixture!.zombiePid)], {
++              encoding: "utf8",
++              timeout: 2000,
++            }),
++          ),
++        ).toEqual(expectedPublic);
++        let deniedQueries = 0;
++        if (denied) {
++          const require = createRequire(import.meta.url);
++          const koffi: Parameters<typeof createDarwinProcessApi>[0] = require("koffi");
++          const query: (
++            pid: number,
++            flavor: number,
++            arg: bigint,
++            data: Buffer,
++            size: number,
++          ) => number = koffi
++            .load("/usr/lib/libproc.dylib")
++            .func("proc_pidinfo", "int", ["int", "int", "uint64_t", "void *", "int"]);
++          const nativeLoad = koffi.load;
++          const injected = {
++            ...koffi,
++            load: (libraryPath: string) => {
++              const library = nativeLoad(libraryPath);
++              if (libraryPath !== "/usr/lib/libproc.dylib") {
++                return library;
++              }
++              return {
++                func: (name: string, result: string, args: string[]) =>
++                  name === "proc_pidinfo"
++                    ? (pid: number, flavor: number, arg: bigint, data: Buffer, size: number) => {
++                        if (pid === fixture!.zombiePid && arg === 1n) {
++                          deniedQueries++;
++                          koffi.errno(1);
++                          return 0;
++                        }
++                        return query(pid, flavor, arg, data, size);
++                      }
++                    : library.func(name, result, args),
++              };
++            },
++          } as Parameters<typeof createDarwinProcessApi>[0];
++          api = createDarwinProcessApi(injected);
++        }
++        expect(
++          await runManagedCommand({
++            bin: process.execPath,
++            args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
++            stdio: ["pipe", "pipe", "pipe"],
++            localCheckAdmission: admission,
++            requireProcessTreeExit: true,
++            darwinProcessApi: api,
++            cleanupDrainTimeoutMs: 1000,
++            onReady: (child) => {
++              managedPid = child.pid;
++              child.stdin?.end();
++            },
++          }),
++        ).toBe(0);
++        expect(managedPid).not.toBe(fixture!.sid);
++        expect(queryKernel(managedPid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
++        expect(api.census(Date.now() + 1000, managedPid!)).toEqual([]);
++        expect(api.census(Date.now() + 1000, managedPid!)).toEqual([]);
++        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++        expect(api.census(Date.now() + 1000, parent.pid!)).toEqual([parent.pid]);
++        // The zombie has not been reaped to make the successful certificate possible.
++        expect(queryTerminalKernel(fixture!.zombiePid)).toMatchObject({
++          bytes: 136,
++          errno: 0,
++          status: 5,
++          ppid: parent.pid,
++        });
++        expect(
++          JSON.parse(
++            execFileSync(publicProbe, [String(fixture!.zombiePid)], {
++              encoding: "utf8",
++              timeout: 2000,
++            }),
++          ),
++        ).toEqual(expectedPublic);
++        expect(deniedQueries > 0).toBe(denied);
++      } finally {
++        parent.stdin.end("reap\n");
++        expect(await closed).toEqual([0, null]);
++        expect(queryTerminalKernel(parent.pid!)).toEqual({ bytes: 0, errno: 3 });
++        if (fixture) {
++          expect(JSON.parse(output.trim())).toEqual({ reapedPid: fixture.zombiePid, status: 0 });
++          expect(queryTerminalKernel(fixture.zombiePid)).toEqual({ bytes: 0, errno: 3 });
++        }
++      }
++    },
++  );
++
++  it("requires a later complete census before excluding a held terminal incarnation", () => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, terminal);
++    state.listed = [200, 300];
++    expect(api.identity(300)).toEqual({ state: "missing", terminalIdentity: terminal });
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
++    state.rows.set(300, { ...terminal, startUsec: 999n });
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
++  });
++
++  it.for([false, true])(
++    "recognizes a kernel exiting row before SZOMB without losing later descendants (BSDINFO denied=%s)",
++    (denied) => {
++      const { state, api } = fakeNativeProcessApi();
++      const { sid: _sid, ...terminal } = leafIdentity;
++      state.rows.set(300, { ...terminal, status: 2, flags: 4 });
++      state.listed = [200, 300];
++      if (denied) {
++        Object.assign(state, {
++          terminalBytes: 0,
++          terminalError: 1,
++          publicResult: 0,
++          publicError: 0,
++        });
++        state.publicRow = { ...terminal, status: 2, flags: 0x2000 };
++      }
++      expect(api.identity(300)).toEqual({ state: "missing", terminalIdentity: terminal });
++      expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++      state.rows.set(302, { ...leafIdentity, pid: 302, startUsec: 126n });
++      state.listed.push(302);
++      expect(api.census(Date.now() + 1000, 200)).toEqual([200, 302]);
++      state.rows.set(300, { ...terminal, status: 2, flags: 4, startUsec: 999n });
++      if (state.publicRow) {
++        state.publicRow.startUsec = 999n;
++      }
++      expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    },
++  );
++
++  it("accepts a stable foreign terminal PGID 1 without treating it as an owned live group", () => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, { ...terminal, pgid: 1 });
++    state.listed = [200, 300];
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
++  });
++
++  it("keeps successive newly terminal parents dirty and sees their later live descendant", () => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, terminal);
++    state.listed = [200, 300];
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    state.rows.set(301, { ...terminal, pid: 301, startUsec: 125n });
++    state.listed = [200, 300, 301];
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=301");
++    state.rows.set(302, { ...leafIdentity, pid: 302, startUsec: 126n });
++    state.listed = [200, 300, 301, 302];
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200, 302]);
++  });
++
++  it("does not let a terminal observation made during enumeration qualify that scan", () => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, terminal);
++    state.listed = [200, 300];
++    state.afterList = () => {
++      state.afterList = undefined;
++      // A nested observation after list began is too late to prove no fork.
++      expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    };
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
++  });
++
++  it("reclassifies live rows and prunes terminal births only after a validated complete list", () => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, terminal);
++    state.listed = [200, 300];
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
++    state.listed = [200];
++    state.count = 4096;
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("truncated");
++    state.count = undefined;
++    state.listed = [200, 300];
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
++    state.rows.set(300, leafIdentity);
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200, 300]);
++    state.rows.set(300, terminal);
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
++    state.listed = [200];
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
++    state.listed = [200, 300];
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
++  });
++
++  it.each([
++    "missing",
++    "EPERM",
++    "short",
++    "live status",
++    "exiting live row",
++    "exiting invalid status",
++    "invalid birth",
++  ])("does not certify an ESRCH row with %s terminal evidence", (failure) => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, terminal);
++    state.listed = [200, 300];
++    if (failure === "missing") {
++      state.rows.delete(300);
++    }
++    if (failure === "EPERM") {
++      state.terminalBytes = 0;
++      state.terminalError = 1;
++    }
++    if (failure === "short") {
++      state.terminalBytes = 135;
++    }
++    if (failure === "invalid birth") {
++      state.rows.set(300, { ...terminal, startUsec: 1_000_000n });
++    }
++    if (failure === "live status") {
++      // getsid failed but the arg=1 identity became live: still uncertain.
++      state.rows.set(300, leafIdentity);
++      state.sidErrorPid = 300;
++    }
++    if (failure === "exiting live row") {
++      state.rows.set(300, { ...leafIdentity, flags: 4 });
++      state.sidErrorPid = 300;
++    }
++    if (failure === "exiting invalid status") {
++      state.rows.set(300, { ...terminal, flags: 4, status: 6 });
++    }
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow();
++  });
++
++  it("keeps public terminal births dirty and observes later live descendants", () => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, terminal);
++    state.listed = [200, 300];
++    Object.assign(state, { terminalBytes: 0, terminalError: 1, publicResult: 0, publicError: 0 });
++    state.publicRow = { ...terminal, status: 5 };
++    expect(api.identity(300)).toEqual({ state: "missing", terminalIdentity: terminal });
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
++    state.publicRow.startUsec = 999n;
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    state.rows.set(302, { ...leafIdentity, pid: 302, startUsec: 1000n });
++    state.listed.push(302);
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200, 302]);
++    expect(state.publicQueries).toBe(5);
++  });
++
++  it.each([
++    "query failure",
++    "EPERM",
++    "ESRCH",
++    "missing",
++    "short",
++    "long",
++    "PID mismatch",
++    "live",
++    "exiting live row",
++    "exiting invalid status",
++    "parent",
++    "group",
++    "zero birth",
++    "negative birth",
++    "negative microseconds",
++    "invalid microseconds",
++  ])("does not certify denied BSDINFO with public %s evidence", (failure) => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, terminal);
++    state.listed = [200, 300];
++    Object.assign(state, { terminalBytes: 0, terminalError: 1, publicResult: 0, publicError: 0 });
++    state.publicRow = { ...terminal, status: 5 };
++    switch (failure) {
++      case "query failure":
++        state.publicResult = -1;
++        break;
++      case "EPERM":
++        state.publicError = 1;
++        break;
++      case "ESRCH":
++        state.publicError = 3;
++        break;
++      case "missing":
++        state.publicBytes = 0;
++        break;
++      case "short":
++        state.publicBytes = 647;
++        break;
++      case "long":
++        state.publicBytes = 649;
++        break;
++      case "PID mismatch":
++        state.publicRow.pid = 301;
++        break;
++      case "live":
++        state.publicRow.status = 2;
++        break;
++      case "exiting live row":
++        state.publicRow.status = 2;
++        state.publicRow.flags = 0x2000;
++        state.rows.set(300, leafIdentity);
++        state.sidErrorPid = 300;
++        break;
++      case "exiting invalid status":
++        state.publicRow.status = 6;
++        state.publicRow.flags = 0x2000;
++        break;
++      case "parent":
++        state.publicRow.ppid = 0;
++        break;
++      case "group":
++        state.publicRow.pgid = 0;
++        break;
++      case "zero birth":
++        state.publicRow.startSec = 0n;
++        break;
++      case "negative birth":
++        state.publicRow.startSec = -1n;
++        break;
++      case "negative microseconds":
++        state.publicRow.startUsec = -1n;
++        break;
++      case "invalid microseconds":
++        state.publicRow.startUsec = 1_000_000n;
++        break;
++    }
++    expect(api.identity(300).state).toBe("indeterminate");
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow();
++    expect(state.publicQueries).toBe(2);
++  });
++
++  it("distinguishes a successful native signal from ESRCH and other signal errors", () => {
++    const api = loadDarwinProcessApi();
++    const signal = vi.spyOn(process, "kill");
++    try {
++      signal.mockReturnValueOnce(true);
++      expect(api.signal(process.pid, "SIGKILL")).toBe(true);
++      signal.mockImplementationOnce(() => {
++        throw Object.assign(new Error("Already exited"), { code: "ESRCH" });
++      });
++      expect(api.signal(process.pid, "SIGKILL")).toBe(false);
++      signal.mockImplementationOnce(() => {
++        throw Object.assign(new Error("Permission denied"), { code: "EPERM" });
++      });
++      expect(() => api.signal(process.pid, "SIGKILL")).toThrow("Permission denied");
++    } finally {
++      signal.mockRestore();
++    }
++  });
++
++  it.each(["transient uncertainty", "vanished member", "delivered cleanup"])(
++    "reconciles normal exit after %s through the admission owner",
++    async (scenario) => {
++      const directory = createTempDir("darwin-normal-exit-");
++      const admission = path.join(directory, "admission");
++      const capture = darwinSession.captureManagedDarwinSession;
++      let child: ChildProcess | undefined;
++      let actual: ReturnType<typeof capture> | undefined;
++      let inspections = 0;
++      let cleanupAttempted = false;
++      const firstError = new Error("Transient native census uncertainty");
++      const mockedCapture = vi
++        .spyOn(darwinSession, "captureManagedDarwinSession")
++        .mockImplementation((api, pid, parentPid) => {
++          actual = capture(api, pid, parentPid);
++          return {
++            inspect: (deadline) => {
++              // Stable gives natural exits a half-budget to drain. Keep the simulated
++              // live member visible until this case actually attempts its cleanup.
++              if (scenario === "delivered cleanup" && !cleanupAttempted) {
++                return { state: "live", survivingPids: [pid] };
++              }
++              if (++inspections === 1 && scenario !== "delivered cleanup") {
++                return scenario === "vanished member"
++                  ? { state: "live", survivingPids: [pid] }
++                  : { state: "indeterminate", error: firstError };
++              }
++              return actual!.inspect(deadline);
++            },
++            signal: (signal, deadline) => {
++              cleanupAttempted = true;
++              if (scenario === "transient uncertainty") {
++                return { state: "indeterminate", error: firstError };
++              }
++              const observed = actual!.signal(signal, deadline);
++              // Controlled native delivery evidence exercises the finalizer's
++              // policy; the physical orphan test below verifies real signaling.
++              return scenario === "delivered cleanup"
++                ? { ...observed, signaledPids: [pid] }
++                : observed;
++            },
++          };
++        });
++      try {
++        const outcome = await runManagedCommand({
++          bin: process.execPath,
++          args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
++          stdio: ["pipe", "pipe", "pipe"],
++          localCheckAdmission: admission,
++          cleanupDrainTimeoutMs: 1000,
++          onReady: (owned) => {
++            child = owned;
++            owned.stdin?.end();
++          },
++        }).catch((error: unknown) => error);
++        if (scenario === "delivered cleanup") {
++          expect(outcome).toMatchObject({
++            code: "EPROCESSGROUP_CLEANUP_FAILED",
++            processTreeState: "terminated",
++            signaledPids: [child!.pid],
++          });
++        } else {
++          expect(outcome).toBe(0);
++        }
++        expect(actual!.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
++        expect(queryKernel(child!.pid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
++        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++      } finally {
++        mockedCapture.mockRestore();
++        if (child?.pid) {
++          expect(queryKernel(child.pid)).toEqual({ missing: true, bytes: 0, errno: 3 });
++        }
++      }
++    },
++  );
++
++  it("retains admission when the native census cannot certify a completed child", async () => {
++    const directory = createTempDir("darwin-session-unknown-");
++    const admission = path.join(directory, "admission");
++    const owner = createVitestResourceOwner(directory);
++    const api = loadDarwinProcessApi();
++    const loader = vi.spyOn(darwinSession, "loadDarwinProcessApi").mockReturnValue({
++      ...api,
++      census: () => {
++        throw new Error("Native census is indeterminate");
++      },
++    });
++    let child: ChildProcess | undefined;
++    try {
++      await expect(
++        runManagedCommand({
++          bin: process.execPath,
++          args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
++          env: { ...process.env, TMPDIR: directory },
++          stdio: ["pipe", "pipe", "pipe"],
++          localCheckAdmission: admission,
++          requireProcessTreeExit: true,
++          cleanupDrainTimeoutMs: 100,
++          onReady: (owned) => {
++            child = owned;
++            owned.stdin?.end();
++          },
++        }),
++      ).rejects.toMatchObject({
++        code: "EPROCESSGROUP_CLEANUP_FAILED",
++        processTreeState: "indeterminate",
++      });
++      expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
++      expect(() => owner.assertReleased()).toThrow("Unreleased Vitest resource claim");
++      await expect(
++        runManagedCommand({
++          bin: process.execPath,
++          args: ["-e", "throw new Error('competitor must not start')"],
++          localCheckAdmission: admission,
++        }),
++      ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
++      expect(queryKernel(child!.pid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
++    } finally {
++      loader.mockRestore();
++      // This test deliberately retains its disposable lease. Certify actual
++      // kernel absence before retiring that fixture directory.
++      if (child?.pid) {
++        expect(queryKernel(child.pid)).toEqual({ missing: true, bytes: 0, errno: 3 });
++      }
++      fs.rmSync(admission, { recursive: true, force: true });
++    }
++  });
++
++  it("distinguishes missing, permission, short ABI and truncated native observations", () => {
++    let errno = 0;
++    let queryBytes = 136;
++    let queryError = 0;
++    let count = 1;
++    let censusPid = 200;
++    let sessionId = 200;
++    let sessionError = 0;
++    const query = (_pid: number, _flavor: number, _arg: bigint, bytes: Buffer) => {
++      bytes.writeUInt32LE(2, 4);
++      bytes.writeUInt32LE(200, 12);
++      bytes.writeUInt32LE(100, 16);
++      bytes.writeUInt32LE(200, 100);
++      bytes.writeBigUInt64LE(1000n, 120);
++      bytes.writeBigUInt64LE(123n, 128);
++      errno = queryError;
++      return queryBytes;
++    };
++    const fakeKoffi = {
++      errno: (value?: number) => (value === undefined ? errno : (errno = value)),
++      load: () => ({
++        func: (name: string) => {
++          if (name === "proc_pidinfo") {
++            return query;
++          }
++          if (name === "getsid") {
++            return () => {
++              errno = sessionError;
++              return sessionId;
++            };
++          }
++          return (bytes: Buffer) => {
++            bytes.writeInt32LE(censusPid, 0);
++            return count;
++          };
++        },
++      }),
++    } as unknown as Parameters<typeof createDarwinProcessApi>[0];
++    const api = createDarwinProcessApi(fakeKoffi);
++    expect(api.identity(200)).toEqual({ state: "live", identity: rootIdentity });
++    queryBytes = 0;
++    queryError = 3;
++    expect(api.identity(200)).toEqual({ state: "missing" });
++    queryError = 1;
++    expect(api.identity(200).state).toBe("indeterminate");
++    queryBytes = 135;
++    queryError = 0;
++    expect(api.identity(200).state).toBe("indeterminate");
++    count = 4096;
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("truncated");
++    count = 1;
++    censusPid = -1;
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("census PID");
++    censusPid = 200;
++    sessionId = -1;
++    sessionError = 3;
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("census changed");
++  });
++
++  it("matches the existing libproc ABI provider including exact microsecond birth and SID", () => {
++    const native = loadDarwinProcessApi().identity(process.pid);
++    expect(native.state).toBe("live");
++    if (native.state !== "live") {
++      throw new Error("Native identity unavailable");
++    }
++    const { startSec, startUsec, ...ids } = native.identity;
++    expect(queryKernel(process.pid)).toEqual({
++      ...ids,
++      startSec: String(startSec),
++      startUsec: String(startUsec),
++      bytes: 136,
++      errno: 0,
++    });
++  });
++
++  it.for(["abort", "normal exit", "uncertain normal exit"])(
++    "joins independent-output children in another owned PGID after %s",
++    async (mode, { signal }) => {
++      const directory = createTempDir("darwin-session-child-");
++      const admission = path.join(directory, "admission");
++      const ready = path.join(directory, "ready.json");
++      const script = path.join(directory, "fork.py");
++      fs.writeFileSync(
++        script,
++        `import json,os,signal,sys,time
++leaf=os.fork()
++if leaf==0:
++ os.setpgid(0,0)
++ signal.signal(signal.SIGTERM,signal.SIG_IGN)
++ fd=os.open(os.devnull,os.O_RDWR)
++ for target in (0,1,2): os.dup2(fd,target)
++ os.close(fd)
++ with open(sys.argv[1]+'.tmp','w') as f: json.dump({'pid':os.getpid(),'root':os.getppid()},f)
++ os.rename(sys.argv[1]+'.tmp',sys.argv[1])
++ while True: time.sleep(1)
++else:
++ ${mode !== "abort" ? "sys.stdin.readline()" : "\n while True: time.sleep(1)"}
++`,
++      );
++      const abort = new AbortController();
++      let child: ChildProcess | undefined;
++      let closed: Promise<unknown> | undefined;
++      let leaf: DarwinProcessIdentity | undefined;
++      const api = loadDarwinProcessApi();
++      let firstCensus = true;
++      const loader =
++        mode === "uncertain normal exit"
++          ? vi.spyOn(darwinSession, "loadDarwinProcessApi").mockReturnValue({
++              ...api,
++              census: (deadline, sid) => {
++                if (firstCensus) {
++                  firstCensus = false;
++                  throw new Error("Transient initial census uncertainty");
++                }
++                return api.census(deadline, sid);
++              },
++            })
++          : undefined;
++      const command = runManagedCommand({
++        bin: "/usr/bin/python3",
++        args: ["-I", "-S", "-B", script, ready],
++        stdio: ["pipe", "pipe", "pipe"],
++        localCheckAdmission: admission,
++        requireProcessTreeExit: true,
++        signal: abort.signal,
++        abortKillGraceMs: 1000,
++        cleanupDrainTimeoutMs: 2000,
++        timeoutMs: 8000,
++        onReady: (owned) => {
++          child = owned;
++          closed = once(owned, "close");
++        },
++      }).catch((error: unknown) => error);
++      try {
++        await Promise.race([
++          waitForFile(ready, AbortSignal.any([signal, AbortSignal.timeout(4000)])),
++          command.then((outcome) => {
++            throw new Error("Command ended before fixture readiness", { cause: outcome });
++          }),
++        ]);
++        const fixture = JSON.parse(fs.readFileSync(ready, "utf8"));
++        const observed = api.identity(fixture.pid);
++        if (observed.state !== "live") {
++          throw new Error("Owned fixture child identity unavailable");
++        }
++        leaf = observed.identity;
++        expect(leaf.sid).toBe(child?.pid);
++        expect(leaf.pgid).toBe(leaf.pid);
++        expect(leaf.pgid).not.toBe(child?.pid);
++        if (mode === "abort") {
++          abort.abort();
++          await closed;
++          expect(api.identity(leaf.pid).state).toBe("live");
++          expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
++          await expect(
++            runManagedCommand({
++              bin: process.execPath,
++              args: ["-e", "throw new Error('competitor must not start')"],
++              localCheckAdmission: admission,
++            }),
++          ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
++        } else {
++          child?.stdin?.end("exit\n");
++        }
++        const outcome = await command;
++        expect(outcome).toMatchObject(
++          mode === "abort"
++            ? { code: "ABORT_ERR" }
++            : { code: "EPROCESSGROUP_CLEANUP_FAILED", processTreeState: "terminated" },
++        );
++        if (mode === "uncertain normal exit") {
++          expect(outcome).toMatchObject({ signaledPids: [leaf.pid] });
++        }
++        expect(queryKernel(leaf.pid)).toEqual({ missing: true, bytes: 0, errno: 3 });
++        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++      } finally {
++        abort.abort();
++        await command;
++        loader?.mockRestore();
++        if (leaf) {
++          await retireOwnedFixture(leaf);
++        }
++      }
++    },
++  );
++});
+diff --git a/test/scripts/managed-child-process.termination.test.ts b/test/scripts/managed-child-process.termination.test.ts
+index 06a21fb003cb8f7a9206b8c66205cf35cf036d97..a0cbec2b7880d299acffb591ac1a03e34f0099d8 100644
+--- a/test/scripts/managed-child-process.termination.test.ts
++++ b/test/scripts/managed-child-process.termination.test.ts
+@@ -1,6 +1,9 @@
+ import { spawnSync } from "node:child_process";
+ import { afterEach, expect, it, vi } from "vitest";
+-import { inspectManagedProcessGroup } from "../../scripts/lib/managed-child-process.mts";
++import {
++  finalizeManagedChild,
++  inspectManagedProcessGroup,
++} from "../../scripts/lib/managed-child-process.mts";
+ import {
+   createSyntheticChild,
+   psResult,
+@@ -32,7 +35,6 @@ it.each([
+     vi.useFakeTimers();
+     vi.setSystemTime(1_000);
+     const { child, close } = createSyntheticChild();
+-    spawn.mockReturnValue(child);
+     vi.spyOn(child, "kill").mockReturnValue(false);
+     let signaled = false;
+     let inspected = false;
+@@ -57,18 +59,20 @@ it.each([
+       inspected = true;
+       return psResult(rows, { status: failed ? 1 : 0 });
+     });
+-    const command = runFixtureCommand({
++    // This fixture owns a synthetic process group. Strict detached Darwin
++    // spawns instead capture a physical session from the actual kernel.
++    close();
++    const command = finalizeManagedChild(child, undefined, {
+       platform: "darwin",
+-      requireProcessTreeExit: true,
+-      cleanupDrainTimeoutMs: 50,
+-      onReady: close,
++      runTaskkill: spawnSync,
++      drainTimeoutMs: 50,
+     }).then(
+-      (value) => ({ value }),
++      () => ({ joined: true }),
+       (error: unknown) => ({ error }),
+     );
+     await vi.runAllTimersAsync();
+     if (accepted) {
+-      expect(await command).toEqual({ value: 0 });
++      expect(await command).toEqual({ joined: true });
+     } else {
+       expect(await command).toMatchObject({ error: { code: "EPROCESSGROUP_CLEANUP_FAILED" } });
+     }
+diff --git a/test/scripts/managed-child-process.tree.test.ts b/test/scripts/managed-child-process.tree.test.ts
+index 10bfecf638cab1b4b73756bad598f58b5292da2b..9fa598cc0ecd3e2f4dd70cf10358bfbd25ab9e32 100644
+--- a/test/scripts/managed-child-process.tree.test.ts
++++ b/test/scripts/managed-child-process.tree.test.ts
+@@ -164,7 +164,7 @@ it.each([false, true])(
+ 
+     await expect(
+       runFixtureCommand({
+-        platform: "darwin",
++        platform: "linux",
+         requireProcessTreeExit: true,
+         env: { TMPDIR: root },
+         onReady: close,

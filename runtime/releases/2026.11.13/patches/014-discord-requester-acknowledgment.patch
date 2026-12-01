@@ -1,0 +1,594 @@
+diff --git a/extensions/discord/src/draft-stream.test.ts b/extensions/discord/src/draft-stream.test.ts
+index e6c84288d7059b42cefe06d8ba9e43d8c8ebbdc2..3cfbdf93d19c4b0430e51a41e6705f558907d33d 100644
+--- a/extensions/discord/src/draft-stream.test.ts
++++ b/extensions/discord/src/draft-stream.test.ts
+@@ -35,6 +35,40 @@ function previewBody(content: string, extra = {}) {
+ }
+ 
+ describe("createDiscordDraftStream", () => {
++  it("retains the acknowledged ID through retraction, a later edit and thread adoption", async () => {
++    const { rest, stream } = createHarness({ preservePublished: true }, ["1001", "1002"]);
++    await flushText(stream, "I will check the review.");
++    await stream.deleteCurrentMessage();
++    expect(stream.messageId()).toBe("1001");
++    expect(stream.lastDeliveredText()).toBe("");
++    await flushText(stream, "The reviewer found the missing entries.");
++    expect(rest.patch).toHaveBeenCalledWith(Routes.channelMessage("c1", "1001"), expect.anything());
++    await stream.retarget("thread-1");
++    expect(stream.messageId()).toBe("1002");
++    await stream.clear();
++    await stream.cleanupPendingMessages();
++    expect(rest.delete).not.toHaveBeenCalled();
++  });
++
++  it("keeps a late progress create separate from the following turn", async () => {
++    const { rest, stream } = createHarness({ preservePublished: true });
++    const old = createDeferred<{ id: string }>();
++    const entered = createDeferred<void>();
++    rest.post.mockImplementationOnce(() => {
++      entered.resolve();
++      return old.promise;
++    });
++    const publishing = flushText(stream, "I will check the first request.");
++    await entered.promise;
++    stream.forceNewMessage();
++    old.resolve({ id: "first" });
++    await publishing;
++    expect(stream.messageId()).toBeUndefined();
++    await flushText(stream, "I will check the second request.");
++    expect(stream.messageId()).toBe("1001");
++    expect(rest.patch).not.toHaveBeenCalled();
++    expect(rest.delete).not.toHaveBeenCalled();
++  });
+   it("moves the visible draft to a newly adopted thread", async () => {
+     const { rest, stream } = createHarness({ channelId: "parent" }, ["1101", "1102"]);
+ 
+diff --git a/extensions/discord/src/draft-stream.ts b/extensions/discord/src/draft-stream.ts
+index fc3940ec84106c6e8cd3a17cc3b5cd28992acbd3..b5bb8b261743869b901365f4f55f9bb191c1be30 100644
+--- a/extensions/discord/src/draft-stream.ts
++++ b/extensions/discord/src/draft-stream.ts
+@@ -23,6 +23,8 @@ export function createDiscordDraftStream(params: {
+   throttleMs?: number;
+   /** Minimum chars before sending first message (debounce for push notifications) */
+   minInitialChars?: number;
++  /** Published progress is a reply anchor throughout the request. */
++  preservePublished?: boolean;
+   suppressEmbeds?: boolean;
+   log?: (message: string) => void;
+   warn?: (message: string) => void;
+@@ -37,12 +39,14 @@ export function createDiscordDraftStream(params: {
+ 
+   const streamState = { stopped: false, final: false };
+   let streamMessage: DiscordDraftMessage | undefined;
+-  let lastSentText = "";
++  let textReceipt = { text: "" };
+ 
+   const sendOrEditStreamMessage = async ({
+     text,
+     complete,
+   }: DiscordDraftUpdate): Promise<boolean> => {
++    const generation = lifecycle.generation;
++    const receipt = textReceipt;
+     const targetChannelId = channelId;
+     const trimmed = text.trimEnd();
+     if (!trimmed) {
+@@ -54,7 +58,7 @@ export function createDiscordDraftStream(params: {
+       params.warn?.(`discord stream preview stopped (text length ${trimmed.length} > ${maxChars})`);
+       return false;
+     }
+-    if (trimmed === lastSentText) {
++    if (trimmed === receipt.text) {
+       return true;
+     }
+ 
+@@ -75,7 +79,7 @@ export function createDiscordDraftStream(params: {
+         await editChannelMessage(rest, streamMessage.channelId, streamMessage.messageId, {
+           body,
+         });
+-        lastSentText = trimmed;
++        receipt.text = trimmed;
+         return true;
+       }
+       const replyToMessageId = (
+@@ -86,22 +90,33 @@ export function createDiscordDraftStream(params: {
+       const messageReference = replyToMessageId
+         ? { message_id: replyToMessageId, fail_if_not_exists: false }
+         : undefined;
+-      const sent = (await rest.post(Routes.channelMessages(targetChannelId), {
+-        body: {
+-          ...body,
+-          ...(messageReference ? { message_reference: messageReference } : {}),
++      return await lifecycle.createMessage(
++        async () => {
++          const sent = (await rest.post(Routes.channelMessages(targetChannelId), {
++            body: {
++              ...body,
++              ...(messageReference ? { message_reference: messageReference } : {}),
++            },
++          })) as { id?: string }; // SAFETY: The create response's ID is checked before use.
++          return typeof sent?.id === "string" && sent.id
++            ? { channelId: targetChannelId, messageId: sent.id }
++            : undefined;
+         },
+-      })) as { id?: string }; // SAFETY: The create response's ID is checked before use.
+-      if (typeof sent?.id !== "string" || !sent.id) {
+-        streamState.stopped = true;
+-        params.warn?.("discord stream preview stopped (missing message id from send)");
+-        return false;
+-      }
+-      // Draft rotation during an in-flight preview is best effort; final delivery is separate.
+-      streamMessage = { channelId: targetChannelId, messageId: sent.id };
+-      lastSentText = trimmed;
+-      return true;
++        (message) => {
++          if (!message) {
++            streamState.stopped = true;
++            params.warn?.("discord stream preview stopped (missing message id from send)");
++            return false;
++          }
++          streamMessage = message;
++          receipt.text = trimmed;
++          return true;
++        },
++      );
+     } catch (err) {
++      if (generation !== lifecycle.generation) {
++        return true;
++      }
+       streamState.stopped = true;
+       params.warn?.(`discord stream preview failed: ${formatErrorMessage(err)}`);
+       return false;
+@@ -119,7 +134,7 @@ export function createDiscordDraftStream(params: {
+     readMessageId: () => streamMessage,
+     clearMessageId: () => {
+       streamMessage = undefined;
+-      lastSentText = "";
++      textReceipt = { text: "" };
+       loop.resetThrottleWindow();
+     },
+     isValidMessageId: (value): value is DiscordDraftMessage => value !== undefined,
+@@ -145,7 +160,7 @@ export function createDiscordDraftStream(params: {
+     await loop.waitForInFlight();
+     const pending = loop.takePending();
+     const previousMessage = streamMessage;
+-    const previousText = pending.text || lastSentText;
++    const previousText = pending.text || textReceipt.text;
+     channelId = normalized;
+     lifecycle.reset();
+     if (previousText) {
+@@ -153,11 +168,12 @@ export function createDiscordDraftStream(params: {
+       await loop.flush();
+     }
+     if (previousMessage) {
+-      if (!streamMessage) {
+-        await lifecycle.retire(previousMessage, { defer: true });
++      if (!params.preservePublished) {
++        await lifecycle.retire(previousMessage, { defer: !streamMessage });
++      }
++      if (!streamMessage && (previousText || !params.preservePublished)) {
+         throw new Error("discord stream preview retarget replacement failed");
+       }
+-      await lifecycle.retire(previousMessage);
+     }
+   };
+ 
+@@ -167,14 +183,24 @@ export function createDiscordDraftStream(params: {
+     update,
+     flush: loop.flush,
+     messageId: () => streamMessage?.messageId,
+-    lastDeliveredText: () => lastSentText,
++    lastDeliveredText: () => textReceipt.text,
+     isStopped: () => streamState.stopped,
+-    clear: () => lifecycle.retireCurrent(discardPending),
+-    deleteCurrentMessage: () =>
+-      lifecycle.retireCurrent(async () => {
++    clear: () =>
++      params.preservePublished ? discardPending() : lifecycle.retireCurrent(discardPending),
++    deleteCurrentMessage: async () => {
++      if (params.preservePublished) {
++        // Release the retracted text while keeping its confirmed message ID
++        // available for the next edit. A late write settles on the old receipt.
++        textReceipt = { text: "" };
++        loop.takePending();
++        await loop.waitForInFlight();
++        return;
++      }
++      await lifecycle.retireCurrent(async () => {
+         loop.resetPending();
+         await loop.waitForInFlight();
+-      }),
++      });
++    },
+     discardPending,
+     seal,
+     stop,
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
+index 302654175b1327a197a6d8a3d0c563171e84e800..0a0d57a3d3669d6b110529b8d3d4b762bcde94ad 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
+@@ -161,6 +161,7 @@ function assertAuthority(message: string, isOpen = () => false) {
+ async function deliverWaitingReply(
+   harness: Harness,
+   adopt: NonNullable<ReplyDispatchRuntimeInfo["adoptProgressDraft"]>,
++  checkpoint?: string,
+ ) {
+   const { controller, rest } = harness;
+   const onError = vi.fn();
+@@ -192,9 +193,10 @@ async function deliverWaitingReply(
+   });
+   dispatcher.sendFinalReply(
+     setReplyPayloadMetadata(
+-      { text: "Waiting for delegated work." },
++      { text: checkpoint ?? "Waiting for delegated work." },
+       {
+         continuationStatus: true,
++        ...(checkpoint ? { continuationStatusAuthored: true as const } : {}),
+         progressContinuation: { adopt, close: () => {} },
+       },
+     ),
+@@ -226,6 +228,38 @@ function pushTool(
+ }
+ 
+ describe("Discord draft preview REST lifecycle", () => {
++  it.each([true, false])(
++    "edits the original acknowledgment before a separate final when adoption is %s",
++    async (accepted) => {
++      const harness = createContinuationHarness({
++        discordConfig: {
++          streaming: {
++            mode: "progress",
++            progress: { label: false, toolProgress: false, commentary: true },
++          },
++        },
++      });
++      const { controller, rest, requests, visible } = harness;
++      await stageDelegation(controller);
++      await advancePreview(controller);
++      expect([...visible.keys()]).toEqual(["1"]);
++      const checkpoint = "The reviewer confirmed which entries are missing.";
++      await deliverWaitingReply(harness, (draft) => accepted && harness.adopt(draft), checkpoint);
++      expect([...visible.keys()]).toEqual(["1"]);
++      expect(visible.get("1")).toContain(checkpoint);
++      await rest.post(Routes.channelMessages("c1"), {
++        body: { content: "The review is complete." },
++      });
++      if (accepted) {
++        harness.draft.retire();
++      }
++      await vi.advanceTimersByTimeAsync(0);
++      await controller.cleanup();
++      expect(requests).toEqual(["POST", "PATCH", "POST"]);
++      expect([...visible.keys()]).toEqual(["1", "2"]);
++    },
++  );
++
+   it("keeps ambient room events private even with default progress", async () => {
+     const { controller, visible } = createContinuationHarness({
+       discordConfig: {},
+@@ -300,7 +334,7 @@ describe("Discord draft preview REST lifecycle", () => {
+     expect(visible.get("2")).toBe("Working");
+     await controller.lifecycle.observeDelivery({ visibleReplySent: true });
+     await controller.cleanup();
+-    expect([...visible.keys()]).toEqual(["1"]);
++    expect([...visible.keys()]).toEqual(["1", "2"]);
+     draft.push(childProgress("completed"));
+     await advancePreview(stream, 1_200);
+     expect(visible.get("1")).toBe("Checking the implementation with delegated reviewers.");
+@@ -308,8 +342,8 @@ describe("Discord draft preview REST lifecycle", () => {
+     draft.retire();
+     draft.retire();
+     await vi.advanceTimersByTimeAsync(0);
+-    expect(visible.size).toBe(0);
+-    expect(requests.filter((method) => method === "DELETE")).toHaveLength(2);
++    expect([...visible.keys()]).toEqual(["1", "2"]);
++    expect(requests).not.toContain("DELETE");
+   });
+ 
+   it("does not flush a progress final when delivery admission refuses custody", async () => {
+@@ -443,10 +477,9 @@ describe("Discord draft preview REST lifecycle", () => {
+       release.resolve();
+       await advancing;
+       await vi.advanceTimersByTimeAsync(boundary === "rate-limit retry" ? 1_000 : 0);
+-      expect(requests).toEqual(
+-        boundary === "admission" ? ["POST", "DELETE"] : ["POST", "PATCH", "DELETE"],
+-      );
+-      expect(visible.size).toBe(0);
++      expect(requests).toEqual(boundary === "admission" ? ["POST"] : ["POST", "PATCH"]);
++      expect(visible.get("1")).toContain("Checking the implementation");
++      expect(visible.get("1")).not.toContain("Review: running");
+     },
+   );
+ 
+@@ -492,13 +525,14 @@ describe("Discord draft preview REST lifecycle", () => {
+     const finishFirstCreate = createDeferred<void>();
+     const { controller, visible, failures, admission, requests } = createContinuationHarness({
+       queueRequests: true,
++      mode: "partial",
+     });
+     failures.deletes = 2;
+     admission.afterCreate = async () => {
+       firstCreateStarted.resolve();
+       await finishFirstCreate.promise;
+     };
+-    controller.draftStream?.update("prior turn progress");
++    controller.draftStream?.update("prior turn progress", { complete: true });
+     await firstCreateStarted.promise;
+     const cleanup = controller.cleanup();
+     finishFirstCreate.resolve();
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.ts b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+index 87e92d5a543df96a22bcf18f9a5c1b62d1e1819d..9d306723b96de5aecda8e1d2436d4c5ec7b0c587 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+@@ -78,6 +78,7 @@ export function createDiscordDraftPreviewController(params: {
+   });
+   const canStreamDraft = previewAvailable && !accountBlockStreamingEnabled;
+   let currentChannelId = params.deliverChannelId;
++  let progressTurn = 0;
+   const createDraftStream = () =>
+     createDiscordDraftStream({
+       rest: params.deliveryRest,
+@@ -85,6 +86,7 @@ export function createDiscordDraftPreviewController(params: {
+       maxChars: draftMaxChars,
+       replyToMessageId: () => params.replyReference.peek(),
+       minInitialChars: discordStreamMode === "progress" ? 0 : 30,
++      preservePublished: discordStreamMode === "progress",
+       suppressEmbeds: params.discordConfig?.suppressEmbeds ?? true,
+       throttleMs: 1200,
+       log: params.log,
+@@ -202,6 +204,7 @@ export function createDiscordDraftPreviewController(params: {
+   const beginNewProgressTurn = (options?: { force?: boolean }) => {
+     const beganNewTurn = progressDraft.beginNewTurn(options);
+     if (beganNewTurn) {
++      progressTurn++;
+       // A retained continuation owns its old stream; queued work needs a new one.
+       if (!draftStream && canStreamDraft) {
+         draftStream = createDraftStream();
+@@ -213,7 +216,7 @@ export function createDiscordDraftPreviewController(params: {
+     }
+     if (discordStreamMode === "progress") {
+       if (beganNewTurn) {
+-        draftStream?.forceNewMessage("discard");
++        draftStream?.forceNewMessage();
+       }
+     } else {
+       if (discordStreamMode === "block" && hasStreamedAssistantText) {
+@@ -250,10 +253,11 @@ export function createDiscordDraftPreviewController(params: {
+     async adoptProgressDraft(payload: ReplyPayload, info: ReplyDispatchRuntimeInfo) {
+       const stream = draftStream;
+       const adopt = info.adoptProgressDraft;
++      const authored = info.continuationStatus?.authored === true && Boolean(payload.text?.trim());
+       if (
+         !stream ||
+         discordStreamMode !== "progress" ||
+-        !adopt ||
++        (!adopt && !authored) ||
+         info.kind !== "final" ||
+         payload.isError ||
+         payload.isCommentary ||
+@@ -266,40 +270,58 @@ export function createDiscordDraftPreviewController(params: {
+       ) {
+         return false;
+       }
+-      const snapshot = progressDraft.getSnapshot();
+-      const text = progressDraft.getText().trimEnd();
+-      // No label-only card can substitute for the required waiting reply.
++      // A generated placeholder may adopt an existing substantive card.
+       if (
+-        !text ||
+-        (!progressDraft.hasStatusHeadline &&
+-          !progressDraft.hasPlanProgress &&
+-          !snapshot.lines.length)
++        !authored &&
++        (!progressDraft.getText().trim() ||
++          (!progressDraft.hasStatusHeadline &&
++            !progressDraft.hasPlanProgress &&
++            !progressDraft.getSnapshot().lines.length))
+       ) {
+         return false;
+       }
++      const turn = progressTurn;
++      const target = currentChannelId;
+       const assertCurrent = () => {
+         params.abortSignal?.throwIfAborted();
+         info.assertPlatformSendAuthorized?.();
++        if (turn !== progressTurn || target !== currentChannelId || draftStream !== stream) {
++          throw new Error("Discord progress presentation changed");
++        }
+       };
+-      // beforeDeliver freezes the producer. Publish its existing state without
+-      // reopening callbacks, then transfer only confirmed transport custody.
+-      freezeProgress();
+-      await withDiscordRequestAuthority(assertCurrent, async () => {
++      const text = await withDiscordRequestAuthority(assertCurrent, async () => {
+         await info.onPlatformSendDispatch?.();
+         assertCurrent();
+-        stream.update(text, { complete: true });
++        if (authored) {
++          await progressDraft.pushItemEvent({
++            kind: "preamble",
++            phase: "end",
++            itemId: "requester-checkpoint",
++            progressText: payload.text,
++          });
++          await progressDraft.noteActivity({ startImmediately: true });
++        }
++        freezeProgress();
++        const rendered = progressDraft.getText().trimEnd();
++        stream.update(rendered, { complete: true, assertCurrent });
+         await stream.flush();
+         assertCurrent();
++        return rendered;
+       });
+       if (
++        !text ||
+         !stream.messageId() ||
+         stream.isStopped() ||
+         stream.lastDeliveredText() !== text ||
+         draftStream !== stream
+       ) {
++        if (authored) {
++          throw new Error("Discord did not confirm the requester checkpoint");
++        }
+         return false;
+       }
+       assertCurrent();
++      const snapshot = progressDraft.getSnapshot();
+       const retainedEntry = params.discordConfig;
+       const retainedLog = params.log;
+       const retainedIsPolicyCurrent = params.isPolicyCurrent;
+@@ -326,6 +348,8 @@ export function createDiscordDraftPreviewController(params: {
+         seed: progressSeed,
+         reasoningGate: false,
+         toolIcons: true,
++        commentaryLinePrefix: "💬 ",
++        commentaryItalics: false,
+         initialSnapshot: snapshot,
+         update: async (retainedText, options) => {
+           if (retired) {
+@@ -349,7 +373,7 @@ export function createDiscordDraftPreviewController(params: {
+       };
+       let started = false;
+       if (
+-        !adopt({
++        !adopt?.({
+           push: (item) =>
+             enqueue(async () => {
+               if (retired) {
+@@ -369,14 +393,19 @@ export function createDiscordDraftPreviewController(params: {
+             retainedCompositor.markFinalReplyStarted();
+             enqueue(() =>
+               withDiscordRequestAuthority(assertChannelCurrent, async () => {
+-                await stream.clear();
++                await stream.discardPending();
+                 await stream.cleanupPendingMessages();
+               }),
+             );
+           },
+         })
+       ) {
+-        return false;
++        // The checkpoint can be visible even when the registry no longer needs
++        // this draft. A second send would duplicate that acknowledged update.
++        if (authored) {
++          lifecycle.retainPreview();
++        }
++        return authored;
+       }
+       lifecycle.retainPreview();
+       draftStream = undefined;
+@@ -384,6 +413,9 @@ export function createDiscordDraftPreviewController(params: {
+       return true;
+     },
+     async retarget(channelId: string) {
++      if (currentChannelId !== channelId) {
++        progressTurn++;
++      }
+       await draftStream?.retarget(channelId);
+       currentChannelId = channelId;
+     },
+diff --git a/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts b/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
+index 82336a6e78e3dad837f63d9ec2c1d02cea9b5400..9fc490f7177d021e2585f2f26a86c07e64312030 100644
+--- a/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
++++ b/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
+@@ -8,7 +8,7 @@ import { resolveMarkdownTableMode } from "openclaw/plugin-sdk/markdown-table-run
+ import { resolveChunkMode } from "openclaw/plugin-sdk/reply-chunking";
+ import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
+ import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
+-import type { ReplyDispatchKind, ReplyPayload } from "openclaw/plugin-sdk/reply-runtime";
++import type { ReplyDispatchRuntimeInfo, ReplyPayload } from "openclaw/plugin-sdk/reply-runtime";
+ import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
+ import { getSessionEntryAsync, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
+ import { readLatestAssistantTextByIdentity } from "openclaw/plugin-sdk/session-transcript-runtime";
+@@ -49,7 +49,7 @@ export function createDiscordBeforePayloadDelivery(params: {
+   draftPreview: ReturnType<typeof createDiscordDraftPreviewController>;
+   isFallbackOnlyToolWarningFinal: (payload: ReplyPayload) => boolean;
+ }) {
+-  return (payload: ReplyPayload, info: { kind: ReplyDispatchKind }): ReplyPayload | null => {
++  return (payload: ReplyPayload, info: ReplyDispatchRuntimeInfo): ReplyPayload | null => {
+     if (params.abortSignal?.aborted) {
+       logVerbose(
+         formatDiscordReplySkip({
+@@ -73,7 +73,11 @@ export function createDiscordBeforePayloadDelivery(params: {
+     ) {
+       return null;
+     }
+-    if (info.kind === "final" && !params.isFallbackOnlyToolWarningFinal(payload)) {
++    if (
++      info.kind === "final" &&
++      !info.continuationStatus &&
++      !params.isFallbackOnlyToolWarningFinal(payload)
++    ) {
+       params.draftPreview.freezeProgress();
+     }
+     return payload;
+diff --git a/extensions/discord/src/monitor/message-handler.process.ts b/extensions/discord/src/monitor/message-handler.process.ts
+index 38f53ffb05d5a8e7d4370f97bb15e3e5e7e70c87..5478aefdc9c459d17e6b0b32442ef0dd3e28b32a 100644
+--- a/extensions/discord/src/monitor/message-handler.process.ts
++++ b/extensions/discord/src/monitor/message-handler.process.ts
+@@ -437,7 +437,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+         text: formatDiscordGroupThreadReply(payload.text ?? "", info.participant),
+       };
+     }
+-    const isFinal = info.kind === "final";
++    const isFinal = info.kind === "final" && !info.continuationStatus;
+     if (payload.isReasoning) {
+       const raw = (payload.text ?? "").trim();
+       const body = raw.startsWith("Reasoning:\n") ? raw.slice("Reasoning:\n".length).trim() : raw;
+diff --git a/src/auto-reply/reply-payload.ts b/src/auto-reply/reply-payload.ts
+index a987c070e72a6797f8c7618e1ceed7436130db41..b32e5b0d2afa927fb7e28f1bc55fc6032d3c102c 100644
+--- a/src/auto-reply/reply-payload.ts
++++ b/src/auto-reply/reply-payload.ts
+@@ -306,6 +306,8 @@ export type ReplyPayloadMetadata = {
+   finalDeliveryCapture?: object;
+   /** One host-visible status gates a child-completion wake for this exact turn. */
+   continuationStatus?: true;
++  /** The requester supplied a public checkpoint for this waiting reply. */
++  continuationStatusAuthored?: true;
+   /** One-shot transfer of an identified ongoing progress surface to its core task owner. */
+   progressContinuation?: ProgressContinuationCapability;
+   /** Exact persisted delivery owner; WeakMap-only and never serialized. */
+diff --git a/src/auto-reply/reply/reply-dispatcher.ts b/src/auto-reply/reply/reply-dispatcher.ts
+index 186c2a0ab4c1aa36f67b82e2ee22787e7aec84be..a5a6b20ef234b30ec96e47da5bfdc69b8559258d 100644
+--- a/src/auto-reply/reply/reply-dispatcher.ts
++++ b/src/auto-reply/reply/reply-dispatcher.ts
+@@ -167,10 +167,14 @@ function buildReplyDispatchRuntimeInfo(
+   payload: ReplyPayload,
+   kind: ReplyDispatchKind,
+ ): ReplyDispatchRuntimeInfo {
+-  const assistantMessageIndex = getReplyPayloadMetadata(payload)?.assistantMessageIndex;
++  const metadata = getReplyPayloadMetadata(payload);
++  const assistantMessageIndex = metadata?.assistantMessageIndex;
+   const participant = getGroupThreadParticipant();
+   return {
+     kind,
++    ...(kind === "final" && metadata?.continuationStatus
++      ? { continuationStatus: { authored: metadata.continuationStatusAuthored === true } }
++      : {}),
+     ...(assistantMessageIndex !== undefined ? { assistantMessageIndex } : {}),
+     ...(participant ? { participant } : {}),
+   };
+diff --git a/src/auto-reply/reply/reply-dispatcher.types.ts b/src/auto-reply/reply/reply-dispatcher.types.ts
+index b2b9d5bfa15e503a9c3ca4e231bc6d07a9d0acf7..95349796071203f1b605dd2a144575bf89e1b13b 100644
+--- a/src/auto-reply/reply/reply-dispatcher.types.ts
++++ b/src/auto-reply/reply/reply-dispatcher.types.ts
+@@ -60,6 +60,8 @@ export type ReplyDispatchRuntimeInfo = {
+   assertPlatformSendAuthorized?: () => void;
+   /** @internal Bind this delivery's host-owned completion to a transformed payload. */
+   bindPendingFinalDelivery?: <T extends ReplyPayload>(payload: T) => T;
++  /** Presentation of a waiting reply before its separate terminal result. */
++  continuationStatus?: { authored: boolean };
+   /** @internal Hand this waiting reply's live progress draft to the children it waits on. */
+   adoptProgressDraft?: ProgressContinuationCapability["adopt"];
+   /**
+diff --git a/src/auto-reply/reply/waiting-status.ts b/src/auto-reply/reply/waiting-status.ts
+index 751cd7ccf63f7af3a6de47f8debfec31615d457b..02c58369ae6e1d4da36a7cb3e957193eb21c387e 100644
+--- a/src/auto-reply/reply/waiting-status.ts
++++ b/src/auto-reply/reply/waiting-status.ts
+@@ -42,6 +42,7 @@ export function buildWaitingStatusPayload(params: {
+     {
+       deliverDespiteSourceReplySuppression: true,
+       continuationStatus: true,
++      ...(params.yieldAcknowledgment?.trim() ? { continuationStatusAuthored: true } : {}),
+     },
+   );
+ }

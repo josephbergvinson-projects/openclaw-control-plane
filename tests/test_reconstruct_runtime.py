@@ -746,6 +746,16 @@ class RuntimeReconstructionTests(unittest.TestCase):
         opener.open.assert_called_once()
         self.assertEqual(contents, (self.checkout / result["nativeDistribution"]["artifact"]["path"]).read_bytes())
 
+    def test_public_runner_identity_can_be_normalized_in_ci_definitions(self) -> None:
+        paths = frozenset({".github/workflows/build.yml", ".github/actions/retain-evidence/action.yaml"})
+        RUNTIME.validate_companion_paths(paths)
+        with self.assertRaises(RUNTIME.ReconstructionError):
+            RUNTIME.validate_companion_paths(paths, allow_delta_metadata=True)
+        for name in (".github/CODEOWNERS", ".github/workflows/../build.yml",
+                     ".github/actions/retain-evidence/run.sh", ".github/workflows/build.yml.sh"):
+            with self.subTest(name=name), self.assertRaises(RUNTIME.ReconstructionError):
+                RUNTIME.validate_companion_paths(frozenset({name}))
+
     def test_normalized_identity_loader_rejects_identity_and_path_tampering(self) -> None:
         package, _ = self.normalized_identity_companion_package()
         directory, path, manifest = self.write_identity_companion_package(package)
