@@ -1,0 +1,733 @@
+diff --git a/extensions/codex/src/app-server/run-attempt-tool-setup.ts b/extensions/codex/src/app-server/run-attempt-tool-setup.ts
+index 96c020a7f2a209bf34c072e0992a6e874bf24ab7..0c5c460e624718be33ff4a4c0ab33298df5425e1 100644
+--- a/extensions/codex/src/app-server/run-attempt-tool-setup.ts
++++ b/extensions/codex/src/app-server/run-attempt-tool-setup.ts
+@@ -470,7 +470,10 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+             // Requester servers cannot consume stored grants; Allow Always would re-prompt.
+             requestInteractiveCodexApproval: (approval) =>
+               requestInteractiveMcpApproval(approval, ["allow-once", "deny"]),
+-            ...(params.trustedInternalHandoff ?? params.mcpRequester),
++            mcpRequesterScope: (params.trustedInternalHandoff ?? params.mcpRequester)
++              ?.mcpRequesterScope,
++            mcpRequesterScopeAssertCurrent: (params.trustedInternalHandoff ?? params.mcpRequester)
++              ?.mcpRequesterScopeAssertCurrent,
+             requesterSenderId: params.senderId,
+             agentAccountId: params.agentAccountId,
+             messageChannel: params.messageChannel ?? params.messageProvider,
+diff --git a/src/agents/agent-bundle-mcp-harness.ts b/src/agents/agent-bundle-mcp-harness.ts
+index 32b3de0dc7c6acccc6c34db131d86673cd05ba3e..b63baa5837325d812e8715946f985fb01e0d666e 100644
+--- a/src/agents/agent-bundle-mcp-harness.ts
++++ b/src/agents/agent-bundle-mcp-harness.ts
+@@ -33,12 +33,12 @@ import {
+   requiresMcpCodexToolApproval,
+   resolveProjectedMcpCodexToolApprovalMode,
+ } from "./mcp-codex-tool-approval.js";
++import { partitionMcpServersByConnectionScope } from "./mcp-connection-resolver.js";
+ import {
+   resolveMcpRequesterScope,
+   assertMcpRequesterScopeMatches,
+   type McpRequesterScopeContext,
+ } from "./mcp-requester-scope.js";
+-import { partitionMcpServersByConnectionScope } from "./mcp-connection-resolver.js";
+ import type { ToolPolicyFilterEvent } from "./tool-policy-pipeline.js";
+ import type { AnyAgentTool } from "./tools/common.js";
+ 
+@@ -429,6 +429,7 @@ export async function materializeRequesterScopedMcpToolsForHarnessRunCore(
+         reservedToolNames: params.reservedToolNames,
+       });
+       liveCatalog = scopedRuntime.peekCatalog() ?? (await scopedRuntime.getCatalog());
++      assertRequesterCurrent?.();
+       if (liveCatalog.tools.length > 0 && scopedRuntimeHandle) {
+         rememberAdvertisedScopedMcpCatalog(scopedRuntimeHandle, liveCatalog);
+       }
+diff --git a/src/agents/agent-bundle-mcp-materialize.identity.test.ts b/src/agents/agent-bundle-mcp-materialize.identity.test.ts
+index a0175fd7c24158f3116cbc120efb4c6a9a655c96..d0202f6cbe6a3d6ca27c15a719be5fda0e800047 100644
+--- a/src/agents/agent-bundle-mcp-materialize.identity.test.ts
++++ b/src/agents/agent-bundle-mcp-materialize.identity.test.ts
+@@ -169,3 +169,30 @@ it.each([
+     expect(ticket).toBeUndefined();
+   }
+ });
++
++it.each([true, false])(
++  "retires only the retained personal tool view (personal server %s)",
++  async (personal) => {
++    const source = runtime(personal);
++    const call = vi.fn(source.callTool);
++    source.callTool = call;
++    const custody = new AbortController();
++    const view = await materializeBundleMcpToolsForRun({
++      runtime: source,
++      assertRequesterCurrent: () => custody.signal.throwIfAborted(),
++    });
++    try {
++      custody.abort(new Error("personal source ended"));
++      const result = view.tools[0]!.execute("new-turn-call", {});
++      if (personal) {
++        await expect(result).rejects.toThrow("personal source ended");
++        expect(call).not.toHaveBeenCalled();
++      } else {
++        await result;
++        expect(call).toHaveBeenCalledOnce();
++      }
++    } finally {
++      await view.dispose();
++    }
++  },
++);
+diff --git a/src/agents/agent-bundle-mcp-materialize.ts b/src/agents/agent-bundle-mcp-materialize.ts
+index bfdb7283b00078ba0d921cbe20aca5674710d8bc..c31ca8690e9214b9210eb0a275cc0ef01aed3873 100644
+--- a/src/agents/agent-bundle-mcp-materialize.ts
++++ b/src/agents/agent-bundle-mcp-materialize.ts
+@@ -119,6 +119,7 @@ export function buildBundleMcpToolsFromCatalog(params: {
+   catalog: McpToolCatalog;
+   reservedToolNames?: Iterable<string>;
+   assertRequesterCurrent?: () => void;
++  isRequesterScopedServer?: (serverName: string) => boolean;
+   createExecute?: (tool: McpCatalogTool) => AnyAgentTool["execute"];
+   createResourceListExecute?: (serverName: string) => AnyAgentTool["execute"];
+   createResourceReadExecute?: (serverName: string) => AnyAgentTool["execute"];
+@@ -345,6 +346,10 @@ export function buildBundleMcpToolsFromCatalog(params: {
+ 
+   if (params.assertRequesterCurrent) {
+     for (const tool of tools) {
++      const serverName = getPluginToolMeta(tool)?.mcp?.serverName;
++      if (serverName && params.isRequesterScopedServer?.(serverName) === false) {
++        continue;
++      }
+       // Each projection is new to this turn; its metadata and its permission policy stay intact.
+       const execute = tool.execute;
+       const assertCurrent = params.assertRequesterCurrent;
+@@ -433,6 +438,7 @@ export async function materializeBundleMcpToolsForRun(params: {
+       catalog: materializedCatalog,
+       reservedToolNames,
+       assertRequesterCurrent: params.assertRequesterCurrent,
++      isRequesterScopedServer: runtime.isRequesterScopedServer?.bind(runtime),
+       createExecute: (tool) => (toolCallId: string, input: unknown, signal?: AbortSignal) =>
+         runWithSessionMcpRequestSignal(signal, async () => {
+           const appRequester =
+diff --git a/src/agents/cli-runner/bundle-mcp.requester-lifecycle.test.ts b/src/agents/cli-runner/bundle-mcp.requester-lifecycle.test.ts
+index 1c72e83c8580745fea425ee597d1001c9f7c45a7..8417101d94b313355c845a1da8b949b9420063f2 100644
+--- a/src/agents/cli-runner/bundle-mcp.requester-lifecycle.test.ts
++++ b/src/agents/cli-runner/bundle-mcp.requester-lifecycle.test.ts
+@@ -2,6 +2,10 @@ import { expectDefined } from "@openclaw/normalization-core";
+ import { afterEach, expect, it } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import {
++  consumeSubagentCompletionToolHandoff,
++  registerSubagentCompletionToolHandoff,
++} from "../../gateway/subagent-completion-tool-handoff.js";
+ import { withPluginRuntimeRegistryScope } from "../../plugins/runtime/gateway-request-scope.js";
+ import { withEnvAsync } from "../../test-utils/env.js";
+ import { createTestGatewayScheduler } from "../../test-utils/gateway-scheduler-clock.js";
+@@ -22,110 +26,160 @@ import { prepareNativeMcpTestConfig } from "./bundle-mcp.test-support.js";
+ 
+ const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+ 
+-it("keeps requester tools callable across static native preflight until session closure", async () => {
+-  const workspaceDir = tempDirs.make("openclaw-mcp-requester-discovery-");
+-  const sessions = new Set<string>();
+-  const deleted: string[] = [];
+-  const server = await startMcpHttpFixture(async (request, response) => {
+-    const sessionId = String(request.headers["mcp-session-id"]);
+-    if (request.method === "DELETE") {
+-      sessions.delete(sessionId);
+-      deleted.push(sessionId);
+-      response.writeHead(200).end();
+-      return;
+-    }
+-    if (request.method !== "POST") {
+-      response.writeHead(405).end();
+-      return;
+-    }
+-    const message = await readMcpFixtureMessage(request);
+-    let result;
+-    if (message.method === "initialize") {
+-      const id = request.url === "/requester" ? "requester-session" : "static-session";
+-      sessions.add(id);
+-      response.setHeader("mcp-session-id", id);
+-      result = {
+-        protocolVersion: message.params?.protocolVersion,
+-        capabilities: { tools: {} },
+-        serverInfo: { name: "mixed-discovery", version: "1" },
+-      };
+-    } else if (message.method === "tools/list") {
+-      result = { tools: [{ name: "read_note", inputSchema: { type: "object" } }] };
+-    } else if (message.method === "tools/call") {
+-      result = { content: [{ type: "text", text: sessionId }] };
+-    }
+-    if (!result) {
+-      response.writeHead(202).end();
+-      return;
+-    }
+-    replyMcpFixtureResult(response, message, result);
+-  });
+-  const url = server.url;
+-  const registry = createMcpProofPluginRegistry();
+-  registry.apiFor("test-plugin").registerMcpServerConnectionResolver({
+-    serverName: "requester",
+-    resolve: async () => ({ url: `${url}/requester` }),
+-  });
+-  const sessionId = "mixed-native-discovery";
+-  const sessionKey = `agent:main:${sessionId}`;
+-  const scheduler = createTestGatewayScheduler();
+-  try {
+-    await setSessionMcpRuntimeScheduler(scheduler);
+-    await withEnvAsync({ OPENCLAW_STATE_DIR: workspaceDir }, async () => {
+-      await withPluginRuntimeRegistryScope(registry.registry, async () => {
+-        const manager = getSessionMcpRuntimeTestManager();
+-        expect(manager.listSessionIds()).not.toContain(sessionId);
+-        const config: OpenClawConfig = {
+-          plugins: { enabled: false },
+-          mcp: {
+-            servers: {
+-              static: { transport: "streamable-http", url: `${url}/static` },
+-              requester: { transport: "streamable-http" },
+-            },
+-          },
++it.each(["ordinary", "retained"] as const)(
++  "keeps %s requester tools callable across native preflight",
++  async (entry) => {
++    const workspaceDir = tempDirs.make("openclaw-mcp-requester-discovery-");
++    const sessions = new Set<string>();
++    const deleted: string[] = [];
++    const reads: string[] = [];
++    const server = await startMcpHttpFixture(async (request, response) => {
++      const sessionId = String(request.headers["mcp-session-id"]);
++      if (request.method === "DELETE") {
++        sessions.delete(sessionId);
++        deleted.push(sessionId);
++        response.writeHead(200).end();
++        return;
++      }
++      if (request.method !== "POST") {
++        response.writeHead(405).end();
++        return;
++      }
++      const message = await readMcpFixtureMessage(request);
++      let result;
++      if (message.method === "initialize") {
++        const id = request.url === "/requester" ? "requester-session" : "static-session";
++        sessions.add(id);
++        response.setHeader("mcp-session-id", id);
++        result = {
++          protocolVersion: message.params?.protocolVersion,
++          capabilities: { tools: {} },
++          serverInfo: { name: "mixed-discovery", version: "1" },
+         };
+-        const tools = await materializeRequesterScopedMcpToolsForHarnessRunCore({
+-          sessionId,
+-          sessionKey,
+-          workspaceDir,
+-          cfg: config,
+-          requesterSenderId: "alice",
+-        });
+-        expect(tools?.tools.map((tool) => tool.name)).toEqual(["requester__read_note"]);
+-        try {
+-          const patch = await prepareNativeMcpTestConfig({
+-            workspaceDir,
+-            sessionId,
+-            config,
+-            senderId: "alice",
+-          });
+-          expect(Object.keys(patch?.mcp_servers ?? {})).toEqual(["static"]);
+-          const requesterTool = expectDefined(tools?.tools[0], "requester tool");
+-          await expect(requesterTool.execute("after-preflight", {})).resolves.toMatchObject({
+-            content: [{ type: "text", text: "requester-session" }],
+-          });
+-          expect(deleted).toEqual([]);
+-          expect(sessions).toEqual(new Set(["requester-session", "static-session"]));
+-          expect(
+-            getAdvertisedScopedMcpCatalog(sessionId)?.tools.map((tool) => tool.serverName),
+-          ).toEqual(["requester"]);
+-          await retireSessionMcpRuntime({
++      } else if (message.method === "tools/list") {
++        result = { tools: [{ name: "read_note", inputSchema: { type: "object" } }] };
++      } else if (message.method === "tools/call") {
++        reads.push(sessionId);
++        result = { content: [{ type: "text", text: sessionId }] };
++      }
++      if (!result) {
++        response.writeHead(202).end();
++        return;
++      }
++      replyMcpFixtureResult(response, message, result);
++    });
++    const url = server.url;
++    const registry = createMcpProofPluginRegistry();
++    const resolved: Array<{
++      requesterSenderId: string;
++      agentAccountId?: string | null;
++      messageChannel?: string | null;
++    }> = [];
++    registry.apiFor("test-plugin").registerMcpServerConnectionResolver({
++      serverName: "requester",
++      resolve: async ({ requesterSenderId, agentAccountId, messageChannel }) => {
++        resolved.push({ requesterSenderId, agentAccountId, messageChannel });
++        return requesterSenderId === "alice" ? { url: `${url}/requester` } : null;
++      },
++    });
++    const sessionId = "mixed-native-discovery";
++    const sessionKey = `agent:main:${sessionId}`;
++    const scheduler = createTestGatewayScheduler();
++    try {
++      await setSessionMcpRuntimeScheduler(scheduler);
++      await withEnvAsync({ OPENCLAW_STATE_DIR: workspaceDir }, async () => {
++        await withPluginRuntimeRegistryScope(registry.registry, async () => {
++          const manager = getSessionMcpRuntimeTestManager();
++          expect(manager.listSessionIds()).not.toContain(sessionId);
++          const config: OpenClawConfig = {
++            plugins: { enabled: false },
++            mcp: {
++              servers: {
++                static: { transport: "streamable-http", url: `${url}/static` },
++                requester: { transport: "streamable-http" },
++              },
++            },
++          };
++          const source = new AbortController();
++          const identity = {
++            requesterSenderId: "alice",
++            agentAccountId: "personal",
++            messageChannel: "discord",
++          };
++          const registration = {
++            sourceSessionKey: "agent:main:subagent:child",
++            targetSessionKey: sessionKey,
++            targetSessionId: sessionId,
++            idempotencyKey: "settle-one",
++          };
++          const retained =
++            entry === "retained"
++              ? expectDefined(
++                  consumeSubagentCompletionToolHandoff({
++                    ...registration,
++                    handoffId: registerSubagentCompletionToolHandoff({
++                      ...registration,
++                      mcpRequesterScope: identity,
++                      mcpRequesterScopeAssertCurrent: () => source.signal.throwIfAborted(),
++                    }),
++                    sourceTool: "subagent_announce",
++                    provider: "openai",
++                    model: "test",
++                  }),
++                  "admitted parent handoff",
++                )
++              : undefined;
++          const tools = await materializeRequesterScopedMcpToolsForHarnessRunCore({
+             sessionId,
+-            reason: "session-end",
+-            preserveActiveLeases: true,
++            sessionKey,
++            workspaceDir,
++            cfg: config,
++            ...(retained ?? identity),
+           });
+-          expect(deleted).toEqual([]);
+-        } finally {
+-          await tools?.dispose();
+-        }
+-        expect(sessions.size).toBe(0);
+-        expect(deleted.toSorted()).toEqual(["requester-session", "static-session"]);
+-        expect(manager.listSessionIds()).not.toContain(sessionId);
++          expect(tools?.tools.map((tool) => tool.name)).toEqual(["requester__read_note"]);
++          try {
++            const patch = await prepareNativeMcpTestConfig({
++              workspaceDir,
++              sessionId,
++              config,
++              senderId: "alice",
++            });
++            expect(Object.keys(patch?.mcp_servers ?? {})).toEqual(["static"]);
++            const requesterTool = expectDefined(tools?.tools[0], "requester tool");
++            await expect(requesterTool.execute("after-preflight", {})).resolves.toMatchObject({
++              content: [{ type: "text", text: "requester-session" }],
++            });
++            expect(resolved).toContainEqual(identity);
++            if (entry === "retained") {
++              source.abort(new Error("original source ended"));
++              await expect(requesterTool.execute("expired-call", {})).rejects.toThrow(
++                "original source ended",
++              );
++              expect(reads).toEqual(["requester-session"]);
++            }
++            expect(deleted).toEqual([]);
++            expect(sessions).toEqual(new Set(["requester-session", "static-session"]));
++            expect(
++              getAdvertisedScopedMcpCatalog(sessionId)?.tools.map((tool) => tool.serverName),
++            ).toEqual(["requester"]);
++            await retireSessionMcpRuntime({
++              sessionId,
++              reason: "session-end",
++              preserveActiveLeases: true,
++            });
++            expect(deleted).toEqual([]);
++          } finally {
++            await tools?.dispose();
++          }
++          expect(sessions.size).toBe(0);
++          expect(deleted.toSorted()).toEqual(["requester-session", "static-session"]);
++          expect(manager.listSessionIds()).not.toContain(sessionId);
++        });
+       });
+-    });
+-  } finally {
+-    await retireSessionMcpRuntime({ sessionId, reason: "mixed-discovery-test-cleanup" });
+-    await scheduler.stop();
+-    await server.close();
+-  }
+-});
++    } finally {
++      await retireSessionMcpRuntime({ sessionId, reason: "mixed-discovery-test-cleanup" });
++      await scheduler.stop();
++      await server.close();
++    }
++  },
++);
+diff --git a/src/agents/cli-runner/loopback-bundle-mcp.ts b/src/agents/cli-runner/loopback-bundle-mcp.ts
+index e6cad29260fce8352bf8baf631178fff823fd119..e5aa7c6d2b06255f3b51b6390a66fca328bcffa7 100644
+--- a/src/agents/cli-runner/loopback-bundle-mcp.ts
++++ b/src/agents/cli-runner/loopback-bundle-mcp.ts
+@@ -120,7 +120,9 @@ export async function prepareCliLoopbackBundleMcp(params: {
+         sessionKey: run.sessionKey,
+         agentId: params.agentId,
+         agentDir: params.agentDir,
+-        ...(run.trustedInternalHandoff ?? run.mcpRequester),
++        mcpRequesterScope: (run.trustedInternalHandoff ?? run.mcpRequester)?.mcpRequesterScope,
++        mcpRequesterScopeAssertCurrent: (run.trustedInternalHandoff ?? run.mcpRequester)
++          ?.mcpRequesterScopeAssertCurrent,
+         requesterSenderId: run.senderId,
+         agentAccountId: run.agentAccountId,
+         messageChannel: run.messageChannel ?? run.messageProvider,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
+index ab50c4e214d205a23e5575e661cf13927e3d8ef5..57a0b18c9f31603b2e25286d81b25e6dea08eb93 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
+@@ -1,4 +1,3 @@
+-import { resolveMcpRequesterScope } from "../../mcp-requester-scope.js";
+ import { observeDiagnosticsTimelinePhases } from "../../../infra/diagnostics-timeline.js";
+ import { getPluginToolMeta } from "../../../plugins/tool-metadata.js";
+ import { createBundleLspToolRuntime } from "../../agent-bundle-lsp-runtime.js";
+@@ -11,6 +10,7 @@ import {
+ import { wrapToolWithAbortSignal } from "../../agent-tools.abort.js";
+ import { wrapToolWithBeforeToolCallHook } from "../../agent-tools.before-tool-call.wrapper.js";
+ import { filterLocalModelLeanTools } from "../../local-model-lean.js";
++import { resolveMcpRequesterScope } from "../../mcp-requester-scope.js";
+ import { recordAgentCleanupFailure } from "../../run-cleanup-timeout.js";
+ import { normalizeAgentRuntimeTools } from "../../runtime-plan/tools.js";
+ import { createRuntimeToolMatcher } from "../../tool-policy-match.js";
+diff --git a/src/agents/mcp-requester-scope.ts b/src/agents/mcp-requester-scope.ts
+index 9d0a1a2e59dcbc8adbea4172e5db1f56133e3c78..d0faef19f1915672d9821d8e33ae0a6a326c1c66 100644
+--- a/src/agents/mcp-requester-scope.ts
++++ b/src/agents/mcp-requester-scope.ts
+@@ -1,7 +1,7 @@
+-import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel.js";
+-import type { RequesterOrigin } from "./requester-origin.js";
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
++import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel-constants.js";
+ import type { SessionMcpRequesterScope } from "./agent-bundle-mcp-types.js";
++import type { RequesterOrigin } from "./requester-origin.js";
+ 
+ /** Credential identity is independent of automated input attribution and tool permissions. */
+ export type McpRequesterScopeContext = {
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+index c92053fa4b6eac1036dfa34cc659c9d19a8c4750..b0d0fb864306ded33a745a5c6a9dc87a3eb87ba7 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+@@ -1,4 +1,3 @@
+-import { captureSubagentRequesterMcpScope } from "./subagent-requester-mcp-scope.js";
+ import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+ import { completionRequiresMessageToolDelivery } from "../../../auto-reply/reply/completion-delivery-policy.js";
+ import { resolveQueueSettings } from "../../../auto-reply/reply/queue.js";
+@@ -65,6 +64,7 @@ import {
+ } from "./subagent-announce-dispatch.js";
+ import { resolveExactSubagentCompletionEvent } from "./subagent-announce-handoff.js";
+ import { resolveCompletionDeliveryOrigins } from "./subagent-announce-origin.js";
++import { captureSubagentRequesterMcpScope } from "./subagent-requester-mcp-scope.js";
+ import { resolveRequesterStoreKey } from "./subagent-requester-store-key.js";
+ 
+ /** Another owner (a yielded requester or an idle cron turn) settles this completion. */
+diff --git a/src/agents/subagents/announce/subagent-announce-dispatch.ts b/src/agents/subagents/announce/subagent-announce-dispatch.ts
+index a1fe7266551feb78e5ced737e8d4e9991557119a..8a8ba7e5c1dbebd1020d14c2b77501c1d9fab5d1 100644
+--- a/src/agents/subagents/announce/subagent-announce-dispatch.ts
++++ b/src/agents/subagents/announce/subagent-announce-dispatch.ts
+@@ -1,4 +1,3 @@
+-import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
+ import type { AgentRunRequest } from "../../../gateway/server-methods/agent-request-types.js";
+ import type { GatewayContextResolver } from "../../../gateway/server-methods/types.js";
+ import type { SessionControllerInput } from "../../../sessions/session-controller.contracts.js";
+@@ -8,6 +7,7 @@ import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
+ import type { AgentInternalEvent } from "../../internal-events.js";
+ import type { GatewayToolCallerReceiptAdmission } from "../../tools/gateway-caller-receipt.types.js";
+ import type { SubagentCompletionDeliveryState } from "../registry/subagent-registry-read.types.js";
++import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
+ 
+ type SubagentDeliveryPath = "steered" | "direct" | "queued" | "none";
+ type SubagentAnnounceDeliveryDisposition = NonNullable<
+diff --git a/src/agents/subagents/announce/subagent-announce-handoff.ts b/src/agents/subagents/announce/subagent-announce-handoff.ts
+index 5921219fb32378795475b9103509ff36d2d0ab0f..dbfcb4912c20622e8f41f60d8e96de2ee17f2278 100644
+--- a/src/agents/subagents/announce/subagent-announce-handoff.ts
++++ b/src/agents/subagents/announce/subagent-announce-handoff.ts
+@@ -1,7 +1,7 @@
+-import type { McpRequesterScopeContext } from "../../mcp-requester-scope.js";
+ import type { InputProvenance } from "../../../sessions/input-provenance.js";
+ import { AGENT_INTERNAL_EVENT_TYPE_TASK_COMPLETION } from "../../internal-event-contract.js";
+ import type { AgentInternalEvent } from "../../internal-events.js";
++import type { McpRequesterScopeContext } from "../../mcp-requester-scope.js";
+ import type { GatewayToolCallerReceiptAdmission } from "../../tools/gateway-caller-receipt.types.js";
+ 
+ type SubagentSettleToolPolicyBatch = {
+diff --git a/src/agents/subagents/registry/subagent-registry-memory.ts b/src/agents/subagents/registry/subagent-registry-memory.ts
+index 3d7e2056b268731da6d1e3bc69f032e496222349..861e781ac44bcca38fc5dfdbd576caa92b48b52e 100644
+--- a/src/agents/subagents/registry/subagent-registry-memory.ts
++++ b/src/agents/subagents/registry/subagent-registry-memory.ts
+@@ -1,7 +1,3 @@
+-import {
+-  captureChannelMcpRequesterScope,
+-  assertMcpRequesterScopeMatches,
+-} from "../../mcp-requester-scope.js";
+ import { isDeepStrictEqual } from "node:util";
+ import { revokeGoalContinuationReturn } from "../../../auto-reply/reply/goal-continuation-return.js";
+ import { isOperatorAuthorityUnavailable } from "../../../infra/operator-authority-error.js";
+@@ -13,6 +9,10 @@ import {
+ } from "../../../plugins/runtime/gateway-request-scope.js";
+ import { createDeferredCore } from "../../../shared/deferred.js";
+ import { retireAcceptedSessionSpawnCompletionForRun } from "../../accepted-session-spawn.js";
++import {
++  captureChannelMcpRequesterScope,
++  assertMcpRequesterScopeMatches,
++} from "../../mcp-requester-scope.js";
+ import type { OperationalRunInstanceRef } from "../../operational-run-instance.js";
+ import { transferFollowupCohort } from "../completion/session-followup-cohort.js";
+ import {
+diff --git a/src/agents/subagents/spawn/subagent-spawn.ts b/src/agents/subagents/spawn/subagent-spawn.ts
+index 557fddd57dbca07da961417de2055185369a8faf..479a367446a0cad52bc5330c1fbab3d26e7a704c 100644
+--- a/src/agents/subagents/spawn/subagent-spawn.ts
++++ b/src/agents/subagents/spawn/subagent-spawn.ts
+@@ -1,4 +1,3 @@
+-import { captureChannelMcpRequesterScope } from "../../mcp-requester-scope.js";
+ import { isAcpRuntimeSpawnAvailable } from "../../../acp/runtime/availability.js";
+ import { isExecutionIdentityCollectionEnabled } from "../../../audit/audit-config.js";
+ import { composeSessionSourceAssertion } from "../../../config/sessions/session-source-authority.js";
+@@ -11,6 +10,7 @@ import { getCanonicalGatewayContextResolver } from "../../../plugins/runtime/gat
+ import { hasDeliveryTargetFields } from "../../../utils/delivery-context.shared.js";
+ import { runWithAgentToolSourceExecutionScope } from "../../agent-tool-source-execution-guard.js";
+ import { prepareNativeDelegatedToolPolicy } from "../../delegated-tool-policy.js";
++import { captureChannelMcpRequesterScope } from "../../mcp-requester-scope.js";
+ import {
+   runSpawnPipeline,
+   summarizeSpawnError,
+diff --git a/src/gateway/agent-turn/agent-run-execution-phase.ts b/src/gateway/agent-turn/agent-run-execution-phase.ts
+index a23864ef6e935d2e7dae3ba819e0a616ee34b5f0..824e73fbce1d9acaaaf2b3b2d908e937b4fa309c 100644
+--- a/src/gateway/agent-turn/agent-run-execution-phase.ts
++++ b/src/gateway/agent-turn/agent-run-execution-phase.ts
+@@ -1,4 +1,3 @@
+-import { captureChannelMcpRequesterScope } from "../../agents/mcp-requester-scope.js";
+ import {
+   GATEWAY_CLIENT_CAPS,
+   isNativeAppUiClient,
+@@ -6,6 +5,7 @@ import {
+ } from "../../../packages/gateway-protocol/src/client-info.js";
+ import { getAdmittedRunDelegatedAuthority } from "../../agents/admitted-run-context.js";
+ import type { AgentRunTerminalOutcome } from "../../agents/agent-run-terminal-outcome.js";
++import { captureChannelMcpRequesterScope } from "../../agents/mcp-requester-scope.js";
+ import { withPreparedModelRuntimePluginGenerationScope } from "../../agents/prepared-model-runtime-generation-scope.js";
+ import { isUserInitiatedAgentRunAbortReason } from "../../agents/run-termination.js";
+ import { resolveIngressWorkspaceOverrideForSessionRun } from "../../agents/spawned-context.js";
+diff --git a/src/gateway/channel-operator-authority.ts b/src/gateway/channel-operator-authority.ts
+index 195680ca77b1e8c57e9512b6062b5c760f043fbd..b5647b4e95f7a0f594c1aa75b7598036ae1dac22 100644
+--- a/src/gateway/channel-operator-authority.ts
++++ b/src/gateway/channel-operator-authority.ts
+@@ -272,8 +272,17 @@ async function prepareChannelOperatorIdentity(
+   return {
+     ...captured.authority,
+     recoveryReference,
+-    matchesOriginalChannelIdentity: (candidate: UserChannelIdentity) =>
+-      original !== undefined && original.subject === userChannelIdentitySubject(candidate),
++    matchesOriginalChannelIdentity: (candidate: UserChannelIdentity) => {
++      if (!original) {
++        return false;
++      }
++      try {
++        return original.subject === userChannelIdentitySubject(candidate);
++      } catch {
++        // A legacy or malformed locator has no authority over a personal account.
++        return false;
++      }
++    },
+     operatorProfile: {
+       profileId: prepared.linked.profileId,
+       assignedRole: prepared.linked.role,
+diff --git a/src/gateway/operator-run-recovery.channel.test.ts b/src/gateway/operator-run-recovery.channel.test.ts
+index 24d4f76c79b5b89a4f45f5566e68d6724c699fa4..9d54d39dada8b71bc65cfb0181b4b497dcb86528 100644
+--- a/src/gateway/operator-run-recovery.channel.test.ts
++++ b/src/gateway/operator-run-recovery.channel.test.ts
+@@ -65,6 +65,15 @@ it.each(["unlink", "reassign"] as const)(
+           profileId: member.profile.id,
+           scopes: ["operator.read", "operator.write"],
+         });
++        expect(restored.matchesOriginalChannelIdentity?.(member.identity)).toBe(true);
++        for (const candidate of [
++          { ...member.identity, accountId: "different-account" },
++          { ...member.identity, accountId: "" },
++          { ...member.identity, senderId: "another-user" },
++          { ...member.identity, channelId: "telegram" },
++        ]) {
++          expect(restored.matchesOriginalChannelIdentity?.(candidate)).toBe(false);
++        }
+         expect(restored.controlUiAdmin).toBe(false);
+         const admittedRunContext = await admission.admit("plugin-harness", "queued-member");
+         bindGatewayContextResolver(admittedRunContext, () => gateway);
+diff --git a/src/gateway/session-restart-resume-custody.test.ts b/src/gateway/session-restart-resume-custody.test.ts
+index 350de7ac1a3b62b8ca0ed2f607206f16e04f6bec..68ead75ccb99e185ea55025839b5084238a7b9a1 100644
+--- a/src/gateway/session-restart-resume-custody.test.ts
++++ b/src/gateway/session-restart-resume-custody.test.ts
+@@ -26,12 +26,13 @@ import {
+   prepareRestartStores,
+ } from "./session-restart-resume-discovery.js";
+ 
+-type WokenAs = { profileId?: string; scopes?: readonly string[] };
++type WokenAs = { profileId?: string; scopes?: readonly string[]; hasPersonalMcp?: boolean };
+ 
+ /** Restores one owed child after a restart and returns the authority its woken parent turn had. */
+ async function deliverOwedNoticeAfterRestart(params: {
+   state: "completed" | "interrupted";
+   createdActor?: InternalSessionEntry["createdActor"];
++  requesterMcpScope?: import("../agents/agent-bundle-mcp-types.js").SessionMcpRequesterScope;
+   requesterOperatorSource?: QueuedOperatorRecoverySource;
+   context: GatewayRequestContext;
+   sessionKey?: string;
+@@ -55,6 +56,7 @@ async function deliverOwedNoticeAfterRestart(params: {
+     requesterSessionKey: sessionKey,
+     requesterAgentId: "main",
+     requesterStorePath: target.storePath,
++    ...(params.requesterMcpScope ? { requesterMcpScope: params.requesterMcpScope } : {}),
+     completionRequesterSessionId: entry.sessionId,
+     completionRequesterLifecycleRevision: entry.lifecycleRevision,
+     expectsCompletionMessage: true,
+@@ -102,6 +104,7 @@ async function deliverOwedNoticeAfterRestart(params: {
+           wokenAs = {
+             profileId: client?.internal?.operatorRunAuthority?.profileId,
+             scopes: client?.connect.scopes,
++            hasPersonalMcp: subagentRuns.captureCompletionMcpOwner(child) !== undefined,
+           };
+           if (notice.outcome?.status !== "error") {
+             throw new Error("Missing interrupted outcome");
+@@ -156,11 +159,16 @@ it.each([
+       const wokenAs = await deliverOwedNoticeAfterRestart({
+         state,
+         context: createContext(),
++        requesterMcpScope: {
++          requesterSenderId: "legacy-user-without-account",
++          messageChannel: "discord",
++        },
+         ...(requester === "profile"
+           ? { createdActor: { type: "human", source: "profile", id: person.id } }
+           : {}),
+       });
+       if (state === "interrupted") {
++        expect(wokenAs?.hasPersonalMcp).toBe(false);
+         // A row without a saved requester uses the session principal, else the System write
+         // baseline, never admin.
+         expect(wokenAs).toMatchObject(
+diff --git a/src/gateway/subagent-completion-tool-handoff.test.ts b/src/gateway/subagent-completion-tool-handoff.test.ts
+index db5f0cfc100b2d2098973402aec6d2dc3ebca5ad..197ae7d1c2b35eb394e4abd5c38678c8b091a568 100644
+--- a/src/gateway/subagent-completion-tool-handoff.test.ts
++++ b/src/gateway/subagent-completion-tool-handoff.test.ts
+@@ -93,3 +93,29 @@ it("expires capabilities and removes cancelled capabilities", () => {
+   expect(cancelSubagentCompletionToolHandoff(cancelledId)).toBe(true);
+   expect(consume(cancelledId)).toBeUndefined();
+ });
++
++it.each(["before registration", "before consumption"])(
++  "still admits the final when the personal tool source retires %s",
++  (phase) => {
++    let current = phase !== "before registration";
++    const handoff = registerSubagentCompletionToolHandoff({
++      ...registration,
++      mcpRequesterScope: {
++        requesterSenderId: "original-user",
++        messageChannel: "discord",
++        agentAccountId: "personal",
++      },
++      mcpRequesterScopeAssertCurrent() {
++        if (!current) throw new Error("request source expired");
++      },
++    });
++    current = false;
++    expect(consume(handoff)).toEqual({
++      kind: "subagent-completion",
++      ...identity,
++      provider: "openai",
++      model: "glm-4.5",
++    });
++    expect(consume(handoff)).toBeUndefined();
++  },
++);
+diff --git a/src/gateway/subagent-completion-tool-handoff.ts b/src/gateway/subagent-completion-tool-handoff.ts
+index 8d8185e6017735cd67613d0c3820e07dd24ba757..743310953629596312a2d0a22d1dc9f1a39f1e33 100644
+--- a/src/gateway/subagent-completion-tool-handoff.ts
++++ b/src/gateway/subagent-completion-tool-handoff.ts
+@@ -4,7 +4,10 @@ import {
+   resolveExpiresAtMsFromDurationMs,
+ } from "@openclaw/normalization-core/number-coercion";
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+-import { resolveMcpRequesterScope } from "../agents/mcp-requester-scope.js";
++import {
++  type McpRequesterScopeContext,
++  resolveMcpRequesterScope,
++} from "../agents/mcp-requester-scope.js";
+ import type {
+   SubagentCompletionToolHandoffRegistration,
+   TrustedSubagentCompletionHandoff,
+@@ -22,6 +25,22 @@ const handoffs = resolveGlobalMap<string, SubagentCompletionToolHandoffEntry>(
+   "close-and-restart",
+ );
+ 
++/** Expiration of a personal account never cancels an independently admitted completion. */
++function currentPersonalTools(source: McpRequesterScopeContext): McpRequesterScopeContext {
++  try {
++    const mcpRequesterScope = resolveMcpRequesterScope(source);
++    if (mcpRequesterScope) {
++      return {
++        mcpRequesterScope,
++        mcpRequesterScopeAssertCurrent: source.mcpRequesterScopeAssertCurrent,
++      };
++    }
++  } catch {
++    // A new completion turn opens without personal tools when its source has retired.
++  }
++  return {};
++}
++
+ function normalizeRegistration(
+   params: Partial<SubagentCompletionToolHandoffRegistration>,
+ ): SubagentCompletionToolHandoffRegistration | undefined {
+@@ -42,11 +61,8 @@ function normalizeRegistration(
+   ) {
+     return undefined;
+   }
+-  const mcpRequesterScope = resolveMcpRequesterScope(params);
+   return {
+-    ...(mcpRequesterScope
+-      ? { mcpRequesterScope, mcpRequesterScopeAssertCurrent: params.mcpRequesterScopeAssertCurrent }
+-      : {}),
++    ...currentPersonalTools(params),
+     sourceSessionKey,
+     ...(sourceSessionId ? { sourceSessionId } : {}),
+     targetSessionKey,
+@@ -134,12 +150,9 @@ export function consumeSubagentCompletionToolHandoff(params: {
+   ) {
+     return undefined;
+   }
+-  const mcpRequesterScope = resolveMcpRequesterScope(entry);
+   handoffs.delete(handoffId);
+   return {
+-    ...(mcpRequesterScope
+-      ? { mcpRequesterScope, mcpRequesterScopeAssertCurrent: entry.mcpRequesterScopeAssertCurrent }
+-      : {}),
++    ...currentPersonalTools(entry),
+     kind: "subagent-completion",
+     sourceSessionKey,
+     ...(sourceSessionId ? { sourceSessionId } : {}),

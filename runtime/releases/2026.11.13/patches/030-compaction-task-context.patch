@@ -1,0 +1,173 @@
+diff --git a/src/agents/agent-hooks/compaction-safeguard-quality.test.ts b/src/agents/agent-hooks/compaction-safeguard-quality.test.ts
+index 0a236f5fc3385c98a234f29a7b1b10778c8248fb..5f9ec1cffde83e504784a8eeed277552f731155f 100644
+--- a/src/agents/agent-hooks/compaction-safeguard-quality.test.ts
++++ b/src/agents/agent-hooks/compaction-safeguard-quality.test.ts
+@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
+ import {
+   auditSummaryQuality,
+   buildCompactionStructureInstructions,
++  createSummaryQualityRetentionPlan,
+ } from "./compaction-safeguard-quality.js";
+ 
+ const structuredSummary = (pendingAsk: string, decision = "Keep current flow.") =>
+@@ -79,3 +80,76 @@ describe("compaction summary request matching", () => {
+     expect(quality.reasons).toContain("latest_user_ask_not_reflected");
+   });
+ });
++
++describe("structured summary retention", () => {
++  it("keeps short sections and the first and last records of oversized task sections", () => {
++    const decisions = [
++      "Original objective.",
++      "Old detail. ".repeat(100),
++      "Use the corrected edition.",
++      "One copy was sent.",
++    ];
++    const todos = [
++      "First open item.",
++      "Progress notes. ".repeat(80),
++      "Caption review remains open.",
++    ];
++    const rule = "Hold all uploads until the owner signs off.";
++    const body = [
++      "## Decisions",
++      ...decisions,
++      "## Open TODOs",
++      ...todos,
++      "## Constraints/Rules",
++      rule,
++      "## Pending user asks",
++      "Which items remain?",
++      "## Exact identifiers",
++      "None.",
++    ].join("\n");
++    const plan = createSummaryQualityRetentionPlan(body, "[truncated]", {
++      identifiers: [],
++      latestAsk: null,
++    });
++    const result = plan?.render(540);
++    expect(result?.trimmed).toBe(true);
++    expect(result?.text.length).toBeLessThanOrEqual(540);
++    for (const record of [decisions[0], ...decisions.slice(-2), todos[0], todos.at(-1), rule]) {
++      expect(result?.text).toContain(record);
++    }
++  });
++
++  it("retains the parts of a long paragraph that fit between short boundary records", () => {
++    const detail = Array.from({ length: 1000 }, (_, i) => `detail-${i}`).join(" ");
++    const body = structuredSummary(
++      "Any update?",
++      ["Agreed scope.", detail, "Revised scope."].join("\n"),
++    );
++    const plan = createSummaryQualityRetentionPlan(body, "[truncated]", {
++      identifiers: [],
++      latestAsk: null,
++    });
++    const limit = 4_000;
++    const result = plan?.render(limit);
++    expect(result?.text).toContain("detail-150");
++    expect(result?.text).toContain("detail-850");
++    expect(result?.text).not.toContain("detail-500");
++    expect(result?.text.length).toBeLessThanOrEqual(limit);
++  });
++
++  it("keeps both ends of a single oversized line without splitting Unicode characters", () => {
++    const body = structuredSummary("Any update?", "Begin 🟦" + "🟦".repeat(350) + " 🟩 End");
++    const plan = createSummaryQualityRetentionPlan(body, "[truncated]", {
++      identifiers: [],
++      latestAsk: null,
++    });
++    for (const limit of [283, 284, 285, 286]) {
++      const result = plan?.render(limit);
++      expect(result?.text).toContain("Begin 🟦");
++      expect(result?.text).toContain("🟩 End");
++      expect(result?.text.isWellFormed()).toBe(true);
++      expect(result?.text.length).toBeLessThanOrEqual(limit);
++    }
++    expect(plan?.render(body.length + 100)).toEqual({ text: body, trimmed: false });
++  });
++});
+diff --git a/src/agents/agent-hooks/compaction-safeguard-quality.ts b/src/agents/agent-hooks/compaction-safeguard-quality.ts
+index d99d61def55501dec01f0f0acc70eb2e43b5294b..953bacb8c5ac2be4fc8d038de846bbe3858994f8 100644
+--- a/src/agents/agent-hooks/compaction-safeguard-quality.ts
++++ b/src/agents/agent-hooks/compaction-safeguard-quality.ts
+@@ -1,7 +1,7 @@
+ /** Quality contract, fallback, and audit helpers for compaction safeguard summaries. */
+ import { localeLowercasePreservingWhitespace } from "@openclaw/normalization-core/string-coerce";
+ import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
+-import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
++import { sliceUtf16Safe, truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import { capCompactionSummary } from "../../../packages/agent-core/src/harness/compaction/compaction-summary-budget.js";
+ import { copyString } from "../../../packages/agent-core/src/harness/utils/truncate.js";
+ import type { Model } from "../../llm/types.js";
+@@ -194,6 +194,20 @@ function parseRequiredSummarySectionContents(summary: string): string[] | null {
+   return contents.map((lines) => lines.join("\n").trim());
+ }
+ 
++function fitTaskSection(content: string, limit: number): string {
++  if (content.length <= limit) {
++    return content;
++  }
++  const gap = "\n…\n";
++  if (limit <= gap.length) {
++    return limit > 0 ? "…" : "";
++  }
++  const available = limit - gap.length;
++  const headWidth = Math.ceil(available / 2);
++  const tailOffset = content.length - (available - headWidth);
++  return truncateUtf16Safe(content, headWidth) + gap + sliceUtf16Safe(content, tailOffset);
++}
++
+ function extractPendingAskSection(summary: string): string {
+   const section = summary.split(/^## Pending user asks[ \t]*$/mu, 2)[1];
+   return section?.split(/^##[ \t]+\S.*$/mu, 1)[0]?.trim() ?? "";
+@@ -347,32 +361,26 @@ export function createSummaryQualityRetentionPlan(
+       const allocations = contents.map((content, index) =>
+         index >= QUALITY_PROTECTED_SECTION_START ? Math.min(content.length, protectedCap) : 0,
+       );
+-      const optionalBudget = Math.max(
+-        0,
+-        contentBudget - allocations.reduce((total, chars) => total + chars, 0),
+-      );
+-      const optionalContents = contents.slice(0, QUALITY_PROTECTED_SECTION_START);
+-      const optionalTotal = optionalContents.reduce((total, content) => total + content.length, 0);
+-      for (const [index, content] of optionalContents.entries()) {
+-        allocations[index] =
+-          optionalTotal > 0 ? Math.floor((optionalBudget * content.length) / optionalTotal) : 0;
+-      }
+-      // Surplus returns to the optional sections only; the protected caps stay
+-      // hard so short decisions cannot hand the budget back to the identifier dump.
+-      let remainder =
+-        optionalBudget -
+-        allocations
+-          .slice(0, QUALITY_PROTECTED_SECTION_START)
+-          .reduce((total, chars) => total + chars, 0);
+-      for (const [index, content] of optionalContents.entries()) {
+-        const allocation = allocations[index] ?? 0;
+-        const extra = Math.min(remainder, Math.max(0, content.length - allocation));
+-        allocations[index] = allocation + extra;
+-        remainder -= extra;
++      let remaining = contentBudget - allocations.reduce((total, chars) => total + chars, 0);
++      // Fill short task sections before dividing the rest among the longer ones.
++      const bySize = contents
++        .slice(0, QUALITY_PROTECTED_SECTION_START)
++        .map((content, index) => ({ index, length: content.length }))
++        .toSorted((left, right) => left.length - right.length);
++      for (const [position, { index, length }] of bySize.entries()) {
++        const share = Math.floor(remaining / (bySize.length - position));
++        const allocation = Math.min(length, share);
++        allocations[index] = allocation;
++        remaining -= allocation;
+       }
+       const trimmed = contents.some((content, index) => content.length > (allocations[index] ?? 0));
+       const sectionContents = contents.map((content, index) =>
+-        joinSectionContent(index, truncateUtf16Safe(content, allocations[index] ?? 0)),
++        joinSectionContent(
++          index,
++          index < QUALITY_PROTECTED_SECTION_START
++            ? fitTaskSection(content, allocations[index] ?? 0)
++            : truncateUtf16Safe(content, allocations[index] ?? 0),
++        ),
+       );
+       const blocks = renderSections(sectionContents);
+       return {

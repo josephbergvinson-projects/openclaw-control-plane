@@ -1,0 +1,118 @@
+diff --git a/docs/tools/browser-login.md b/docs/tools/browser-login.md
+index 0a84211b2fd14128f17d53158a11c35d0ea546ce..20f7d41cc91199ead1fa71f19c1e1098e0a6fcab 100644
+--- a/docs/tools/browser-login.md
++++ b/docs/tools/browser-login.md
+@@ -31,6 +31,12 @@ be available in the selected profile’s password manager. If the site asks for
+ a passkey, security key, or OS approval, complete the prompt in the same headed
+ browser.
+ 
++The Browser panel’s **Take control** pauses agent input in that browser. The agent can
++still observe ordinary site pages. Use the provider’s sign-in or password manager
++chooser in the selected profile. When the site shows the expected account, release
++control and continue in the same tab. A stored OpenClaw alias alone does not establish
++that the browser’s password manager has that login.
++
+ ## Passkeys in headless browsers
+ 
+ Chrome's invisible passkey dialog can block clicks and key presses in headless
+diff --git a/extensions/browser/src/browser/routes/operator-login-handoff.chromium.test.ts b/extensions/browser/src/browser/routes/operator-login-handoff.chromium.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9ab924aebe53a77a9a7457b5a6e99de09e7b345
+--- /dev/null
++++ b/extensions/browser/src/browser/routes/operator-login-handoff.chromium.test.ts
+@@ -0,0 +1,95 @@
++import { once } from "node:events";
++import http from "node:http";
++import type { AddressInfo } from "node:net";
++import { describe, expect, it } from "vitest";
++import { withChromiumPage } from "./chromium.test-support.js";
++import { registerBrowserRoutes } from "./index.js";
++
++describe.runIf(process.env.OPENCLAW_BROWSER_OPERATOR_LOGIN_E2E === "1")(
++  "operator-mediated sign-in in the selected tab",
++  () => {
++    it("continues as the same synthetic account after the operator releases the browser", async () => {
++      let approvals = 0;
++      let authenticatedReads = 0;
++      const account = "joseph-fixture@example.test";
++      const provider = http.createServer((req, res) => {
++        if (req.url === "/consent" && req.method === "POST") {
++          approvals++;
++          res.writeHead(303, {
++            location: "/account",
++            "set-cookie": "consent=synthetic; HttpOnly; Path=/; SameSite=Strict",
++          });
++          res.end();
++          return;
++        }
++        if (req.url === "/account" && req.headers.cookie === "consent=synthetic") {
++          authenticatedReads++;
++          res.writeHead(200, { "content-type": "text/html" });
++          res.end(`<h1>Fixture account</h1><main>${account}</main>`);
++          return;
++        }
++        res.writeHead(401).end();
++      });
++      provider.listen(0, "127.0.0.1");
++      await once(provider, "listening");
++      const port = (provider.address() as AddressInfo).port;
++      const origin = `http://127.0.0.1:${port}`;
++      try {
++        await withChromiumPage(
++          {
++            [`${origin}/start`]:
++              '<form method="post" action="/consent"><button>Approve fixture sign-in</button></form>',
++          },
++          async ({ request, page, targetId }) => {
++            const connection = new AbortController();
++            const requester = {
++              connId: "synthetic-control-ui",
++              operatorUi: true as const,
++              isCurrent: () => !connection.signal.aborted,
++              signal: connection.signal,
++            };
++            const control = await request("post", "/control", { requester });
++            expect(control.statusCode).toBe(200);
++            const before = await request("get", "/snapshot", {
++              query: { targetId, format: "ai" },
++            });
++            expect(before.statusCode).toBe(200);
++            const snapshot = String((before.body as { snapshot: string }).snapshot);
++            const line = snapshot
++              .split("\n")
++              .find((row) => row.includes("Approve fixture sign-in"));
++            const ref = line?.match(/\[ref=(e\d+)\]/)?.[1];
++            expect(ref, line).toBeTruthy();
++            const action = { kind: "click", targetId, ref };
++            const paused = await request("post", "/act", { body: action });
++            expect(paused.statusCode).toBe(409);
++            expect(approvals).toBe(0);
++            const approved = await request("post", "/act", {
++              requester,
++              body: action,
++              query: { operatorInput: true },
++            });
++            expect(approved.statusCode, JSON.stringify(approved.body)).toBe(200);
++            await page.waitForURL(`${origin}/account`);
++            expect(approvals).toBe(1);
++            expect(authenticatedReads).toBeGreaterThan(0);
++            connection.abort();
++            const state = await request("get", "/control");
++            expect(state.body).toMatchObject({ controlled: false });
++            const after = await request("get", "/snapshot", { query: { targetId, format: "ai" } });
++            expect(after.statusCode).toBe(200);
++            expect(after.body).toMatchObject({ targetId });
++            expect(JSON.stringify(after.body)).toContain(account);
++            expect(JSON.stringify(after.body)).not.toContain("consent=synthetic");
++          },
++          registerBrowserRoutes,
++        );
++      } finally {
++        const closed = once(provider, "close");
++        provider.close();
++        provider.closeAllConnections();
++        await closed;
++      }
++    }, 60_000);
++  },
++);

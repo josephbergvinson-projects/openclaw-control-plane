@@ -1,0 +1,168 @@
+diff --git a/extensions/browser/src/browser-tool-dispatch.ts b/extensions/browser/src/browser-tool-dispatch.ts
+index b631dd7210532ac1937bc093647c650b5d974f3e..9085212f8e56861ea13f44196a4e634ddb45b486 100644
+--- a/extensions/browser/src/browser-tool-dispatch.ts
++++ b/extensions/browser/src/browser-tool-dispatch.ts
+@@ -500,7 +500,7 @@ export async function executeBrowserTabAction(context: {
+     case "tabs":
+       return await executeTabsAction();
+     case "credentialBindings": {
+-      if (!context.assertAccountHintsCurrent || baseUrl || proxyRequest) {
++      if (!getConfig || !context.assertAccountHintsCurrent || baseUrl || proxyRequest) {
+         throw new Error("Account hints require the owner’s host tab.");
+       }
+       const targetId = readStringParam(params, "targetId", { required: true });
+diff --git a/extensions/cua-computer/src/driver-client.ts b/extensions/cua-computer/src/driver-client.ts
+index 7724f94f90bed7cd69b9450be7c8b02cfe02f85d..29914b351a90a34590d87e2c0913272e4fcbe0ac 100644
+--- a/extensions/cua-computer/src/driver-client.ts
++++ b/extensions/cua-computer/src/driver-client.ts
+@@ -142,7 +142,11 @@ class DirectCuaDriverSession {
+   isAvailable(): boolean {
+     return !this.disposed && this.runtime.isAvailable();
+   }
+-  async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
++  async callTool(
++    name: string,
++    args: Record<string, unknown>,
++    signal?: AbortSignal,
++  ): Promise<CuaToolResult> {
+     return await this.invoke(signal, () =>
+       this.session.callTool(
+         name,
+diff --git a/extensions/discord/src/voice/audio-transport.test.ts b/extensions/discord/src/voice/audio-transport.test.ts
+index 73f16bb1a95ecb289572c88c8df40b96a4ca245b..e76ef5b717cd640450cfebdef6cb96dd426e99de 100644
+--- a/extensions/discord/src/voice/audio-transport.test.ts
++++ b/extensions/discord/src/voice/audio-transport.test.ts
+@@ -9,6 +9,7 @@ import type {
+   DiscordAudioEvent,
+   DiscordAudioWorkerOptions,
+ } from "./audio-worker-protocol.js";
++import { flushDiscordPlayedAudio } from "./played-audio.js";
+ 
+ const workerFactory = vi.hoisted(() => vi.fn());
+ vi.mock("./audio-worker-thread.js", () => ({ createDiscordAudioWorkerThread: workerFactory }));
+@@ -76,6 +77,18 @@ describe("Discord audio worker control boundary", () => {
+     worker.emit("message", { type: "ready" });
+   });
+ 
++  it("finishes an audio drain started after physical disconnect while decoders wind down", async () => {
++    const { audio, worker } = await readyFixture();
++    const beforeDisconnect = flushDiscordPlayedAudio(audio);
++    expect(worker.postMessage).toHaveBeenCalledWith({ type: "played-flush", id: 1 });
++    worker.emit("message", { type: "connection", status: "destroyed" });
++    await beforeDisconnect;
++    expect(audio.isTerminal).toBe(false);
++    await flushDiscordPlayedAudio(audio);
++    expect(worker.postMessage).toHaveBeenCalledTimes(1);
++    expect(audio.listenerCount("stopped")).toBe(0);
++  });
++
+   it("stops the allocated worker if gateway adapter registration throws", () => {
+     const worker = new ControlledWorker();
+     const terminate = vi.spyOn(worker, "terminate");
+diff --git a/extensions/discord/src/voice/audio-transport.ts b/extensions/discord/src/voice/audio-transport.ts
+index 148f4ec387b0fbdd77e62c6e87d643f5e5ad5803..3b6b756e7d82ba9f9daccd3a71076e1aa6894b92 100644
+--- a/extensions/discord/src/voice/audio-transport.ts
++++ b/extensions/discord/src/voice/audio-transport.ts
+@@ -73,6 +73,7 @@ export class DiscordAudioTransport extends EventEmitter<{
+   speaking: [userId: string, speaking: boolean];
+ }> {
+   readonly speakingUsers = new Set<string>();
++  connectionStatus = "signalling";
+   playerStatus = "idle";
+   private readonly worker: DiscordAudioWorkerThread;
+   private readonly adapter: DiscordGatewayAdapterImplementerMethods;
+@@ -290,6 +291,7 @@ export class DiscordAudioTransport extends EventEmitter<{
+         this.finish(new Error("Discord voice session stopped."), true);
+         break;
+       case "connection":
++        this.connectionStatus = event.status;
+         if (event.status === "destroyed") {
+           this.emit("stopped");
+         }
+@@ -405,6 +407,7 @@ export class DiscordAudioTransport extends EventEmitter<{
+       return;
+     }
+     this.terminal = true;
++    this.connectionStatus = "destroyed";
+     this.playerStatus = "idle";
+     this.readiness.reject(error);
+     this.destroyAdapter();
+diff --git a/extensions/discord/src/voice/realtime-consult-delivery.ts b/extensions/discord/src/voice/realtime-consult-delivery.ts
+index 8da375cfa85108b4d637a4ab58f6132e6ac4a271..32682ecc7c5fc8d700155f15c872e3567f6ef281 100644
+--- a/extensions/discord/src/voice/realtime-consult-delivery.ts
++++ b/extensions/discord/src/voice/realtime-consult-delivery.ts
+@@ -1,5 +1,8 @@
+ import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+-import type { RealtimeVoiceBridgeSession } from "openclaw/plugin-sdk/realtime-voice";
++import {
++  buildRealtimeVoiceAgentCancelProviderResult,
++  type RealtimeVoiceBridgeSession,
++} from "openclaw/plugin-sdk/realtime-voice";
+ import type {
+   AgentProxyConsultResult,
+   AgentProxyConsultState,
+@@ -11,10 +14,9 @@ import type { DiscordRealtimePlaybackPort } from "./realtime-playback.js";
+ export const DISCORD_REALTIME_FALLBACK_TEXT =
+   "I hit an error while checking that. Please try again.";
+ 
+-export const CANCELLED_CONSULT_RESULT = {
+-  status: "cancelled",
+-  message: "OpenClaw cancelled this consult before completion. Do not restart it.",
+-};
++export const CANCELLED_CONSULT_RESULT = buildRealtimeVoiceAgentCancelProviderResult(
++  "OpenClaw cancelled this consult before completion. Do not restart it.",
++);
+ 
+ export function beginAgentProxyProviderDelivery(
+   providerDeliveries: Map<AgentProxyConsultState, Set<AgentProxyProviderDelivery>>,
+diff --git a/extensions/discord/src/voice/realtime-playback.ts b/extensions/discord/src/voice/realtime-playback.ts
+index 57a538dd3fb5169211474f3976ad97f158bc7a00..23aa9f63296dd1ae3f17f4590ea9c37f39fee3d2 100644
+--- a/extensions/discord/src/voice/realtime-playback.ts
++++ b/extensions/discord/src/voice/realtime-playback.ts
+@@ -1,4 +1,5 @@
+ import { MessageChannel } from "node:worker_threads";
++import type { DiscordAccountConfig, OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+ import {
+   REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ,
+   type RealtimeVoiceAudioOutputPort,
+@@ -7,7 +8,9 @@ import {
+   resolveRealtimeVoiceBargeIn,
+   type RealtimeVoiceActivationNameTranscriptResult,
+   type RealtimeVoiceAudioChunkMetadata,
++  type RealtimeVoiceBridgeSession,
+   type RealtimeVoicePlaybackItem,
++  type RealtimeVoiceSessionHarness,
+ } from "openclaw/plugin-sdk/realtime-voice";
+ import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+ import { formatErrorMessage } from "openclaw/plugin-sdk/ssrf-runtime";
+@@ -38,6 +41,8 @@ const DISCORD_RAW_PCM_FRAME_BYTES = 3_840;
+ // Discord consumes one frame every 20 ms; cap retained-ahead PCM at two minutes.
+ const DISCORD_REALTIME_MAX_PENDING_OUTPUT_BYTES = DISCORD_RAW_PCM_FRAME_BYTES * 6_000;
+ 
++type DiscordRealtimeVoiceConfig = NonNullable<DiscordAccountConfig["voice"]>["realtime"];
++
+ type RealtimeExactSpeechState =
+   | { status: "idle" }
+   | {
+diff --git a/src/transcripts/configured-capture.ts b/src/transcripts/configured-capture.ts
+index 36d9797fa4093ea51573b78ad4b986cc2c2cf1ef..10f7d0230bdba644dfc555e42e4bf27267320fa2 100644
+--- a/src/transcripts/configured-capture.ts
++++ b/src/transcripts/configured-capture.ts
+@@ -3,7 +3,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { wrapCurrentPluginInstance } from "../plugins/plugin-instance-scope.js";
+ import { createTranscriptsStore, stopTranscriptCapture } from "./capture-operations.js";
+ import { activeSessions } from "./capture-startup.js";
+-import { startTranscripts, type TranscriptsLogger } from "./capture.js";
++import { startTranscripts, type TranscriptsRuntimeContext } from "./capture.js";
+ import type { TranscriptSessionDescriptor, TranscriptSourceLocator } from "./provider-types.js";
+ import { transcriptSessionSelector } from "./store.js";
+ import type { TranscriptsSummary } from "./summary.js";
+@@ -22,7 +22,7 @@ export type ConfiguredTranscriptCaptureParams = {
+   config: OpenClawConfig;
+   source: TranscriptSourceLocator;
+   abortSignal: AbortSignal;
+-  logger: TranscriptsLogger;
++  logger: TranscriptsRuntimeContext["logger"];
+   stateDir?: string;
+   title?: string;
+ };

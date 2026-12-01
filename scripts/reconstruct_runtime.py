@@ -367,12 +367,14 @@ def load_native_distribution(directory: Path, manifest: dict, source_tree: str) 
 
 
 def validate_companion_paths(paths: frozenset[str], *, allow_delta_metadata: bool = False) -> None:
-    """Admit reviewed metadata only to source deltas, outside fixture normalization."""
+    """Validate the exact paths declared for a companion delta or a public normalization."""
     if not isinstance(paths, frozenset) or not paths:
         raise ReconstructionError("Companion delta requires a nonempty exact source-path set")
     for name in paths:
         if (not isinstance(name, str)
                 or not (name.startswith(("apps/", "src/", "extensions/", "test/", "docs/", "scripts/", "packages/", "skills/"))
+                        or (not allow_delta_metadata and re.fullmatch(
+                            r"\.github/(?:workflows/[\w-]+\.ya?ml|actions/[\w-]+/action\.ya?ml)", name))
                         or (allow_delta_metadata and name in COMPANION_DELTA_METADATA))
                 or "\\" in name or any(ord(char) < 32 or ord(char) == 127 for char in name)
                 or any(part in ("", ".", "..", ".git", "node_modules") for part in name.split("/"))):
