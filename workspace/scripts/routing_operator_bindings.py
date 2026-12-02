@@ -44,7 +44,7 @@ def require_probe_identity(probe_id: str) -> None:
             "services.cloudflare.project_id", "services.cloudflare.project_subdomain",
             "identifiers.github_username"),
         "jira-company-alpha-probe": ("services.jira.provider_identity_sha256",),
-        "company-alpha-gigabrain-metabase-api-probe": (
+        "company-alpha-insights-workspace-metabase-api-probe": (
             "services.company_alpha_analytics.provider_identity_sha256",),
         "x-api-operator-x-xurl-probe": ("services.x.user_id",),
         "openclaw-hedera-mainnet-test-signer-probe": ("identifiers.host_user",),

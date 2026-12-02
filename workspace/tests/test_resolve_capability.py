@@ -4227,10 +4227,10 @@ class ResolveCapabilityTests(unittest.TestCase):
                 "verified_type": "blue",
             }
         }
-        gigabrain_signal = {
-            "schema": 'openclaw.company-alpha-gigabrain-metabase-probe.v1',
-            "route": 'company-alpha-gigabrain-metabase-api',
-            "system": 'company-alpha-gigabrain',
+        insights_workspace_signal = {
+            "schema": 'openclaw.company-alpha-insights-workspace-metabase-probe.v1',
+            "route": 'company-alpha-insights-workspace-metabase-api',
+            "system": 'company-alpha-insights-workspace',
             "credential_handle_id": 'metabase.company_alpha.api',
             "endpoint_origin_expected": _operator_binding('services.company_alpha_analytics.origin'),
             "credential_contract_bound": True,
@@ -4443,11 +4443,11 @@ class ResolveCapabilityTests(unittest.TestCase):
                 ),
             },
             {
-                "name": 'company-alpha-gigabrain-exact-identity',
-                "route_id": 'company-alpha-gigabrain-metabase-api',
+                "name": 'company-alpha-insights-workspace-exact-identity',
+                "route_id": 'company-alpha-insights-workspace-metabase-api',
                 "args": [
                     "--system",
-                    'company-alpha-gigabrain',
+                    'company-alpha-insights-workspace',
                     "--intent",
                     "read",
                     "--required-operation",
@@ -4455,16 +4455,16 @@ class ResolveCapabilityTests(unittest.TestCase):
                     "--principal",
                     'company-alpha',
                     "--account",
-                    'company-alpha-gigabrain',
+                    'company-alpha-insights-workspace',
                 ],
                 "argv": (
                     _operator_binding('paths.python_binary'),
                     "-E",
                     "-s",
-                    'scripts/company_alpha_gigabrain_capability_probe.py',
+                    'scripts/company_alpha_insights_workspace_capability_probe.py',
                     "--json",
                 ),
-                "signal": gigabrain_signal,
+                "signal": insights_workspace_signal,
                 "operations": ["status-read"],
                 "invalidate": lambda value: value.update(
                     {"account_identity_matches_registered": False}
@@ -4554,7 +4554,7 @@ class ResolveCapabilityTests(unittest.TestCase):
                             json.dumps(wrong_channel),
                         )
                     )
-                if case["name"] == 'company-alpha-gigabrain-exact-identity':
+                if case["name"] == 'company-alpha-insights-workspace-exact-identity':
                     wrong_digest = json.loads(json.dumps(case["signal"]))
                     wrong_digest["provider_identity_sha256"] = "0" * 64
                     self.assertIsNone(

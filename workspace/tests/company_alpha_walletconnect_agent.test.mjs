@@ -32,7 +32,7 @@ const transactionId = (accountId = ACCOUNT_ID, value = TRANSACTION_ID) => ({
 });
 
 class ContractExecuteTransaction {
-  constructor({ payer = ACCOUNT_ID, contractId = "0.0.10628061" } = {}) {
+  constructor({ payer = ACCOUNT_ID, contractId = "0.0.9000001" } = {}) {
     this.transactionId = transactionId(payer);
     this.contractId = stringValue(contractId);
     this.functionParameters = Buffer.from("opaque-site-generated-calldata");

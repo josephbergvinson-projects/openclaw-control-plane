@@ -420,7 +420,7 @@ class CronPythonEntrypointTests(unittest.TestCase):
                 root,
                 f"print('EFFECT_PREDICATES {payload}'); "
                 "print('Financial — ATTENTION — 2026-09-01'); "
-                "print('RBC updated; 2 unmapped token balances excluded.')",
+                "print('Example Bank updated; 2 unmapped token balances excluded.')",
             )
             receipts = root / "receipts"
             proc = run_entrypoint(child, receipt_dir=receipts)
@@ -428,7 +428,7 @@ class CronPythonEntrypointTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(
             proc.stdout,
-            "Financial — ATTENTION — 2026-09-01\nRBC updated; 2 unmapped token balances excluded.\n",
+            "Financial — ATTENTION — 2026-09-01\nExample Bank updated; 2 unmapped token balances excluded.\n",
         )
         assert receipt is not None
         self.assertTrue(receipt["business_effect"]["satisfied"])
@@ -447,14 +447,14 @@ class CronPythonEntrypointTests(unittest.TestCase):
                 root,
                 "print('EFFECT_PREDICATES [{\"name\":\"x\",\"satisfied\":false,\"reason\":\"failed\"}]'); "
                 "print('Financial — FAILED — 2026-09-01'); "
-                "print('Nightly sync stopped at RBC authorization.'); "
+                "print('Nightly sync stopped at Example Bank authorization.'); "
                 "raise SystemExit(2)",
             )
             proc = run_entrypoint(child, receipt_dir=root / "receipts")
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(
             proc.stdout,
-            "Financial — FAILED — 2026-09-01\nNightly sync stopped at RBC authorization.\n",
+            "Financial — FAILED — 2026-09-01\nNightly sync stopped at Example Bank authorization.\n",
         )
 
     def test_process_receipt_preserves_malformed_effect_reason(self) -> None:

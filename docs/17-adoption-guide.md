@@ -51,7 +51,8 @@ The runtime build can be evaluated on its own. For a working agent, begin with o
 ## 1. Reconstruct and check the runtime
 
 Choose a version in the [runtime index](../runtime/README.md). For
-[OpenClaw 2026.11.12](../runtime/releases/2026.11.12/README.md), the reader
+[OpenClaw 2026.11.13](../runtime/releases/2026.11.13/README.md) or
+[2026.11.12](../runtime/releases/2026.11.12/README.md), the reader
 checks each patch in order against its expected Git tree. For R96, the reader
 applies the reference patch pinned in the [R96 manifest](../runtime/manifest.json).
 Record the reconstructed source in a local commit and compare its tree with
@@ -123,6 +124,8 @@ instructions. Detailed mechanics are installed once at
 the example companies, source ownership and standing grants to the intended
 operator. Keep current personal facts in private memory and source systems. Do
 not convert examples into assertions that integrations are ready. Keep shared operating rules in the concise core and specialized procedures in their existing deliberate-read references. Preserve current facts and grants when replacing repeated prose; do not overwrite an existing private profile or company memory with this example. Verify main, native child, cron, company and fresh voice composition separately through their actual loaders.
+
+The installer writes a fresh workspace. When carrying over a configured analytics or personal-data integration, map its private account, environment file and target attestation to the corresponding names in the new operator example. Validate the read-only route against the expected account before using it.
 
 The installer supplies the manual backup owner's required policy files and
 canonical runbook reference. Backup also requires a physical private `memory/`

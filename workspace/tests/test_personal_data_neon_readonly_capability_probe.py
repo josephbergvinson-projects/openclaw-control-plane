@@ -32,7 +32,7 @@ ENDPOINT_ID = "ep-production-123456"
 ENDPOINT_HOST = f"{ENDPOINT_ID}.eu-central-1.aws.neon.tech"
 CONNECTION_HOST = f"{ENDPOINT_ID}-pooler.eu-central-1.aws.neon.tech"
 DATABASE = 'personal-data-project'
-ROLE = "topology_owner"
+ROLE = "example_data_owner"
 DSN = (
     f"postgresql://{ROLE}:{PASSWORD}@{CONNECTION_HOST}:5432/{DATABASE}"
     "?channel_binding=require&sslmode=verify-full&sslrootcert=system"
@@ -96,7 +96,7 @@ class Fixture:
         self.secrets.chmod(0o700)
         self.health_env = self.secrets / "health.env"
         self.attestation = (
-            self.secrets / "topology_financial_neon_target_attestation.json"
+            self.secrets / "personal_data_neon_target_attestation.json"
         )
         self.health_env.write_text(
             "\n".join(
