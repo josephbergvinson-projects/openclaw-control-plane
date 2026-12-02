@@ -1,0 +1,348 @@
+diff --git a/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts b/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
+index e0148a941875b1059988f046176abec99a86bfc8..80308b29efa6b53c7b1d4d2113adf04f24391638 100644
+--- a/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
++++ b/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
+@@ -33,6 +33,22 @@ function retain(id: string, requesterMcpScope = scope): SubagentRunRecord {
+   };
+   ids.push(id);
+   subagentRuns.set(id, row);
++  const controller = new AbortController();
++  subagentRuns.bindCompletionAuthority(row, {
++    requesterOrigin: {
++      sessionKey: row.requesterSessionKey,
++      senderId: requesterMcpScope.requesterSenderId,
++      accountId: requesterMcpScope.agentAccountId,
++      messageProvider: requesterMcpScope.messageChannel,
++    },
++    signal: controller.signal,
++    scopes: ["operator.write"],
++    operatorAuthority: undefined,
++    assertCurrent: () => controller.signal.throwIfAborted(),
++    release: () => controller.abort(),
++    run: (run) => run(),
++    runWithRequester: (run) => run(),
++  });
+   return row;
+ }
+ 
+@@ -57,7 +73,7 @@ it("carries the original tuple through a retained yielded completion batch", ()
+ });
+ 
+ it.each(["other account", "other parent", "retired source"])(
+-  "refuses completion identity substitution: %s",
++  "keeps ordinary final delivery available without a personal tool grant for %s",
+   (mode) => {
+     const first = retain("mcp-completion-original");
+     const second = retain(
+@@ -70,13 +86,39 @@ it.each(["other account", "other parent", "retired source"])(
+     if (mode === "retired source") {
+       subagentRuns.retireCompletionAuthority(first);
+     }
+-    expect(() =>
++    expect(
+       captureSubagentRequesterMcpScope({
+         records: [first, second],
+         requesterSessionKey: "agent:team-a:main",
+         requesterSessionId: "parent-original",
+         assertCurrent: () => {},
+       }),
+-    ).toThrow(/identity changed|owner changed|retired/);
++    ).toEqual({});
+   },
+ );
++
++it("retires an admitted MCP scope when its actual child custody closes", () => {
++  const row = retain("mcp-bound-custody");
++  const scope = captureSubagentRequesterMcpScope({
++    records: [row],
++    requesterSessionKey: row.requesterSessionKey,
++    requesterSessionId: row.completionRequesterSessionId,
++    assertCurrent: () => {},
++  });
++  expect(resolveMcpRequesterScope(scope)?.requesterSenderId).toBe("original-user");
++  subagentRuns.releaseCompletionAuthority(row);
++  expect(() => resolveMcpRequesterScope(scope)).toThrow();
++});
++
++it("a durable row alone does not restore private tools into a senderless turn", () => {
++  const row = retain("mcp-legacy-no-source");
++  subagentRuns.releaseCompletionAuthority(row);
++  expect(
++    captureSubagentRequesterMcpScope({
++      records: [row],
++      requesterSessionKey: row.requesterSessionKey,
++      requesterSessionId: row.completionRequesterSessionId,
++      assertCurrent: () => {},
++    }),
++  ).toStrictEqual({});
++});
+diff --git a/src/agents/subagents/announce/subagent-requester-mcp-scope.ts b/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
+index 12231be48319bbf49bc3da3d1cef5f8da88ade2d..7548be24789e0d324031f26a174882d29f117e3b 100644
+--- a/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
++++ b/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
+@@ -1,46 +1,51 @@
+ import {
+   assertMcpRequesterScopeMatches,
+-  normalizeMcpRequesterScope,
+   type McpRequesterScopeContext,
+ } from "../../mcp-requester-scope.js";
+ import { getCurrentSubagentRunOwner, subagentRuns } from "../registry/subagent-registry-memory.js";
+ import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
+ 
+-/** Identity follows the native retained completion owner, not its synthetic sender. */
++/** Completed work remains deliverable when the original requester can no longer use personal tools. */
+ export function captureSubagentRequesterMcpScope(params: {
+   records: readonly SubagentRunRecord[];
+   requesterSessionKey: string;
+   requesterSessionId?: string;
+   assertCurrent: () => void;
+ }): McpRequesterScopeContext {
+-  const records = [...params.records];
+-  if (!records.some((entry) => entry.requesterMcpScope !== undefined)) {
++  const { records, requesterSessionId } = params;
++  if (!requesterSessionId || !records.length || records.some((row) => !row.requesterMcpScope)) {
+     return {};
+   }
+-  const scope = normalizeMcpRequesterScope(records[0]?.requesterMcpScope);
++  const owners: Array<NonNullable<ReturnType<typeof subagentRuns.captureCompletionMcpOwner>>> = [];
++  const scope = records[0]!.requesterMcpScope!;
+   const assertCurrent = () => {
+     params.assertCurrent();
+-    subagentRuns.runWithCompletionBatchAuthority(records, () => {
+-      if (!scope || !params.requesterSessionId || records.length === 0) {
+-        throw new Error("MCP requester completion identity is unavailable");
++    for (const [i, owner] of owners.entries()) {
++      const row = getCurrentSubagentRunOwner(subagentRuns, records[i]!);
++      if (
++        !row ||
++        row.requesterSessionKey !== params.requesterSessionKey ||
++        row.completionRequesterSessionId !== requesterSessionId
++      ) {
++        throw new Error("MCP requester completion owner changed");
+       }
+-      for (const observed of records) {
+-        const entry = getCurrentSubagentRunOwner(subagentRuns, observed);
+-        if (
+-          !entry ||
+-          entry.requesterSessionKey !== params.requesterSessionKey ||
+-          entry.completionRequesterSessionId !== params.requesterSessionId
+-        ) {
+-          throw new Error("MCP requester completion owner changed");
+-        }
+-        assertMcpRequesterScopeMatches(
+-          normalizeMcpRequesterScope(entry.requesterMcpScope),
+-          scope,
+-          "completion-record",
+-        );
+-      }
+-    });
++      owner.assertCurrent();
++      assertMcpRequesterScopeMatches(owner.scope, scope, "completion-record");
++    }
+   };
+-  assertCurrent();
++  try {
++    for (const row of records) {
++      const owner = subagentRuns.captureCompletionMcpOwner(row);
++      if (!owner) {
++        return {};
++      }
++      owners.push(owner);
++    }
++    assertCurrent();
++  } catch {
++    // Result delivery has its own source guard. An unavailable credential owner
++    // removes only the personal MCP surface when this new turn is admitted.
++    return {};
++  }
+   return { mcpRequesterScope: scope, mcpRequesterScopeAssertCurrent: assertCurrent };
+ }
+diff --git a/src/agents/subagents/registry/subagent-registry-memory.ts b/src/agents/subagents/registry/subagent-registry-memory.ts
+index e856dfd61eb5dfc26659c4d18d0bb1ed14b72f84..bfa8bbe7c4e70f92be06d2cf0769510a159569ae 100644
+--- a/src/agents/subagents/registry/subagent-registry-memory.ts
++++ b/src/agents/subagents/registry/subagent-registry-memory.ts
+@@ -1,3 +1,7 @@
++import {
++  captureChannelMcpRequesterScope,
++  assertMcpRequesterScopeMatches,
++} from "../../mcp-requester-scope.js";
+ import { isDeepStrictEqual } from "node:util";
+ import { revokeGoalContinuationReturn } from "../../../auto-reply/reply/goal-continuation-return.js";
+ import { isOperatorAuthorityUnavailable } from "../../../infra/operator-authority-error.js";
+@@ -297,6 +301,30 @@ class SubagentRunMap extends Map<string, SubagentRunRecord> {
+     }
+   }
+ 
++  /** Capture the exact credential owner independently of the weaker result-delivery baseline. */
++  captureCompletionMcpOwner(row: SubagentRunRecord) {
++    const key = getSubagentRunRuntimeKey(this.currentValue(row));
++    const custody = this.completionAuthorities.get(key);
++    const scope = captureChannelMcpRequesterScope(custody?.authority.requesterOrigin);
++    if (!custody || !scope) {
++      return undefined;
++    }
++    const assertCurrent = () => {
++      custody.authority.signal.throwIfAborted();
++      custody.authority.assertCurrent();
++      const current = getCurrentSubagentRunOwner(this, row);
++      if (
++        !current ||
++        this.completionAuthorities.get(getSubagentRunRuntimeKey(current)) !== custody
++      ) {
++        throw new Error("MCP requester completion owner changed");
++      }
++      assertMcpRequesterScopeMatches(current.requesterMcpScope, scope, "completion-record");
++    };
++    assertCurrent();
++    return { scope, assertCurrent };
++  }
++
+   /** Steering adopts an existing execution without replacing its completion source. */
+   bindRequesterRunInstance(entry: SubagentRunRecord, instance?: OperationalRunInstanceRef): void {
+     const custody = this.completionAuthorities.get(getSubagentRunRuntimeKey(entry));
+diff --git a/src/agents/subagents/registry/subagent-registry-run-launch.ts b/src/agents/subagents/registry/subagent-registry-run-launch.ts
+index 4628fd982bac0c1882c27201b8900fef955338e9..700075179f86caa64716c63460145416b2894540 100644
+--- a/src/agents/subagents/registry/subagent-registry-run-launch.ts
++++ b/src/agents/subagents/registry/subagent-registry-run-launch.ts
+@@ -221,7 +221,9 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
+               settleFailedLaunch,
+             }),
+       );
+-      authority = await captureOperatorToolGatewayContinuationContext();
++      authority = await captureOperatorToolGatewayContinuationContext(undefined, {
++        retainRequester: true,
++      });
+       const assertCurrent = () => {
+         options.assertCurrent?.();
+         authority?.assertCurrent();
+diff --git a/src/agents/subagents/registry/subagent-registry-run-recovery.ts b/src/agents/subagents/registry/subagent-registry-run-recovery.ts
+index 136efeeb5832840a94d7141d70e7324b12321ef8..7e09817af6edfa005fa211cc99516fa1a323c7f7 100644
+--- a/src/agents/subagents/registry/subagent-registry-run-recovery.ts
++++ b/src/agents/subagents/registry/subagent-registry-run-recovery.ts
+@@ -365,7 +365,7 @@ export class SubagentRecoveryManager extends SubagentWaitManager {
+     const refreshCompletionAuthority =
+       preserveCompletedRun || replaceParams.refreshCompletionAuthority === true;
+     const authority = refreshCompletionAuthority
+-      ? await captureOperatorToolGatewayContinuationContext()
++      ? await captureOperatorToolGatewayContinuationContext(undefined, { retainRequester: true })
+       : undefined;
+     let custodyTransferred = false;
+     const runIds = new Set([
+diff --git a/src/gateway/channel-operator-authority.ts b/src/gateway/channel-operator-authority.ts
+index 75bac28a777b279ae9f9a1be0751826147b1c29b..195680ca77b1e8c57e9512b6062b5c760f043fbd 100644
+--- a/src/gateway/channel-operator-authority.ts
++++ b/src/gateway/channel-operator-authority.ts
+@@ -5,6 +5,7 @@ import { parseUserChannelAuthorizationReference } from "../state/user-channel-au
+ import {
+   resolveUserChannelAuthorizationPolicy,
+   resolveUserChannelIdentity,
++  userChannelIdentitySubject,
+ } from "../state/user-channel-identities.js";
+ import {
+   authorizeCanonicalUserChannelIdentity,
+@@ -271,6 +272,8 @@ async function prepareChannelOperatorIdentity(
+   return {
+     ...captured.authority,
+     recoveryReference,
++    matchesOriginalChannelIdentity: (candidate: UserChannelIdentity) =>
++      original !== undefined && original.subject === userChannelIdentitySubject(candidate),
+     operatorProfile: {
+       profileId: prepared.linked.profileId,
+       assignedRole: prepared.linked.role,
+diff --git a/src/gateway/operator-run-recovery.ts b/src/gateway/operator-run-recovery.ts
+index 4f770b8a58dda951a36d5659372bb68373c38667..c7c7173950bd3ae79214f8424e853a65e53bc447 100644
+--- a/src/gateway/operator-run-recovery.ts
++++ b/src/gateway/operator-run-recovery.ts
+@@ -506,7 +506,11 @@ export async function restoreGatewayQueuedOperatorRecovery(params: {
+   Pick<
+     RestoredGatewayOperatorAuthority,
+     "authority" | "controlUiAdmin" | "automationAdmin" | "release"
+-  >
++  > & {
++    matchesOriginalChannelIdentity?: (
++      identity: import("../state/user-profiles.types.js").UserChannelIdentity,
++    ) => boolean;
++  }
+ > {
+   params.assertCurrent();
+   const source = decodeQueuedOperatorRecoverySource(params.source);
+@@ -603,7 +607,13 @@ export async function restoreGatewayQueuedOperatorRecovery(params: {
+       },
+     });
+     authority.assertCurrent();
+-    return { authority, controlUiAdmin: false, automationAdmin: false, release };
++    return {
++      authority,
++      controlUiAdmin: false,
++      automationAdmin: false,
++      release,
++      matchesOriginalChannelIdentity: prepared.matchesOriginalChannelIdentity,
++    };
+   } catch (error) {
+     release();
+     throw error;
+diff --git a/src/gateway/server-plugin-in-process-authority.ts b/src/gateway/server-plugin-in-process-authority.ts
+index a20359ba1b2a2d0cc05850fcfd18182c3c0d0e94..c2cba7e9c33d4644a428180d6c38d5760e7a71de 100644
+--- a/src/gateway/server-plugin-in-process-authority.ts
++++ b/src/gateway/server-plugin-in-process-authority.ts
+@@ -256,6 +256,7 @@ export function captureOperatorToolGatewayContinuationContextInternal(
+       return {
+         assertCurrent,
+         operatorAuthority: captured?.authority,
++        ...(requester?.origin ? { requesterOrigin: requester.origin } : {}),
+         scopes: resolved.client.connect.scopes,
+         signal: lifetime.signal,
+         release,
+diff --git a/src/gateway/session-restart-resume-custody.ts b/src/gateway/session-restart-resume-custody.ts
+index 844f3618e98e842a9ddab66feb48393a193943b5..e75fee4f6ef531fa81decfb917d3e01f80810eff 100644
+--- a/src/gateway/session-restart-resume-custody.ts
++++ b/src/gateway/session-restart-resume-custody.ts
+@@ -137,7 +137,15 @@ async function recoverRequesterCompletionCustody(params: {
+     );
+     const requester = target;
+     for (const child of pending) {
+-      let authority: { authority: AdmittedRunOperatorAuthority; release: () => void } | undefined;
++      let authority:
++        | {
++            authority: AdmittedRunOperatorAuthority;
++            release: () => void;
++            matchesOriginalChannelIdentity?: (
++              identity: import("../state/user-profiles.types.js").UserChannelIdentity,
++            ) => boolean;
++          }
++        | undefined;
+       try {
+         // Re-admit the spawning requester's saved source; the woken turn checks session access
+         // when it starts. Older rows use the session principal, else the System write baseline.
+@@ -173,7 +181,30 @@ async function recoverRequesterCompletionCustody(params: {
+                 assertCurrent();
+                 requester.assertCurrent();
+                 bindGatewayContextResolver(child, context.resolveGatewayContext);
+-                subagentRuns.bindCompletionAuthority(child, custody);
++                const scope = child.requesterMcpScope;
++                // A saved tuple is only a locator. The same currently authorized channel identity
++                // must recognize it after restart. A session/system fallback has no such proof.
++                if (
++                  scope?.messageChannel &&
++                  scope.agentAccountId &&
++                  authority?.matchesOriginalChannelIdentity?.({
++                    channelId: scope.messageChannel,
++                    accountId: scope.agentAccountId,
++                    senderId: scope.requesterSenderId,
++                  })
++                ) {
++                  subagentRuns.bindCompletionAuthority(child, {
++                    ...custody,
++                    requesterOrigin: {
++                      sessionKey,
++                      senderId: scope.requesterSenderId,
++                      accountId: scope.agentAccountId,
++                      messageProvider: scope.messageChannel,
++                    },
++                  });
++                } else {
++                  subagentRuns.bindCompletionAuthority(child, custody);
++                }
+               } catch (error) {
+                 custody.release();
+                 throw error;

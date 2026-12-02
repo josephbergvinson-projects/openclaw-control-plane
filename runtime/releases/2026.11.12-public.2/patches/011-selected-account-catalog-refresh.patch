@@ -1,0 +1,402 @@
+diff --git a/extensions/openai/openai-provider-catalog.ts b/extensions/openai/openai-provider-catalog.ts
+index ecf063dbdf6784af83b36727ac54e1fa79c8ae3d..2cacc7934e6f2dd45b2d3b94403f15a45e16e1dd 100644
+--- a/extensions/openai/openai-provider-catalog.ts
++++ b/extensions/openai/openai-provider-catalog.ts
+@@ -208,6 +208,7 @@ function buildOpenAICodexStaticProviderConfig(): ModelProviderConfig {
+ 
+ async function buildOpenAICodexLiveProviderConfig(params: {
+   discoveryApiKey: string;
++  refreshRejectedOAuth?: (rejectedAccess: string) => Promise<string | undefined>;
+   accountId?: string;
+ }): Promise<OpenAILiveProviderCatalog> {
+   const catalogRuntime = await import("openclaw/plugin-sdk/provider-catalog-live-runtime");
+@@ -257,6 +258,16 @@ async function buildOpenAICodexLiveProviderConfig(params: {
+       error instanceof LiveModelCatalogHttpError &&
+       (error.status === 401 || error.status === 403)
+     ) {
++      if (error.status === 401 && params.refreshRejectedOAuth) {
++        const renewed = await params.refreshRejectedOAuth(params.discoveryApiKey);
++        if (renewed && renewed !== params.discoveryApiKey) {
++          return buildOpenAICodexLiveProviderConfig({
++            ...params,
++            discoveryApiKey: renewed,
++            refreshRejectedOAuth: undefined,
++          });
++        }
++      }
+       return {
+         provider: { ...buildOpenAICodexStaticProviderConfig(), models: [] },
+         outcome: { provider: PROVIDER_ID, status: "auth-rejected" },
+@@ -299,7 +310,7 @@ export function buildOpenAIProviderCatalog(): Pick<
+         if (ctx.providerIds && !ctx.providerIds.includes(PROVIDER_ID)) {
+           return null;
+         }
+-        const auth = ctx.resolveProviderAuth(PROVIDER_ID);
++        const auth = ctx.resolveProviderAuth(PROVIDER_ID, { recoverRejectedOAuth: true });
+         if (isSIWCAuthFlow(auth.authFlow)) {
+           const { buildTokenSharingCatalog } = await import("./token-sharing-catalog.js");
+           return await buildTokenSharingCatalog({
+@@ -348,6 +359,11 @@ export function buildOpenAIProviderCatalog(): Pick<
+             await buildOpenAICodexLiveProviderConfig({
+               discoveryApiKey: runtimeAuth.apiKey,
+               accountId: metadata.accountId,
++              ...(runtimeAuth.mode === "oauth" &&
++              auth.profileId &&
++              runtimeAuth.profileId === auth.profileId
++                ? { refreshRejectedOAuth: auth.refreshRejectedOAuth }
++                : {}),
+             }),
+             runtimeAuth.profileId ?? auth.profileId,
+           );
+diff --git a/extensions/openai/openai-provider.codex-catalog.test.ts b/extensions/openai/openai-provider.codex-catalog.test.ts
+index 613e38c22feab833403528daafcde558184d9b6f..e49d86554ec42704a2d21da41d8da117ee79b48b 100644
+--- a/extensions/openai/openai-provider.codex-catalog.test.ts
++++ b/extensions/openai/openai-provider.codex-catalog.test.ts
+@@ -9,6 +9,7 @@ import { buildOpenAIProvider } from "./openai-provider.js";
+ import discoveryProvider from "./provider-discovery.js";
+ import {
+   mocks,
++  runCatalogWithFetchGuard,
+   buildOpenAICodexLiveProviderConfig,
+ } from "./test-support/live-catalog.test-support.js";
+ 
+@@ -241,6 +242,70 @@ describe("OpenAI ChatGPT OAuth catalog", () => {
+     }
+   });
+ 
++  it.each([
++    ["recovers from a 401", [401, 200], true, "ready"],
++    ["stops after a second 401", [401, 401], true, "auth-rejected"],
++    ["keeps a 403 terminal", [403], true, "auth-rejected"],
++    ["keeps a 401 terminal when the owner returns no credential", [401], false, "auth-rejected"],
++  ] as const)(
++    "selected OAuth account discovery %s",
++    async (_label, statuses, canRefresh, expectedOutcome) => {
++      const selected = "fixture-selected-access";
++      const rotated = "fixture-rotated-access";
++      const accountId = "fixture-selected-workspace";
++      const refreshRejectedOAuth = vi.fn(async (rejected: string) =>
++        canRefresh && rejected === selected ? rotated : undefined,
++      );
++      const requests: { url: string; sameAccount: boolean; expectedBearer: boolean }[] = [];
++      const result = await runCatalogWithFetchGuard({
++        auth: {
++          mode: "oauth",
++          apiKey: selected,
++          profileId: "openai:fixture",
++          source: "profile",
++          refreshRejectedOAuth,
++        },
++        accountId,
++        fetchGuard: async ({ url, init }) => {
++          const status = statuses[requests.length] ?? 500;
++          const headers = new Headers(init?.headers);
++          const expectedBearer = requests.length === 0 ? selected : rotated;
++          requests.push({
++            url,
++            sameAccount: headers.get("ChatGPT-Account-ID") === accountId,
++            expectedBearer: headers.get("authorization") === `Bearer ${expectedBearer}`,
++          });
++          return {
++            response:
++              status === 200 ? Response.json({ models: [] }) : new Response(null, { status }),
++            finalUrl: url,
++            release: async () => undefined,
++          };
++        },
++      });
++
++      const url = await resolveOpenAICodexModelsEndpoint();
++      expect(requests).toEqual(
++        statuses.map(() => ({
++          url,
++          sameAccount: true,
++          expectedBearer: true,
++        })),
++      );
++      expect(refreshRejectedOAuth.mock.calls.map(([rejected]) => rejected === selected)).toEqual(
++        statuses[0] === 401 ? [true] : [],
++      );
++      expect(result.outcomes).toEqual([
++        {
++          provider: "openai",
++          profileId: "openai:fixture",
++          status: expectedOutcome,
++          ...(expectedOutcome === "ready" ? { listedModelIds: [] } : {}),
++        },
++      ]);
++    },
++  );
++
+   it("rejects Platform-only aliases while preserving GPT-5.6 ChatGPT capabilities", async () => {
+     const fetchGuard: LiveModelCatalogFetchGuard = vi.fn(async () => ({
+       response: Response.json({
+diff --git a/extensions/openai/test-support/live-catalog.test-support.ts b/extensions/openai/test-support/live-catalog.test-support.ts
+index fabfe8b8822dab37ab824486395a6dc7bce637de..54207f8941293db016fb6445bcba1e901dd2b2ad 100644
+--- a/extensions/openai/test-support/live-catalog.test-support.ts
++++ b/extensions/openai/test-support/live-catalog.test-support.ts
+@@ -28,6 +28,7 @@ export async function runCatalogWithFetchGuard(params: {
+     discoveryApiKey?: string;
+     profileId?: string;
+     authFlow?: string;
++    refreshRejectedOAuth?: (rejectedAccess: string) => Promise<string | undefined>;
+     source: string;
+   };
+   accountId?: string;
+@@ -53,7 +54,10 @@ export async function runCatalogWithFetchGuard(params: {
+   });
+   try {
+     const result = await discoveryProvider.catalog?.run({
+-      resolveProviderAuth: () => params.auth,
++      resolveProviderAuth: (_provider: string, options?: { recoverRejectedOAuth?: true }) => {
++        const { refreshRejectedOAuth, ...auth } = params.auth;
++        return options?.recoverRejectedOAuth ? { ...auth, refreshRejectedOAuth } : auth;
++      },
+       resolveProviderApiKey: () => ({
+         apiKey: params.auth.apiKey,
+         discoveryApiKey: params.auth.discoveryApiKey,
+diff --git a/src/agents/models-config.providers.catalog-context.test.ts b/src/agents/models-config.providers.catalog-context.test.ts
+index 055714e02fb5916a540b8aa4add459602173d56b..841755d7ebf186e22abb038e821560c71636f595 100644
+--- a/src/agents/models-config.providers.catalog-context.test.ts
++++ b/src/agents/models-config.providers.catalog-context.test.ts
+@@ -400,3 +400,105 @@ it.each([true, false])(
+     }
+   },
+ );
++
++it.each([
++  "active",
++  "superseded",
++  "closed during refresh",
++  "rotated by peer",
++  "replaced account",
++  "rejected refresh",
++  "unknown original account",
++] as const)(
++  "binds rejected OAuth recovery to its selected catalog owner (%s)",
++  async (lifetime) => {
++    const agentDir = tempDirs.make("catalog-oauth-challenge-");
++    const profileId = "openai:selected";
++    const credential = {
++      ...createOAuthRefreshCredential({
++        provider: "openai",
++        access: "synthetic-challenged",
++        refresh: "synthetic-renewal",
++        expires: Date.now() + 3_600_000,
++      }),
++      accountId: lifetime === "unknown original account" ? undefined : "synthetic-account",
++    };
++    const store = createAuthProfileStoreFixture({ [profileId]: credential });
++    const config = {};
++    let active = true;
++    const refreshed = { ...credential, access: "synthetic-renewed" };
++    const resolver = vi.mocked(resolveApiKeyForProfile).mockImplementation(async (params) => {
++      expect(params).toMatchObject({
++        agentDir,
++        cfg: config,
++        profileId,
++        store,
++        forceRefresh: lifetime !== "rotated by peer",
++        allowProfileFallback: false,
++      });
++      expect(() =>
++        params.validateOAuthCredential?.({ ...refreshed, accountId: "replacement" }),
++      ).toThrow();
++      params.validateOAuthCredential?.(refreshed);
++      if (lifetime === "rejected refresh") {
++        throw new Error("Synthetic rejected refresh");
++      }
++      if (lifetime === "closed during refresh") {
++        active = false;
++      }
++      return {
++        apiKey: refreshed.access,
++        credential: refreshed,
++        profileId,
++        provider: "openai",
++        profileType: "oauth",
++        readCurrentCredential: null,
++      };
++    });
++    const prepared = await prepareProviderCatalogRun({
++      provider: {
++        id: "openai",
++        label: "OpenAI",
++        auth: [{ id: "oauth", label: "OAuth", kind: "oauth", run: async () => ({ profiles: [] }) }],
++      },
++      config,
++      agentDir,
++      authStore: store,
++      env: {},
++      isActive: () => active,
++      resolveProviderApiKey: () => ({ apiKey: undefined }),
++      resolveProviderAuth: () => ({
++        apiKey: undefined,
++        mode: "oauth",
++        source: "profile",
++        profileId,
++        discoveryApiKey: credential.access,
++      }),
++    });
++    const auth = prepared.resolveProviderAuth("openai", { recoverRejectedOAuth: true });
++    if (lifetime === "unknown original account") {
++      store.profiles[profileId] = { ...refreshed, accountId: "replacement" };
++      expect(auth.refreshRejectedOAuth).toBeUndefined();
++      expect(resolver).not.toHaveBeenCalled();
++      return;
++    }
++    const ordinary = prepared.resolveProviderAuth("openai");
++    expect(ordinary.refreshRejectedOAuth).toBeUndefined();
++    expect(ordinary.discoveryApiKey).toBe(credential.access);
++    expect(auth.refreshRejectedOAuth).toBeTypeOf("function");
++    if (lifetime === "superseded") {
++      active = false;
++    } else if (lifetime === "rotated by peer") {
++      store.profiles[profileId] = refreshed;
++    } else if (lifetime === "replaced account") {
++      store.profiles[profileId] = { ...refreshed, accountId: "replacement" };
++    }
++    expect(await auth.refreshRejectedOAuth?.(credential.access)).toBe(
++      lifetime === "active" || lifetime === "rotated by peer" ? refreshed.access : undefined,
++    );
++    expect(await auth.refreshRejectedOAuth?.(credential.access)).toBeUndefined();
++    expect(resolver).toHaveBeenCalledTimes(
++      lifetime === "superseded" || lifetime === "replaced account" ? 0 : 1,
++    );
++  },
++);
+diff --git a/src/agents/models-config.providers.discovery-auth.runtime.ts b/src/agents/models-config.providers.discovery-auth.runtime.ts
+index 7fa9e6a658b309ddaed42eb3cdfbba59885a248d..b4a7789121de1ff937adde7c1753fb1475aabe48 100644
+--- a/src/agents/models-config.providers.discovery-auth.runtime.ts
++++ b/src/agents/models-config.providers.discovery-auth.runtime.ts
+@@ -8,6 +8,11 @@ import { secretRefKey } from "../secrets/ref-contract.js";
+ import { resolveAuthProfileSecretOwnerId } from "../secrets/runtime-auth-profile-owner.js";
+ import { SecretSurfaceUnavailableError } from "../secrets/runtime-degraded-state.js";
+ import { hasUsableOAuthCredential } from "./auth-profiles/credential-state.js";
++import {
++  hasOAuthIdentity,
++  isSafeOAuthOwnerRefreshResult,
++  isSafeOAuthPostClaimSettlement,
++} from "./auth-profiles/oauth-shared.js";
+ import type { AuthProfileStore } from "./auth-profiles/types.js";
+ import type {
+   ProviderApiKeyResolver,
+@@ -183,9 +188,10 @@ export async function prepareProviderCatalogOAuthAuth(
+     failures.push({ profileId: auth.profileId, message });
+     failedAuthFlow = auth.authFlow;
+   }
++  let recoveryAttempted = false;
+   const resolvePreparedProviderAuth = (
+     requestedProvider?: string,
+-    options?: { oauthMarker?: string },
++    options?: { oauthMarker?: string; recoverRejectedOAuth?: true },
+   ) => {
+     const target = requestedProvider?.trim() || provider;
+     const auth = resolveProviderAuth(target, {
+@@ -207,13 +213,82 @@ export async function prepareProviderCatalogOAuthAuth(
+     }
+     // Refresh owns a separate store; the captured catalog snapshot can still
+     // contain the old token and grants. Carry both facts for this exact profile.
+-    return preparedProfile && auth.profileId === preparedProfile.profileId
+-      ? {
+-          ...auth,
+-          discoveryApiKey: preparedProfile.apiKey,
+-          authFlow: preparedProfile.authFlow,
++    if (preparedProfile && auth.profileId === preparedProfile.profileId) {
++      return {
++        ...auth,
++        discoveryApiKey: preparedProfile.apiKey,
++        authFlow: preparedProfile.authFlow,
++      };
++    }
++    const profileId = auth.profileId;
++    const credential = profileId && authStore.profiles[profileId];
++    if (
++      !options?.recoverRejectedOAuth ||
++      target !== provider ||
++      auth.mode !== "oauth" ||
++      auth.source !== "profile" ||
++      !profileId ||
++      !credential ||
++      credential.type !== "oauth" ||
++      credential.oauthRef ||
++      !hasOAuthIdentity(credential) ||
++      !credential.refresh?.trim()
++    ) {
++      return auth;
++    }
++    const ownsSelection = () => {
++      if (
++        !isActive() ||
++        resolveProviderAuth(target, { excludeProfileIds: failedProfileIds }).profileId !== profileId
++      ) {
++        return false;
++      }
++      const current = authStore.profiles[profileId];
++      return (
++        current?.type === "oauth" &&
++        (current.access === credential.access
++          ? isSafeOAuthOwnerRefreshResult(credential, current)
++          : isSafeOAuthPostClaimSettlement(credential, current))
++      );
++    };
++    return {
++      ...auth,
++      refreshRejectedOAuth: async (rejectedAccess: string) => {
++        if (recoveryAttempted || rejectedAccess !== credential.access || !ownsSelection()) {
++          return undefined;
++        }
++        recoveryAttempted = true;
++        try {
++          const current = authStore.profiles[profileId];
++          const { resolveApiKeyForProfile } = await import("./auth-profiles/oauth.js");
++          if (!ownsSelection()) {
++            return undefined;
++          }
++          const resolved = await resolveApiKeyForProfile({
++            cfg: config,
++            store: authStore,
++            profileId,
++            agentDir,
++            forceRefresh: current?.type === "oauth" && current.access === rejectedAccess,
++            allowProfileFallback: false,
++            validateOAuthCredential(candidate) {
++              if (!isSafeOAuthOwnerRefreshResult(credential, candidate)) {
++                throw new Error("Selected catalog OAuth account changed during refresh");
++              }
++            },
++          });
++          return ownsSelection() &&
++            resolved?.profileId === profileId &&
++            resolved.credential?.type === "oauth" &&
++            resolved.apiKey !== rejectedAccess
++            ? resolved.apiKey
++            : undefined;
++        } catch {
++          // Discovery keeps the original rejection when its credential owner cannot renew.
++          return undefined;
+         }
+-      : auth;
++      },
++    };
+   };
+   return { resolveProviderAuth: resolvePreparedProviderAuth, failures };
+ }
+diff --git a/src/plugins/provider-catalog.types.ts b/src/plugins/provider-catalog.types.ts
+index 21734f88e805e0759c081badcc84fc603428e00e..876d16663fee21e4b73be22d296d25f3b16f730f 100644
+--- a/src/plugins/provider-catalog.types.ts
++++ b/src/plugins/provider-catalog.types.ts
+@@ -36,8 +36,12 @@ export type ProviderCatalogContext = {
+     providerId?: string,
+     options?: {
+       oauthMarker?: string;
++      /** A catalog may renew its already selected account once after a 401. */
++      recoverRejectedOAuth?: true;
+     },
+-  ) => ReturnType<ProviderAuthResolver>;
++  ) => ReturnType<ProviderAuthResolver> & {
++    refreshRejectedOAuth?: (rejectedAccess: string) => Promise<string | undefined>;
++  };
+ };
+ 
+ export type ProviderCatalogResult =

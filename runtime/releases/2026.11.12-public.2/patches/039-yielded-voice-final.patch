@@ -1,0 +1,2861 @@
+diff --git a/extensions/discord/src/voice/ingress.test.ts b/extensions/discord/src/voice/ingress.test.ts
+index aa70dc14eafffbc3d1b318ed705c4e7ad04ec0db..8d331c35677615bae4c1ab9c1a7b58f9f1d900b3 100644
+--- a/extensions/discord/src/voice/ingress.test.ts
++++ b/extensions/discord/src/voice/ingress.test.ts
+@@ -111,7 +111,7 @@ describe("Discord voice ingress execution correlation", () => {
+     if (fail) {
+       await expect(turn).rejects.toThrow("Agent turn failed");
+     } else {
+-      await expect(turn).resolves.toBe("Voice changed.");
++      await expect(turn).resolves.toEqual({ text: "Voice changed.", completion: "other" });
+     }
+     expect(release).toHaveBeenCalledOnce();
+   });
+diff --git a/extensions/discord/src/voice/ingress.ts b/extensions/discord/src/voice/ingress.ts
+index e2732c6dc72fbf82fa07d40286d6cb1ecb63418a..4c82c15451a8faab100bf6253225064a2462e671 100644
+--- a/extensions/discord/src/voice/ingress.ts
++++ b/extensions/discord/src/voice/ingress.ts
+@@ -7,6 +7,7 @@ import {
+ } from "openclaw/plugin-sdk/realtime-voice";
+ import { createSubsystemLogger, type RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
+ import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
++import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
+ import type { Client } from "../internal/discord.js";
+ import { formatMention } from "../mentions.js";
+ import { normalizeDiscordSlug } from "../monitor/allow-list.js";
+@@ -15,7 +16,12 @@ import type { DiscordLivePolicyReader } from "../monitor/live-policy.js";
+ import { getDiscordRuntime } from "../runtime.js";
+ import { authorizeDiscordVoiceIngress } from "./access.js";
+ import { resolveDiscordGuildVoiceConfig } from "./config.js";
+-import type { VoiceRealtimeSpeakerContext, VoiceSessionEntry } from "./session.js";
++import type {
++  VoiceAgentTurnResult,
++  VoiceRequesterFinalBinding,
++  VoiceRealtimeSpeakerContext,
++  VoiceSessionEntry,
++} from "./session.js";
+ import type { DiscordVoiceSpeakerContextResolver } from "./speaker-context.js";
+ 
+ const DISCORD_VOICE_MESSAGE_PROVIDER = "discord-voice";
+@@ -23,6 +29,7 @@ const DISCORD_VOICE_MESSAGE_PROVIDER = "discord-voice";
+ const logger = createSubsystemLogger("discord/voice");
+ 
+ export type DiscordVoiceIngressContext = VoiceRealtimeSpeakerContext & {
++  isSpeakerPresent?: () => boolean;
+   isCurrent?: () => boolean;
+ };
+ 
+@@ -98,8 +105,9 @@ export async function runDiscordVoiceAgentTurn(params: {
+   context: DiscordVoiceIngressContext;
+   toolsAllow?: string[];
+   voiceSelection?: RealtimeVoiceSelectionHandle;
++  requesterFinal?: VoiceRequesterFinalBinding;
+   signal?: AbortSignal;
+-}): Promise<string | null> {
++}): Promise<VoiceAgentTurnResult | null> {
+   const { context } = params;
+   if (
+     params.entry.captureOnly ||
+@@ -151,22 +159,46 @@ export async function runDiscordVoiceAgentTurn(params: {
+         ...(params.signal ? { abortSignal: params.signal } : {}),
+       },
+       params.runtime,
++      ...(params.requesterFinal ? ([{ requesterFinal: params.requesterFinal }] as const) : []),
+     );
+   } finally {
+     unbind?.();
+   }
+   const payloads = result.payloads ?? [];
+-  const text = payloads
++  if (result.meta?.yielded === true) {
++    const acknowledgment = normalizeOptionalString(result.meta.yieldAcknowledgment);
++    return {
++      completion: "pending",
++      text: acknowledgment
++        ? truncateUtf16Safe(acknowledgment.replaceAll(/\s+/g, " "), 500)
++        : "I started that work and will share the result when it is ready.",
++    };
++  }
++  const terminal =
++    result.meta?.terminalReply?.disposition === "visible" &&
++    !result.meta.continuationPending &&
++    !result.meta.aborted &&
++    !result.meta.error &&
++    !payloads.some((payload) => payload.isError === true);
++  // The native snapshot proves disposition but bounds its text to 4096 chars.
++  // Command payload projection omits reasoning/commentary lane metadata. Use
++  // the producer's full final text instead of reconstructing it from that list.
++  const finalText = terminal ? result.meta.finalAssistantVisibleText?.trim() : undefined;
++  const payloadText = payloads
+     .map((payload) => payload.text)
+-    .filter((entry) => entry?.trim())
++    .filter((entry) => typeof entry === "string" && entry.trim())
+     .join("\n")
+     .trim();
++  const text = finalText || payloadText;
+   if (!text) {
+     logger.info(
+       `discord voice: agent turn produced no speakable payloads guild=${params.entry.guildId} channel=${params.entry.channelId} voiceSession=${params.entry.voiceSessionKey} supervisorSession=${params.entry.route.sessionKey} agent=${params.entry.route.agentId} user=${params.userId} ${summarizeAgentTurnPayloads(payloads)}`,
+     );
+   }
+-  return text;
++  return {
++    text,
++    completion: result.meta?.continuationPending ? "pending" : finalText ? "final" : "other",
++  };
+ }
+ 
+ export async function resolveDiscordVoiceRealtimeAgentContext(params: {
+diff --git a/extensions/discord/src/voice/membership.ts b/extensions/discord/src/voice/membership.ts
+index 53c2d9613ff3a8862ab055123a1f0336e7be29fa..24169ba019485a3d19f763c5619e9fd736b890a6 100644
+--- a/extensions/discord/src/voice/membership.ts
++++ b/extensions/discord/src/voice/membership.ts
+@@ -20,6 +20,7 @@ type DiscordVoiceMembershipState = {
+   inferredUserIds: Set<string>;
+   botUserId?: string;
+   active: boolean;
++  hasRoster: boolean;
+   revision: number;
+ };
+ 
+@@ -34,22 +35,27 @@ export class DiscordVoiceMembershipTracker {
+ 
+   activate(entry: VoiceSessionEntry, botUserId?: string): void {
+     const voiceStates = this.listStates(entry);
+-    if (!voiceStates) {
++    const previousState = this.states.get(entry);
++    if (previousState?.active && !voiceStates) {
+       return;
+     }
+-    const previousState = this.states.get(entry);
+     if (previousState?.active) {
+       previousState.active = false;
+       previousState.revision += 1;
+     }
+-    const roster = collectDiscordVoiceParticipants({ states: voiceStates, botUserId });
+     const state: DiscordVoiceMembershipState = {
+       inferredUserIds: new Set(),
+       botUserId,
+       active: true,
++      hasRoster: voiceStates !== null,
+       revision: 0,
+     };
+     this.states.set(entry, state);
++    // Received audio can establish presence before Discord supplies its roster.
++    if (!voiceStates) {
++      return;
++    }
++    const roster = collectDiscordVoiceParticipants({ states: voiceStates, botUserId });
+     const initialLines = formatDiscordVoiceParticipantStateLines(roster);
+     if (this.publish(entry, this.initialRosterEvent(entry, initialLines))) {
+       logger.info(
+@@ -93,6 +99,9 @@ export class DiscordVoiceMembershipTracker {
+     state.active = false;
+     state.revision += 1;
+     this.states.delete(entry);
++    if (!state.hasRoster) {
++      return;
++    }
+     if (
+       !this.publish(
+         entry,
+@@ -120,6 +129,15 @@ export class DiscordVoiceMembershipTracker {
+     });
+   }
+ 
++  hasParticipant(entry: VoiceSessionEntry, userId: string): boolean {
++    const state = this.states.get(entry);
++    return Boolean(
++      state?.active &&
++      (state.inferredUserIds.has(userId) ||
++        this.listStates(entry)?.some((voice) => voice.user_id === userId)),
++    );
++  }
++
+   notePresent(entry: VoiceSessionEntry, userId: string): void {
+     const state = this.states.get(entry);
+     const normalizedUserId = userId.trim();
+@@ -183,6 +201,9 @@ export class DiscordVoiceMembershipTracker {
+     participant: Parameters<typeof formatDiscordVoiceParticipantStateLine>[0],
+     action: "inferred-present" | "joined" | "left",
+   ): void {
++    if (!state.hasRoster) {
++      return;
++    }
+     const rosterLines = formatDiscordVoiceParticipantStateLines(
+       collectDiscordVoiceParticipants({
+         states: this.listStates(entry) ?? [],
+diff --git a/extensions/discord/src/voice/participant-context.ts b/extensions/discord/src/voice/participant-context.ts
+index 4c2935883cfdb9ccdb5d2355e35a5438e2fdf2df..f2f9f173dd6392445d2c58d1803ff3442eb00fd2 100644
+--- a/extensions/discord/src/voice/participant-context.ts
++++ b/extensions/discord/src/voice/participant-context.ts
+@@ -205,7 +205,10 @@ export async function resolveDiscordVoiceParticipantLines(params: {
+ }
+ 
+ export async function resolveDiscordVoiceIngressContextWithParticipants(
+-  params: Parameters<typeof resolveDiscordVoiceIngressContext>[0] & { botUserId?: string },
++  params: Parameters<typeof resolveDiscordVoiceIngressContext>[0] & {
++    botUserId?: string;
++    isSpeakerPresent?: () => boolean;
++  },
+ ): Promise<DiscordVoiceIngressContext | null> {
+   // Finish descriptive lookups before checking the speaker's current roles.
+   const states = listDiscordVoiceParticipantStates({
+@@ -235,12 +238,15 @@ export async function resolveDiscordVoiceIngressContextWithParticipants(
+   if (!context || context.isCurrent?.() === false) {
+     return null;
+   }
++  const admitted = params.isSpeakerPresent
++    ? { ...context, isSpeakerPresent: params.isSpeakerPresent }
++    : context;
+   return rosterPrompt
+     ? {
+-        ...context,
++        ...admitted,
+         extraSystemPrompt: [context.extraSystemPrompt?.trim(), rosterPrompt]
+           .filter((part): part is string => Boolean(part))
+           .join("\n\n"),
+       }
+-    : context;
++    : admitted;
+ }
+diff --git a/extensions/discord/src/voice/realtime-consult-delivery.ts b/extensions/discord/src/voice/realtime-consult-delivery.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8da375cfa85108b4d637a4ab58f6132e6ac4a271
+--- /dev/null
++++ b/extensions/discord/src/voice/realtime-consult-delivery.ts
+@@ -0,0 +1,127 @@
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
++import type { RealtimeVoiceBridgeSession } from "openclaw/plugin-sdk/realtime-voice";
++import type {
++  AgentProxyConsultResult,
++  AgentProxyConsultState,
++  AgentProxyProviderDelivery,
++  DiscordRealtimeConsultParams,
++} from "./realtime-consult-state.js";
++import type { DiscordRealtimePlaybackPort } from "./realtime-playback.js";
++
++export const DISCORD_REALTIME_FALLBACK_TEXT =
++  "I hit an error while checking that. Please try again.";
++
++export const CANCELLED_CONSULT_RESULT = {
++  status: "cancelled",
++  message: "OpenClaw cancelled this consult before completion. Do not restart it.",
++};
++
++export function beginAgentProxyProviderDelivery(
++  providerDeliveries: Map<AgentProxyConsultState, Set<AgentProxyProviderDelivery>>,
++  state: AgentProxyConsultState,
++): AgentProxyProviderDelivery {
++  const delivery = { ...createDeferred<void>(), submissionStarted: false };
++  const deliveries = providerDeliveries.get(state) ?? new Set<AgentProxyProviderDelivery>();
++  deliveries.add(delivery);
++  providerDeliveries.set(state, deliveries);
++  return delivery;
++}
++
++export function settleAgentProxyProviderDelivery(
++  providerDeliveries: Map<AgentProxyConsultState, Set<AgentProxyProviderDelivery>>,
++  state: AgentProxyConsultState,
++  delivery: AgentProxyProviderDelivery,
++): void {
++  delivery.resolve();
++  const deliveries = providerDeliveries.get(state);
++  deliveries?.delete(delivery);
++  if (deliveries?.size === 0) {
++    providerDeliveries.delete(state);
++  }
++}
++
++export async function submitTerminalRealtimeToolResult(
++  callId: string,
++  session: RealtimeVoiceBridgeSession,
++  result: Record<string, string>,
++): Promise<void> {
++  // Providers without suppressed results still need a terminal result; the payload tells the
++  // model not to repeat audio that Discord already played or restart cancelled work.
++  if (session.bridge.supportsToolResultSuppression === false) {
++    await session.submitToolResult(callId, result);
++    return;
++  }
++  await session.submitToolResult(callId, result, { suppressResponse: true });
++}
++
++export async function submitAgentProxyConsultResult(
++  callId: string,
++  session: RealtimeVoiceBridgeSession,
++  result: AgentProxyConsultResult,
++  alreadyDelivered = false,
++): Promise<void> {
++  if ("status" in result) {
++    await submitTerminalRealtimeToolResult(callId, session, CANCELLED_CONSULT_RESULT);
++  } else if (alreadyDelivered || ("suppressResponse" in result && result.suppressResponse)) {
++    await submitTerminalRealtimeToolResult(callId, session, {
++      status: "already_delivered",
++      message: "OpenClaw already delivered this answer to Discord voice. Do not repeat it.",
++    });
++  } else {
++    await session.submitToolResult(callId, result);
++  }
++}
++
++export function deliverDetachedAgentProxyConsultResult(
++  state: AgentProxyConsultState,
++  playback: DiscordRealtimePlaybackPort,
++): void {
++  const result = state.result;
++  if (state.delivery !== "detached" || !result) {
++    return;
++  }
++  state.delivery = "status" in result ? "retired" : "playback";
++  if (!("status" in result)) {
++    playback.deliverRetainedSpeech("text" in result ? result.text : DISCORD_REALTIME_FALLBACK_TEXT);
++  }
++}
++
++export function clearAgentProxyProviderConsultState(
++  params: Pick<DiscordRealtimeConsultParams, "harness" | "playback" | "providerEpoch">,
++  providerDeliveries: Map<AgentProxyConsultState, Set<AgentProxyProviderDelivery>>,
++  preservePendingSpeech = false,
++): void {
++  const states = new Set([
++    ...params.harness.forcedConsults
++      .handles()
++      .flatMap((handle) => (handle.context ? [handle.context] : [])),
++    ...providerDeliveries.keys(),
++  ]);
++  for (const state of states) {
++    if (state.delivery === "forced-pending" || state.delivery === "provider-pending") {
++      const submissions = providerDeliveries.get(state);
++      if (
++        preservePendingSpeech &&
++        Array.from(submissions ?? []).some((delivery) => delivery.submissionStarted)
++      ) {
++        // A submission may already have reached the old provider; replay could duplicate speech.
++        state.delivery = "provider";
++        continue;
++      }
++      state.delivery =
++        preservePendingSpeech && state.providerEpoch === params.providerEpoch()
++          ? "detached"
++          : "retired";
++      deliverDetachedAgentProxyConsultResult(state, params.playback);
++    } else if (!preservePendingSpeech && state.delivery === "detached") {
++      state.delivery = "retired";
++    }
++  }
++  for (const deliveries of providerDeliveries.values()) {
++    for (const delivery of deliveries) {
++      delivery.resolve();
++    }
++  }
++  providerDeliveries.clear();
++  params.harness.forcedConsults.clear();
++}
+diff --git a/extensions/discord/src/voice/realtime-consult-state.ts b/extensions/discord/src/voice/realtime-consult-state.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..80bac24fa869cc197f56dc42622d1150e550c759
+--- /dev/null
++++ b/extensions/discord/src/voice/realtime-consult-state.ts
+@@ -0,0 +1,60 @@
++import type { createDeferred } from "openclaw/plugin-sdk/extension-shared";
++import type {
++  buildRealtimeVoiceAgentErrorProviderResult,
++  RealtimeVoiceAgentConsultToolPolicy,
++  RealtimeVoiceForcedConsultHandle,
++  RealtimeVoiceSessionHarness,
++  RealtimeVoiceWakeNamePolicy,
++} from "openclaw/plugin-sdk/realtime-voice";
++import type { DiscordVoiceIngressContext } from "./ingress.js";
++import type { DiscordRealtimePlaybackPort } from "./realtime-playback.js";
++import type { DiscordRealtimeSpeakerContext, DiscordRealtimeTurns } from "./realtime-turns.js";
++import type {
++  VoiceAgentTurnResult,
++  VoiceRealtimeAgentTurnParams,
++  VoiceSessionEntry,
++} from "./session.js";
++
++export type AgentProxyConsultResult =
++  | { text: string; suppressResponse?: true }
++  | ReturnType<typeof buildRealtimeVoiceAgentErrorProviderResult>;
++
++export type AgentProxyProviderDelivery = ReturnType<typeof createDeferred<void>> & {
++  submissionStarted: boolean;
++};
++
++export type AgentProxyConsultState = {
++  speaker: DiscordRealtimeSpeakerContext;
++  providerEpoch: number;
++  delivery:
++    | "provider-pending"
++    | "provider"
++    | "forced-pending"
++    | "playback"
++    | "detached"
++    | "retired";
++  promise?: Promise<AgentProxyConsultResult>;
++  result?: AgentProxyConsultResult;
++  requesterFinalAccepted?: boolean;
++};
++
++export type AgentProxyConsultHandle = RealtimeVoiceForcedConsultHandle<AgentProxyConsultState>;
++
++export type DiscordRealtimeConsultParams = {
++  accountId: string;
++  consultPolicy: () => "auto" | "always";
++  consultToolPolicy: () => RealtimeVoiceAgentConsultToolPolicy;
++  consultToolsAllow: () => string[] | undefined;
++  debounceMs: () => number | undefined;
++  entry: VoiceSessionEntry;
++  harness: RealtimeVoiceSessionHarness<AgentProxyConsultState>;
++  isAgentProxy: () => boolean;
++  playback: DiscordRealtimePlaybackPort;
++  providerEpoch: () => number;
++  runAgentTurn: (params: VoiceRealtimeAgentTurnParams) => Promise<VoiceAgentTurnResult>;
++  resolveSpeakerContext: (userId: string) => Promise<DiscordVoiceIngressContext | null>;
++  stopped: () => boolean;
++  turns: DiscordRealtimeTurns;
++  usesRealtimeAgentHandoff: () => boolean;
++  wakeNamePolicy: () => RealtimeVoiceWakeNamePolicy;
++};
+diff --git a/extensions/discord/src/voice/realtime-consults.requester-final.test.ts b/extensions/discord/src/voice/realtime-consults.requester-final.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..608c3c7988e5bc02538764d047e385a68c5bbbea
+--- /dev/null
++++ b/extensions/discord/src/voice/realtime-consults.requester-final.test.ts
+@@ -0,0 +1,120 @@
++import { describe, expect, it, vi } from "vitest";
++import { DiscordRealtimeConsults } from "./realtime-consults.js";
++import type { VoiceRequesterFinalBinding, VoiceRealtimeAgentTurnParams } from "./session.js";
++
++function fixture() {
++  let current = true;
++  let providerEpoch = 1;
++  let owner = true;
++  let present = true;
++  let binding: VoiceRequesterFinalBinding | undefined;
++  const speaker = {
++    userId: "verified-speaker",
++    speakerLabel: "Alice",
++    senderIsOwner: true,
++    actionHandoff: true,
++  };
++  const revoke = vi.fn();
++  const enqueueExactSpeechMessage = vi.fn();
++  const deliverRetainedSpeech = vi.fn();
++  const params = {
++    accountId: "account",
++    consultPolicy: () => "auto",
++    consultToolPolicy: () => "owner",
++    consultToolsAllow: () => undefined,
++    debounceMs: () => 0,
++    entry: { sessionLifecycle: { status: "active" }, captureOnly: false },
++    harness: { forcedConsults: { handles: () => [], clear: vi.fn() } },
++    isAgentProxy: () => false,
++    playback: { enqueueExactSpeechMessage, deliverRetainedSpeech },
++    providerEpoch: () => providerEpoch,
++    runAgentTurn: vi.fn(async (turn: VoiceRealtimeAgentTurnParams) => {
++      binding = turn.requesterFinal;
++      binding?.onRegistration?.({ revoke });
++      return { text: "I am checking the records.", completion: "pending" };
++    }),
++    resolveSpeakerContext: vi.fn(async () => ({
++      ...speaker,
++      senderIsOwner: owner,
++      isCurrent: () => current,
++      isSpeakerPresent: () => present,
++    })),
++    stopped: () => !current,
++    turns: { consumePendingSpeakerContext: () => speaker },
++    usesRealtimeAgentHandoff: () => true,
++    wakeNamePolicy: () => "always",
++  } as unknown as ConstructorParameters<typeof DiscordRealtimeConsults>[0];
++  const consults = new DiscordRealtimeConsults(params);
++  return {
++    consults,
++    params,
++    revoke,
++    enqueueExactSpeechMessage,
++    deliverRetainedSpeech,
++    binding: () => binding!,
++    leave: () => {
++      present = false;
++    },
++    changeOwner: () => {
++      owner = false;
++    },
++    replaceProvider: () => {
++      providerEpoch += 1;
++    },
++    stop: () => {
++      current = false;
++    },
++  };
++}
++
++describe("native requester final delivery to Discord voice", () => {
++  it("retains admitted task custody after an acknowledgment and speaks its final once", async () => {
++    const f = fixture();
++    expect(await f.consults.runAgentConsult({ prompt: "Delegate the records check" })).toEqual({
++      text: "I am checking the records.",
++    });
++    expect(f.consults.isIdle()).toBe(false);
++    expect(f.binding().append("The recorded revision is abc123.")).toBe(true);
++    expect(f.binding().append("Duplicate final")).toBe(false);
++    await vi.waitFor(() =>
++      expect(f.enqueueExactSpeechMessage).toHaveBeenCalledWith("The recorded revision is abc123."),
++    );
++    expect(f.params.resolveSpeakerContext).toHaveBeenCalledWith("verified-speaker");
++    f.binding().onSettled?.();
++    await vi.waitFor(() => expect(f.consults.isIdle()).toBe(true));
++    f.consults.close();
++  });
++
++  it.each(["authorization", "provider", "closed", "speaker leaves"] as const)(
++    "does not speak a final after %s changes",
++    async (change) => {
++      const f = fixture();
++      await f.consults.runAgentConsult({ prompt: "Delegate the records check" });
++      if (change === "authorization") {
++        f.changeOwner();
++      } else if (change === "speaker leaves") {
++        f.leave();
++      } else if (change === "provider") {
++        f.replaceProvider();
++      } else {
++        f.consults.close();
++      }
++      const accepted = f.binding().append("Private result");
++      if (change === "authorization" || change === "speaker leaves") {
++        expect(accepted).toBe(true);
++      } else {
++        expect(accepted).toBe(false);
++      }
++      await new Promise<void>((resolve) => {
++        setImmediate(resolve);
++      });
++      expect(f.enqueueExactSpeechMessage).not.toHaveBeenCalled();
++      expect(f.deliverRetainedSpeech).not.toHaveBeenCalled();
++      if (change === "closed") {
++        expect(f.revoke).toHaveBeenCalledOnce();
++      }
++      f.binding().onSettled?.();
++      f.consults.close();
++    },
++  );
++});
+diff --git a/extensions/discord/src/voice/realtime-consults.ts b/extensions/discord/src/voice/realtime-consults.ts
+index e6fabdf97d0e1ddc04f16d6c8968fcd87863793e..36f8a09a40cfa8e7d1287430235308aae676036c 100644
+--- a/extensions/discord/src/voice/realtime-consults.ts
++++ b/extensions/discord/src/voice/realtime-consults.ts
+@@ -7,14 +7,10 @@ import {
+   createRealtimeVoiceAgentTalkbackQueue,
+   REALTIME_VOICE_AGENT_CONSULT_TOOL_NAME,
+   REALTIME_VOICE_AGENT_CONTROL_TOOL_NAME,
+-  type RealtimeVoiceAgentConsultToolPolicy,
+   type RealtimeVoiceAgentConsultRunner,
+   type RealtimeVoiceAgentTalkbackQueue,
+   type RealtimeVoiceBridgeSession,
+-  type RealtimeVoiceForcedConsultHandle,
+-  type RealtimeVoiceSessionHarness,
+   type RealtimeVoiceToolCallEvent,
+-  type RealtimeVoiceWakeNamePolicy,
+ } from "openclaw/plugin-sdk/realtime-voice";
+ import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+ import {
+@@ -22,50 +18,39 @@ import {
+   logDiscordVoiceAgentControlResult,
+   maybeControlDiscordVoiceAgentRun,
+ } from "./agent-control.js";
+-import type { DiscordVoiceIngressContext } from "./ingress.js";
+ import { formatVoiceIngressPrompt } from "./prompt.js";
+-import type { DiscordRealtimePlaybackPort } from "./realtime-playback.js";
+-import type { DiscordRealtimeSpeakerContext, DiscordRealtimeTurns } from "./realtime-turns.js";
++import {
++  beginAgentProxyProviderDelivery,
++  CANCELLED_CONSULT_RESULT,
++  clearAgentProxyProviderConsultState,
++  deliverDetachedAgentProxyConsultResult,
++  DISCORD_REALTIME_FALLBACK_TEXT,
++  settleAgentProxyProviderDelivery,
++  submitAgentProxyConsultResult,
++} from "./realtime-consult-delivery.js";
++import type {
++  AgentProxyConsultHandle,
++  AgentProxyConsultResult,
++  AgentProxyConsultState,
++  AgentProxyProviderDelivery,
++  DiscordRealtimeConsultParams,
++} from "./realtime-consult-state.js";
++import type { DiscordRealtimeSpeakerContext } from "./realtime-turns.js";
+ import { isDiscordRealtimeSpeakerContext } from "./realtime-turns.js";
+-import type { VoiceRealtimeAgentTurnParams, VoiceSessionEntry } from "./session.js";
++import type { VoiceAgentTurnResult } from "./session.js";
+ import { logVoiceVerbose } from "./session.js";
+ 
+ const logger = createSubsystemLogger("discord/voice");
+ const DISCORD_REALTIME_TALKBACK_DEBOUNCE_MS = 350;
+-const DISCORD_REALTIME_FALLBACK_TEXT = "I hit an error while checking that. Please try again.";
+ const DISCORD_REALTIME_FORCED_CONSULT_FALLBACK_DELAY_MS = 200;
+ 
+-const CANCELLED_CONSULT_RESULT = {
+-  status: "cancelled",
+-  message: "OpenClaw cancelled this consult before completion. Do not restart it.",
+-} satisfies AgentProxyConsultResult;
+-
+-type AgentProxyConsultResult =
+-  | { text: string }
+-  | ReturnType<typeof buildRealtimeVoiceAgentErrorProviderResult>;
+-
+-type AgentProxyProviderDelivery = ReturnType<typeof createDeferred<void>> & {
+-  submissionStarted: boolean;
+-};
+-
+-export type AgentProxyConsultState = {
+-  speaker: DiscordRealtimeSpeakerContext;
+-  providerEpoch: number;
+-  delivery:
+-    | "provider-pending"
+-    | "provider"
+-    | "forced-pending"
+-    | "playback"
+-    | "detached"
+-    | "retired";
+-  promise?: Promise<AgentProxyConsultResult>;
+-  result?: AgentProxyConsultResult;
+-};
+-
+-type AgentProxyConsultHandle = RealtimeVoiceForcedConsultHandle<AgentProxyConsultState>;
++export type { AgentProxyConsultState } from "./realtime-consult-state.js";
+ 
+ export class DiscordRealtimeConsults {
+   private talkback: RealtimeVoiceAgentTalkbackQueue;
++  private readonly requesterFinalBindings = new Set<{ revoke: () => void }>();
++  private pendingFinalDeliveries = 0;
++  private finalDeliveryClosed = false;
+   private detachedProviderEpoch: number | undefined;
+   // Pending deliveries outlive the coordinator's recent-result dedupe window.
+   private readonly providerDeliveries = new Map<
+@@ -73,48 +58,41 @@ export class DiscordRealtimeConsults {
+     Set<AgentProxyProviderDelivery>
+   >();
+ 
+-  constructor(
+-    private readonly params: {
+-      accountId: string;
+-      consultPolicy: () => "auto" | "always";
+-      consultToolPolicy: () => RealtimeVoiceAgentConsultToolPolicy;
+-      consultToolsAllow: () => string[] | undefined;
+-      debounceMs: () => number | undefined;
+-      entry: VoiceSessionEntry;
+-      harness: RealtimeVoiceSessionHarness<AgentProxyConsultState>;
+-      isAgentProxy: () => boolean;
+-      playback: DiscordRealtimePlaybackPort;
+-      providerEpoch: () => number;
+-      runAgentTurn: (params: VoiceRealtimeAgentTurnParams) => Promise<string>;
+-      resolveSpeakerContext: (userId: string) => Promise<DiscordVoiceIngressContext | null>;
+-      stopped: () => boolean;
+-      turns: DiscordRealtimeTurns;
+-      usesRealtimeAgentHandoff: () => boolean;
+-      wakeNamePolicy: () => RealtimeVoiceWakeNamePolicy;
+-    },
+-  ) {
++  constructor(private readonly params: DiscordRealtimeConsultParams) {
+     this.talkback = this.createTalkbackQueue();
+   }
+ 
+   close(preservePendingSpeech = false): void {
++    this.finalDeliveryClosed = !preservePendingSpeech;
++    if (!preservePendingSpeech) {
++      this.revokeRequesterFinalBindings();
++    }
+     this.detachedProviderEpoch = preservePendingSpeech ? this.params.providerEpoch() : undefined;
+     this.talkback.close();
+-    this.clearProviderConsultState(preservePendingSpeech);
++    clearAgentProxyProviderConsultState(
++      this.params,
++      this.providerDeliveries,
++      preservePendingSpeech,
++    );
+   }
+ 
+   isIdle(): boolean {
+     return (
+       this.talkback.isIdle() &&
++      this.requesterFinalBindings.size === 0 &&
++      this.pendingFinalDeliveries === 0 &&
+       this.providerDeliveries.size === 0 &&
+       this.params.harness.forcedConsults.handles().every((handle) => handle.context?.result)
+     );
+   }
+ 
+   resetProviderContinuity(): void {
++    this.finalDeliveryClosed = false;
++    this.revokeRequesterFinalBindings();
+     this.detachedProviderEpoch = undefined;
+     this.talkback.close();
+     this.talkback = this.createTalkbackQueue();
+-    this.clearProviderConsultState();
++    clearAgentProxyProviderConsultState(this.params, this.providerDeliveries);
+   }
+ 
+   async runAgentConsult(
+@@ -131,7 +109,7 @@ export class DiscordRealtimeConsults {
+     if (!context) {
+       throw new Error("No Discord speaker context available");
+     }
+-    const text = await this.runAgentTurn({
++    const result = await this.runAgentTurn({
+       context,
+       message: request.prompt,
+       signal: request.signal,
+@@ -140,7 +118,7 @@ export class DiscordRealtimeConsults {
+     if (this.params.stopped() && this.detachedProviderEpoch === undefined) {
+       throw new Error("Discord realtime speaker session is closed");
+     }
+-    return { text };
++    return result;
+   }
+ 
+   async handleToolCall(
+@@ -197,7 +175,7 @@ export class DiscordRealtimeConsults {
+       nativeConsult.kind === "already_delivered" &&
+       this.params.harness.forcedConsults.isCancelled(nativeConsult.handle)
+     ) {
+-      await this.submitAgentProxyConsultResult(callId, session, CANCELLED_CONSULT_RESULT);
++      await submitAgentProxyConsultResult(callId, session, CANCELLED_CONSULT_RESULT);
+       return;
+     }
+     const pendingConsult = nativeConsult.kind === "pending" ? nativeConsult.handle : undefined;
+@@ -249,11 +227,11 @@ export class DiscordRealtimeConsults {
+       return;
+     }
+     state.delivery = "provider-pending";
+-    const delivery = this.beginProviderDelivery(state);
++    const delivery = beginAgentProxyProviderDelivery(this.providerDeliveries, state);
+     try {
+       const result = await this.trackAgentProxyConsult(
+         recent,
+-        this.runAgentTurn({ context, message: consultMessage, deliveryOwner: "consult" }),
++        this.runAgentTurn({ context, message: consultMessage, deliveryOwner: "consult", recent }),
+       );
+       if (this.params.stopped() || providerEpoch !== this.params.providerEpoch()) {
+         return;
+@@ -262,12 +240,12 @@ export class DiscordRealtimeConsults {
+         logger.warn(`discord voice: realtime consult failed call=${callId}`);
+       }
+       delivery.submissionStarted = true;
+-      await this.submitAgentProxyConsultResult(callId, session, result);
++      await submitAgentProxyConsultResult(callId, session, result);
+       if (state.delivery === "provider-pending") {
+         state.delivery = "provider";
+       }
+     } finally {
+-      this.settleProviderDelivery(state, delivery);
++      settleAgentProxyProviderDelivery(this.providerDeliveries, state, delivery);
+     }
+   }
+ 
+@@ -348,17 +326,15 @@ export class DiscordRealtimeConsults {
+       fallbackText: DISCORD_REALTIME_FALLBACK_TEXT,
+       consult: async ({ question, responseStyle, metadata }) => {
+         const context = isDiscordRealtimeSpeakerContext(metadata) ? metadata : undefined;
+-        return {
+-          text: await this.runAgentTurn({
+-            context,
+-            message: formatVoiceIngressPrompt(
+-              [question, responseStyle ? `Spoken style: ${responseStyle}` : undefined]
+-                .filter(Boolean)
+-                .join("\n\n"),
+-              context?.speakerLabel ?? "Discord voice speaker",
+-            ),
+-          }),
+-        };
++        return await this.runAgentTurn({
++          context,
++          message: formatVoiceIngressPrompt(
++            [question, responseStyle ? `Spoken style: ${responseStyle}` : undefined]
++              .filter(Boolean)
++              .join("\n\n"),
++            context?.speakerLabel ?? "Discord voice speaker",
++          ),
++        });
+       },
+       deliver: (text) => this.params.playback.enqueueExactSpeechMessage(text),
+     });
+@@ -384,25 +360,146 @@ export class DiscordRealtimeConsults {
+     message: string;
+     signal?: AbortSignal;
+     deliveryOwner?: "consult";
+-  }): Promise<string> {
++    recent?: AgentProxyConsultHandle;
++  }): Promise<{ text: string; suppressResponse?: true }> {
+     const context = params.context;
+     if (!context) {
+-      return "";
++      return { text: "" };
+     }
+     const providerEpoch = this.params.providerEpoch();
+-    const text = await this.params.runAgentTurn({
+-      context,
+-      message: params.message,
+-      toolsAllow: this.params.consultToolsAllow(),
+-      userId: context.userId,
+-      isCurrent: () => !this.params.stopped() && providerEpoch === this.params.providerEpoch(),
+-      ...(params.signal ? { signal: params.signal } : {}),
+-    });
++    const initialRun = createDeferred<void>();
++    const wasReadOnly = context.actionHandoff === false;
++    let registration: { revoke: () => void } | undefined;
++    let finalAccepted = false;
++    let settled = false;
++    const finalCurrent = () =>
++      !this.finalDeliveryClosed &&
++      !params.signal?.aborted &&
++      this.params.entry.sessionLifecycle.status === "active" &&
++      !this.params.entry.captureOnly &&
++      this.params.consultToolPolicy() !== "none" &&
++      ((!this.params.stopped() && providerEpoch === this.params.providerEpoch()) ||
++        this.detachedProviderEpoch === providerEpoch);
++    const acceptFinal = (finalText: string): boolean => {
++      if (
++        finalAccepted ||
++        !finalText.trim() ||
++        !finalCurrent() ||
++        this.pendingFinalDeliveries >= 32
++      ) {
++        return false;
++      }
++      finalAccepted = true;
++      if (params.recent?.context) {
++        params.recent.context.requesterFinalAccepted = true;
++      }
++      this.pendingFinalDeliveries += 1;
++      void (async () => {
++        // The admitted native requester owner resolves the task once. Wait
++        // for its initial acknowledgment before queuing the eventual result.
++        await initialRun.promise;
++        const state = params.recent?.context;
++        await Promise.all(
++          Array.from(
++            (state ? this.providerDeliveries.get(state) : undefined) ?? [],
++            (delivery) => delivery.promise,
++          ),
++        );
++        if (!finalCurrent()) {
++          return;
++        }
++        const fresh = await this.params.resolveSpeakerContext(context.userId);
++        if (
++          !finalCurrent() ||
++          !fresh ||
++          fresh.isCurrent?.() === false ||
++          fresh.isSpeakerPresent?.() === false ||
++          fresh.senderIsOwner !== context.senderIsOwner ||
++          (fresh.actionHandoff === false &&
++            (!wasReadOnly || this.params.consultToolPolicy() !== "safe-read-only"))
++        ) {
++          logger.info(
++            "discord voice: requester final rejected after speaker authorization changed",
++          );
++          return;
++        }
++        if (this.detachedProviderEpoch === providerEpoch) {
++          this.params.playback.deliverRetainedSpeech(finalText);
++        } else {
++          this.params.playback.enqueueExactSpeechMessage(finalText);
++        }
++        if (state && params.recent) {
++          state.result = { text: finalText };
++          state.delivery = "playback";
++          this.params.harness.forcedConsults.markDelivered(params.recent);
++        }
++      })()
++        .catch((error: unknown) => {
++          logger.warn(
++            `discord voice: requester final delivery failed: ${formatErrorMessage(error)}`,
++          );
++        })
++        .finally(() => {
++          this.pendingFinalDeliveries -= 1;
++        });
++      return true;
++    };
++    let result: VoiceAgentTurnResult;
++    try {
++      result = await this.params.runAgentTurn({
++        context,
++        message: params.message,
++        toolsAllow: this.params.consultToolsAllow(),
++        userId: context.userId,
++        isCurrent: () => !this.params.stopped() && providerEpoch === this.params.providerEpoch(),
++        ...(params.signal ? { signal: params.signal } : {}),
++        requesterFinal: {
++          onRegistration: (handle) => {
++            registration = handle;
++            if (finalCurrent()) {
++              this.requesterFinalBindings.add(handle);
++            } else {
++              handle.revoke();
++            }
++          },
++          onSettled: () => {
++            settled = true;
++            if (registration) {
++              this.requesterFinalBindings.delete(registration);
++            }
++          },
++          append: (finalText) => !settled && acceptFinal(finalText),
++        },
++      });
++    } finally {
++      initialRun.resolve();
++    }
+     params.signal?.throwIfAborted();
++    // Ordinary native completion has already settled its requester attachment.
++    // Reuse this consult's final-delivery owner, not the expired callback. The
++    // existing provider-delivery waits keep exact speech after tool suppression.
++    if (params.deliveryOwner === "consult" && result.completion === "final") {
++      if (!acceptFinal(result.text) && !finalAccepted) {
++        throw new DOMException("Discord voice final delivery is no longer available", "AbortError");
++      }
++    }
++    // A native requester final may commit before its promoted run returns the
++    // launch acknowledgment. The final already owns speech; never replay that
++    // stale acknowledgment through provider, forced, or retained delivery.
++    if (finalAccepted) {
++      return { text: "", suppressResponse: true };
++    }
+     if (params.deliveryOwner !== "consult" && this.detachedProviderEpoch === providerEpoch) {
+-      this.params.playback.deliverRetainedSpeech(text);
++      this.params.playback.deliverRetainedSpeech(result.text);
+     }
+-    return text;
++    return { text: result.text };
++  }
++
++  private revokeRequesterFinalBindings(): void {
++    for (const binding of this.requesterFinalBindings) {
++      binding.revoke();
++    }
++    this.requesterFinalBindings.clear();
+   }
+ 
+   private prepareForcedAgentProxyConsult(
+@@ -462,7 +559,7 @@ export class DiscordRealtimeConsults {
+     state.delivery = "forced-pending";
+     const result = await this.trackAgentProxyConsult(
+       pending,
+-      this.runAgentTurn({ context, message: question, deliveryOwner: "consult" }),
++      this.runAgentTurn({ context, message: question, deliveryOwner: "consult", recent: pending }),
+     );
+     const deliveries = this.providerDeliveries.get(state);
+     await Promise.all(Array.from(deliveries ?? [], (delivery) => delivery.promise));
+@@ -475,7 +572,7 @@ export class DiscordRealtimeConsults {
+       );
+     }
+     const text = "text" in result ? result.text : DISCORD_REALTIME_FALLBACK_TEXT;
+-    if (text.trim() && state.delivery === "forced-pending") {
++    if (text.trim() && state.delivery === "forced-pending" && !state.requesterFinalAccepted) {
+       state.delivery = "playback";
+       this.params.playback.enqueueExactSpeechMessage(text);
+     }
+@@ -483,24 +580,26 @@ export class DiscordRealtimeConsults {
+ 
+   private trackAgentProxyConsult(
+     recent: AgentProxyConsultHandle | undefined,
+-    promise: Promise<string>,
++    promise: Promise<{ text: string; suppressResponse?: true }>,
+   ): Promise<AgentProxyConsultResult> {
+     const state = recent?.context;
+     if (recent) {
+       this.params.harness.forcedConsults.markStarted(recent);
+     }
+     const tracked = promise
+-      .then((text) => ({ text }), buildRealtimeVoiceAgentErrorProviderResult)
++      .then((result) => result, buildRealtimeVoiceAgentErrorProviderResult)
+       .then((result) => {
+         if (state) {
+-          state.result = result;
++          if (!("suppressResponse" in result && result.suppressResponse && state.result)) {
++            state.result = result;
++          }
+           if (
+             this.detachedProviderEpoch === state.providerEpoch &&
+             (state.delivery === "forced-pending" || state.delivery === "provider-pending")
+           ) {
+             state.delivery = "detached";
+           }
+-          this.deliverDetachedResult(state);
++          deliverDetachedAgentProxyConsultResult(state, this.params.playback);
+         }
+         if (recent && state && state.providerEpoch === this.params.providerEpoch()) {
+           // Cancellation must reach the coordinator before delivery closes that transition.
+@@ -539,7 +638,7 @@ export class DiscordRealtimeConsults {
+       (state.delivery === "forced-pending" &&
+         !state.result &&
+         session.bridge.supportsToolResultSuppression === false)
+-        ? this.beginProviderDelivery(state)
++        ? beginAgentProxyProviderDelivery(this.providerDeliveries, state)
+         : undefined;
+     try {
+       const result = await pendingResult;
+@@ -554,7 +653,7 @@ export class DiscordRealtimeConsults {
+       if (providerDelivery) {
+         providerDelivery.submissionStarted = true;
+       }
+-      await this.submitAgentProxyConsultResult(
++      await submitAgentProxyConsultResult(
+         callId,
+         session,
+         result,
+@@ -570,102 +669,9 @@ export class DiscordRealtimeConsults {
+       }
+     } finally {
+       if (providerDelivery) {
+-        this.settleProviderDelivery(state, providerDelivery);
++        settleAgentProxyProviderDelivery(this.providerDeliveries, state, providerDelivery);
+       }
+     }
+     return true;
+   }
+-
+-  private beginProviderDelivery(state: AgentProxyConsultState): AgentProxyProviderDelivery {
+-    const delivery = { ...createDeferred<void>(), submissionStarted: false };
+-    const deliveries = this.providerDeliveries.get(state) ?? new Set<AgentProxyProviderDelivery>();
+-    deliveries.add(delivery);
+-    this.providerDeliveries.set(state, deliveries);
+-    return delivery;
+-  }
+-
+-  private settleProviderDelivery(
+-    state: AgentProxyConsultState,
+-    delivery: AgentProxyProviderDelivery,
+-  ): void {
+-    delivery.resolve();
+-    const deliveries = this.providerDeliveries.get(state);
+-    deliveries?.delete(delivery);
+-    if (deliveries?.size === 0) {
+-      this.providerDeliveries.delete(state);
+-    }
+-  }
+-
+-  private async submitAgentProxyConsultResult(
+-    callId: string,
+-    session: RealtimeVoiceBridgeSession,
+-    result: AgentProxyConsultResult,
+-    alreadyDelivered = false,
+-  ): Promise<void> {
+-    const terminal = "status" in result || alreadyDelivered;
+-    const payload =
+-      "status" in result
+-        ? CANCELLED_CONSULT_RESULT
+-        : alreadyDelivered
+-          ? {
+-              status: "already_delivered",
+-              message: "OpenClaw already delivered this answer to Discord voice. Do not repeat it.",
+-            }
+-          : result;
+-    // Unsupported suppression still needs a terminal payload that prevents replay.
+-    if (terminal && session.bridge.supportsToolResultSuppression !== false) {
+-      await session.submitToolResult(callId, payload, { suppressResponse: true });
+-    } else {
+-      await session.submitToolResult(callId, payload);
+-    }
+-  }
+-
+-  private deliverDetachedResult(state: AgentProxyConsultState): void {
+-    const result = state.result;
+-    if (state.delivery !== "detached" || !result) {
+-      return;
+-    }
+-    state.delivery = "status" in result ? "retired" : "playback";
+-    if (!("status" in result)) {
+-      this.params.playback.deliverRetainedSpeech(
+-        "text" in result ? result.text : DISCORD_REALTIME_FALLBACK_TEXT,
+-      );
+-    }
+-  }
+-
+-  private clearProviderConsultState(preservePendingSpeech = false): void {
+-    const states = new Set([
+-      ...this.params.harness.forcedConsults
+-        .handles()
+-        .flatMap((handle) => (handle.context ? [handle.context] : [])),
+-      ...this.providerDeliveries.keys(),
+-    ]);
+-    for (const state of states) {
+-      if (state.delivery === "forced-pending" || state.delivery === "provider-pending") {
+-        const submissions = this.providerDeliveries.get(state);
+-        if (
+-          preservePendingSpeech &&
+-          Array.from(submissions ?? []).some((delivery) => delivery.submissionStarted)
+-        ) {
+-          // A submission may already have reached the old provider; replay could duplicate speech.
+-          state.delivery = "provider";
+-          continue;
+-        }
+-        state.delivery =
+-          preservePendingSpeech && state.providerEpoch === this.params.providerEpoch()
+-            ? "detached"
+-            : "retired";
+-        this.deliverDetachedResult(state);
+-      } else if (!preservePendingSpeech && state.delivery === "detached") {
+-        state.delivery = "retired";
+-      }
+-    }
+-    for (const deliveries of this.providerDeliveries.values()) {
+-      for (const delivery of deliveries) {
+-        delivery.resolve();
+-      }
+-    }
+-    this.providerDeliveries.clear();
+-    this.params.harness.forcedConsults.clear();
+-  }
+ }
+diff --git a/extensions/discord/src/voice/realtime-consults.yielded.test.ts b/extensions/discord/src/voice/realtime-consults.yielded.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3543b8b47c14312fd9a14fbb55286b6fb41118af
+--- /dev/null
++++ b/extensions/discord/src/voice/realtime-consults.yielded.test.ts
+@@ -0,0 +1,282 @@
++import type { PluginRuntime } from "openclaw/plugin-sdk/channel-core";
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
++import { defineDiscordVoiceTests } from "./voice-test-harness.test-support.js";
++
++type RequesterFinal = NonNullable<
++  NonNullable<Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[2]>["requesterFinal"]
++>;
++
++defineDiscordVoiceTests(
++  ({
++    expect,
++    it,
++    vi,
++    agentCommandMock,
++    realtimeSessionMock,
++    resolveVoiceIngressWithParticipantsMock,
++    beginSpeakerTurn,
++    createJoinedAgentProxyFixture,
++    createJoinedBidiFixture,
++    emitFinalRealtimeUserTranscript,
++    sentUserMessages,
++  }) => {
++    const acknowledgment = "I am checking the current records.";
++    const finalText = "The original records confirm the requested change is complete.";
++
++    const toolCall = (callId: string) => ({
++      callId,
++      itemId: callId,
++      name: "openclaw_agent_consult",
++      args: { question: "Check the current records" },
++    });
++
++    it.each([
++      { name: "continuation", meta: { continuationPending: true } },
++      { name: "aborted", meta: { aborted: true } },
++      { name: "error", meta: { error: { kind: "incomplete_turn", message: "Interrupted" } } },
++      { name: "silent", meta: { terminalReply: { disposition: "silent" } } },
++      { name: "empty", meta: { terminalReply: { disposition: "empty" } } },
++      { name: "absent full final", meta: { finalAssistantVisibleText: undefined } },
++      { name: "empty full final", meta: { finalAssistantVisibleText: "" } },
++      { name: "absent terminal fact", meta: { terminalReply: undefined } },
++      { name: "error payload", payload: { isError: true } },
++    ])("does not classify $name as an exact completed answer", async ({ meta, payload }) => {
++      agentCommandMock.mockImplementationOnce(async () => ({
++        payloads: [{ text: "Nonfinal diagnostic", ...payload }],
++        meta: {
++          terminalReply: { disposition: "visible", text: "Nonfinal diagnostic" },
++          finalAssistantVisibleText: "Nonfinal diagnostic",
++          ...meta,
++        },
++      }));
++      const f = await createJoinedBidiFixture();
++      beginSpeakerTurn(f.entry).close();
++      try {
++        await f.bridgeParams.onToolCall?.(toolCall("nonfinal"), realtimeSessionMock);
++        expect(sentUserMessages()).toEqual([]);
++        expect(realtimeSessionMock.submitToolResult.mock.calls[0]?.[2]).toBeUndefined();
++      } finally {
++        await f.manager.destroy();
++      }
++    });
++
++    it("speaks the complete immediate terminal answer exactly once after native requester settlement", async () => {
++      const spoken = createDeferred<void>();
++      realtimeSessionMock.sendUserMessage.mockImplementationOnce(() => spoken.resolve());
++      const completeText = `${"Verified details. ".repeat(260)}Revision: abcdef0123456789abcdef0123456789abcdef0123.`;
++      agentCommandMock.mockImplementationOnce(async (_input, _runtime, delivery) => {
++        delivery?.requesterFinal?.onRegistration?.({ revoke: vi.fn() });
++        delivery?.requesterFinal?.onSettled?.();
++        return {
++          payloads: [{ text: "Internal progress" }, { text: completeText }],
++          meta: {
++            terminalReply: { disposition: "visible", text: completeText.slice(0, 4096) },
++            finalAssistantVisibleText: completeText,
++          },
++        };
++      });
++      const f = await createJoinedBidiFixture();
++      beginSpeakerTurn(f.entry).close();
++      try {
++        await f.bridgeParams.onToolCall?.(toolCall("immediate"), realtimeSessionMock);
++        expect(realtimeSessionMock.submitToolResult).toHaveBeenCalledWith(
++          "immediate",
++          expect.objectContaining({ status: "already_delivered" }),
++          { suppressResponse: true },
++        );
++        await spoken.promise;
++        expect(sentUserMessages().filter((text) => text.includes(completeText))).toHaveLength(1);
++        expect(sentUserMessages().some((text) => text.includes("Internal progress"))).toBe(false);
++        await f.bridgeParams.onToolCall?.(toolCall("duplicate"), realtimeSessionMock);
++        expect(sentUserMessages().filter((text) => text.includes(completeText))).toHaveLength(1);
++        expect(agentCommandMock).toHaveBeenCalledOnce();
++      } finally {
++        await f.manager.destroy();
++      }
++    });
++
++    it("waits for every in-flight duplicate tool result before exact final playback", async () => {
++      const answer = createDeferred<void>();
++      const firstSubmitted = createDeferred<void>();
++      const secondSubmitted = createDeferred<void>();
++      const firstSettled = createDeferred<void>();
++      const secondSettled = createDeferred<void>();
++      const started = createDeferred<void>();
++      const spoken = createDeferred<void>();
++      realtimeSessionMock.sendUserMessage.mockImplementationOnce(() => spoken.resolve());
++      agentCommandMock.mockImplementationOnce(async () => {
++        started.resolve();
++        await answer.promise;
++        return {
++          payloads: [{ text: finalText }],
++          meta: {
++            terminalReply: { disposition: "visible", text: finalText },
++            finalAssistantVisibleText: finalText,
++          },
++        };
++      });
++      realtimeSessionMock.submitToolResult.mockImplementation(async (id: string) => {
++        (id === "first" ? firstSubmitted : secondSubmitted).resolve();
++        await (id === "first" ? firstSettled : secondSettled).promise;
++      });
++      const f = await createJoinedBidiFixture();
++      beginSpeakerTurn(f.entry).close();
++      try {
++        const first = f.bridgeParams.onToolCall?.(toolCall("first"), realtimeSessionMock);
++        await started.promise;
++        const second = f.bridgeParams.onToolCall?.(toolCall("second"), realtimeSessionMock);
++        answer.resolve();
++        await Promise.all([firstSubmitted.promise, secondSubmitted.promise]);
++        expect(sentUserMessages()).toEqual([]);
++        firstSettled.resolve();
++        await first;
++        expect(sentUserMessages()).toEqual([]);
++        secondSettled.resolve();
++        await second;
++        await spoken.promise;
++        expect(sentUserMessages().filter((text) => text.includes(finalText))).toHaveLength(1);
++        expect(agentCommandMock).toHaveBeenCalledOnce();
++      } finally {
++        firstSettled.resolve();
++        secondSettled.resolve();
++        await f.manager.destroy();
++      }
++    });
++
++    it.each(["call", "provider", "authorization"] as const)(
++      "drops an immediate final if %s changes while its tool result is settling",
++      async (change) => {
++        const submitted = createDeferred<void>();
++        const settled = createDeferred<void>();
++        agentCommandMock.mockImplementationOnce(async () => ({
++          payloads: [{ text: finalText }],
++          meta: {
++            terminalReply: { disposition: "visible", text: finalText },
++            finalAssistantVisibleText: finalText,
++          },
++        }));
++        realtimeSessionMock.submitToolResult.mockImplementationOnce(async () => {
++          submitted.resolve();
++          await settled.promise;
++        });
++        const f = await createJoinedBidiFixture();
++        beginSpeakerTurn(f.entry).close();
++        const turn = f.bridgeParams.onToolCall?.(toolCall("closing"), realtimeSessionMock);
++        await submitted.promise;
++        try {
++          if (change === "call") {
++            await f.manager.destroy();
++          } else if (change === "provider") {
++            f.bridgeParams.onEvent?.({ direction: "client", type: "session.continuity.reset" });
++            f.bridgeParams.onReady?.();
++          } else {
++            resolveVoiceIngressWithParticipantsMock.mockResolvedValue(null);
++          }
++          settled.resolve();
++          await turn;
++          await new Promise<void>((resolve) => {
++            setImmediate(resolve);
++          });
++          expect(sentUserMessages().some((text) => text.includes(finalText))).toBe(false);
++        } finally {
++          settled.resolve();
++          await f.manager.destroy();
++        }
++      },
++    );
++
++    async function yielded(options: { early?: boolean; forced?: boolean } = {}) {
++      let final: RequesterFinal | undefined;
++      const revoke = vi.fn();
++      agentCommandMock.mockImplementationOnce(async (_input, _runtime, delivery) => {
++        final = delivery?.requesterFinal;
++        if (!final) {
++          throw new Error("Expected the admitted native requester completion binding");
++        }
++        final.onRegistration?.({ revoke });
++        if (options.early) {
++          expect(final.append(finalText)).toBe(true);
++          final.onSettled?.();
++        }
++        return { payloads: [], meta: { yielded: true, yieldAcknowledgment: acknowledgment } };
++      });
++      const fixture = options.forced
++        ? await createJoinedAgentProxyFixture()
++        : await createJoinedBidiFixture();
++      beginSpeakerTurn(fixture.entry).close();
++      if (options.forced) {
++        await emitFinalRealtimeUserTranscript(fixture.bridgeParams, "Check the current records");
++      } else {
++        await fixture.bridgeParams.onToolCall?.(
++          {
++            callId: "original-call",
++            itemId: "original-item",
++            name: "openclaw_agent_consult",
++            args: { question: "Check the current records" },
++          },
++          realtimeSessionMock,
++        );
++      }
++      await vi.waitFor(() => expect(final).toBeDefined());
++      return { ...fixture, final: final!, revoke };
++    }
++
++    it("keeps the native launch acknowledgment and delivers its eventual final exactly once without rerunning work", async () => {
++      const f = await yielded();
++      try {
++        expect(realtimeSessionMock.submitToolResult).toHaveBeenCalledWith("original-call", {
++          text: acknowledgment,
++        });
++        expect(f.final.append(finalText)).toBe(true);
++        f.final.onSettled?.();
++        expect(f.final.append(finalText)).toBe(false);
++        await vi.waitFor(() =>
++          expect(sentUserMessages().filter((text) => text.includes(finalText))).toHaveLength(1),
++        );
++        expect(agentCommandMock).toHaveBeenCalledOnce();
++      } finally {
++        await f.manager.destroy();
++      }
++    });
++
++    it("suppresses the stale native acknowledgment when the committed final wins the return race", async () => {
++      const f = await yielded({ early: true });
++      try {
++        expect(realtimeSessionMock.submitToolResult).toHaveBeenCalledWith(
++          "original-call",
++          expect.objectContaining({ status: "already_delivered" }),
++          { suppressResponse: true },
++        );
++        await vi.waitFor(() =>
++          expect(sentUserMessages().filter((text) => text.includes(finalText))).toHaveLength(1),
++        );
++        expect(sentUserMessages().some((text) => text.includes(acknowledgment))).toBe(false);
++        expect(agentCommandMock).toHaveBeenCalledOnce();
++      } finally {
++        await f.manager.destroy();
++      }
++    });
++
++    it("does not enqueue a forced acknowledgment after accepting the actual native final", async () => {
++      const f = await yielded({ early: true, forced: true });
++      try {
++        await vi.waitFor(() =>
++          expect(sentUserMessages().filter((text) => text.includes(finalText))).toHaveLength(1),
++        );
++        expect(sentUserMessages().some((text) => text.includes(acknowledgment))).toBe(false);
++        expect(agentCommandMock).toHaveBeenCalledOnce();
++      } finally {
++        await f.manager.destroy();
++      }
++    });
++
++    it("revokes the call's completion binding and rejects its retained callback after call end", async () => {
++      const f = await yielded();
++      await f.manager.destroy();
++      expect(f.revoke).toHaveBeenCalledOnce();
++      expect(f.final.append(finalText)).toBe(false);
++      expect(sentUserMessages().some((text) => text.includes(finalText))).toBe(false);
++      expect(agentCommandMock).toHaveBeenCalledOnce();
++    });
++  },
++);
+diff --git a/extensions/discord/src/voice/realtime-session.runtime.ts b/extensions/discord/src/voice/realtime-session.runtime.ts
+index dcb7f93a2b44e1c1c035a48f338ef3e2044f1717..2c66346a50bbfcbf1914416a8a05b9cd3f712f40 100644
+--- a/extensions/discord/src/voice/realtime-session.runtime.ts
++++ b/extensions/discord/src/voice/realtime-session.runtime.ts
+@@ -231,19 +231,19 @@ export class DiscordRealtimeVoiceSession implements VoiceRealtimeSession {
+           this.callAbort.signal,
+           ...(turn.signal ? [turn.signal] : []),
+         ]);
+-        const text = await this.params.runAgentTurn({
++        const result = await this.params.runAgentTurn({
+           ...turn,
+           signal,
+           voiceSelection: this.voiceSelection,
+         });
+         signal.throwIfAborted();
+         if (this.textFallback) {
+-          if (text.trim()) {
+-            await this.params.deliverText(turn, text, signal);
++          if (result.text.trim()) {
++            await this.params.deliverText(turn, result.text, signal);
+           }
+-          return "";
++          return { text: "", completion: "other" };
+         }
+-        return text;
++        return result;
+       },
+       onTerminalError: (error) => this.handleSpeakerFailure(session, error),
+     });
+diff --git a/extensions/discord/src/voice/realtime-speaker-session.ts b/extensions/discord/src/voice/realtime-speaker-session.ts
+index a491213baeb7dbae35566ab7804f012425c5fd86..4cfd821ae7b0a5b6dc6429fd0bf4db56f43809e1 100644
+--- a/extensions/discord/src/voice/realtime-speaker-session.ts
++++ b/extensions/discord/src/voice/realtime-speaker-session.ts
+@@ -32,6 +32,7 @@ import { resolveDiscordRealtimeSpeakerConfig } from "./realtime-speaker-config.j
+ import { DiscordRealtimeTurns } from "./realtime-turns.js";
+ import type {
+   DiscordVoiceMode,
++  VoiceAgentTurnResult,
+   VoiceRealtimeAgentTurnParams,
+   VoiceRealtimeSpeakerContext,
+   VoiceRealtimeSpeakerTurn,
+@@ -56,7 +57,7 @@ export type DiscordRealtimeSessionParams = {
+   bootstrapContextInstructions?: string;
+   getHumanParticipantCount?: () => number;
+   onTerminalError: (error: Error) => void;
+-  runAgentTurn: (params: VoiceRealtimeAgentTurnParams) => Promise<string>;
++  runAgentTurn: (params: VoiceRealtimeAgentTurnParams) => Promise<VoiceAgentTurnResult>;
+   resolveSpeakerContext: (userId: string) => Promise<DiscordVoiceIngressContext | null>;
+ };
+ 
+diff --git a/extensions/discord/src/voice/realtime-voice-selection.test.ts b/extensions/discord/src/voice/realtime-voice-selection.test.ts
+index c03ffe563663eeb2194867e94054819edfd47ef7..712dfa8a7b037054e39516aa7a25802797994f62 100644
+--- a/extensions/discord/src/voice/realtime-voice-selection.test.ts
++++ b/extensions/discord/src/voice/realtime-voice-selection.test.ts
+@@ -313,7 +313,10 @@ defineDiscordVoiceTests(
+       const answer = createDeferred<string>();
+       const cancellation = new AbortController();
+       const context = { senderIsOwner: true, speakerLabel: "Owner" };
+-      const runAgentTurn = vi.fn(() => answer.promise);
++      const runAgentTurn = vi.fn(async () => ({
++        text: await answer.promise,
++        completion: "other" as const,
++      }));
+       const createSpeaker = async (sessionId: string, voiceOverride: string) =>
+         new DiscordRealtimeSpeakerSession({
+           accountId: "default",
+diff --git a/extensions/discord/src/voice/segment.test.ts b/extensions/discord/src/voice/segment.test.ts
+index ef1402b9444775f519e3c41cd2737a5f5d71e1f6..8f587a54cc31daf1f0b5c836e91f0a1a4e1376dc 100644
+--- a/extensions/discord/src/voice/segment.test.ts
++++ b/extensions/discord/src/voice/segment.test.ts
+@@ -2,6 +2,7 @@ import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+ import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+ import { createTestPluginServiceScheduler } from "openclaw/plugin-sdk/plugin-test-api";
+ import { createDiscordLivePolicyReader } from "../monitor/live-policy.js";
++import type { VoiceRequesterFinalBinding } from "./session.js";
+ import { defineDiscordVoiceTests } from "./voice-test-harness.test-support.js";
+ 
+ defineDiscordVoiceTests((h) => {
+@@ -77,6 +78,44 @@ defineDiscordVoiceTests((h) => {
+     };
+   }
+ 
++  it.each(["same room", "left room", "closed"] as const)(
++    "retains a batch requester final for a speaker who is %s",
++    async (state) => {
++      const f = await createBatchFixture();
++      let final: VoiceRequesterFinalBinding | undefined;
++      h.agentCommandMock.mockImplementationOnce(async (_input, _runtime, host) => {
++        final = host?.requesterFinal;
++        return {
++          payloads: [],
++          meta: { yielded: true, yieldAcknowledgment: "I started the review." },
++        };
++      });
++      try {
++        await h.receiveRecordedSpeech(f.manager, "Review the records.", f.entry, "333");
++        await f.entry.playbackQueue;
++        expect(h.prepareTtsRequestMock.mock.calls.at(-1)?.[0].text).toBe("I started the review.");
++        if (state === "left room") {
++          await h.updateVoiceState(f.manager, "333", null);
++        } else if (state === "closed") {
++          await f.manager.leave({ guildId: "g1" });
++        }
++        expect(final?.append("The records are complete.")).toBe(state === "same room");
++        expect(final?.append("Duplicate")).toBe(false);
++        if (state === "same room") {
++          await vi.waitFor(() =>
++            expect(h.prepareTtsRequestMock.mock.calls.at(-1)?.[0].text).toBe(
++              "The records are complete.",
++            ),
++          );
++        }
++        expect(h.textToSpeechStreamMock).toHaveBeenCalledTimes(state === "same room" ? 2 : 1);
++        expect(h.agentCommandMock).toHaveBeenCalledOnce();
++      } finally {
++        await f.manager.destroy();
++      }
++    },
++  );
++
+   it.each([
+     ["control", "none", "miss", true],
+     ["control", "none", "error", true],
+diff --git a/extensions/discord/src/voice/segment.ts b/extensions/discord/src/voice/segment.ts
+index 108f3ec823435a1f092d3bc71aab2e26297d0a99..b386a17f7dfac2f0c52315547c765f0837799944 100644
+--- a/extensions/discord/src/voice/segment.ts
++++ b/extensions/discord/src/voice/segment.ts
+@@ -2,6 +2,7 @@ import { Readable } from "node:stream";
+ import { resolveAgentIdentity } from "openclaw/plugin-sdk/agent-runtime";
+ import type { DiscordAccountConfig, OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+ import { formatErrorMessage, readErrorName } from "openclaw/plugin-sdk/error-runtime";
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+ import { unlinkIfExists } from "openclaw/plugin-sdk/media-runtime";
+ import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
+ import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+@@ -27,11 +28,12 @@ type DiscordVoiceResponseParams = {
+ 
+ export async function respondToDiscordVoiceTranscript(
+   params: DiscordVoiceResponseParams & {
++    resolveSpeaker: () => Promise<DiscordVoiceIngressContext | null>;
+     ingress: DiscordVoiceIngressContext;
+     transcript: string;
+   },
+ ): Promise<void> {
+-  const { entry, ingress, transcript, userId } = params;
++  const { entry, ingress, transcript } = params;
+   const conversationCurrent = () =>
+     !entry.captureOnly &&
+     entry.sessionLifecycle.status === "active" &&
+@@ -39,7 +41,6 @@ export async function respondToDiscordVoiceTranscript(
+   if (!conversationCurrent()) {
+     return;
+   }
+-  let replyText: string;
+   const control = await maybeControlDiscordVoiceAgentRun({
+     entry,
+     accountId: params.accountId,
+@@ -60,24 +61,77 @@ export async function respondToDiscordVoiceTranscript(
+     return;
+   }
+ 
++  const speak = (text: string, current = conversationCurrent) =>
++    speakDiscordVoiceSegment(params, ingress, text, current);
+   if (control?.handled) {
+-    replyText = control.speakText ?? "";
+-  } else {
+-    const prompt = formatVoiceIngressPrompt(transcript, ingress.speakerLabel);
+-    const text = await runDiscordVoiceAgentTurn({
++    await speak(control.speakText ?? "");
++    return;
++  }
++
++  const initial = createDeferred<void>();
++  let finalAccepted = false;
++  try {
++    const response = await runDiscordVoiceAgentTurn({
+       ...params,
+-      message: prompt,
+       context: ingress,
++      message: formatVoiceIngressPrompt(transcript, ingress.speakerLabel),
++      signal: entry.conversations.signal,
++      requesterFinal: {
++        append: (text) => {
++          if (
++            finalAccepted ||
++            !text.trim() ||
++            !conversationCurrent() ||
++            ingress.isSpeakerPresent?.() === false
++          ) {
++            return false;
++          }
++          finalAccepted = true;
++          void initial.promise
++            .then(async () => {
++              if (!conversationCurrent()) {
++                return;
++              }
++              const fresh = await params.resolveSpeaker();
++              if (
++                !fresh ||
++                fresh.senderIsOwner !== ingress.senderIsOwner ||
++                (fresh.actionHandoff === false && ingress.actionHandoff !== false)
++              ) {
++                return;
++              }
++              await speak(
++                text,
++                () =>
++                  conversationCurrent() &&
++                  fresh.isCurrent?.() !== false &&
++                  fresh.isSpeakerPresent?.() !== false,
++              );
++            })
++            .catch((error: unknown) =>
++              logger.warn(
++                `discord voice: requester final delivery failed: ${formatErrorMessage(error)}`,
++              ),
++            );
++          return true;
++        },
++      },
+     });
+-    if (text === null) {
+-      logVoiceVerbose(
+-        `segment unauthorized before agent turn: guild ${entry.guildId} channel ${entry.channelId} user ${userId}`,
+-      );
+-      return;
++    if (response && !finalAccepted) {
++      await speak(response.text);
+     }
+-    replyText = text;
++  } finally {
++    initial.resolve();
+   }
++}
+ 
++async function speakDiscordVoiceSegment(
++  params: DiscordVoiceResponseParams,
++  ingress: DiscordVoiceIngressContext,
++  replyText: string,
++  conversationCurrent: () => boolean,
++): Promise<void> {
++  const { entry, userId } = params;
+   if (!conversationCurrent()) {
+     return;
+   }
+@@ -118,7 +172,7 @@ export async function respondToDiscordVoiceTranscript(
+       ? voiceReplyAudio.release
+       : () => unlinkIfExists(voiceReplyAudio.audioPath);
+   // Synthesis can settle after leave; release before the playback queue gets ownership.
+-  if (entry.sessionLifecycle.status === "stopped") {
++  if (!conversationCurrent()) {
+     await releaseAudio?.();
+     return;
+   }
+@@ -137,7 +191,7 @@ export async function respondToDiscordVoiceTranscript(
+     });
+ 
+     try {
+-      if (entry.sessionLifecycle.status === "stopped") {
++      if (!conversationCurrent()) {
+         return;
+       }
+       const input =
+diff --git a/extensions/discord/src/voice/session.ts b/extensions/discord/src/voice/session.ts
+index 1789144d5e93b4cb12819fb38d50bf6c48e6f0d7..18ff86d2ade34dc8e0a9a3350264530e5a7ce3a1 100644
+--- a/extensions/discord/src/voice/session.ts
++++ b/extensions/discord/src/voice/session.ts
+@@ -55,7 +55,17 @@ export type VoiceRealtimeSpeakerContext = {
+   speakerLabel: string;
+ };
+ 
++export type VoiceRequesterFinalBinding = NonNullable<
++  NonNullable<Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[2]>["requesterFinal"]
++>;
++
++export type VoiceAgentTurnResult = {
++  text: string;
++  completion: "final" | "pending" | "other";
++};
++
+ export type VoiceRealtimeAgentTurnParams = {
++  requesterFinal?: VoiceRequesterFinalBinding;
+   context: VoiceRealtimeSpeakerContext;
+   message: string;
+   toolsAllow?: string[];
+diff --git a/extensions/discord/src/voice/voice-conversation-input.ts b/extensions/discord/src/voice/voice-conversation-input.ts
+index 9cc28a1ed866a7fcbdd45ad7f1c2289701b88aee..ced3ee7ca557d3a05505ee7520ffe346c98a50b3 100644
+--- a/extensions/discord/src/voice/voice-conversation-input.ts
++++ b/extensions/discord/src/voice/voice-conversation-input.ts
+@@ -198,10 +198,14 @@ class DiscordVoiceConversationInput {
+ export class DiscordVoiceConversationQueue {
+   private readonly inputs = new Set<DiscordVoiceConversationInput>();
+   private queue: Promise<void> = Promise.resolve();
+-  private stopped = false;
++  private readonly lifetime = new AbortController();
++
++  get signal(): AbortSignal {
++    return this.lifetime.signal;
++  }
+ 
+   start(params: ConversationParams): DiscordVoiceConversationInput | undefined {
+-    if (this.stopped || this.inputs.size >= MAX_PENDING_CONVERSATIONS) {
++    if (this.signal.aborted || this.inputs.size >= MAX_PENDING_CONVERSATIONS) {
+       params.warn("discord voice: conversation is busy; recording continues.");
+       return undefined;
+     }
+@@ -232,7 +236,7 @@ export class DiscordVoiceConversationQueue {
+   }
+ 
+   close(): void {
+-    this.stopped = true;
++    this.lifetime.abort();
+     for (const input of this.inputs) {
+       input.retire();
+     }
+diff --git a/extensions/discord/src/voice/voice-receive.ts b/extensions/discord/src/voice/voice-receive.ts
+index c002dd8b0a3dea2ba2bfa535c4dbe9ec765fa53e..184c97f976f588d6bffd329d090761766d94c2fb 100644
+--- a/extensions/discord/src/voice/voice-receive.ts
++++ b/extensions/discord/src/voice/voice-receive.ts
+@@ -417,6 +417,7 @@ export class DiscordVoiceReceive {
+               }
+               await respondToDiscordVoiceTranscript({
+                 ...this.responseContext(entry, userId),
++                resolveSpeaker: () => this.resolveDiscordVoiceIngressContext(entry, userId),
+                 ingress: currentIngress,
+                 transcript,
+               });
+@@ -484,6 +485,7 @@ export class DiscordVoiceReceive {
+   ): Promise<DiscordVoiceIngressContext | null> {
+     return await resolveDiscordVoiceIngressContextWithParticipants({
+       ...this.params,
++      isSpeakerPresent: () => this.params.membership.hasParticipant(entry, userId),
+       cfg: this.params.readConfig(),
+       entry,
+       userId,
+@@ -492,7 +494,7 @@ export class DiscordVoiceReceive {
+ 
+   async runDiscordRealtimeAgentTurn(
+     params: VoiceRealtimeAgentTurnParams & { entry: VoiceSessionEntry },
+-  ): Promise<string> {
++  ): Promise<import("./session.js").VoiceAgentTurnResult> {
+     const { context, entry, message, userId } = params;
+     params.signal?.throwIfAborted();
+     const currentContext = await this.resolveDiscordVoiceIngressContext(entry, userId);
+@@ -512,7 +514,7 @@ export class DiscordVoiceReceive {
+     logger.info(
+       `discord voice: agent turn start guild=${entry.guildId} channel=${entry.channelId} voiceSession=${entry.voiceSessionKey} supervisorSession=${entry.route.sessionKey} agent=${entry.route.agentId} user=${userId} owner=${context.senderIsOwner} model=${this.params.discordConfig.voice?.model ?? "route-default"} chars=${message.length}`,
+     );
+-    const text = await runDiscordVoiceAgentTurn({
++    const result = await runDiscordVoiceAgentTurn({
+       ...this.params,
+       ...params,
+       context:
+@@ -520,16 +522,16 @@ export class DiscordVoiceReceive {
+           ? { ...currentContext, actionHandoff: false }
+           : currentContext,
+     });
+-    if (text === null) {
++    if (result === null) {
+       logVoiceVerbose(
+         `realtime agent unauthorized: guild ${entry.guildId} channel ${entry.channelId} user ${userId}`,
+       );
+-      return "";
++      return { text: "", completion: "other" };
+     }
+     logger.info(
+-      `discord voice: agent turn answer (${text.length} chars) guild=${entry.guildId} channel=${entry.channelId} voiceSession=${entry.voiceSessionKey} supervisorSession=${entry.route.sessionKey} agent=${entry.route.agentId}`,
++      `discord voice: agent turn answer (${result.text.length} chars) guild=${entry.guildId} channel=${entry.channelId} voiceSession=${entry.voiceSessionKey} supervisorSession=${entry.route.sessionKey} agent=${entry.route.agentId}`,
+     );
+-    return text;
++    return result;
+   }
+ 
+   private startDecryptRecovery(entry: VoiceSessionEntry, force = false): void {
+diff --git a/extensions/discord/src/voice/voice-test-mocks.test-support.ts b/extensions/discord/src/voice/voice-test-mocks.test-support.ts
+index 47ae154f0ebfdd23586976d207458d6008ac440c..7d2ac77df6b3b0a1b817a5db98fad9eb0abb2df4 100644
+--- a/extensions/discord/src/voice/voice-test-mocks.test-support.ts
++++ b/extensions/discord/src/voice/voice-test-mocks.test-support.ts
+@@ -143,7 +143,8 @@ const mocks = await vi.hoisted(async () => {
+       async (
+         _opts?: unknown,
+         _runtime?: unknown,
+-      ): Promise<{ payloads?: Array<{ text?: string }> }> => ({ payloads: [] }),
++        _host?: Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[2],
++      ): Promise<{ payloads?: Array<{ text?: string }>; meta?: unknown }> => ({ payloads: [] }),
+     ),
+     resolveRealtimeVoiceAgentContextInstructionsMock:
+       vi.fn<(...args: unknown[]) => Promise<string>>(),
+diff --git a/src/agents/agent-command-execution-identity.requester-final.test.ts b/src/agents/agent-command-execution-identity.requester-final.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..291fc26ca8351be6fe008aeb896382e95b2e34be
+--- /dev/null
++++ b/src/agents/agent-command-execution-identity.requester-final.test.ts
+@@ -0,0 +1,207 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { getAgentEventLifecycleGeneration } from "../infra/agent-events.js";
++import {
++  prepareAgentCommandExecutionIdentity,
++  sanitizePublicAgentCommandIngressOpts,
++} from "./agent-command-execution-identity.js";
++import type { AgentCommandRequesterFinalBinding } from "./command/requester-final-binding.types.js";
++import type { AgentCommandOpts } from "./command/types.js";
++import {
++  prepareRequesterFinalAttachmentDelivery,
++  promoteRequesterFinalAttachment,
++  transferRequesterFinalAttachment,
++} from "./subagents/requester-final-attachment.js";
++
++const requester = {
++  requesterAgentId: "main",
++  requesterSessionKey: "agent:main:discord:channel:requester-final-proof",
++  requesterSessionId: "compacted-session",
++};
++const batch = { batchRunIds: ["child-a"], rearmGeneration: 1 };
++const admissions: ReturnType<typeof prepareAgentCommandExecutionIdentity>[] = [];
++
++function prepare(binding: AgentCommandRequesterFinalBinding, opts: Partial<AgentCommandOpts> = {}) {
++  const admission = prepareAgentCommandExecutionIdentity({
++    opts: {
++      message: "research this",
++      sessionId: "pre-compaction-session",
++      requesterFinalBinding: binding,
++      ...opts,
++    },
++    prepared: {
++      cfg: { logging: { audit: { enabled: false, executionIdentity: false } } },
++      runId: "voice-requester-run",
++      sessionAgentId: requester.requesterAgentId,
++      sessionId: requester.requesterSessionId,
++      sessionKey: requester.requesterSessionKey,
++      timeoutMs: 60_000,
++    },
++    ingress: { kind: "api", boundary: "agent-command.from-ingress", state: "unknown" },
++    lifecycleGeneration: getAgentEventLifecycleGeneration(),
++  });
++  admissions.push(admission);
++  return admission;
++}
++
++function promote(runId = "voice-requester-run") {
++  return promoteRequesterFinalAttachment({
++    ...requester,
++    ...batch,
++    requesterTurnRunId: runId,
++  });
++}
++
++function consumeRequesterFinalAttachment(
++  params: typeof requester & typeof batch & { text: string },
++) {
++  return prepareRequesterFinalAttachmentDelivery(params, () => true)?.(params.text) ?? "missing";
++}
++
++afterEach(() => {
++  for (const admission of admissions.splice(0)) {
++    admission.close();
++  }
++});
++
++describe("admitted requester final delivery", () => {
++  it("rejects a requester-final binding supplied through public ingress options", () => {
++    const append = vi.fn(() => true);
++    const forged = {
++      message: "untrusted ingress",
++      allowModelOverride: false,
++      requesterFinalBinding: { append },
++    };
++    expect(sanitizePublicAgentCommandIngressOpts(forged).requesterFinalBinding).toBeUndefined();
++    expect(append).not.toHaveBeenCalled();
++  });
++
++  it("uses the actual post-preparation successor session and survives yield until one final", async () => {
++    const append = vi.fn(() => true);
++    const onSettled = vi.fn();
++    const onRegistration = vi.fn();
++    const admission = prepare({ append, onSettled, onRegistration });
++
++    expect(promote()).toBe(false);
++    await admission.admit("embedded");
++    await admission.admit("embedded");
++    expect(onRegistration).toHaveBeenCalledTimes(1);
++    expect(Object.keys(onRegistration.mock.calls[0]?.[0] ?? {})).toEqual(["revoke"]);
++    expect(promote()).toBe(true);
++    await admission.finish();
++    expect(onSettled).not.toHaveBeenCalled();
++
++    expect(
++      consumeRequesterFinalAttachment({
++        ...requester,
++        ...batch,
++        requesterSessionId: "pre-compaction-session",
++        text: "stale",
++      }),
++    ).toBe("missing");
++    expect(
++      transferRequesterFinalAttachment({
++        ...requester,
++        ...batch,
++        requesterTurnRunId: "announce:requester-settle:successor",
++      }),
++    ).toBe(true);
++    expect(consumeRequesterFinalAttachment({ ...requester, ...batch, text: "actual final" })).toBe(
++      "appended",
++    );
++    expect(consumeRequesterFinalAttachment({ ...requester, ...batch, text: "replay" })).toBe(
++      "missing",
++    );
++    expect(append).toHaveBeenCalledExactlyOnceWith("actual final");
++    expect(onSettled).toHaveBeenCalledTimes(1);
++  });
++
++  it.each(["abort", "call-end", "close"])("revokes a promoted owner on %s", async (reason) => {
++    const controller = new AbortController();
++    const append = vi.fn(() => true);
++    const onSettled = vi.fn();
++    let handle: { revoke: () => void } | undefined;
++    const admission = prepare(
++      {
++        append,
++        onSettled,
++        onRegistration: (value) => {
++          handle = value;
++        },
++      },
++      {
++        abortSignal: controller.signal,
++      },
++    );
++    await admission.admit("embedded");
++    expect(promote()).toBe(true);
++    await admission.finish();
++    if (reason === "abort") {
++      controller.abort();
++    } else if (reason === "call-end") {
++      handle?.revoke();
++    } else {
++      admission.close();
++    }
++    expect(consumeRequesterFinalAttachment({ ...requester, ...batch, text: "late" })).toBe(
++      "missing",
++    );
++    expect(append).not.toHaveBeenCalled();
++    expect(onSettled).toHaveBeenCalledTimes(1);
++  });
++
++  it("releases ordinary runs without keeping an attachment or abort listener", async () => {
++    const controller = new AbortController();
++    const remove = vi.spyOn(controller.signal, "removeEventListener");
++    const onSettled = vi.fn();
++    const admission = prepare(
++      { append: () => true, onSettled },
++      { abortSignal: controller.signal },
++    );
++    await admission.admit("embedded");
++    await admission.finish();
++    expect(promote()).toBe(false);
++    expect(onSettled).toHaveBeenCalledTimes(1);
++    expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
++    controller.abort();
++    expect(onSettled).toHaveBeenCalledTimes(1);
++  });
++
++  it("settles a replaced owner without letting its old handle revoke the replacement", async () => {
++    let oldHandle: { revoke: () => void } | undefined;
++    const oldSettled = vi.fn();
++    const old = prepare({
++      append: () => true,
++      onSettled: oldSettled,
++      onRegistration: (value) => {
++        oldHandle = value;
++      },
++    });
++    await old.admit("embedded");
++    expect(promote()).toBe(true);
++    await old.finish();
++    const append = vi.fn(() => true);
++    const replacement = prepare({ append });
++    await replacement.admit("embedded");
++    expect(oldSettled).toHaveBeenCalledTimes(1);
++    oldHandle?.revoke();
++    expect(promote()).toBe(true);
++    expect(consumeRequesterFinalAttachment({ ...requester, ...batch, text: "replacement" })).toBe(
++      "appended",
++    );
++    expect(append).toHaveBeenCalledExactlyOnceWith("replacement");
++  });
++
++  it("revokes if registration itself fails", async () => {
++    const onSettled = vi.fn();
++    const admission = prepare({
++      append: () => true,
++      onSettled,
++      onRegistration: () => {
++        throw new Error("call retired during registration");
++      },
++    });
++    await expect(admission.admit("embedded")).rejects.toThrow("call retired");
++    expect(promote()).toBe(false);
++    expect(onSettled).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/src/agents/agent-command-execution-identity.ts b/src/agents/agent-command-execution-identity.ts
+index d393b76b1837f506b3c8e9fbc0cd1ba9388a2296..5f6bec7280e1e61b9e4982bf80aec4bac1932735 100644
+--- a/src/agents/agent-command-execution-identity.ts
++++ b/src/agents/agent-command-execution-identity.ts
+@@ -7,6 +7,7 @@ import { drainAgentRunTerminalWrites } from "../infra/agent-run-terminal-writes.
+ import {
+   createOperationalRunInstanceRef,
+   prepareAgentRunAdmission,
++  resolveAdmittedRunActiveAssertion,
+   type OperationalRunInstanceRef,
+ } from "./admitted-run-context.js";
+ import {
+@@ -24,6 +25,8 @@ import {
+   type AgentCommandIngressOpts,
+   type AgentCommandOpts,
+ } from "./command/types.js";
++import { registerRequesterFinalAttachment } from "./subagents/requester-final-attachment.js";
++import { resolveAgentTimeoutMs } from "./timeout.js";
+ 
+ export type AgentCommandAdmissionIngress = ExecutionIdentityAdmissionFacts["ingress"];
+ 
+@@ -87,6 +90,7 @@ export function prepareAgentCommandExecutionIdentity(params: {
+     runId: string;
+     sessionAgentId: string;
+     sessionId: string;
++    timeoutMs?: number;
+     sessionKey?: string;
+     sessionEntry?: InternalSessionEntry;
+     storePath?: string;
+@@ -115,11 +119,56 @@ export function prepareAgentCommandExecutionIdentity(params: {
+   const preparedAdmission = spawnFacts
+     ? prepareAgentCommandRunAdmission(admissionParams, spawnFacts)
+     : executionIdentity.prepare(admissionParams);
+-  const admission = opts.onPostAdmittedRunContext
+-    ? withPostAdmissionExecutionOwnerBinding(preparedAdmission, opts.onPostAdmittedRunContext)
+-    : preparedAdmission;
++  let finalRegistration: ReturnType<typeof registerRequesterFinalAttachment> | undefined;
++  const admission =
++    opts.onPostAdmittedRunContext || opts.requesterFinalBinding
++      ? withPostAdmissionExecutionOwnerBinding(preparedAdmission, async (context) => {
++          const assertActive = resolveAdmittedRunActiveAssertion(context, opts.abortSignal);
++          if (!assertActive) {
++            throw new Error("prepared execution authority closed during owner binding");
++          }
++          await opts.onPostAdmittedRunContext?.(context);
++          assertActive();
++          const binding = opts.requesterFinalBinding;
++          if (!binding) {
++            return;
++          }
++          opts.abortSignal?.throwIfAborted();
++          if (!prepared.sessionKey) {
++            throw new Error("Requester final delivery requires an admitted session key");
++          }
++          // Preparation can compact onto a successor. Bind its actual session only after admission.
++          const revoke = () => finalRegistration?.revoke();
++          finalRegistration = registerRequesterFinalAttachment({
++            requesterAgentId: prepared.sessionAgentId,
++            requesterSessionKey: prepared.sessionKey,
++            requesterSessionId: prepared.sessionId,
++            requesterTurnRunId: prepared.runId,
++            lifecycleGeneration: params.lifecycleGeneration,
++            timeoutMs: prepared.timeoutMs ?? resolveAgentTimeoutMs({ cfg: prepared.cfg }),
++            primary: true,
++            append: binding.append,
++            onSettled: () => {
++              opts.abortSignal?.removeEventListener("abort", revoke);
++              binding.onSettled?.();
++            },
++          });
++          opts.abortSignal?.addEventListener("abort", revoke, { once: true });
++          try {
++            binding.onRegistration?.({ revoke });
++            opts.abortSignal?.throwIfAborted();
++          } catch (error) {
++            finalRegistration.revoke();
++            throw error;
++          }
++        })
++      : preparedAdmission;
+   return Object.freeze({
+     ...admission,
++    close: () => {
++      finalRegistration?.revoke();
++      admission.close();
++    },
+     finalDeliverySource: prepared.sessionEntry
+       ? {
+           sessionId: prepared.sessionEntry.sessionId,
+@@ -128,7 +177,13 @@ export function prepareAgentCommandExecutionIdentity(params: {
+         }
+       : undefined,
+     finish: async () => {
+-      await drainAgentRunTerminalWrites(admission.operationalRunInstance).finally(admission.close);
++      try {
++        await drainAgentRunTerminalWrites(admission.operationalRunInstance).finally(
++          admission.close,
++        );
++      } finally {
++        finalRegistration?.releaseProvisional();
++      }
+     },
+   });
+ }
+diff --git a/src/agents/command/requester-final-binding.types.ts b/src/agents/command/requester-final-binding.types.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4dc1913d30fc432367718b1273aa0280d0ba704
+--- /dev/null
++++ b/src/agents/command/requester-final-binding.types.ts
+@@ -0,0 +1,8 @@
++/** Host delivery attachment for a requester that yields to child work. */
++export type AgentCommandRequesterFinalBinding = {
++  /** Accepts the committed final into the caller's bounded delivery owner, not playback proof. */
++  append: (text: string) => boolean;
++  onRegistration?: (handle: { revoke: () => void }) => void;
++  /** Releases caller-held handles on consumption, cancellation, or replacement. */
++  onSettled?: () => void;
++};
+diff --git a/src/agents/command/types.ts b/src/agents/command/types.ts
+index 0930cb34d1d998dfce3e5bc98f1517b4a352bb85..648bb031bfe7f66453c38a23afe78ab71d9aa612 100644
+--- a/src/agents/command/types.ts
++++ b/src/agents/command/types.ts
+@@ -55,6 +55,7 @@ export type AgentRunContext = {
+ 
+ /** Full trusted option surface for running an agent command. */
+ export type AgentCommandOpts = {
++  requesterFinalBinding?: import("./requester-final-binding.types.js").AgentCommandRequesterFinalBinding;
+   message: string;
+   /** User-visible transcript body; defaults to message and excludes runtime-only context. */
+   transcriptMessage?: string;
+@@ -281,6 +282,7 @@ export const AGENT_COMMAND_PUBLIC_INGRESS_DEFAULTS = {
+   cronCreatorAuthorityCapability: undefined,
+   onAdmittedRunContext: undefined,
+   onPostAdmittedRunContext: undefined,
++  requesterFinalBinding: undefined,
+   beforeTerminalDelivery: undefined,
+   isTerminalOutcomeObserved: undefined,
+   prepareAssistantTranscriptMessage: undefined,
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts b/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts
+index 91c37bc965233d3a0b36a1af9d903378bf4dbbbf..4420982e710e76dbd325d0a06cf9741d027f61c1 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts
+@@ -173,6 +173,38 @@ function expectNoReplay(fixture: ReturnType<typeof setup>, dispatches = 1) {
+   expect(fixture.send).not.toHaveBeenCalled();
+ }
+ 
++it.each(["appended", "missing", "rejected"] as const)(
++  "sends a final to the admitted voice destination when it is %s",
++  async (outcome) => {
++    const f = setup();
++    const final = "The delegated review is complete.";
++    const append = vi.fn(() => outcome);
++    f.params.deliverRequesterFinal = append;
++    const pending = f.startDelivery();
++    await f.dispatchEntered.promise;
++    expect(f.dispatch.mock.calls[0]?.[1]).toMatchObject({
++      deliver: false,
++      sourceReplyDeliveryMode: "automatic",
++    });
++    f.dispatchDone.resolve({
++      status: "ok",
++      result: {
++        payloads: [{ text: final }],
++        meta: {
++          terminalReply: { disposition: "visible", text: final },
++          finalAssistantVisibleText: final,
++        },
++      },
++    });
++    expect(await pending).toMatchObject({
++      delivered: outcome === "appended",
++      requesterFinalAttachmentHandled: true,
++    });
++    expect(append).toHaveBeenCalledExactlyOnceWith(final);
++    expectNoReplay(f);
++  },
++);
++
+ it.each(["resumed", "preparing", "idle"] as const)(
+   "delivers a restart-terminated child's result to the %s requester session",
+   async (state) => {
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+index 14ba77b3afa22646e3506faa12c8848866f51951..e37fb2cde608082b6df8ec860945ae20f966aa1c 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+@@ -185,8 +185,9 @@ async function sendSubagentAnnounceDirectlyBound(
+       deliveryTarget.deliver &&
+       isDirectMessageDeliveryTarget(deliveryTarget, canonicalRequesterSessionKey);
+     const requiresMessageToolDelivery =
+-      completionRouteRequiresMessageToolDelivery ||
+-      subagentDirectMessageCompletionRequiresMessageTool;
++      !params.deliverRequesterFinal &&
++      (completionRouteRequiresMessageToolDelivery ||
++        subagentDirectMessageCompletionRequiresMessageTool);
+     const requesterActivity = resolveRequesterSessionActivity(
+       params.targetRequesterSessionKey,
+       requester,
+@@ -234,6 +235,9 @@ async function sendSubagentAnnounceDirectlyBound(
+       contentKind: "completed_result" | "failed_notice" = textCompletionDirectDeliveryKind,
+       agentResult?: { payloads?: unknown },
+     ) => {
++      if (params.deliverRequesterFinal) {
++        return Promise.resolve(undefined);
++      }
+       return deliverCompletionDirect({
+         cfg,
+         requesterSessionKey: canonicalRequesterSessionKey,
+@@ -254,12 +258,14 @@ async function sendSubagentAnnounceDirectlyBound(
+     // A private settle turn never delivers; automatic only keeps a tool-only mode from
+     // suppressing its internal final. A deliverable yielded turn omits the mode so the
+     // conversation's configured reply policy decides, as for any other requester turn.
+-    const completionSourceReplyDeliveryMode = parentOnly
+-      ? "automatic"
+-      : requiresMessageToolDelivery
+-        ? "message_tool_only"
+-        : undefined;
+-    const shouldDeliverAgentFinal = deliveryTarget.deliver && !requiresMessageToolDelivery;
++    const completionSourceReplyDeliveryMode =
++      parentOnly || params.deliverRequesterFinal
++        ? "automatic"
++        : requiresMessageToolDelivery
++          ? "message_tool_only"
++          : undefined;
++    const shouldDeliverAgentFinal =
++      !params.deliverRequesterFinal && deliveryTarget.deliver && !requiresMessageToolDelivery;
+     const requesterQueueSettings = resolveQueueSettings({
+       cfg,
+       channel:
+@@ -460,6 +466,7 @@ async function sendSubagentAnnounceDirectlyBound(
+       requesterSessionOrigin,
+       textCompletionDirectDeliveryKind,
+       tryTextCompletionDirectDelivery,
++      deliverRequesterFinal: params.deliverRequesterFinal,
+     });
+     let directAnnounceResponse: unknown;
+     let directFailure: SubagentAnnounceDeliveryResult | undefined;
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-response.ts b/src/agents/subagents/announce/subagent-announce-direct-response.ts
+index 90b02ce693b10aa07a11ae1db4ece0fd948f0f97..3a51db0e23ee8e9f01ac612af61bc48f2cc1fbd5 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-response.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-response.ts
+@@ -34,6 +34,7 @@ type DirectAnnounceResponseContext = {
+     expectsCompletionMessage: boolean;
+     requesterIsSubagent: boolean;
+   };
++  deliverRequesterFinal?: import("../requester-final-attachment.js").RequesterFinalAttachmentDelivery;
+   parentOnly: boolean;
+   requesterSessionBound: boolean;
+   replyExpectation: ReplyExpectation | undefined;
+@@ -125,6 +126,32 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
+       directAnnounceRecord?.status === "ok" &&
+       !directAnnounceResult?.meta?.error &&
+       !directAnnounceResult?.meta?.aborted;
++    if (
++      context.deliverRequesterFinal &&
++      requesterCompletedSuccessfully &&
++      directAnnounceResult?.meta?.yielded !== true &&
++      directAnnounceResult?.meta?.continuationPending !== true &&
++      terminalReply?.disposition === "visible" &&
++      hasVisibleNonSilentGatewayPayload
++    ) {
++      const final = buildRequesterCompletionDeliveryResult(
++        true,
++        directAnnounceResult?.meta?.finalAssistantVisibleText,
++      );
++      if (final.finalAssistantVisibleText) {
++        return context.deliverRequesterFinal(final.finalAssistantVisibleText) === "appended"
++          ? { ...final, requesterFinalAttachmentHandled: true }
++          : {
++              delivered: false,
++              path: "direct",
++              terminal: true,
++              reason: "delivery_suppressed",
++              disposition: "intentional_non_delivery",
++              error: "Retained requester destination retired",
++              requesterFinalAttachmentHandled: true,
++            };
++      }
++    }
+     const automaticEvidence = getAutomaticDeliveryEvidence(directAnnounceResult ?? {});
+     const hasCompletionSideEffect = Boolean(
+       directAnnounceResult && hasCommittedOutboundDeliveryEvidence(directAnnounceResult),
+diff --git a/src/agents/subagents/announce/subagent-announce-dispatch.ts b/src/agents/subagents/announce/subagent-announce-dispatch.ts
+index 442ef0c7c41fae6f59725b4474b02ecb613b5ae5..8f39850f13cb2c504f67b41a94c7134cce152804 100644
+--- a/src/agents/subagents/announce/subagent-announce-dispatch.ts
++++ b/src/agents/subagents/announce/subagent-announce-dispatch.ts
+@@ -39,6 +39,7 @@ export type SubagentAnnounceDeliveryResult = {
+   requesterVisibleFinalDelivered?: true;
+   /** Bounded visible final returned by the direct requester synthesis turn. */
+   finalAssistantVisibleText?: string;
++  requesterFinalAttachmentHandled?: true;
+   reason?: SubagentAnnounceDeliveryFailureReason;
+   error?: string;
+   // Stops fallback delivery when ownership changed or another terminal result
+@@ -97,6 +98,7 @@ export type SubagentAnnounceDirectParams = {
+   onBeforeDispatch?: () => void | Promise<void>;
+   resolveGatewayContext?: GatewayContextResolver;
+   controllerInput?: SessionControllerInput;
++  deliverRequesterFinal?: import("../requester-final-attachment.js").RequesterFinalAttachmentDelivery;
+ };
+ 
+ export function sourceOwnerChangedResult(): SubagentAnnounceDeliveryResult {
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-state.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-state.ts
+index 65b592855bd077114106241bfd522693a4bc39d3..fce4ff61d9a58096316d571cc13c6e5ef254543a 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-state.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-state.ts
+@@ -58,6 +58,7 @@ export function createRequesterSettleBatchCompletion(params: {
+         requesterYieldBatch: state.requesterYieldBatch,
+         pause: params.pause,
+         delivered: delivery?.delivered,
++        requesterFinalAttachmentHandled: delivery?.requesterFinalAttachmentHandled,
+         finalAssistantVisibleText: delivery?.finalAssistantVisibleText,
+       });
+       if (!params.pause) {
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+index c273d80a9407bd84a4934e9d9915b7fd43ff1867..b75e531a8eaee637a8c3da601d7887b4ca8541d6 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+@@ -38,7 +38,10 @@ import { isClaimedByLiveRequesterTurn } from "../registry/subagent-requester-tur
+ import { isSameSubagentRunOwner } from "../registry/subagent-run-generation.js";
+ import { isRequesterSettleMemberReady } from "../registry/subagent-run-liveness.js";
+ import { captureRequesterContinuationCaller } from "../requester-cron-authority.js";
+-import { transferRequesterFinalAttachment } from "../requester-final-attachment.js";
++import {
++  prepareRequesterFinalAttachmentDelivery,
++  transferRequesterFinalAttachment,
++} from "../requester-final-attachment.js";
+ import { getSubagentDepthFromSessionStoreInWorker } from "../spawn/subagent-depth.js";
+ import { reserveSubagentControllerSource } from "./subagent-announce-controller-source.js";
+ import { classifyAnnounceDeliveryError } from "./subagent-announce-delivery-retry.js";
+@@ -532,6 +535,7 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+       await completeBatch(settledBatch, state);
+       return true;
+     };
++    let deliverRequesterFinal: ReturnType<typeof prepareRequesterFinalAttachmentDelivery>;
+     if (
+       isSourceSessionEffectsAllowed() &&
+       !pauseNotice &&
+@@ -539,14 +543,20 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+       state.requesterYieldBatch &&
+       state.rearmGeneration !== undefined
+     ) {
+-      transferRequesterFinalAttachment({
++      const target = {
+         requesterAgentId,
+         requesterSessionKey,
+         requesterSessionId: requesterEntry.sessionId,
+         batchRunIds,
+         rearmGeneration: state.rearmGeneration,
+         requesterTurnRunId: directIdempotencyKey,
+-      });
++      };
++      if (transferRequesterFinalAttachment(target) && !parentOnly) {
++        deliverRequesterFinal = prepareRequesterFinalAttachmentDelivery(
++          target,
++          isSourceSessionEffectsAllowed,
++        );
++      }
+     }
+     let dispatchPrepared = false;
+     let requesterExecutionStarted = false;
+@@ -593,6 +603,7 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+             isSourceSessionEffectsAllowed,
+             sourceReceiptAdmission,
+             controllerInput,
++            deliverRequesterFinal,
+             onAccepted: () => {
+               dispatchAccepted = true;
+               params.onAccepted?.();
+diff --git a/src/agents/subagents/requester-final-attachment.test.ts b/src/agents/subagents/requester-final-attachment.test.ts
+index 79eb2924f37625efabe45caa4b4f513a231cb3d0..da52d2386fb40c8df8377a6ece2dc88c15e5f8dd 100644
+--- a/src/agents/subagents/requester-final-attachment.test.ts
++++ b/src/agents/subagents/requester-final-attachment.test.ts
+@@ -17,6 +17,7 @@ vi.mock("../../infra/agent-events.js", () => ({
+ 
+ import {
+   finalizeRequesterFinalAttachment,
++  prepareRequesterFinalAttachmentDelivery,
+   promoteRequesterFinalAttachment,
+   registerRequesterFinalAttachment,
+   transferRequesterFinalAttachment,
+@@ -91,6 +92,48 @@ describe("requester final attachment", () => {
+     },
+   );
+ 
++  it("keeps both admitted requests when only one has reached yield", () => {
++    const calls: string[] = [];
++    const second = registerRequesterFinalAttachment({
++      ...base,
++      primary: true,
++      requesterTurnRunId: "run-second",
++      append: (text) => {
++        calls.push(text);
++        return true;
++      },
++      onSettled: () => calls.push("settled"),
++    });
++    expect(promote({ batchRunIds: ["a", "b"] })).toBe(true);
++    expect(promote({ requesterTurnRunId: "run-second", batchRunIds: ["c", "d"] })).toBe(true);
++    registration.releaseProvisional();
++    second.releaseProvisional();
++    const target = { ...deliveredFinal, requesterTurnRunId: "run-second", batchRunIds: ["c"] };
++    const send = prepareRequesterFinalAttachmentDelivery(target, () => true)!;
++    expect(send("c final")).toBe("appended");
++    expect(send("c final")).toBe("appended");
++    expect(calls).toEqual(["c final"]);
++    finalize({ batchRunIds: ["a"], delivered: false });
++    finalize({ batchRunIds: ["b"], finalAssistantVisibleText: "first final" });
++    finalize({ batchRunIds: ["d"], finalAssistantVisibleText: "d final" });
++    expect(append).toHaveBeenCalledExactlyOnceWith("first final");
++    expect(calls).toEqual(["c final", "d final", "settled"]);
++  });
++
++  it("revokes a captured old destination before delayed delivery without disturbing a replacement", () => {
++    const old = registerRequesterFinalAttachment({ ...base, append, primary: true });
++    promote();
++    const send = prepareRequesterFinalAttachmentDelivery(deliveredFinal, () => true)!;
++    old.revoke();
++    const replacement = vi.fn(() => true);
++    registerRequesterFinalAttachment({ ...base, append: replacement, primary: true });
++    promote();
++    expect(send("stale")).toBe("missing");
++    expect(append).not.toHaveBeenCalled();
++    finalize();
++    expect(replacement).toHaveBeenCalledExactlyOnceWith("final");
++  });
++
+   it("rejects the wrong session or batch without consuming the owner", () => {
+     promote({ rearmGeneration: 2 });
+ 
+diff --git a/src/agents/subagents/requester-final-attachment.ts b/src/agents/subagents/requester-final-attachment.ts
+index cce0d427b81508a25ff8109b6ba7e3d8dca759db..0d6f3994ec0136bf22e1630667b5597ab75bcfde 100644
+--- a/src/agents/subagents/requester-final-attachment.ts
++++ b/src/agents/subagents/requester-final-attachment.ts
+@@ -2,11 +2,15 @@ import {
+   getAgentEventLifecycleGeneration,
+   registerAgentEventLifecycleRotationHandler,
+ } from "../../infra/agent-events.js";
++import { formatErrorMessage } from "../../infra/errors.js";
++import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
+ 
+ const REQUESTER_FINAL_ATTACHMENT_KEY = Symbol.for("openclaw.subagents.requesterFinalAttachment");
+ const REQUESTER_FINAL_ATTACHMENT_MAX_TTL_MS = 2 * 60 * 60 * 1_000;
+ 
++const log = createSubsystemLogger("agents/requester-final");
++
+ type RequesterFinalAttachmentOwner = {
+   requesterAgentId: string;
+   requesterSessionKey: string;
+@@ -23,19 +27,42 @@ type RequesterFinalAttachment = {
+   lifecycleGeneration: string;
+   expiresAt: number;
+   append: (text: string) => boolean;
++  primary?: true;
++  onSettled?: () => void;
++  expiryTimer?: ReturnType<typeof setTimeout>;
+   batch?: RequesterFinalAttachmentBatch & { pendingRunIds: Set<string> };
+ };
+ 
+ type RequesterFinalAttachmentState = {
+-  byOwner: Map<string, RequesterFinalAttachment>;
++  byOwner: Map<string, Set<RequesterFinalAttachment>>;
+ };
+ 
+ const state = resolveGlobalSingleton<RequesterFinalAttachmentState>(
+   REQUESTER_FINAL_ATTACHMENT_KEY,
+   () => ({ byOwner: new Map() }),
+-  (value) => value.byOwner.clear(),
++  clearAttachments,
+ );
+ 
++function settleAttachment(attachment: RequesterFinalAttachment): void {
++  clearTimeout(attachment.expiryTimer);
++  attachment.expiryTimer = undefined;
++  const onSettled = attachment.onSettled;
++  attachment.onSettled = undefined;
++  try {
++    onSettled?.();
++  } catch (error) {
++    log.warn(`requester final attachment cleanup failed: ${formatErrorMessage(error)}`);
++  }
++}
++
++function clearAttachments(value: RequesterFinalAttachmentState): void {
++  const attachments = Array.from(value.byOwner.values()).flatMap((owners) => Array.from(owners));
++  value.byOwner.clear();
++  for (const attachment of attachments) {
++    settleAttachment(attachment);
++  }
++}
++
+ function ownerKey(requesterAgentId: string, requesterSessionKey: string): string {
+   return `${requesterAgentId}\u0000${requesterSessionKey}`;
+ }
+@@ -44,41 +71,56 @@ function sameRunIds(left: readonly string[], right: readonly string[]): boolean
+   return left.length === right.length && left.every((runId, index) => runId === right[index]);
+ }
+ 
++function removeAttachment(key: string, attachment: RequesterFinalAttachment): void {
++  const attachments = state.byOwner.get(key);
++  if (!attachments?.delete(attachment)) {
++    return;
++  }
++  if (attachments.size === 0) {
++    state.byOwner.delete(key);
++  }
++  settleAttachment(attachment);
++}
++
++function getOwnerAttachments(key: string): Set<RequesterFinalAttachment> | undefined {
++  const attachments = state.byOwner.get(key);
++  for (const attachment of Array.from(attachments ?? [])) {
++    if (
++      attachment.expiresAt <= Date.now() ||
++      attachment.lifecycleGeneration !== getAgentEventLifecycleGeneration()
++    ) {
++      removeAttachment(key, attachment);
++    }
++  }
++  return state.byOwner.get(key);
++}
++
+ function getCurrentAttachment(
+   params: RequesterFinalAttachmentOwner &
+     Partial<RequesterFinalAttachmentBatch> & {
+       requesterSessionId?: string;
++      requesterTurnRunId?: string;
+     },
+   partition = false,
+ ): RequesterFinalAttachment | undefined {
+   const key = ownerKey(params.requesterAgentId, params.requesterSessionKey);
+-  const attachment = state.byOwner.get(key);
+-  if (!attachment) {
+-    return undefined;
+-  }
+-  if (
+-    attachment.expiresAt <= Date.now() ||
+-    attachment.lifecycleGeneration !== getAgentEventLifecycleGeneration()
+-  ) {
+-    state.byOwner.delete(key);
+-    return undefined;
+-  }
+-  const batch = attachment.batch;
+-  if (
+-    (params.requesterSessionId !== undefined &&
+-      attachment.requesterSessionId !== params.requesterSessionId) ||
+-    (params.batchRunIds !== undefined &&
+-      (!batch ||
+-        !(partition
+-          ? params.batchRunIds.length > 0 &&
+-            params.batchRunIds.every((runId) => batch.pendingRunIds.has(runId))
+-          : sameRunIds(batch.batchRunIds, params.batchRunIds.toSorted())))) ||
+-    (params.rearmGeneration !== undefined &&
+-      attachment.batch?.rearmGeneration !== params.rearmGeneration)
+-  ) {
+-    return undefined;
+-  }
+-  return attachment;
++  const runIds = params.batchRunIds?.toSorted();
++  const matches = Array.from(getOwnerAttachments(key) ?? []).filter((attachment) => {
++    const batch = attachment.batch;
++    return (
++      (params.requesterTurnRunId === undefined ||
++        attachment.requesterTurnRunId === params.requesterTurnRunId) &&
++      (params.requesterSessionId === undefined ||
++        attachment.requesterSessionId === params.requesterSessionId) &&
++      (params.rearmGeneration === undefined || batch?.rearmGeneration === params.rearmGeneration) &&
++      (runIds === undefined ||
++        (batch &&
++          (partition
++            ? runIds.length > 0 && runIds.every((runId) => batch.pendingRunIds.has(runId))
++            : sameRunIds(batch.batchRunIds, runIds))))
++    );
++  });
++  return matches.length === 1 ? matches[0] : undefined;
+ }
+ 
+ export function registerRequesterFinalAttachment(
+@@ -88,24 +130,45 @@ export function registerRequesterFinalAttachment(
+     lifecycleGeneration: string;
+     timeoutMs: number;
+     append: (text: string) => boolean;
++    primary?: true;
++    onSettled?: () => void;
+   },
+ ): {
+   releaseProvisional: () => void;
+   revoke: () => void;
+ } {
+   const key = ownerKey(params.requesterAgentId, params.requesterSessionKey);
++  const ttlMs =
++    Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
++      ? Math.min(params.timeoutMs, REQUESTER_FINAL_ATTACHMENT_MAX_TTL_MS)
++      : REQUESTER_FINAL_ATTACHMENT_MAX_TTL_MS;
+   const attachment: RequesterFinalAttachment = {
+     requesterSessionId: params.requesterSessionId,
+     requesterTurnRunId: params.requesterTurnRunId,
+     lifecycleGeneration: params.lifecycleGeneration,
+-    expiresAt: Date.now() + Math.min(params.timeoutMs, REQUESTER_FINAL_ATTACHMENT_MAX_TTL_MS),
++    expiresAt: Date.now() + ttlMs,
+     append: params.append,
++    onSettled: params.onSettled,
++    primary: params.primary,
+   };
+-  state.byOwner.set(key, attachment);
++  const attachments = getOwnerAttachments(key) ?? new Set<RequesterFinalAttachment>();
++  const previous = Array.from(attachments);
++  attachments.add(attachment);
++  state.byOwner.set(key, attachments);
++  for (const existing of previous) {
++    // A foreground turn cannot absorb another turn's durable yielded cohort.
++    // Replace only duplicate ownership of this exact turn, including before yield.
++    if (existing.requesterTurnRunId === params.requesterTurnRunId) {
++      removeAttachment(key, existing);
++    }
++  }
++  // A quiet yielded owner may never be read again. Retire its exact attachment
++  // at the deadline so callers release their provider/call lifetime handles.
++  attachment.expiryTimer = setTimeout(() => removeAttachment(key, attachment), ttlMs);
++  attachment.expiryTimer.unref?.();
+   const deleteIfCurrent = (requireProvisional: boolean) => {
+-    const current = state.byOwner.get(key);
+-    if (current === attachment && (!requireProvisional || !current.batch)) {
+-      state.byOwner.delete(key);
++    if (!requireProvisional || !attachment.batch) {
++      removeAttachment(key, attachment);
+     }
+   };
+   return {
+@@ -123,8 +186,9 @@ export function promoteRequesterFinalAttachment(
+   const attachment = getCurrentAttachment({
+     requesterAgentId: params.requesterAgentId,
+     requesterSessionKey: params.requesterSessionKey,
++    requesterTurnRunId: params.requesterTurnRunId,
+   });
+-  if (!attachment || attachment.requesterTurnRunId !== params.requesterTurnRunId) {
++  if (!attachment) {
+     return false;
+   }
+   attachment.batch = {
+@@ -142,12 +206,13 @@ export function transferRequesterFinalAttachment(
+       requesterTurnRunId: string;
+     },
+ ): boolean {
+-  const attachment = getCurrentAttachment(params, true);
++  const { requesterTurnRunId, ...scope } = params;
++  const attachment = getCurrentAttachment(scope, true);
+   if (!attachment) {
+     return false;
+   }
+   // Keep this batch until its successor either finishes or durably promotes the next one.
+-  attachment.requesterTurnRunId = params.requesterTurnRunId;
++  attachment.requesterTurnRunId = requesterTurnRunId;
+   return true;
+ }
+ 
+@@ -158,13 +223,85 @@ export function revokeRequesterFinalAttachment(
+     },
+ ): boolean {
+   const key = ownerKey(params.requesterAgentId, params.requesterSessionKey);
+-  if (!getCurrentAttachment(params)) {
++  const attachment = getCurrentAttachment(params);
++  if (!attachment) {
+     return false;
+   }
+-  state.byOwner.delete(key);
++  removeAttachment(key, attachment);
+   return true;
+ }
+ 
++type FinalPartition = RequesterFinalAttachmentOwner &
++  RequesterFinalAttachmentBatch & {
++    requesterSessionId: string;
++  };
++
++export type RequesterFinalAttachmentDelivery = (
++  text: string,
++) => "appended" | "missing" | "rejected";
++
++function finishPartition(
++  key: string,
++  attachment: RequesterFinalAttachment,
++  runIds: readonly string[],
++  text?: string,
++): ReturnType<RequesterFinalAttachmentDelivery> {
++  const batch = attachment.batch;
++  if (!batch || !runIds.length || !runIds.every((id) => batch.pendingRunIds.has(id))) {
++    return "missing";
++  }
++  for (const runId of runIds) {
++    batch.pendingRunIds.delete(runId);
++  }
++  try {
++    return text && attachment.append(text) ? "appended" : "rejected";
++  } catch {
++    return "rejected";
++  } finally {
++    if (batch.pendingRunIds.size === 0 && attachment.batch === batch) {
++      removeAttachment(key, attachment);
++    }
++  }
++}
++
++/** Bind the host's admitted final destination before the successor begins synthesis. */
++export function prepareRequesterFinalAttachmentDelivery(
++  params: FinalPartition,
++  isCurrent: () => boolean,
++): RequesterFinalAttachmentDelivery | undefined {
++  const attachment = getCurrentAttachment(params, true);
++  if (!attachment?.primary) {
++    return undefined;
++  }
++  const key = ownerKey(params.requesterAgentId, params.requesterSessionKey);
++  const turn = attachment.requesterTurnRunId;
++  const batch = attachment.batch;
++  let acceptedText: string | undefined;
++  return (text) => {
++    if (acceptedText !== undefined) {
++      return acceptedText === text ? "appended" : "rejected";
++    }
++    if (
++      getCurrentAttachment(params, true) !== attachment ||
++      attachment.requesterTurnRunId !== turn ||
++      attachment.batch !== batch
++    ) {
++      return "missing";
++    }
++    let current = false;
++    try {
++      current = isCurrent();
++    } catch {
++      // Retirement can throw from the effects assertion.
++    }
++    const result = finishPartition(key, attachment, params.batchRunIds, current ? text : undefined);
++    if (result === "appended") {
++      acceptedText = text;
++    }
++    return result;
++  };
++}
++
+ /** A settled yield batch either attaches its visible final or releases the attachment. */
+ export function finalizeRequesterFinalAttachment(params: {
+   requesterAgentId?: string;
+@@ -175,11 +312,13 @@ export function finalizeRequesterFinalAttachment(params: {
+   requesterYieldBatch?: boolean;
+   pause: boolean;
+   delivered?: boolean;
++  requesterFinalAttachmentHandled?: true;
+   finalAssistantVisibleText?: string;
+ }): void {
+   const { requesterAgentId, rearmGeneration } = params;
+   if (
+     params.pause ||
++    params.requesterFinalAttachmentHandled ||
+     !requesterAgentId ||
+     params.requesterYieldBatch !== true ||
+     rearmGeneration === undefined
+@@ -203,23 +342,14 @@ export function finalizeRequesterFinalAttachment(params: {
+   if (!attachment?.batch) {
+     return;
+   }
+-  // Consume only this partition before provider I/O; failed siblings cannot erase its final.
+-  for (const runId of params.batchRunIds) {
+-    attachment.batch.pendingRunIds.delete(runId);
+-  }
+-  if (attachment.batch.pendingRunIds.size === 0) {
+-    state.byOwner.delete(ownerKey(requesterAgentId, params.requesterSessionKey));
+-  }
+-  if (!params.delivered || !params.requesterSessionId || !text) {
+-    return;
+-  }
+-  try {
+-    attachment.append(text);
+-  } catch {
+-    // A failed append still consumes this partition.
+-  }
++  finishPartition(
++    ownerKey(requesterAgentId, params.requesterSessionKey),
++    attachment,
++    params.batchRunIds,
++    params.delivered && params.requesterSessionId ? text : undefined,
++  );
+ }
+ 
+ registerAgentEventLifecycleRotationHandler("requester-final-attachments", () => {
+-  state.byOwner.clear();
++  clearAttachments(state);
+ });
+diff --git a/src/plugins/registry-runtime.ts b/src/plugins/registry-runtime.ts
+index eec1c55ed8ca7cee02f10c1c06e28839fe7407ad..9b84d84e52c4bbe4cf6ed14e4eb3566fa6124056 100644
+--- a/src/plugins/registry-runtime.ts
++++ b/src/plugins/registry-runtime.ts
+@@ -568,14 +568,16 @@ export function createPluginRuntimeResolver(state: PluginRegistryState) {
+           const runCommandFromIngress: PluginRuntime["agent"]["runCommandFromIngress"] = async (
+             params,
+             commandRuntime,
++            host,
+           ) => {
++            const requesterFinal = host?.requesterFinal;
+             const { senderIsOwner: claimedOwner, messageChannel, ...remainingParams } = params;
+             const senderIsOwner = claimedOwner === true;
+             // Validate and dispatch the same host-owned values; never re-read plugin-owned authority.
+             const ingressParams = { ...remainingParams, senderIsOwner, messageChannel };
+             if (
+               // Community channels may admit guests; trusted provenance is required only for owner elevation.
+-              (senderIsOwner &&
++              ((senderIsOwner || requesterFinal !== undefined) &&
+                 record.origin !== "bundled" &&
+                 record.trustedOfficialInstall !== true) ||
+               currentRegistry().plugins.find((entry) => entry.id === pluginId) !== record ||
+@@ -589,7 +591,11 @@ export function createPluginRuntimeResolver(state: PluginRegistryState) {
+               );
+             }
+             return await runWithPluginScope(() =>
+-              agent.runCommandFromIngress(ingressParams, commandRuntime),
++              agent.runCommandFromIngress(
++                ingressParams,
++                commandRuntime,
++                ...(requesterFinal ? ([{ requesterFinal }] as const) : []),
++              ),
+             );
+           };
+           const scopedAgent = Object.create(
+diff --git a/src/plugins/runtime/runtime-agent.ts b/src/plugins/runtime/runtime-agent.ts
+index c635c1ef49fee8a1665413416274e5d1a16f091f..0d914c7539961e9f31340ef3b8df4ac458394922 100644
+--- a/src/plugins/runtime/runtime-agent.ts
++++ b/src/plugins/runtime/runtime-agent.ts
+@@ -291,11 +291,13 @@ export function createRuntimeAgent(
+         async (
+           opts: Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[0],
+           runtime: Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[1],
++          host?: Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[2],
+         ) =>
+           await command.agentCommandFromGatewayIngress(
+             {
+               ...identity.sanitizePublicAgentCommandIngressOpts(opts),
+               senderIsOwner: opts.senderIsOwner === true,
++              requesterFinalBinding: host?.requesterFinal,
+             },
+             runtime,
+             undefined,
+diff --git a/src/plugins/runtime/types-core.ts b/src/plugins/runtime/types-core.ts
+index 00e0ce90604265520db39a77dea143c245707440..9227e1fbf4ecc62cbe994af5e7704c83fc4c56d3 100644
+--- a/src/plugins/runtime/types-core.ts
++++ b/src/plugins/runtime/types-core.ts
+@@ -153,6 +153,9 @@ export type PluginRuntimeCore = {
+     runCommandFromIngress: (
+       opts: import("../../agents/command/types.js").AgentCommandIngressOpts,
+       runtime: import("../../runtime.js").RuntimeEnv,
++      host?: {
++        requesterFinal?: import("../../agents/command/requester-final-binding.types.js").AgentCommandRequesterFinalBinding;
++      },
+     ) => ReturnType<typeof import("../../agents/agent-command.js").agentCommandFromIngress>;
+     runEmbeddedAgent: (
+       params: Omit<

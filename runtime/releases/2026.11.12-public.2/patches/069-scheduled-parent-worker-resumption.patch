@@ -1,0 +1,598 @@
+diff --git a/src/agents/openclaw-tools.requester-yield.ts b/src/agents/openclaw-tools.requester-yield.ts
+index ae615613480cda0fa92d6e72b44dc1a38a70d536..9291551d0aff44ba317837e6f2d5239c2b83678b 100644
+--- a/src/agents/openclaw-tools.requester-yield.ts
++++ b/src/agents/openclaw-tools.requester-yield.ts
+@@ -1,5 +1,10 @@
+ import type { ScheduledToolTargets } from "../cron/execution-context-registry.js";
+ import { isCronRunSessionKey, isCronSessionKey } from "../sessions/session-key-utils.js";
++import {
++  hasCompletionMessageSessionSpawn,
++  mergeAcceptedSessionSpawnsForRun,
++} from "./accepted-session-spawn.js";
++import type { OperationalRunInstanceRef } from "./admitted-run-context.js";
+ import { listFinishedSessions, listRunningSessions } from "./bash-process-registry.js";
+ import { resolveProcessToolScopeKey } from "./bash-process-scope.js";
+ import { awaitExecsForYield, listYieldAwaitableExecs } from "./bash-tools.exec-notify.js";
+@@ -32,6 +37,7 @@ export function createRequesterYieldCallback(params: {
+   requesterSessionKey?: string;
+   requesterAgentId: string;
+   requesterTurnRunId?: string;
++  operationalRunInstance?: OperationalRunInstanceRef;
+   processScopeKey?: string;
+   swarmCollector?: boolean;
+   scheduledToolTargets?: Pick<ScheduledToolTargets, "placement">;
+@@ -56,7 +62,13 @@ export function createRequesterYieldCallback(params: {
+               sessionKey: params.requesterSessionKey,
+             })
+           : [];
+-      if (execs.length === 0) {
++      const instance = params.operationalRunInstance;
++      const ownsChildren =
++        resumesInPlace &&
++        instance &&
++        instance.runId === params.requesterTurnRunId &&
++        hasCompletionMessageSessionSpawn(mergeAcceptedSessionSpawnsForRun(instance));
++      if (execs.length === 0 && !ownsChildren) {
+         return { schedulerOwned: true };
+       }
+       awaitExecsForYield(execs);
+diff --git a/src/cron/isolated-agent/run-child-yield.test.ts b/src/cron/isolated-agent/run-child-yield.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..db2712334e2bce5591705b0586d0d633756e99b2
+--- /dev/null
++++ b/src/cron/isolated-agent/run-child-yield.test.ts
+@@ -0,0 +1,103 @@
++import { expect, it } from "vitest";
++import { publishSubagentRunChanges } from "../../agents/subagents/registry/subagent-registry-publication.js";
++import {
++  createSubagentStoreRunFixture,
++  saveSubagentRegistryToSqlite,
++} from "../../agents/subagents/registry/subagent-registry-state.fixture.test-support.js";
++import { createDeferredCore } from "../../shared/deferred.js";
++import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
++import { waitForCronChildFindings } from "./run-child-yield.js";
++
++const sessionKey = "agent:main:cron:review:run:original";
++const runId = "original";
++const agentId = "main";
++it.each([
++  "cancelled sibling",
++  "parent stopped",
++  "parent replaced",
++  "foreign child",
++  "deadline",
++] as const)("retains only current child findings when handling %s", async (mode) => {
++  await withOpenClawTestState(
++    { scenario: "minimal", env: { OPENCLAW_TEST_READ_SUBAGENT_RUNS_FROM_SQLITE: "1" } },
++    async () => {
++      const make = (name: string) =>
++        createSubagentStoreRunFixture({
++          runId: name,
++          childSessionKey: `agent:main:subagent:${name}`,
++          requesterSessionKey: sessionKey,
++          requesterAgentId: agentId,
++          requesterTurnRunId: runId,
++          completion: {
++            required: true,
++            resultText: `Finding from ${name}`,
++            terminalReply: { disposition: "visible", text: `Finding from ${name}` },
++          },
++        });
++      const alice = make("alice");
++      const bob = make("bob");
++      if (mode === "cancelled sibling") {
++        bob.endedReason = "subagent-killed";
++      } else if (mode === "foreign child") {
++        bob.requesterTurnRunId = "another-occurrence";
++      } else {
++        alice.execution = { status: "running", startedAt: 10 };
++      }
++      saveSubagentRegistryToSqlite(
++        new Map([
++          [alice.runId, alice],
++          [bob.runId, bob],
++        ]),
++      );
++      const started = createDeferredCore();
++      let valid = true;
++      const controller = new AbortController();
++      const signal =
++        mode === "deadline"
++          ? AbortSignal.any([controller.signal, AbortSignal.timeout(1500)])
++          : controller.signal;
++      const read = waitForCronChildFindings({
++        agentId,
++        runId,
++        sessionKey,
++        config: {},
++        signal,
++        assertCurrent: () => {
++          signal.throwIfAborted();
++          if (!valid) {
++            throw new Error("scheduled source replaced");
++          }
++          started.resolve();
++        },
++        children: [alice, bob].map((child) => ({
++          runId: child.runId,
++          childSessionKey: child.childSessionKey,
++          expectsCompletionMessage: true,
++        })),
++      });
++      await started.promise;
++      if (mode === "parent stopped") {
++        controller.abort(new Error("operator stopped this occurrence"));
++      }
++      if (mode === "parent replaced") {
++        valid = false;
++        publishSubagentRunChanges([sessionKey], [alice.runId]);
++      }
++      if (mode === "cancelled sibling") {
++        const result = await read;
++        expect(result.prompt).toContain("Finding from alice");
++        expect(result.prompt).not.toContain("Finding from bob");
++        valid = false;
++        expect(() => result.assertCurrent()).toThrow("scheduled source replaced");
++      } else {
++        await expect(read).rejects.toThrow(
++          mode === "foreign child"
++            ? "original occurrence"
++            : mode === "parent replaced"
++              ? "scheduled source replaced"
++              : /abort|timeout|timed out|operator stopped/i,
++        );
++      }
++    },
++  );
++});
+diff --git a/src/cron/isolated-agent/run-child-yield.ts b/src/cron/isolated-agent/run-child-yield.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bbfd93c51fbc846aa2e7e786a3462223ca8e233
+--- /dev/null
++++ b/src/cron/isolated-agent/run-child-yield.ts
+@@ -0,0 +1,90 @@
++import { racePromiseWithAbortSignal } from "@openclaw/retry";
++import type { AcceptedSessionSpawn } from "../../agents/accepted-session-spawn.js";
++import { resolveSubagentRequesterAgentId } from "../../agents/subagent-requester-owner.js";
++import { readChildCompletionFindings } from "../../agents/subagents/announce/subagent-announce-output.js";
++import { SubagentAnnouncePreparationConflictError } from "../../agents/subagents/announce/subagent-announce-result.js";
++import { SUBAGENT_ENDED_REASON_KILLED } from "../../agents/subagents/registry/subagent-lifecycle-events.js";
++import { subscribeSubagentRunChanges } from "../../agents/subagents/registry/subagent-registry-publication.js";
++import type { SubagentRunRecord } from "../../agents/subagents/registry/subagent-registry.types.js";
++import { latestSubagentRun } from "../../agents/subagents/registry/subagent-run-generation.js";
++import { isRequesterSettleMemberReady } from "../../agents/subagents/registry/subagent-run-liveness.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { createDeferredCore } from "../../shared/deferred.js";
++import { listDescendantRunsForRequester } from "./run-subagent-registry.runtime.js";
++
++/** Only the children accepted by this prompt can return findings to its scheduled parent. */
++export async function waitForCronChildFindings(params: {
++  children: readonly AcceptedSessionSpawn[];
++  agentId: string;
++  runId: string;
++  sessionKey: string;
++  config: OpenClawConfig;
++  signal: AbortSignal;
++  assertCurrent: () => void;
++}) {
++  const selected = new Map(params.children.map((receipt) => [receipt.runId, receipt]));
++  for (;;) {
++    params.assertCurrent();
++    const changed = createDeferredCore();
++    // Subscribe before reading the snapshot so a fast child cannot finish in the gap.
++    const unsubscribe = subscribeSubagentRunChanges("projection", () => changed.resolve());
++    try {
++      const rows = await listDescendantRunsForRequester(params.sessionKey);
++      params.assertCurrent();
++      const current: SubagentRunRecord[] = [];
++      for (const receipt of selected.values()) {
++        const latest = latestSubagentRun(
++          rows,
++          (row) =>
++            (row.runId === receipt.runId || row.taskRunId === receipt.runId) &&
++            row.childSessionKey === receipt.childSessionKey &&
++            row.requesterSessionKey === params.sessionKey &&
++            (!row.requesterTurnRunId || row.requesterTurnRunId === params.runId) &&
++            resolveSubagentRequesterAgentId(params.config, row) === params.agentId,
++        );
++        if (!latest) {
++          throw new Error("Scheduled child no longer belongs to the original occurrence");
++        }
++        if (
++          !latest.killIntent &&
++          !latest.killReconciliation &&
++          latest.endedReason !== SUBAGENT_ENDED_REASON_KILLED &&
++          latest.suppressAnnounceReason !== "killed"
++        ) {
++          current.push(latest);
++        }
++      }
++      if (current.length === 0) {
++        throw new Error("All children of the yielded scheduled turn were cancelled");
++      }
++      if (current.every(isRequesterSettleMemberReady)) {
++        const findings = await readChildCompletionFindings(current);
++        params.assertCurrent();
++        if (!findings.isCurrent()) {
++          continue;
++        }
++        return {
++          prompt: [findings.text, "Continue the original scheduled task using these child results."]
++            .filter(Boolean)
++            .join("\n\n"),
++          assertCurrent: () => {
++            params.assertCurrent();
++            if (!findings.isCurrent()) {
++              throw new Error("Scheduled child findings changed before the parent resumed");
++            }
++          },
++        };
++      }
++      await racePromiseWithAbortSignal(changed.promise, params.signal);
++    } catch (error) {
++      if (!(error instanceof SubagentAnnouncePreparationConflictError)) {
++        throw error;
++      }
++      // A changed owner invalidates this read. Wait for the subscribed projection
++      // before retrying a torn batch against the original deadline.
++      await racePromiseWithAbortSignal(changed.promise, params.signal);
++    } finally {
++      unsubscribe();
++    }
++  }
++}
+diff --git a/src/cron/isolated-agent/run-execution.types.ts b/src/cron/isolated-agent/run-execution.types.ts
+index 854002f6b90fdb4aab3845d7a9b24039ce86f580..4a50a9698d4ccea74ed895ba0180e6141b8cac27 100644
+--- a/src/cron/isolated-agent/run-execution.types.ts
++++ b/src/cron/isolated-agent/run-execution.types.ts
+@@ -1,7 +1,7 @@
+ import type { AdmittedRunOperatorAuthority } from "../../agents/admitted-run-context.js";
+ import type { ModelCatalogEntry } from "../../agents/model-catalog.types.js";
+ import type { AgentLifecycleTerminalBackstop } from "../../auto-reply/reply/agent-lifecycle-terminal.js";
+-import type { ThinkLevel } from "../../auto-reply/thinking.js";
++import type { ThinkLevel, VerboseLevel } from "../../auto-reply/thinking.js";
+ import type { AgentDefaultsConfig } from "../../config/types.agent-defaults.js";
+ import type { CronAgentExecutionPhaseUpdate } from "../types.js";
+ import type { RunCronAgentTurnParams } from "./run-prepare-runtime.js";
+@@ -55,6 +55,7 @@ export type CronRunExecutionParams = Pick<
+     | "occurrence"
+   > & {
+     runId: string;
++    assertCurrent?: () => void;
+     operatorAuthority?: AdmittedRunOperatorAuthority;
+     agentVerboseDefault: AgentDefaultsConfig["verboseDefault"];
+     immutableThinkLevel: ThinkLevel | undefined;
+@@ -79,3 +80,12 @@ export type CronRunExecutionParams = Pick<
+     onPromptCompleted?: (runs: readonly CronCompletedPromptRun[]) => void;
+     runStartedAt?: number;
+   };
++
++export type CronPromptExecutorParams = Omit<
++  CronRunExecutionParams,
++  "commandBody" | "isAborted" | "agentVerboseDefault" | "runStartedAt" | "onPromptCompleted"
++> & {
++  resolvedVerboseLevel: VerboseLevel;
++  remainingTimeoutMs: () => number;
++  onPromptCompleted: (run: CronCompletedPromptRun) => void;
++};
+diff --git a/src/cron/isolated-agent/run-executor.ts b/src/cron/isolated-agent/run-executor.ts
+index 3f2807917dc492530f038a7467829f4d34039635..6dd3f1c34a1008954c7c2ecc920d11df6e261c5a 100644
+--- a/src/cron/isolated-agent/run-executor.ts
++++ b/src/cron/isolated-agent/run-executor.ts
+@@ -47,9 +47,35 @@ async function executeCronRunOwned(params: CronRunExecutionParams): Promise<Cron
+   });
+   const runStartedAt = params.runStartedAt ?? Date.now();
+   const completedPromptRuns: CronCompletedPromptRun[] = [];
++  const deadline = params.timeoutMs > 0 ? performance.now() + params.timeoutMs : undefined;
++  const remainingTimeoutMs = () => {
++    if (deadline === undefined) {
++      return params.timeoutMs;
++    }
++    const remaining = Math.ceil(deadline - performance.now());
++    if (remaining <= 0) {
++      throw new Error("Original scheduled occurrence deadline expired");
++    }
++    return remaining;
++  };
++  const signal = AbortSignal.any([
++    ...(params.abortSignal ? [params.abortSignal] : []),
++    ...(params.occurrence.childParent?.signal ? [params.occurrence.childParent.signal] : []),
++    ...(deadline === undefined ? [] : [AbortSignal.timeout(params.timeoutMs)]),
++  ]);
++  const assertCurrent = () => {
++    signal.throwIfAborted();
++    params.assertCurrent?.();
++    if (params.occurrence.childParent?.binding) {
++      params.occurrence.childParent.assertCurrent();
++    }
++    remainingTimeoutMs();
++  };
+   const runPrompt = createCronPromptExecutor({
+     ...params,
+     resolvedVerboseLevel,
++    remainingTimeoutMs,
++    abortSignal: signal,
+     onPromptCompleted: (run) => {
+       completedPromptRuns.push(run);
+       params.onPromptCompleted?.(completedPromptRuns);
+@@ -64,18 +90,51 @@ async function executeCronRunOwned(params: CronRunExecutionParams): Promise<Cron
+     agentId: params.agentId,
+     sessionKey: params.runSessionKey,
+   });
++  const consumedChildren = new Set<string>();
++  let assertFindingsCurrent: (() => void) | undefined;
+   let prompt = params.commandBody;
+   while (true) {
+     try {
+       promptMediaTaskIds = getGeneratedMediaTaskIdsForSessionKey(params.runSessionKey);
+-      execution = await runPrompt(prompt, runStartedAt);
+-      const exitWake = execution.runResult.meta?.yielded
+-        ? await execYield.next(params.abortSignal)
+-        : undefined;
++      assertCurrent();
++      assertFindingsCurrent?.();
++      execution = await runPrompt(prompt, runStartedAt, assertFindingsCurrent);
++      assertCurrent();
++      const children =
++        execution.runResult.meta?.yielded &&
++        !execution.runResult.meta.error &&
++        !execution.runResult.meta.aborted
++          ? (execution.runResult.acceptedSessionSpawns?.filter(
++              (child) => child.expectsCompletionMessage && !consumedChildren.has(child.runId),
++            ) ?? [])
++          : [];
++      const exitWake = execution.runResult.meta?.yielded ? await execYield.next(signal) : undefined;
++      if (children.length) {
++        const { waitForCronChildFindings } = await import("./run-child-yield.js");
++        const findings = await waitForCronChildFindings({
++          children,
++          agentId: params.agentId,
++          runId: params.runId,
++          sessionKey: params.runSessionKey,
++          config: params.cfg,
++          signal,
++          assertCurrent,
++        });
++        for (const child of children) {
++          consumedChildren.add(child.runId);
++        }
++        assertFindingsCurrent = findings.assertCurrent;
++        prompt = [exitWake, findings.prompt].filter(Boolean).join("\n\n");
++        continue;
++      }
+       if (exitWake) {
++        assertFindingsCurrent = undefined;
+         prompt = exitWake;
+         continue;
+       }
++      if (execution.runResult.meta?.yielded && consumedChildren.size > 0) {
++        throw new Error("Scheduled parent yielded again without newly accepted work");
++      }
+       break;
+     } catch (err) {
+       if (
+diff --git a/src/cron/isolated-agent/run-prompt-executor.ts b/src/cron/isolated-agent/run-prompt-executor.ts
+index 3a31473962e5b46f3281301f82e38548456e0024..b79656a00a29ef76674c9b277d8b1fea50991dc3 100644
+--- a/src/cron/isolated-agent/run-prompt-executor.ts
++++ b/src/cron/isolated-agent/run-prompt-executor.ts
+@@ -29,7 +29,6 @@ import { resolveScheduledToolCallerContext } from "../../agents/scheduled-tool-p
+ import { createUnrecordedScheduledAccountRefusal } from "../../agents/scheduled-unrecorded-account.js";
+ import { withLocalSessionPlacementTurnSettlement } from "../../agents/session-placement-admission.js";
+ import { resolveDeferredLifecycleTerminal } from "../../auto-reply/reply/agent-lifecycle-terminal.js";
+-import type { VerboseLevel } from "../../auto-reply/thinking.js";
+ import type { CliSessionBinding } from "../../config/sessions.js";
+ import { buildGenericCliContextEngineHostSupport } from "../../context-engine/host-compat.js";
+ import { registerCronRunExecSource } from "../../infra/cron-run-exec-source.js";
+@@ -65,7 +64,7 @@ import {
+   resolveFastModeState,
+   runCliAgent,
+ } from "./run-execution.runtime.js";
+-import type { CronRunExecutionParams } from "./run-execution.types.js";
++import type { CronPromptExecutorParams } from "./run-execution.types.js";
+ import {
+   prepareCronModelResolveInput,
+   resolveCronFallbacksOverride,
+@@ -85,15 +84,7 @@ function hasCliSessionReuseMetadata(binding: CliSessionBinding): boolean {
+ }
+ 
+ /** Creates the model-fallback executor for one isolated cron prompt run. */
+-export function createCronPromptExecutor(
+-  params: Omit<
+-    CronRunExecutionParams,
+-    "commandBody" | "isAborted" | "agentVerboseDefault" | "runStartedAt" | "onPromptCompleted"
+-  > & {
+-    resolvedVerboseLevel: VerboseLevel;
+-    onPromptCompleted: (run: CronCompletedPromptRun) => void;
+-  },
+-) {
++export function createCronPromptExecutor(params: CronPromptExecutorParams) {
+   const trigger = params.trigger === "event" ? "event" : "cron";
+   const cronFallbacksOverride =
+     params.modelFallbacksOverride ??
+@@ -161,7 +152,11 @@ export function createCronPromptExecutor(
+   // candidate (initial, fallback, override) reuses the same placement facts.
+   let sandboxPlacement: CronSandboxPlacement | undefined;
+ 
+-  return async (promptText: string, runStartedAt: number): Promise<CronCompletedPromptRun> => {
++  return async (
++    promptText: string,
++    runStartedAt: number,
++    assertFindingsCurrent?: () => void,
++  ): Promise<CronCompletedPromptRun> => {
+     let currentContextSnapshot: CronCompletedPromptRun["currentContextSnapshot"];
+     using inferenceLease = new DisposableStack();
+     const binding = params.job.inferenceBinding;
+@@ -212,9 +207,11 @@ export function createCronPromptExecutor(
+       operatorAuthority: params.operatorAuthority,
+       admissionSource: params.admissionSource,
+       // A child running in its parent's workspace loses every effect once that parent resets.
+-      ...(params.occurrence.childParent?.binding
+-        ? { assertSourceCurrent: params.occurrence.childParent.assertCurrent }
+-        : {}),
++      assertSourceCurrent:
++        assertFindingsCurrent ??
++        (params.occurrence.childParent?.binding
++          ? params.occurrence.childParent.assertCurrent
++          : undefined),
+       deliveryAttemptFence: params.deliveryAttemptFence,
+       cfg: params.cfgWithAgentDefaults,
+       agentId: params.agentId,
+@@ -442,7 +439,7 @@ export function createCronPromptExecutor(
+             thinkLevel: candidateThinkLevel,
+             thinkingExplicit: candidateConfiguredThinkLevel !== undefined,
+             reasoningLevel: params.agentPayload?.includeReasoning ? "on" : undefined,
+-            timeoutMs: params.timeoutMs,
++            timeoutMs: params.remainingTimeoutMs(),
+             runId,
+             lane: resolveCronAgentLane(params.lane),
+             // Scheduling permits silence; an announce route only selects where output goes.
+@@ -676,7 +673,10 @@ export function createCronPromptExecutor(
+           // Cron keeps overload failures local while sharing real credential failures.
+           authProfileFailurePolicy: runOptions.authProfileFailurePolicy ?? "local_transient",
+           verboseLevel: params.resolvedVerboseLevel,
+-          runTimeoutOverrideMs: params.runTimeoutOverrideMs,
++          runTimeoutOverrideMs:
++            params.runTimeoutOverrideMs === undefined
++              ? undefined
++              : Math.min(params.runTimeoutOverrideMs, params.remainingTimeoutMs()),
+           toolsAllow: params.agentPayload?.toolsAllow,
+           scheduledRuntimeAuthority: params.job.runtimeAuthority,
+           scheduledRuntimeAuthorityRecoveryRequired:
+diff --git a/src/cron/isolated-agent/run.child-yield.test.ts b/src/cron/isolated-agent/run.child-yield.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5aa4c2ac0f31f996783c61efe9e9cf9be19bacaa
+--- /dev/null
++++ b/src/cron/isolated-agent/run.child-yield.test.ts
+@@ -0,0 +1,120 @@
++import { describe, expect, it, vi } from "vitest";
++import { mergeAcceptedSessionSpawnsForRun } from "../../agents/accepted-session-spawn.js";
++import type { RunEmbeddedAgentParams } from "../../agents/embedded-agent-runner/run/params.js";
++import { LiveSessionModelSwitchError } from "../../agents/live-model-switch-error.js";
++import { createRequesterYieldCallback } from "../../agents/openclaw-tools.requester-yield.js";
++import {
++  createSubagentStoreRunFixture,
++  saveSubagentRegistryToSqlite,
++} from "../../agents/subagents/registry/subagent-registry-state.fixture.test-support.js";
++import type { SubagentRunRecord } from "../../agents/subagents/registry/subagent-registry.types.js";
++import { createSessionsYieldTool } from "../../agents/tools/sessions-yield-tool.js";
++import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
++import { makeIsolatedAgentParamsFixture } from "./job-fixtures.js";
++import { setupRunCronIsolatedAgentTurnSuite } from "./run.suite-helpers.js";
++import * as h from "./run.test-harness.js";
++
++const runCron = await h.loadRunCronIsolatedAgentTurn();
++const registry = await vi.importActual<typeof import("./run-subagent-registry.runtime.js")>(
++  "./run-subagent-registry.runtime.js",
++);
++type Request = Pick<
++  RunEmbeddedAgentParams,
++  "runId" | "sessionKey" | "sessionId" | "prompt" | "model" | "timeoutMs" | "preparedRunAdmission"
++>;
++
++describe("scheduled parent child results", () => {
++  setupRunCronIsolatedAgentTurnSuite();
++
++  it.each(["embedded", "cli"] as const)(
++    "resumes the same %s parent through two cohorts and a model switch",
++    async (runner) => {
++      await withOpenClawTestState(
++        { scenario: "minimal", env: { OPENCLAW_TEST_READ_SUBAGENT_RUNS_FROM_SQLITE: "1" } },
++        async () => {
++          h.isCliProviderMock.mockReturnValue(runner === "cli");
++          h.mockRunCronFallbackPassthrough();
++          h.listDescendantRunsForRequesterMock.mockImplementation(
++            registry.listDescendantRunsForRequester,
++          );
++          h.pickLastNonEmptyTextFromPayloadsMock.mockImplementation(
++            (payloads: Array<{ text?: string }>) => payloads.at(-1)?.text,
++          );
++          const stored = new Map<string, SubagentRunRecord>();
++          const prompts: Request[] = [];
++          const model = runner === "cli" ? h.runCliAgentMock : h.runEmbeddedAgentMock;
++          model.mockImplementation(async (request: Request) => {
++            prompts.push(request);
++            if (prompts.length === 2) {
++              throw new LiveSessionModelSwitchError({ provider: "openai", model: "switched" });
++            }
++            if (prompts.length === 4) {
++              return { payloads: [{ text: "Final parent synthesis" }], meta: { durationMs: 1 } };
++            }
++            const admission = request.preparedRunAdmission;
++            if (!admission || !request.sessionKey) {
++              throw new Error("Missing scheduled caller");
++            }
++            await admission.admit("gateway");
++            const instance = admission.operationalRunInstance;
++            const group = prompts.length === 1 ? 1 : 2;
++            const row = createSubagentStoreRunFixture({
++              runId: `child-${group}`,
++              childSessionKey: `agent:main:subagent:child-${group}`,
++              requesterSessionKey: request.sessionKey,
++              requesterTurnRunId: request.runId,
++              requesterAgentId: "main",
++              completion: {
++                required: true,
++                resultText: `verified finding ${group}`,
++                terminalReply: { disposition: "visible", text: `verified finding ${group}` },
++              },
++            });
++            stored.set(row.runId, row);
++            saveSubagentRegistryToSqlite(stored);
++            const receipts = mergeAcceptedSessionSpawnsForRun(instance, [
++              {
++                runId: row.runId,
++                childSessionKey: row.childSessionKey,
++                expectsCompletionMessage: true,
++              },
++            ]);
++            const onYield = vi.fn();
++            const tool = createSessionsYieldTool({
++              sessionId: request.sessionId,
++              onYield,
++              claimYield: createRequesterYieldCallback({
++                requesterAgentId: "main",
++                requesterTurnRunId: request.runId,
++                requesterSessionKey: request.sessionKey,
++                operationalRunInstance: instance,
++              }),
++            });
++            await tool.execute("yield", {});
++            expect(onYield).toHaveBeenCalledExactlyOnceWith("Turn yielded.", undefined, undefined, {
++              resumesInPlace: true,
++            });
++            return { meta: { durationMs: 1, yielded: true }, acceptedSessionSpawns: receipts };
++          });
++          const result = await runCron(
++            makeIsolatedAgentParamsFixture({
++              message: "Compare the delegated findings and give a judgment.",
++            }),
++          );
++          expect(result.status, result.error).toBe("ok");
++          expect(prompts).toHaveLength(4);
++          expect(prompts[1]!.prompt).toContain("verified finding 1");
++          expect(prompts[2]!.prompt).toBe(prompts[1]!.prompt);
++          expect(prompts[2]!.model).toBe("switched");
++          expect(prompts[3]!.prompt).toContain("verified finding 2");
++          expect(new Set(prompts.map((request) => request.sessionId)).size).toBe(1);
++          expect(new Set(prompts.map((request) => request.runId)).size).toBe(1);
++          expect(prompts.at(-1)!.timeoutMs).toBeLessThan(prompts[0]!.timeoutMs);
++          expect(h.dispatchCronDeliveryMock).toHaveBeenCalledExactlyOnceWith(
++            expect.objectContaining({ synthesizedText: "Final parent synthesis" }),
++          );
++        },
++      );
++    },
++  );
++});
+diff --git a/src/cron/isolated-agent/run.ts b/src/cron/isolated-agent/run.ts
+index e5090afd71e73b4027679eb99d8204a889d8baab..ee84736e088dfa314648233cbff7dcfae2f524f9 100644
+--- a/src/cron/isolated-agent/run.ts
++++ b/src/cron/isolated-agent/run.ts
+@@ -453,6 +453,7 @@ async function runCronIsolatedAgentTurnInTrace(
+                 recordScheduledMemoryParent:
+                   prepared.context.runContinuationSession?.recordScheduledMemoryParent,
+                 abortSignal,
++                assertCurrent: assertInvocationCurrent,
+                 lifecycle: {
+                   ...lifecycle,
+                   capture: (phase, resultOrError, extraData) =>
