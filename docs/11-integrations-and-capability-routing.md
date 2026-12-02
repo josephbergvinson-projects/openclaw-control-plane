@@ -38,6 +38,8 @@ A read set does not force a question simply because it contains multiple account
 
 `registry/integration_routes.json` is the current structured route owner. Its top-level records include system aliases, routing defaults, opaque credential handles, portfolios, portfolio routes and concrete routes. The route records retain the system, provider adapter, required account/principal, supported operations, capability scope, native lane, probe/status identifiers and browser fallbacks.
 
+An operation declaration identifies what that client can do. The general Hedera account probes expose `account-read`. The application WalletConnect client exposes `request-execute` for requests from its configured origin. A deployment needs a client that supports the requested deployment with the intended account. An earlier transaction identifies its payer and can help locate that client.
+
 The supported `scripts/resolve_capability.py` joins those records with the capability registry contract and applicable status/probe data. Its provider-specific guards matter: exporting only a small generic selector would not reproduce the same account and operation checks. The adoption bundle must include the resolver's dependency closure and consistently rendered route identities.
 
 The interface accepts typed facts:
