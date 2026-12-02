@@ -973,7 +973,7 @@ def operation_route_contract(
     }
     mutation_operations = set(mutation_status_ids)
     capability_scope = (
-        normalize_slug(str(preferred.get("capability_scope", "")))
+        normalize_slug(str(preferred.get("capability_scope") or ""))
         if preferred
         else ""
     )

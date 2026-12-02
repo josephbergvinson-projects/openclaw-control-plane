@@ -234,8 +234,6 @@ class ResolveCapabilityTests(unittest.TestCase):
             'jira-company-alpha': {"issue-create", "issue-update", "comment-create"},
             "digitalocean-openclaw-doctl": {"app-deploy"},
             'company-alpha-local-dev-docker': {"stack-start", "stack-stop"},
-            "openclaw-hedera-mainnet-test-signer": {"transaction-sign"},
-            "openclaw-hedera-testnet-test-signer": {"transaction-sign"},
             'company-alpha-walletconnect-testnet': {"request-execute"},
             'company-alpha-walletconnect-mainnet': {"request-execute"},
             'google-gmail-company-alpha-operator': {"gmail-draft"},
@@ -3183,11 +3181,36 @@ class ResolveCapabilityTests(unittest.TestCase):
                 self.assertFalse(payload["operation_contract"]["operation_registered"])
                 self.assertFalse(payload["execution_guard"]["allowed"])
 
+    def test_general_account_probe_and_application_signer_have_distinct_operations(self) -> None:
+        for network in ("testnet", "mainnet"):
+            system = f"hedera-{network}-test-signer"
+            with self.subTest(network=network):
+                read = self.run_resolver(
+                    "--system", system, "--intent", "read",
+                    "--context", f"hedera-{network}", "--required-operation", "account-read",
+                )
+                self.assertTrue(read["operation_contract"]["native_supported"])
+                self.assertIsNone(read["operation_contract"]["capability_scope"])
+                result = self.run_resolver_result(
+                    "--system", system, "--intent", "write",
+                    "--context", f"hedera-{network}", "--required-operation", "transaction-sign",
+                )
+                lookup = json.loads(result.stdout)
+                self.assertEqual(lookup["preferred_lane"]["route_id"], f"openclaw-{system}")
+                self.assertEqual(lookup["operation_contract"]["classification"], "unknown")
+                self.assertFalse(lookup["operation_contract"]["native_supported"])
+                site = self.run_resolver(
+                    "--system", f"company-alpha-walletconnect-{network}", "--intent", "write",
+                    "--context", f"hedera-{network}", "--required-operation", "request-execute",
+                )
+                self.assertEqual(site["operation_contract"]["operation_effect"], "mutation")
+                self.assertTrue(site["operation_contract"]["native_supported"])
+
     def test_route_operation_effect_cannot_be_downgraded_by_caller_intent(self) -> None:
         cases = (
             ("google-calendar", "personal", "event-delete"),
             ("digitalocean", "openclaw", "app-deploy"),
-            ("hedera-mainnet-test-signer", "hedera-mainnet", "transaction-sign"),
+            ("company-alpha-walletconnect-testnet", "hedera-testnet", "request-execute"),
         )
         for system, context, operation in cases:
             with self.subTest(system=system, operation=operation):
