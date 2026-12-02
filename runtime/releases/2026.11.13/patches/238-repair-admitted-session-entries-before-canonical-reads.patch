@@ -1,0 +1,241 @@
+diff --git a/src/infra/state-migrations.media-persistence.bounded.test.ts b/src/infra/state-migrations.media-persistence.bounded.test.ts
+index 6cec791503eec6d378be15b5050eaa070d198b5b..ea4056a49a2f2121b73985db620e1a51e0701fe8 100644
+--- a/src/infra/state-migrations.media-persistence.bounded.test.ts
++++ b/src/infra/state-migrations.media-persistence.bounded.test.ts
+@@ -7,6 +7,7 @@ import { prepareDoctorDatabaseMigrations } from "../commands/doctor-schema-migra
+ import { withDoctorSqliteMaintenanceLock } from "../commands/doctor-sqlite-maintenance-lock.js";
+ import type { PendingFinalDeliveryRecord } from "../config/sessions/pending-final-delivery-types.js";
+ import { appendPendingFinalDelivery } from "../config/sessions/pending-final-delivery.js";
++import { loadSessionEntryReadOnly } from "../config/sessions/session-accessor.js";
+ import { resolveSqliteTranscriptArchiveDirectory } from "../config/sessions/session-accessor.sqlite-scope.js";
+ import { EMPTY_LEGACY_SESSION_SURFACES } from "../plugins/legacy-session-surfaces.types.js";
+ import {
+@@ -274,55 +275,98 @@ it.each([
+   },
+ );
+ 
+-it("keeps entry state outside a precommitted version-only migration", async () => {
+-  const { stateDir, env, pathname } = retainedDatabase(26);
+-  const target = { agentId: "main", path: pathname };
+-  const preparedDiscovery = prepareAgentDatabaseMigrationDiscovery({
+-    env,
+-    configuredAgentDatabaseTargets: [target],
+-  });
+-  const result = await withMaintenance(env, async () => {
+-    const prepared = await prepareDoctorDatabaseMigrations({
++it.each([
++  { version: 25, precommitted: false },
++  { version: 26, precommitted: true },
++] as const)(
++  "makes v$version entries readable after the schema upgrade",
++  async ({ version, precommitted }) => {
++    const { stateDir, env, pathname } = retainedDatabase(version);
++    const original = JSON.stringify({
++      sessionId: "retained",
++      updatedAt: 1,
++      status: "running",
++      label: "retained label",
++      pendingFinalDelivery: true,
++      pendingFinalDeliveryText: "retained reply",
++    });
++    {
++      using db = openNodeSqliteDatabase(pathname);
++      db.prepare("UPDATE session_nodes SET entry_json = ?").run(original);
++      db.exec("UPDATE session_nodes SET entry_valid = 1");
++    }
++    const target = { agentId: "main", path: pathname };
++    const preparedDiscovery = prepareAgentDatabaseMigrationDiscovery({
+       env,
+-      check: "quick",
+-      pendingDatabasePaths: [pathname],
+-      pendingMigrations: [
+-        {
+-          kind: "agent",
+-          ...target,
+-          foundVersion: 26,
+-          supportedVersion: OPENCLAW_AGENT_SCHEMA_VERSION,
+-        },
+-      ],
+-      databasePaths: [pathname],
+-      agentDatabaseTargets: [
+-        { ...target, realPath: fs.realpathSync.native(pathname), source: "configured" },
+-      ],
++      configuredAgentDatabaseTargets: [target],
+     });
+-    preparedDiscovery.versionMigrations = prepared.versionMigrations;
+-    const execution = await runPrelude(stateDir, [target], {
+-      agentDatabaseMigrationDiscovery: preparedDiscovery,
++    const result = await withMaintenance(env, async () => {
++      const prepared = await prepareDoctorDatabaseMigrations({
++        env,
++        check: "quick",
++        pendingDatabasePaths: [pathname],
++        pendingMigrations: [
++          {
++            kind: "agent",
++            ...target,
++            foundVersion: version,
++            supportedVersion: OPENCLAW_AGENT_SCHEMA_VERSION,
++          },
++        ],
++        databasePaths: [pathname],
++        agentDatabaseTargets: [
++          { ...target, realPath: fs.realpathSync.native(pathname), source: "configured" },
++        ],
++      });
++      // Version publication owns only its declared schema. The following row repair owns its backup.
++      {
++        using database = openNodeSqliteDatabase(pathname, { readOnly: true });
++        expect(database.prepare("SELECT entry_json FROM session_nodes").get()?.entry_json).toBe(
++          original,
++        );
++      }
++      preparedDiscovery.versionMigrations = prepared.versionMigrations;
++      const execution = await runPrelude(stateDir, [target], {
++        agentDatabaseMigrationDiscovery: preparedDiscovery,
++      });
++      return { prepared, execution };
+     });
+-    return { prepared, execution };
+-  });
+ 
+-  expect(result.prepared.versionMigrations).toEqual([
+-    expect.objectContaining({ kind: "agent", path: pathname, foundVersion: 26 }),
+-  ]);
+-  expect(result.execution.receipts.map((receipt) => [receipt.id, receipt.outcome])).toEqual([
+-    ["session-entry-state-preparation", "skipped"],
+-    ["media-persistence", "skipped"],
+-    ["session-entry-state", "skipped"],
+-  ]);
+-  expect(result.execution.sources.flatMap((source) => source.warnings)).toEqual([]);
+-  using database = openNodeSqliteDatabase(pathname, { readOnly: true });
+-  const row = (sql: string) => database.prepare(sql).get();
+-  expect(row("PRAGMA user_version")?.user_version).toBe(OPENCLAW_AGENT_SCHEMA_VERSION);
+-  expect(row("SELECT entry_json FROM session_nodes")?.entry_json).toBe(legacyEntry);
+-  expect(
+-    row("SELECT 1 FROM schema_meta WHERE meta_key = 'media-persistence-rows-v1'"),
+-  ).toBeUndefined();
+-});
++    expect(
++      loadSessionEntryReadOnly({
++        agentId: "main",
++        env,
++        storePath: pathname,
++        sessionKey: "agent:main:retained",
++      }),
++    ).toMatchObject({
++      sessionId: "retained",
++      label: "retained label",
++      status: "killed",
++      abortedLastRun: true,
++      endedAt: 1,
++      suppressErrorNotice: true,
++      pendingFinalDelivery: { kind: "replayable", text: "retained reply", createdAt: 1 },
++    });
++    expect(result.prepared.versionMigrations).toEqual(
++      precommitted
++        ? [expect.objectContaining({ kind: "agent", path: pathname, foundVersion: version })]
++        : undefined,
++    );
++    expect(result.execution.receipts.map((receipt) => [receipt.id, receipt.outcome])).toEqual([
++      ["session-entry-state-preparation", "skipped"],
++      ["media-persistence", precommitted ? "skipped" : "completed"],
++      ["session-entry-state", "completed"],
++    ]);
++    expect(result.execution.sources.flatMap((source) => source.warnings)).toEqual([]);
++    using database = openNodeSqliteDatabase(pathname, { readOnly: true });
++    const row = (sql: string) => database.prepare(sql).get();
++    expect(row("PRAGMA user_version")?.user_version).toBe(OPENCLAW_AGENT_SCHEMA_VERSION);
++    expect(
++      row("SELECT 1 FROM schema_meta WHERE meta_key = 'media-persistence-rows-v1'"),
++    ).toBeUndefined();
++  },
++);
+ 
+ it.each([
+   { name: "completes entry and media repair after quarantine recovery", malformedMedia: false },
+@@ -483,6 +527,7 @@ it("keeps unrelated legacy content and planner maintenance outside a version mig
+   expect(result).toEqual({
+     changes: [
+       `Upgraded agent database schema in ${pathname}: v25 -> v${OPENCLAW_AGENT_SCHEMA_VERSION}.`,
++      "Canonicalized entry state for 1 durable session row(s).",
+       expect.stringMatching(
+         /^Saved pre-repair SQLite backup: .*openclaw-transcript-directives-recovery-/,
+       ),
+@@ -490,7 +535,9 @@ it("keeps unrelated legacy content and planner maintenance outside a version mig
+     ],
+     warnings: [],
+   });
+-  for (const notice of result.changes.slice(1, 2)) {
++  for (const notice of result.changes.filter((change) =>
++    change.startsWith("Saved pre-repair SQLite backup: "),
++  )) {
+     using backup = openNodeSqliteDatabase(notice.slice("Saved pre-repair SQLite backup: ".length), {
+       readOnly: true,
+     });
+@@ -508,7 +555,8 @@ it("keeps unrelated legacy content and planner maintenance outside a version mig
+     ).toEqual([]);
+   }
+   expect(fs.readFileSync(archivePath)).toEqual(archive);
+-  expect(readState(pathname)).toEqual({
++  const firstPass = readState(pathname);
++  expect({ ...firstPass, entry: JSON.parse(String(firstPass.entry)) }).toEqual({
+     version: OPENCLAW_AGENT_SCHEMA_VERSION,
+     event,
+     trajectory,
+@@ -516,7 +564,11 @@ it("keeps unrelated legacy content and planner maintenance outside a version mig
+     archive: { archive_blob: new Uint8Array(archive), published_at: null },
+     media: undefined,
+     directives: undefined,
+-    entry: legacyEntry,
++    entry: {
++      sessionId: "retained",
++      updatedAt: 1,
++      memoryFlush: { kind: "succeeded", compactionCount: 3 },
++    },
+   });
+   {
+     using current = openNodeSqliteDatabase(currentPath, { readOnly: true });
+diff --git a/src/infra/state-migrations.prelude.ts b/src/infra/state-migrations.prelude.ts
+index bb4654823499d398e875fa3edba6bbd2c864458e..9d49a133087a6bb68066d6a62616b8061ce5a570 100644
+--- a/src/infra/state-migrations.prelude.ts
++++ b/src/infra/state-migrations.prelude.ts
+@@ -228,7 +228,7 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
+   };
+   let preparedRepairTargets: readonly AgentDatabaseMigrationTarget[] | undefined =
+     params.mode === "doctor" ? [] : undefined;
+-  let admittedNavigationTargets: readonly AgentDatabaseMigrationTarget[] = [];
++  let admittedAgentTargets: readonly AgentDatabaseMigrationTarget[] = [];
+   let inspectedEntryStatePaths = new Set<string>();
+   let mediaEntryStatePreparationError: Error | undefined;
+   const versionMigrationPaths = new Set(
+@@ -307,7 +307,7 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
+             }
+           },
+           onAdmittedTargets: (targets) => {
+-            admittedNavigationTargets = targets;
++            admittedAgentTargets = targets;
+           },
+           onPreparedRepairTargets: (targets) => {
+             preparedRepairTargets = targets;
+@@ -329,8 +329,9 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
+             cfg: params.config,
+             env: stateEnv,
+             integrityCheck: params.integrityCheck,
+-            targets: preparedRepairTargets
+-              ?.filter(
++            // Canonical session readers need valid entries even when media and history repairs defer.
++            targets: admittedAgentTargets
++              .filter(
+                 (target) => !inspectedEntryStatePaths.has(normalizeDatabasePath(target.realPath)),
+               )
+               .map((target) => ({
+@@ -349,7 +350,7 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
+           await import("./state-migrations.cold-navigation.js");
+         return await migrateSessionColdNavigation({
+           ...agentMigrationOptions,
+-          preparedTargets: admittedNavigationTargets,
++          preparedTargets: admittedAgentTargets,
+         });
+       }),
+     );
