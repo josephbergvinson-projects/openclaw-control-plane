@@ -1,0 +1,671 @@
+diff --git a/src/agents/pending-final-delivery-marker.ts b/src/agents/pending-final-delivery-marker.ts
+index 678fa73a015385bccf66369604be45f2e89fa8a5..d12ca58182c9ae06b9cfefba17189cb0e57049d0 100644
+--- a/src/agents/pending-final-delivery-marker.ts
++++ b/src/agents/pending-final-delivery-marker.ts
+@@ -100,6 +100,7 @@ export async function persistPendingFinalDeliveryMarker(
+         ...current,
+         pendingFinalDelivery: appendPendingFinalDelivery(current.pendingFinalDelivery, {
+           kind: "transport-only",
++          ...(expected.activeWriterRunId ? { sourceRunId: expected.activeWriterRunId } : {}),
+           intentId,
+           deliveries: [{ id: deliveryId, state: "prepared" as const }],
+           createdAt: now,
+diff --git a/src/auto-reply/reply/abort-operation.ts b/src/auto-reply/reply/abort-operation.ts
+index 0c0c6ff31da390690d1bdf5f9df3c0d44f6328cc..b3d5fe8a36201cf6b05bf68d2fffc21786c90dfc 100644
+--- a/src/auto-reply/reply/abort-operation.ts
++++ b/src/auto-reply/reply/abort-operation.ts
+@@ -617,6 +617,13 @@ export async function executeFastAbortRequest(
+                   const persisted = await markSessionAbortTarget({
+                     isCurrent: params.isCommandTargetCurrent,
+                     expectedTarget: selection.target?.entry ?? null,
++                    capturedRunId:
++                      writerRunId ??
++                      selection.target?.entry.lifecycleRunId ??
++                      selection.target?.entry.lastRunId,
++                    capturedSourceTurnIds: mainCapture.controller.activeInputs.flatMap(
++                      (input) => input.sourceTurnId ?? [],
++                    ),
+                     scope: { agentId, sessionKey: targetKey, storePath },
+                     resolveAbortCutoff: recordCutoff ? () => abortCutoff : undefined,
+                   });
+diff --git a/src/auto-reply/reply/agent-runner-result.ts b/src/auto-reply/reply/agent-runner-result.ts
+index f82524a96fdcf11a028fe30d9a48cd4af312e39e..0309a362bf5eb31042eff184147bbd50446e99f9 100644
+--- a/src/auto-reply/reply/agent-runner-result.ts
++++ b/src/auto-reply/reply/agent-runner-result.ts
+@@ -334,6 +334,7 @@ export async function finalizeReplyAgentRun(
+             ...(pendingText && commandOwnerReference === undefined
+               ? { kind: "replayable" as const, text: pendingText }
+               : { kind: "transport-only" as const }),
++            sourceRunId: context.execution.sessionWriter?.activeWriterRunId ?? context.runId,
+             intentId: pendingFinalDeliveryIntentId,
+             deliveries: pendingFinalDeliveries,
+             context: pendingFinalDeliveryContext,
+diff --git a/src/auto-reply/reply/reply-input-admission.ts b/src/auto-reply/reply/reply-input-admission.ts
+index 14c2c1f3718cd46a1c1d623668eb2186f6ab3c2d..3bb8dd7fb6bf4dba177cbde7a0b7e74715ecb7da 100644
+--- a/src/auto-reply/reply/reply-input-admission.ts
++++ b/src/auto-reply/reply/reply-input-admission.ts
+@@ -157,6 +157,17 @@ export function createReplyInputAdmission(params: {
+                 ? { kind: "replayable" as const, text: delivery.text }
+                 : { kind: "transport-only" as const }),
+               createdAt: Date.now(),
++              ...(params.sourceTurnId
++                ? {
++                    source: {
++                      turnId: params.sourceTurnId,
++                      sessionId: current.sessionId,
++                      ...(current.lifecycleRevision
++                        ? { lifecycleRevision: current.lifecycleRevision }
++                        : {}),
++                    },
++                  }
++                : {}),
+               intentId: delivery.intentId,
+               deliveries: delivery.deliveries,
+               ...(delivery.context ? { context: delivery.context } : {}),
+diff --git a/src/channels/turn/direct-delivery-custody.ts b/src/channels/turn/direct-delivery-custody.ts
+index 46212a392daf9cc2227454d330c8d25ae806313b..35362eb594a10329c8a1555271d6d6f3a76dc308 100644
+--- a/src/channels/turn/direct-delivery-custody.ts
++++ b/src/channels/turn/direct-delivery-custody.ts
+@@ -10,6 +10,10 @@ import {
+ } from "../../auto-reply/reply/session-writer-delivery-authority.js";
+ import { PlatformMessageNotDispatchedError } from "../../infra/outbound/deliver-types.js";
+ import { settlePendingFinalDelivery } from "../../infra/outbound/delivery-completion.js";
++import {
++  preparePendingFinalDispatch,
++  recordPendingFinalDispatchClaim,
++} from "../../infra/outbound/pending-final-dispatch.js";
+ import { trackActiveDirectPendingFinalDelivery } from "./direct-delivery-active.js";
+ import type { ChannelDeliveryInfo } from "./types.js";
+ 
+@@ -53,17 +57,28 @@ export async function createDirectPendingFinalCustody(
+     fallbackStorePath,
+   );
+   const identity = completion ? (({ kind: _kind, ...value }) => value)(completion) : undefined;
++  let pending: Awaited<ReturnType<typeof preparePendingFinalDispatch>> | undefined;
++  try {
++    pending = completion && (await preparePendingFinalDispatch(completion));
++  } catch (error) {
++    release();
++    throw error;
++  }
+   let admission: Promise<void> | undefined;
+   let releaseActiveDelivery: (() => void) | undefined;
+-  return {
++  const custody: DirectPendingFinalCustody = {
+     bindPendingFinalDelivery: (nextPayload) =>
+       setReplyPayloadMetadata(nextPayload, {
+         ...(identity ? { pendingFinalDeliveryCompletion: identity } : {}),
+         ...(authority ? { sessionWriterDeliveryAuthority: authority } : {}),
+       }),
+-    assertPlatformSendAuthorized: () => assertSessionWriterDeliveryAuthorized(authority),
++    assertPlatformSendAuthorized: () => {
++      assertSessionWriterDeliveryAuthorized(authority);
++      pending?.assertCurrent(custody.onPlatformSendDispatch);
++    },
+     release: () => {
+       releaseActiveDelivery?.();
++      pending?.release();
+       release();
+     },
+     onPlatformSendDispatch: async () => {
+@@ -81,10 +96,12 @@ export async function createDirectPendingFinalCustody(
+         if (result.state !== "unknown") {
+           throw new PendingFinalDeliveryNotOwnedError(result.state);
+         }
++        recordPendingFinalDispatchClaim(custody.onPlatformSendDispatch, completion);
+       })());
+-      assertSessionWriterDeliveryAuthorized(authority);
++      custody.assertPlatformSendAuthorized();
+     },
+   };
++  return custody;
+ }
+ 
+ export function toCoreManagedDeliveryInfo(info: ChannelDeliveryInfo, payload: ReplyPayload) {
+diff --git a/src/config/sessions/pending-final-collection.test.ts b/src/config/sessions/pending-final-collection.test.ts
+index 21a21aad1e8cd5c834d0c7e2c764e83dd113de65..246258591b1447e7ea3b47baa5ef0f6211d7499a 100644
+--- a/src/config/sessions/pending-final-collection.test.ts
++++ b/src/config/sessions/pending-final-collection.test.ts
+@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
+ import type { PendingFinalDeliveryRecord } from "./pending-final-delivery-types.js";
+ import { appendPendingFinalDelivery, getPendingFinalDelivery } from "./pending-final-delivery.js";
+ import { projectPendingFinalDeliverySettlement } from "./session-pending-final-settlement.js";
++import { projectSessionLifecyclePatch } from "./session-run-lifecycle-projection.js";
+ import { projectCanonicalSessionEntryShape } from "./store-entry-shape.js";
++import { shouldPreserveMaintenanceEntry } from "./store-maintenance.js";
+ 
+ const context = (id: string) => ({ channel: "discord", to: "channel:" + id });
+ const record = (id: string): PendingFinalDeliveryRecord => ({
+@@ -18,6 +20,74 @@ const record = (id: string): PendingFinalDeliveryRecord => ({
+ const pending = () => appendPendingFinalDelivery(record("one"), record("two"));
+ 
+ describe("independent final reply custody", () => {
++  it("protects an older replayable row with a newer transport-only final during maintenance", () => {
++    const pending = appendPendingFinalDelivery(
++      { ...record("one"), kind: "replayable", text: "first reply" },
++      record("two"),
++    );
++    const scope = {
++      key: "agent:main:discord:channel:fixture",
++      nowMs: 2000000000000,
++      entry: { sessionId: "fixture", updatedAt: 1, pendingFinalDelivery: pending },
++    };
++    expect(shouldPreserveMaintenanceEntry(scope)).toBe(true);
++    expect(
++      shouldPreserveMaintenanceEntry({
++        ...scope,
++        entry: {
++          ...scope.entry,
++          pendingFinalDelivery: undefined,
++          pendingDeliveryNotice: {
++            createdAt: 1,
++            context: context("one"),
++            intentId: "one",
++            state: "owed",
++          },
++        },
++      }),
++    ).toBe(true);
++  });
++  it.each(["rpc", "restart"])(
++    "only an operator Stop revokes its captured gateway run (%s)",
++    (stopReason) => {
++      const first = { ...record("one"), source: undefined };
++      const second = { ...record("two"), source: undefined };
++      const entry = {
++        sessionId: "fixture",
++        updatedAt: 10,
++        startedAt: 10,
++        activeWriterRunId: "run-one",
++        lifecycleRunId: "run-one",
++        lifecycleRevision: "rev",
++        pendingFinalDelivery: appendPendingFinalDelivery(first, second),
++      };
++      const result = projectSessionLifecyclePatch(entry, {
++        canonicalKey: "agent:main:fixture",
++        exactCronRun: false,
++        lifecycleRevision: "rev",
++        currentLifecycleGeneration: "daemon",
++        expectedWriter: { runId: "run-one", sessionId: "fixture", lifecycleRevision: "rev" },
++        event: {
++          runId: "run-one",
++          sessionId: "fixture",
++          ts: 20,
++          lifecycleGeneration: "daemon",
++          data: {
++            phase: "end",
++            status: "cancelled",
++            aborted: true,
++            stopReason,
++            startedAt: 10,
++            endedAt: 20,
++          },
++        },
++      });
++      expect(result.patch?.status).toBe("killed");
++      expect({ ...entry, ...result.patch }.pendingFinalDelivery).toEqual(
++        stopReason === "rpc" ? second : entry.pendingFinalDelivery,
++      );
++    },
++  );
+   it("keeps the serving source identity alongside the stable receiver receipt on read and write", () => {
+     const first = record("one");
+     const second = {
+diff --git a/src/config/sessions/pending-final-delivery.ts b/src/config/sessions/pending-final-delivery.ts
+index ca67e0ebad392e708e5a7e5c6600122752583686..76944f1b1d5583414c1e2c9e868eaae3e4731dfd 100644
+--- a/src/config/sessions/pending-final-delivery.ts
++++ b/src/config/sessions/pending-final-delivery.ts
+@@ -5,6 +5,7 @@ import type {
+   PendingFinalDeliveryRecord,
+   PendingFinalDeliveryState,
+ } from "./pending-final-delivery-types.js";
++import type { InternalSessionEntry as SessionEntry } from "./types.js";
+ 
+ type Intent = { intentId?: string };
+ type IntentState<T extends Intent> = T & { additional?: T[] };
+@@ -107,6 +108,50 @@ export function removeObservedPendingFinal(
+     : state;
+ }
+ 
++/** Revoke exactly the outstanding deliveries owned by the stopped native run or its
++ * persisted source turn. A replacement generation or unrelated queued request keeps custody. */
++export function stopPendingFinalDeliveries(
++  entry: SessionEntry,
++  runId: string | undefined,
++  sourceTurnIds: readonly string[] = [],
++): Partial<Pick<SessionEntry, "pendingFinalDelivery" | "pendingDeliveryNotice">> {
++  let { pendingFinalDelivery, pendingDeliveryNotice } = entry;
++  const records = listPendingFinalDeliveries(pendingFinalDelivery);
++  for (const record of records) {
++    if (
++      record.source &&
++      (record.source.sessionId !== entry.sessionId ||
++        record.source.lifecycleRevision !== entry.lifecycleRevision)
++    ) {
++      continue;
++    }
++    const matchesRun =
++      runId !== undefined &&
++      (record.sourceRunId === runId ||
++        record.source?.turnId === runId ||
++        record.source?.recoveryRunId === runId);
++    const matchesSource = record.source && sourceTurnIds.includes(record.source.turnId);
++    if (!matchesRun && !matchesSource) {
++      continue;
++    }
++    const notice = getPendingDeliveryNotice(
++      pendingDeliveryNotice,
++      record.intentId ?? record.legacyNoticeId,
++    );
++    if (notice?.state === "owed") {
++      pendingDeliveryNotice = updatePendingDeliveryNotice(pendingDeliveryNotice, {
++        ...notice,
++        state: "stopped",
++      });
++    }
++    pendingFinalDelivery = removeObservedPendingFinal(pendingFinalDelivery, record);
++  }
++  return {
++    ...(pendingFinalDelivery !== entry.pendingFinalDelivery ? { pendingFinalDelivery } : {}),
++    ...(pendingDeliveryNotice !== entry.pendingDeliveryNotice ? { pendingDeliveryNotice } : {}),
++  };
++}
++
+ export function listPendingDeliveryNotices(
+   state: PendingDeliveryNoticeState | undefined,
+ ): PendingDeliveryNoticeRecord[] {
+diff --git a/src/config/sessions/session-accessor.entry-mutation.ts b/src/config/sessions/session-accessor.entry-mutation.ts
+index 84cd8766461a53bcdb6be9cfecafab57978a5099..66c23d8407517b13cfa1d0840c39324127c23e67 100644
+--- a/src/config/sessions/session-accessor.entry-mutation.ts
++++ b/src/config/sessions/session-accessor.entry-mutation.ts
+@@ -16,6 +16,7 @@ import {
+   captureOpenClawAgentDatabaseExecution,
+   supportsOpenClawAgentDatabaseExecution,
+ } from "../../state/openclaw-agent-execution.js";
++import { stopPendingFinalDeliveries } from "./pending-final-delivery.js";
+ import { patchSessionEntryCore } from "./session-accessor.entry.js";
+ import { captureMemoryExactSessionReader } from "./session-accessor.memory-exact-read.js";
+ import { createSessionEntryWithTranscriptInScope } from "./session-accessor.sqlite-creation.js";
+@@ -511,6 +512,8 @@ export function matchesSessionAbortTargetOwner(
+  * storage-sized operation. Runtime abort side effects remain with callers.
+  */
+ export async function markSessionAbortTarget(params: {
++  capturedRunId?: string;
++  capturedSourceTurnIds?: readonly string[];
+   isCurrent?: SessionSourceCheck | AsyncSessionSourceCheck;
+   expectedTarget?: Pick<
+     SessionEntry,
+@@ -542,6 +545,11 @@ export async function markSessionAbortTarget(params: {
+         };
+         const entry = {
+           ...currentEntry,
++          ...stopPendingFinalDeliveries(
++            currentEntry,
++            params.capturedRunId,
++            params.capturedSourceTurnIds,
++          ),
+           abortedLastRun: true,
+           updatedAt: params.now?.() ?? Date.now(),
+         };
+diff --git a/src/config/sessions/session-run-lifecycle-projection.ts b/src/config/sessions/session-run-lifecycle-projection.ts
+index f089a904ae40b626e0b8af9029dbe81d990cce6a..68c28040afca592b54b6c0643d4242a85e1adaa9 100644
+--- a/src/config/sessions/session-run-lifecycle-projection.ts
++++ b/src/config/sessions/session-run-lifecycle-projection.ts
+@@ -13,6 +13,7 @@ import {
+ } from "../../routing/session-key.js";
+ import type { ProviderReviewTerminalFact } from "../../sessions/provider-review-terminal.js";
+ import { buildUpdatedSessionGoalStatus } from "./goals-transitions.js";
++import { stopPendingFinalDeliveries } from "./pending-final-delivery.js";
+ import type { InternalSessionEntry as SessionEntry } from "./types.js";
+ 
+ export type SessionLifecycleProviderReview = Pick<
+@@ -428,13 +429,19 @@ export function projectSessionLifecyclePatch(
+     return { patch: null };
+   }
+   const patch: Partial<PersistedLifecycleSessionShape> &
+-    Pick<SessionEntry, "providerReview" | "goal" | "resumeAfterRestart"> =
+-    derivePersistedSessionLifecyclePatch({
+-      entry,
+-      event: params.event,
+-      currentLifecycleGeneration: params.currentLifecycleGeneration,
+-      lastRunError: params.lastRunError,
+-    });
++    Pick<
++      SessionEntry,
++      | "providerReview"
++      | "goal"
++      | "resumeAfterRestart"
++      | "pendingFinalDelivery"
++      | "pendingDeliveryNotice"
++    > = derivePersistedSessionLifecyclePatch({
++    entry,
++    event: params.event,
++    currentLifecycleGeneration: params.currentLifecycleGeneration,
++    lastRunError: params.lastRunError,
++  });
+   if (providerReview && Object.keys(patch).length > 0) {
+     patch.providerReview = providerReview.review;
+   }
+@@ -460,6 +467,9 @@ export function projectSessionLifecyclePatch(
+     patch.status === "killed" &&
+     (terminal?.reason === "aborted" ||
+       (terminal?.reason === "cancelled" && terminal.stopReason !== "restart"));
++  if (stopped && expected && terminal?.stopReason === "rpc") {
++    Object.assign(patch, stopPendingFinalDeliveries(entry, expected.runId));
++  }
+   if (
+     (patch.status === "failed" || patch.status === "timeout" || stopped) &&
+     entry.goal?.status === "active" &&
+diff --git a/src/config/sessions/store-maintenance.ts b/src/config/sessions/store-maintenance.ts
+index faeb6428199c99ffa42a77f94c6f7ce7733b356a..b04eae751324c2f4b66024165d4e9d1e46911ab2 100644
+--- a/src/config/sessions/store-maintenance.ts
++++ b/src/config/sessions/store-maintenance.ts
+@@ -12,6 +12,10 @@ import {
+ } from "../../sessions/session-key-utils.js";
+ import { sessionDeliveryOrigin } from "../../utils/delivery-context.read.js";
+ import type { SessionMaintenanceConfig, SessionMaintenanceMode } from "../types.base.js";
++import {
++  listPendingFinalDeliveries,
++  listPendingDeliveryNotices,
++} from "./pending-final-delivery.js";
+ import { isPinnableSessionEntry } from "./session-pin-policy.js";
+ import {
+   getSessionMaintenanceActivityAt,
+@@ -446,7 +450,12 @@ function shouldPreserveNonArchivedMaintenanceEntry(params: SessionMaintenanceEnt
+   // configured retention limits while the lock remains.
+   return (
+     params.entry?.resumeAfterRestart !== undefined ||
+-    params.entry?.pendingFinalDelivery?.kind === "transport-only" ||
++    listPendingFinalDeliveries(params.entry?.pendingFinalDelivery).some(
++      (final) => final.kind === "transport-only",
++    ) ||
++    listPendingDeliveryNotices(params.entry?.pendingDeliveryNotice).some(
++      (notice) => notice.state === "owed",
++    ) ||
+     params.entry?.modelSelectionLocked === true ||
+     params.preserveKeys?.has(params.key) === true ||
+     isRecentSessionMaintenanceEntry(params) ||
+diff --git a/src/infra/outbound/deliver-queue-execute.ts b/src/infra/outbound/deliver-queue-execute.ts
+index 492de4fb9857b602dd4d0a3b09e9f35f1a9e26ed..ea0b6fab68d25486827ec8b90dfea621864d067e 100644
+--- a/src/infra/outbound/deliver-queue-execute.ts
++++ b/src/infra/outbound/deliver-queue-execute.ts
+@@ -1,9 +1,9 @@
+-// Owns queued delivery execution, custody transitions, and terminal cleanup.
+ import type { AuditMessageFailureStage } from "../../audit/audit-event-types.js";
+ import {
+   assertSessionWriterDeliveryAuthorized,
+   prepareSessionWriterDeliveryAuthority,
+ } from "../../auto-reply/reply/session-writer-delivery-authority.js";
++// Owns queued delivery execution, custody transitions, and terminal cleanup.
+ import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import {
+   isAmbiguousDeliveryTransportError,
+@@ -54,6 +54,7 @@ import {
+   failedOutboundAuditTerminals,
+ } from "./outbound-audit.js";
+ import type { NormalizedOutboundPayload } from "./payloads.js";
++import { prepareOutboundPendingFinalDispatch } from "./pending-final-dispatch.js";
+ 
+ const log = createSubsystemLogger("outbound/deliver");
+ 
+@@ -185,9 +186,11 @@ export async function deliverOutboundPayloadsWithQueueCleanup(
+   };
+   let generation: Awaited<ReturnType<typeof prepareOutboundDeliveryGeneration>> | undefined;
+   let writer: Awaited<ReturnType<typeof prepareSessionWriterDeliveryAuthority>> | undefined;
++  let pending: Awaited<ReturnType<typeof prepareOutboundPendingFinalDispatch>> | undefined;
+   const assertPlatformSendAuthorized = (): void => {
+     throwIfAborted(params.abortSignal);
+     assertSessionWriterDeliveryAuthorized(writer?.authority);
++    pending?.assertCurrent(params.onPlatformSendDispatch);
+   };
+   const wrappedParams: InternalDeliverOutboundPayloadsParams = {
+     ...params,
+@@ -330,6 +333,7 @@ export async function deliverOutboundPayloadsWithQueueCleanup(
+         ? params.deliveryCompletion.sessionWriterDeliveryAuthority
+         : undefined,
+     );
++    pending = await prepareOutboundPendingFinalDispatch(params);
+     if (params.sessionGeneration !== undefined) {
+       generation = await prepareOutboundDeliveryGeneration(params.sessionGeneration);
+       throwIfProducerLeaseLost();
+@@ -668,6 +672,7 @@ export async function deliverOutboundPayloadsWithQueueCleanup(
+         : error;
+     }
+   } finally {
++    pending?.release();
+     writer?.release();
+     generation?.release();
+     for (const outcome of payloadOutcomes) {
+diff --git a/src/infra/outbound/delivery-completion.integration.test.ts b/src/infra/outbound/delivery-completion.integration.test.ts
+index 07eaafb8db1c9149137371aa08c2c517c95f2af9..66ae64aaa4a1d1f9809252107664aaa3b030d88d 100644
+--- a/src/infra/outbound/delivery-completion.integration.test.ts
++++ b/src/infra/outbound/delivery-completion.integration.test.ts
+@@ -11,6 +11,7 @@ import { clearPendingFinalDeliveryAfterSuccess } from "../../auto-reply/reply/di
+ import { resolvePendingFinalDeliveryCompletion } from "../../auto-reply/reply/pending-final-delivery.js";
+ import { sendDurableMessageBatchCore } from "../../channels/message/send.js";
+ import { createDirectPendingFinalCustody } from "../../channels/turn/direct-delivery-custody.js";
++import { markSessionAbortTarget } from "../../config/sessions/session-accessor.entry-mutation.js";
+ import { loadSessionEntry, replaceSessionEntry } from "../../config/sessions/session-accessor.js";
+ import { inspectOpenClawAgentDatabaseOwner } from "../../state/openclaw-agent-db.js";
+ import { settlePendingFinalDelivery } from "./delivery-completion.js";
+@@ -148,6 +149,50 @@ describe("pending-final durable delivery completion", () => {
+     custody.release();
+   });
+ 
++  it("revokes a stopped dispatch after its crash-safe claim while a sibling can still send", async () => {
++    const { scope, entry } = await prepareWriter("concurrent-stop");
++    const first = { text: "request one" };
++    const second = { text: "request two" };
++    await markFinal(scope, entry, [first], destination);
++    const other = { ...loadSessionEntry(scope)!, activeWriterRunId: "another-writer" };
++    await replaceSessionEntry(scope, other);
++    await markFinal(scope, other, [second], destination);
++    const firstCustody = await createDirectPendingFinalCustody(first);
++    const otherCustody = await createDirectPendingFinalCustody(second);
++    assert(firstCustody && otherCustody);
++    try {
++      await firstCustody.onPlatformSendDispatch();
++      await otherCustody.onPlatformSendDispatch();
++      const firstId = resolvePendingFinalDeliveryCompletion([first])!.intentId;
++      const secondId = resolvePendingFinalDeliveryCompletion([second])!.intentId;
++      const observed = loadSessionEntry(scope)!;
++      await markSessionAbortTarget({
++        scope,
++        expectedTarget: observed,
++        capturedRunId: other.activeWriterRunId,
++      });
++      const after = loadSessionEntry(scope)!;
++      expect(after.pendingFinalDelivery?.intentId).toBe(firstId);
++      expect(after.pendingDeliveryNotice).toMatchObject({
++        intentId: firstId,
++        state: "owed",
++        additional: [{ intentId: secondId, state: "stopped" }],
++      });
++      const counters = observeHostDataSql();
++      try {
++        expect(() => firstCustody.assertPlatformSendAuthorized()).not.toThrow();
++        expect(() => otherCustody.assertPlatformSendAuthorized()).toThrow(/no longer owns/);
++        expect(counters.queries).toEqual([]);
++      } finally {
++        counters.restore();
++      }
++      await expect(otherCustody.onPlatformSendDispatch()).rejects.toThrow(/no longer owns/);
++      await firstCustody.onPlatformSendDispatch();
++    } finally {
++      otherCustody.release();
++      firstCustody.release();
++    }
++  });
+   it("revokes prepared direct delivery after a writer commit without host SQL", async () => {
+     const { scope, entry, authority } = await prepareWriter("replaced-writer");
+     const sql = observeHostDataSql();
+diff --git a/src/infra/outbound/pending-final-dispatch.ts b/src/infra/outbound/pending-final-dispatch.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ec20df5593d51cd70cff3e01f8376116f26efa6
+--- /dev/null
++++ b/src/infra/outbound/pending-final-dispatch.ts
+@@ -0,0 +1,164 @@
++import { resolveChannelDefaultAccountId } from "../../channels/plugins/helpers.js";
++import { getPendingFinalDelivery } from "../../config/sessions/pending-final-delivery.js";
++import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
++import { resolveSqliteSessionKey } from "../../config/sessions/session-accessor.sqlite-scope.js";
++import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
++import { captureSessionEntryMetadataRead } from "../../config/sessions/session-entry-source-authority.js";
++import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
++import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
++import { deliveryContextKey } from "../../utils/delivery-context.shared.js";
++import type { DeliveryContext } from "../../utils/delivery-context.types.js";
++import { resolveDeliveryQueueStateEnv } from "../delivery-queue-sqlite.js";
++import { resolveOutboundChannelPlugin } from "./channel-resolution.js";
++import type { InternalDeliverOutboundPayloadsParams } from "./deliver-contracts.js";
++import { PlatformMessageNotDispatchedError } from "./deliver-types.js";
++import type { DurableDeliveryCompletion } from "./delivery-queue-types.js";
++
++type Completion = Extract<DurableDeliveryCompletion, { kind: "pending-final" }>;
++type Dispatch = () => Promise<void>;
++
++// The callback is never serialized. After recovery, unknown sends require receipt reconciliation.
++const claims = resolveGlobalSingleton(
++  Symbol.for("openclaw.pendingFinalDirectDispatchClaims"),
++  () => new WeakMap<Dispatch, Completion>(),
++);
++
++export function recordPendingFinalDispatchClaim(dispatch: Dispatch, completion: Completion): void {
++  claims.set(dispatch, completion);
++}
++
++export async function preparePendingFinalDispatch(
++  completion: Completion,
++  destination?: DeliveryContext,
++  env?: NodeJS.ProcessEnv,
++  defaultAccountId?: string,
++) {
++  const scope = {
++    agentId: completion.agentId,
++    sessionKey: completion.sessionKey,
++    storePath: completion.storePath,
++    env,
++  };
++  const expectedRoute = deliveryContextKey(destination);
++  const readPart = (entry: SessionEntry | undefined) => {
++    if (entry?.sessionId !== completion.sessionId) {
++      return undefined;
++    }
++    const record = getPendingFinalDelivery(entry.pendingFinalDelivery, completion.intentId);
++    const part = record?.deliveries?.find((item) => item.id === completion.deliveryId);
++    const sourceRoute = record?.context && {
++      ...record.context,
++      accountId: record.context.accountId ?? defaultAccountId,
++    };
++    if (
++      !part ||
++      (expectedRoute && sourceRoute && deliveryContextKey(sourceRoute) !== expectedRoute) ||
++      (record?.outbox === "interrupted" && !part.admitted)
++    ) {
++      return undefined;
++    }
++    return part.state;
++  };
++  const bind = (read: () => SessionEntry | undefined, release: () => void) => ({
++    release,
++    assertCurrent(dispatch?: Dispatch) {
++      const entry = read();
++      const state = readPart(entry);
++      if (state === "prepared" || state === "queued") {
++        return;
++      }
++      const claim = dispatch && claims.get(dispatch);
++      if (
++        state === "unknown" &&
++        claim &&
++        claim.agentId === completion.agentId &&
++        claim.storePath === completion.storePath &&
++        claim.sessionKey === completion.sessionKey &&
++        claim.sessionId === completion.sessionId &&
++        claim.intentId === completion.intentId &&
++        claim.deliveryId === completion.deliveryId
++      ) {
++        return;
++      }
++      throw new PlatformMessageNotDispatchedError(
++        "Final reply no longer owns this delivery or destination",
++        { cause: undefined, retryable: false },
++      );
++    },
++  });
++  const memory = captureSessionEntryMetadataRead(scope, () => {});
++  if (memory) {
++    return bind(
++      () => memory.readCurrent(),
++      () => {},
++    );
++  }
++  let release = () => {};
++  try {
++    return await withSessionEntryReadOnlyInWorker(
++      scope,
++      () => {},
++      async (read, owner) => {
++        if (!read.ok) {
++          throw read.error;
++        }
++        if (!owner.source) {
++          return bind(
++            () => undefined,
++            () => {},
++          );
++        }
++        // A changed sibling has no authority over this physical delivery. Retain its exact
++        // source through asynchronous send preparation and recheck at synchronous handoff.
++        const retained = retainPreparedSessionEntryPredicate({
++          databaseIdentity: `file:${owner.source.databaseIdentity}`,
++          sessionKey: resolveSqliteSessionKey(completion.sessionKey, owner.source.agentId),
++          entry: read.value,
++          matches: (_before, after) => {
++            const state = readPart(after);
++            return state === "queued" || state === "prepared" || state === "unknown";
++          },
++        });
++        release = retained.release;
++        return bind(
++          () => (retained.isCurrent() ? retained.readRetainedEntry() : undefined),
++          retained.release,
++        );
++      },
++    );
++  } catch (error) {
++    release();
++    throw error;
++  }
++}
++
++export async function prepareOutboundPendingFinalDispatch(
++  params: InternalDeliverOutboundPayloadsParams,
++) {
++  if (params.deliveryCompletion?.kind !== "pending-final") {
++    return undefined;
++  }
++  const plugin = resolveOutboundChannelPlugin({
++    channel: params.channel,
++    cfg: params.cfg,
++    agentId: params.session?.agentId,
++    allowBootstrap: false,
++  });
++  // Recovery has already selected the original queue owner, including the sender
++  // pinned when the first admission resolved an implicit default account.
++  const defaultAccountId =
++    params.skipQueue && params.deliveryQueueId && params.deliveryQueueOwner
++      ? params.accountId
++      : plugin && resolveChannelDefaultAccountId({ plugin, cfg: params.cfg });
++  return await preparePendingFinalDispatch(
++    params.deliveryCompletion,
++    {
++      channel: params.channel,
++      to: params.to,
++      accountId: params.accountId,
++      threadId: params.threadId ?? undefined,
++    },
++    resolveDeliveryQueueStateEnv(params.deliveryQueueStateDir, params.deliveryQueueStateContext),
++    defaultAccountId,
++  );
++}

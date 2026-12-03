@@ -1,0 +1,569 @@
+diff --git a/src/gateway/server-close.ts b/src/gateway/server-close.ts
+index 9b36d2bb01f37e89fe35b16a7a69de7f51483edf..c24447f40e5c176ab54617cf8ecbd06b4408051c 100644
+--- a/src/gateway/server-close.ts
++++ b/src/gateway/server-close.ts
+@@ -435,10 +435,13 @@ async function closeGatewayResources(
+     }
+     await shutdownStep("gmail-watcher", () => params.stopGmailWatcher());
+     await shutdownStep("scheduled-services", params.stopScheduledServices);
+-    await shutdownStep("cron", () =>
+-      params.cron.stopAndDrain ? params.cron.stopAndDrain() : params.cron.stop(),
+-    );
+-    await shutdownStep("cron-maintenance", () => params.stopCronMaintenance?.());
++    // Stop scheduling work and retention together. A blocked receipt can hold both database users.
++    await Promise.all([
++      shutdownStep("cron", () =>
++        params.cron.stopAndDrain ? params.cron.stopAndDrain() : params.cron.stop(),
++      ),
++      shutdownStep("cron-maintenance", () => params.stopCronMaintenance?.()),
++    ]);
+     if (params.agentUnsub) {
+       await shutdownStep("agent-unsub", () => params.agentUnsub!());
+     }
+diff --git a/src/gateway/server-methods/models-auth-login.owner.integration.test.ts b/src/gateway/server-methods/models-auth-login.owner.integration.test.ts
+index c4d561b5772323f3b49c71f8ebffc92e027c02cf..9a4e0a436e3b309e8a89736ad4cf2728e4369449 100644
+--- a/src/gateway/server-methods/models-auth-login.owner.integration.test.ts
++++ b/src/gateway/server-methods/models-auth-login.owner.integration.test.ts
+@@ -6,7 +6,7 @@ import type { WizardNextResult } from "../../../packages/gateway-protocol/src/sc
+ import { createDeferred, withinTest } from "../../../test/helpers/promise.js";
+ import { loadPersistedAuthProfileStore } from "../../agents/auth-profiles/persisted.js";
+ import { readGatewayLoginParams } from "../../commands/models/auth-login-gateway.js";
+-import { acquireGatewayLock } from "../../infra/gateway-lock.js";
++import { withGatewayOwner } from "../../infra/gateway-owner-lease.test-support.js";
+ import { captureGatewayStateOwner } from "../../infra/gateway-state-owner.js";
+ import * as providerPersistence from "../../plugins/provider-auth-persistence.js";
+ import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
+@@ -28,18 +28,6 @@ const provider = "owner-login-fixture";
+ const profileId = `${provider}:owner`;
+ const token = "owner-login-synthetic-gateway-token";
+ 
+-async function withGatewayOwner<T>(state: OpenClawTestState, operation: () => Promise<T>) {
+-  const lock = await acquireGatewayLock({ env: state.env, allowInTests: true, role: "gateway" });
+-  if (!lock) {
+-    throw new Error("Could not acquire real Gateway ownership");
+-  }
+-  try {
+-    return await lock.run(operation);
+-  } finally {
+-    await lock.release();
+-  }
+-}
+-
+ const createState = () =>
+   createModelsTestState("owner-bound-login", {
+     layout: "state-only",
+@@ -191,7 +179,7 @@ it.for(["allowed", "non-admin", "revoked"] as const)(
+     try {
+       const cfg = await writePlugin(state, listening.baseUrl);
+       await state.writeConfig(cfg);
+-      await withGatewayOwner(state, async () => {
++      await withGatewayOwner(state.env, async () => {
+         await using gateway = await startModelsGateway(state, cfg, token);
+         const { client, port } = gateway;
+         try {
+diff --git a/src/gateway/server-methods/sessions.dispatch.device.test.ts b/src/gateway/server-methods/sessions.dispatch.device.test.ts
+index fc47626a2a71001208cf26e53cc2b73a9b95864e..7f742181320e3668158800055c5ce2ecb890725c 100644
+--- a/src/gateway/server-methods/sessions.dispatch.device.test.ts
++++ b/src/gateway/server-methods/sessions.dispatch.device.test.ts
+@@ -1,4 +1,4 @@
+-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++import { afterEach, aroundEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import {
+   ErrorCodes,
+   type EnvironmentSummary,
+@@ -6,6 +6,7 @@ import {
+ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+ import { registerAgentHarness } from "../../agents/harness/registry.js";
+ import type { PairedDevice } from "../../infra/device-pairing.types.js";
++import { withGatewayOwner } from "../../infra/gateway-owner-lease.test-support.js";
+ import { createEmptyPluginRegistry } from "../../plugins/registry-empty.js";
+ import {
+   getActivePluginRegistry,
+@@ -16,7 +17,7 @@ import { createDeferredCore } from "../../shared/deferred.js";
+ import { closeOpenClawAgentDatabasesAsync } from "../../state/openclaw-agent-db.js";
+ import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
+ import { closeStateDatabaseForTest } from "../../test-utils/database-cleanup.js";
+-import { createOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
++import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+ import type { NodeWorkerSupervisorNodeProof } from "../node-registry-private.js";
+ import {
+   bindDeviceWorkerAvailability,
+@@ -140,13 +141,10 @@ function deviceEnvironments(
+ }
+ 
+ describe("sessions.dispatch device targets", () => {
+-  let gatewayState: Awaited<ReturnType<typeof createOpenClawTestState>> | undefined;
+-  beforeAll(async () => {
+-    gatewayState = await createOpenClawTestState({ scenario: "minimal" });
+-  });
+-  afterAll(async () => await gatewayState?.cleanup());
++  aroundEach((run) =>
++    withOpenClawTestState({ scenario: "minimal" }, ({ env }) => withGatewayOwner(env, run)),
++  );
+   beforeEach(() => {
+-    // Each test starts after the previous gateway has closed its shared-state handles.
+     openOpenClawStateDatabase();
+     vi.clearAllMocks();
+     dispatchTestMocks.resolveTarget.mockReturnValue(makeSessionTarget());
+diff --git a/src/gateway/server-methods/sessions.dispatch.native-device.suite.ts b/src/gateway/server-methods/sessions.dispatch.native-device.suite.ts
+index 03c41976d12d751f392637476dd62f6d660b6a08..4ba7275ccd6cc4a7545bc56a02df22dfbc447296 100644
+--- a/src/gateway/server-methods/sessions.dispatch.native-device.suite.ts
++++ b/src/gateway/server-methods/sessions.dispatch.native-device.suite.ts
+@@ -1,7 +1,9 @@
++import path from "node:path";
+ import { expect, it, vi } from "vitest";
+ import { ErrorCodes } from "../../../packages/gateway-protocol/src/index.js";
+ import { setRuntimeConfigSnapshot } from "../../config/config.js";
+ import { replaceSessionEntrySync } from "../../config/sessions/session-accessor.js";
++import { resolveStateDir } from "../../config/state-dir.js";
+ import type { PairedDevice } from "../../infra/device-pairing.types.js";
+ import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import { createEmptyPluginRegistry } from "../../plugins/registry-empty.js";
+@@ -12,7 +14,6 @@ import {
+ } from "../../plugins/runtime.js";
+ import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
+ import { createTestGatewayScheduler } from "../../test-utils/gateway-scheduler-clock.js";
+-import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+ import type { NodeWorkerSupervisorNodeProof } from "../node-registry-private.js";
+ import { handleGatewayRequest } from "../server-methods.js";
+ import { createDeviceWorkerRuntime } from "../worker-environments/device-provider.js";
+@@ -45,187 +46,181 @@ export function registerNativeDeviceDispatchTests({
+   activeDevicePlacement,
+ }: DeviceFixture): void {
+   it("admits a named native device profile with admin authority and preserves its provider snapshot", async () => {
+-    await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+-      const database = openOpenClawStateDatabase();
+-      const store = await createWorkerEnvironmentStore({ database });
+-      const config = {
+-        session: { store: state.statePath("sessions.json") },
+-        cloudWorkers: {
+-          profiles: {
+-            "dedicated-native": {
+-              provider: "device",
+-              settings: { device: "scenario2-paired-node", inference: "worker" },
+-            },
++    const database = openOpenClawStateDatabase();
++    const store = await createWorkerEnvironmentStore({ database });
++    const config = {
++      session: { store: path.join(resolveStateDir(), "sessions.json") },
++      cloudWorkers: {
++        profiles: {
++          "dedicated-native": {
++            provider: "device",
++            settings: { device: "scenario2-paired-node", inference: "worker" },
+           },
+         },
+-      };
+-      setRuntimeConfigSnapshot(config, config);
+-      const node = connectedNode("scenario2-paired-node", 2);
+-      const runtime = createDeviceWorkerRuntime({
+-        getPairedDevice: async (id) => (id === node.nodeId ? pairedNode(id) : null),
+-      });
+-      runtime.bindNodeTransport({
+-        getCurrentNode: async (id) => (id === node.nodeId ? node : undefined),
+-        listCurrentNodes: async () => [node],
+-        hasCurrentRunner: () => true,
+-        isCurrent: (candidate) => candidate === node,
+-        invoke: async () => ({ ok: false }),
+-      });
+-      const provision = vi.spyOn(runtime.provider, "provision");
+-      const bootstrapWorker = vi.fn();
+-      const ensureNodeWorkerBundle = vi.fn(async () => BOOTSTRAP_RECEIPT);
+-      const service = createWorkerEnvironmentService({
+-        store,
+-        scheduler: createTestGatewayScheduler(),
+-        getConfig: () => config,
+-        resolveProvider: (id) => (id === "device" ? runtime.provider : undefined),
+-        prepareInstallation: async () => BUNDLE_ARTIFACT,
+-        bootstrapWorker,
+-        ensureNodeWorkerBundle,
++      },
++    };
++    setRuntimeConfigSnapshot(config, config);
++    const node = connectedNode("scenario2-paired-node", 2);
++    const runtime = createDeviceWorkerRuntime({
++      getPairedDevice: async (id) => (id === node.nodeId ? pairedNode(id) : null),
++    });
++    runtime.bindNodeTransport({
++      getCurrentNode: async (id) => (id === node.nodeId ? node : undefined),
++      listCurrentNodes: async () => [node],
++      hasCurrentRunner: () => true,
++      isCurrent: (candidate) => candidate === node,
++      invoke: async () => ({ ok: false }),
++    });
++    const provision = vi.spyOn(runtime.provider, "provision");
++    const bootstrapWorker = vi.fn();
++    const ensureNodeWorkerBundle = vi.fn(async () => BOOTSTRAP_RECEIPT);
++    const service = createWorkerEnvironmentService({
++      store,
++      scheduler: createTestGatewayScheduler(),
++      getConfig: () => config,
++      resolveProvider: (id) => (id === "device" ? runtime.provider : undefined),
++      prepareInstallation: async () => BUNDLE_ARTIFACT,
++      bootstrapWorker,
++      ensureNodeWorkerBundle,
++    });
++    const previousRegistry = getActivePluginRegistry();
++    // Core device placement must not require a fabricated plugin owner/manifest.
++    setActivePluginRegistry(createEmptyPluginRegistry(), "named-native-device", "default");
++    try {
++      useDeviceSession();
++      replaceSessionEntrySync(
++        { agentId: "main", sessionKey: dispatchTestSessionKey, storePath: config.session.store },
++        {
++          sessionId: dispatchTestSessionId,
++          updatedAt: 1,
++          providerOverride: "anthropic",
++          modelOverride: "claude-test",
++          worktree: { id: "worktree-1", branch: "openclaw/device-test", repoRoot: "/repo" },
++        },
++      );
++      const { resolveGatewaySessionStoreTargetInWorker } = await vi.importActual<
++        typeof import("../session-utils-store-worker.js")
++      >("../session-utils-store-worker.js");
++      getDispatchTestMocks().resolveTarget.mockImplementation(
++        resolveGatewaySessionStoreTargetInWorker,
++      );
++      // Exercise RPC admission and the real profile/provider lifecycle; workspace sync
++      // and placement activation remain the existing dispatch fixture boundary.
++      const dispatch = vi.fn<WorkerPlacementDispatchService["dispatch"]>(
++        async (request, _onTransition, authorize) => {
++          authorize?.();
++          const intent = await service.prepareProjectIntent(request.profileId, {
++            executionMode: request.executionMode,
++            runSetupScript: request.runSetupScript,
++          });
++          expect(intent).toMatchObject({
++            providerId: "device",
++            profileSnapshot: {
++              executionMode: "worker-turn",
++              settings: { device: node.nodeId, inference: "worker" },
++            },
++          });
++          expect(intent.profileSnapshot.settings).not.toBe(
++            config.cloudWorkers.profiles["dedicated-native"].settings,
++          );
++          authorize?.();
++          const environment = await service.createWithRequest({
++            profileId: request.profileId,
++            idempotencyKey: "scenario2-named-device",
++            executionMode: request.executionMode,
++            runSetupScript: request.runSetupScript,
++            admittedIntent: intent,
++          });
++          expect(environment).toMatchObject({
++            providerId: "device",
++            profileId: "dedicated-native",
++            nodeDeviceId: node.nodeId,
++            sharedHost: true,
++            sshEndpoint: null,
++            profileSnapshot: { settings: { device: node.nodeId, inference: "worker" } },
++          });
++          return {
++            ...activeDevicePlacement(node.nodeId),
++            environmentId: environment.environmentId,
++          };
++        },
++      );
++      const context = makeDispatchTestContext({
++        getRuntimeConfig: () => config,
++        logGateway: createSubsystemLogger("gateway/native-device-dispatch-test"),
++        workerEnvironmentService: service,
++        workerPlacementDispatchService: { dispatch },
++        workerSessionPlacementService: { getMany: () => new Map() },
+       });
+-      const previousRegistry = getActivePluginRegistry();
+-      // Core device placement must not require a fabricated plugin owner/manifest.
+-      setActivePluginRegistry(createEmptyPluginRegistry(), "named-native-device", "default");
+-      try {
+-        useDeviceSession();
+-        replaceSessionEntrySync(
+-          { agentId: "main", sessionKey: dispatchTestSessionKey, storePath: config.session.store },
+-          {
+-            sessionId: dispatchTestSessionId,
+-            updatedAt: 1,
+-            providerOverride: "anthropic",
+-            modelOverride: "claude-test",
+-            worktree: { id: "worktree-1", branch: "openclaw/device-test", repoRoot: "/repo" },
++      const request = async (scope: "operator.write" | "operator.admin") => {
++        const respond = vi.fn();
++        await handleGatewayRequest({
++          req: {
++            type: "req",
++            id: `scenario2-${scope}`,
++            method: "sessions.dispatch",
++            params: { key: dispatchTestSessionKey, profileId: "dedicated-native" },
+           },
+-        );
+-        const { resolveGatewaySessionStoreTargetInWorker } = await vi.importActual<
+-          typeof import("../session-utils-store-worker.js")
+-        >("../session-utils-store-worker.js");
+-        getDispatchTestMocks().resolveTarget.mockImplementation(
+-          resolveGatewaySessionStoreTargetInWorker,
+-        );
+-        // Exercise RPC admission and the real profile/provider lifecycle; workspace sync
+-        // and placement activation remain the existing dispatch fixture boundary.
+-        const dispatch = vi.fn<WorkerPlacementDispatchService["dispatch"]>(
+-          async (request, _onTransition, authorize) => {
+-            authorize?.();
+-            const intent = await service.prepareProjectIntent(request.profileId, {
+-              executionMode: request.executionMode,
+-              runSetupScript: request.runSetupScript,
+-            });
+-            expect(intent).toMatchObject({
+-              providerId: "device",
+-              profileSnapshot: {
+-                executionMode: "worker-turn",
+-                settings: { device: node.nodeId, inference: "worker" },
+-              },
+-            });
+-            expect(intent.profileSnapshot.settings).not.toBe(
+-              config.cloudWorkers.profiles["dedicated-native"].settings,
+-            );
+-            authorize?.();
+-            const environment = await service.createWithRequest({
+-              profileId: request.profileId,
+-              idempotencyKey: "scenario2-named-device",
+-              executionMode: request.executionMode,
+-              runSetupScript: request.runSetupScript,
+-              admittedIntent: intent,
+-            });
+-            expect(environment).toMatchObject({
+-              providerId: "device",
+-              profileId: "dedicated-native",
+-              nodeDeviceId: node.nodeId,
+-              sharedHost: true,
+-              sshEndpoint: null,
+-              profileSnapshot: { settings: { device: node.nodeId, inference: "worker" } },
+-            });
+-            return {
+-              ...activeDevicePlacement(node.nodeId),
+-              environmentId: environment.environmentId,
+-            };
++          respond,
++          context,
++          isWebchatConnect: () => false,
++          client: {
++            connId: `scenario2-${scope}`,
++            connect: {
++              role: "operator",
++              scopes: [scope],
++              client: { id: "test", version: "1", platform: "test", mode: "test" },
++              minProtocol: 1,
++              maxProtocol: 1,
++            },
+           },
+-        );
+-        const context = makeDispatchTestContext({
+-          getRuntimeConfig: () => config,
+-          logGateway: createSubsystemLogger("gateway/native-device-dispatch-test"),
+-          workerEnvironmentService: service,
+-          workerPlacementDispatchService: { dispatch },
+-          workerSessionPlacementService: { getMany: () => new Map() },
++          extraHandlers: { "sessions.dispatch": getSessionDispatchHandler() },
+         });
+-        const request = async (scope: "operator.write" | "operator.admin") => {
+-          const respond = vi.fn();
+-          await handleGatewayRequest({
+-            req: {
+-              type: "req",
+-              id: `scenario2-${scope}`,
+-              method: "sessions.dispatch",
+-              params: { key: dispatchTestSessionKey, profileId: "dedicated-native" },
+-            },
+-            respond,
+-            context,
+-            isWebchatConnect: () => false,
+-            client: {
+-              connId: `scenario2-${scope}`,
+-              connect: {
+-                role: "operator",
+-                scopes: [scope],
+-                client: { id: "test", version: "1", platform: "test", mode: "test" },
+-                minProtocol: 1,
+-                maxProtocol: 1,
+-              },
+-            },
+-            extraHandlers: { "sessions.dispatch": getSessionDispatchHandler() },
+-          });
+-          return respond;
+-        };
+-        const denied = await request("operator.write");
+-        expect(denied).toHaveBeenCalledWith(
+-          false,
+-          undefined,
+-          expect.objectContaining({
+-            code: ErrorCodes.FORBIDDEN,
+-            message:
+-              "Your operator role cannot dispatch to this cloud profile; choose your own session and an allowed profile, or ask a gateway administrator to update your role.",
+-          }),
+-        );
+-        expect(dispatch).not.toHaveBeenCalled();
+-        expect(provision).not.toHaveBeenCalled();
+-        expect(store.list()).toEqual([]);
++        return respond;
++      };
++      const denied = await request("operator.write");
++      expect(denied).toHaveBeenCalledWith(
++        false,
++        undefined,
++        expect.objectContaining({
++          code: ErrorCodes.FORBIDDEN,
++          message:
++            "Your operator role cannot dispatch to this cloud profile; choose your own session and an allowed profile, or ask a gateway administrator to update your role.",
++        }),
++      );
++      expect(dispatch).not.toHaveBeenCalled();
++      expect(provision).not.toHaveBeenCalled();
++      expect(store.list()).toEqual([]);
+ 
+-        const accepted = await request("operator.admin");
+-        expect(accepted).toHaveBeenCalledWith(
+-          true,
+-          expect.objectContaining({ ok: true }),
+-          undefined,
+-        );
+-        expect(dispatch).toHaveBeenCalledOnce();
+-        expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+-          profileId: "dedicated-native",
+-          executionMode: "worker-turn",
+-          runSetupScript: true,
+-        });
+-        expect(provision).toHaveBeenCalledExactlyOnceWith(
+-          { device: node.nodeId, inference: "worker" },
+-          expect.any(String),
+-          expect.objectContaining({ assertCurrent: expect.any(Function) }),
+-        );
+-        expect(ensureNodeWorkerBundle).toHaveBeenCalledOnce();
+-        expect(bootstrapWorker).not.toHaveBeenCalled();
+-        config.cloudWorkers.profiles["dedicated-native"].settings.inference = "gateway";
+-        expect(store.list()[0]?.profileSnapshot.settings).toEqual({
+-          device: node.nodeId,
+-          inference: "worker",
+-        });
+-      } finally {
+-        await service.stop();
+-        if (previousRegistry) {
+-          setActivePluginRegistry(previousRegistry, "named-native-device-restore", "default");
+-        } else {
+-          resetPluginRuntimeStateForTest();
+-        }
+-        vi.restoreAllMocks();
++      const accepted = await request("operator.admin");
++      expect(accepted).toHaveBeenCalledWith(true, expect.objectContaining({ ok: true }), undefined);
++      expect(dispatch).toHaveBeenCalledOnce();
++      expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
++        profileId: "dedicated-native",
++        executionMode: "worker-turn",
++        runSetupScript: true,
++      });
++      expect(provision).toHaveBeenCalledExactlyOnceWith(
++        { device: node.nodeId, inference: "worker" },
++        expect.any(String),
++        expect.objectContaining({ assertCurrent: expect.any(Function) }),
++      );
++      expect(ensureNodeWorkerBundle).toHaveBeenCalledOnce();
++      expect(bootstrapWorker).not.toHaveBeenCalled();
++      config.cloudWorkers.profiles["dedicated-native"].settings.inference = "gateway";
++      expect(store.list()[0]?.profileSnapshot.settings).toEqual({
++        device: node.nodeId,
++        inference: "worker",
++      });
++    } finally {
++      await service.stop();
++      if (previousRegistry) {
++        setActivePluginRegistry(previousRegistry, "named-native-device-restore", "default");
++      } else {
++        resetPluginRuntimeStateForTest();
+       }
+-    });
++      vi.restoreAllMocks();
++    }
+   });
+ 
+   it("synthesizes the core device-provider target for a connected session-capable node", async () => {
+diff --git a/src/infra/gateway-owner-lease.test-support.ts b/src/infra/gateway-owner-lease.test-support.ts
+index d9230e5956dd6b5f8f59f0be277aeb5a7143bc52..931c7f19091631533bd22e933eb1af9ff7e2d26c 100644
+--- a/src/infra/gateway-owner-lease.test-support.ts
++++ b/src/infra/gateway-owner-lease.test-support.ts
+@@ -11,6 +11,18 @@ import { acquireGatewayLock } from "./gateway-lock.js";
+ import { acquireGatewayOwnerLease, type GatewayOwnerLease } from "./gateway-owner-lease.js";
+ import { acquireGatewayStateOwner } from "./gateway-state-owner.js";
+ 
++export async function withGatewayOwner<T>(env: NodeJS.ProcessEnv, operation: () => Promise<T>) {
++  const lock = await acquireGatewayLock({ env, allowInTests: true });
++  if (!lock) {
++    throw new Error("Could not acquire real Gateway ownership");
++  }
++  try {
++    return await lock.run(operation);
++  } finally {
++    await lock.release();
++  }
++}
++
+ export function createGatewayOwnerLeaseFixtures(tempDirs: { make(prefix: string): string }) {
+   function fixture() {
+     const env = { OPENCLAW_STATE_DIR: tempDirs.make("openclaw-gateway-owner-") };
+diff --git a/src/infra/postgres-sync/reuse.postgres.test.ts b/src/infra/postgres-sync/reuse.postgres.test.ts
+index a9929da694b0e9b300c74a62575a54a28d1ecb5d..cb1ecd9d832add3f55abd54a1955899aefeaf00b 100644
+--- a/src/infra/postgres-sync/reuse.postgres.test.ts
++++ b/src/infra/postgres-sync/reuse.postgres.test.ts
+@@ -41,6 +41,10 @@ describe.skipIf(!connection)("PostgreSQL exclusive idle connection reuse", () =>
+   const scoped = (db: PostgresSyncConnection, scope: string, body: () => void) =>
+     transaction(db, () => withSqliteDatabaseWriteScope(db, [scope], body));
+   const tokens = (db: PostgresSyncConnection) => [token(db, "first"), token(db, "second")];
++  const terminate = async (backendPid: unknown) => {
++    const result = await admin.query("SELECT pg_terminate_backend($1, 5000) AS done", [backendPid]);
++    expect(result.rows).toEqual([{ done: true }]);
++  };
+   const backendRows = async (backendPid: unknown) =>
+     (await admin.query("SELECT pid FROM pg_stat_activity WHERE pid = $1", [backendPid])).rows;
+ 
+@@ -207,7 +211,7 @@ describe.skipIf(!connection)("PostgreSQL exclusive idle connection reuse", () =>
+       if (kind === "pooled") {
+         close(first);
+       }
+-      await admin.query("SELECT pg_terminate_backend($1)", [killedPid]);
++      await terminate(killedPid);
+       // Only wall time advances while the guest's monotonic clock is suspended.
+       now.mockReturnValue(2 * 60 * 60_000);
+       const recovered = kind === "pooled" ? open() : first;
+@@ -221,7 +225,7 @@ describe.skipIf(!connection)("PostgreSQL exclusive idle connection reuse", () =>
+     const killedPid = pid(writer);
+     exec(writer, "CREATE TABLE interrupted_entries (id integer)");
+     exec(writer, "BEGIN; INSERT INTO interrupted_entries VALUES (1)");
+-    await admin.query("SELECT pg_terminate_backend($1)", [killedPid]);
++    await terminate(killedPid);
+     expect(() => exec(writer, "COMMIT")).toThrow("outcome unknown");
+     expect(writer.isOpen).toBe(false);
+     expect(get(open(), "SELECT count(*)::int AS count FROM interrupted_entries")).toEqual({
+diff --git a/src/state/openclaw-state-db.postgres.test.ts b/src/state/openclaw-state-db.postgres.test.ts
+index 679d6acad920fe68e6b72ca545fa54cfb4d4d3c6..095d844eb1c495405eab8c129e14477548ab19be 100644
+--- a/src/state/openclaw-state-db.postgres.test.ts
++++ b/src/state/openclaw-state-db.postgres.test.ts
+@@ -247,7 +247,7 @@ describe.skipIf(!connection)("PostgreSQL shared-state owner", () => {
+                 kept.query_start.getTime() === row.query_start.getTime(),
+             ),
+         );
+-        expect(victims).toHaveLength(1);
++        expect(victims.map(({ state }) => state)).toEqual(["idle"]);
+         const primary = active.filter((row) => row.pid !== victims[0]!.pid);
+         // The updater uses a separate retained writer; leave the primary healthy and unqueried.
+         if (writer === "update-bookkeeping") {
+@@ -255,13 +255,11 @@ describe.skipIf(!connection)("PostgreSQL shared-state owner", () => {
+           expect(primary.every((row) => row.state === "idle")).toBe(true);
+         }
+         const killed = await client.query(
+-          "SELECT pg_terminate_backend(pid) AS terminated FROM pg_stat_activity WHERE application_name = $1 AND pid = $2",
++          "SELECT pg_terminate_backend(pid, 5000) AS terminated FROM pg_stat_activity WHERE application_name = $1 AND pid = $2",
+           [applicationName, victims[0]!.pid],
+         );
+         expect(killed.rows).toEqual([{ terminated: true }]);
+-        expect(
+-          (await backends()).filter((row) => primary.some((kept) => kept.pid === row.pid)),
+-        ).toEqual(primary);
++        expect(await backends()).toEqual(primary);
+         await write("resumed");
+         const read = async () => {
+           if (writer === "shared-state") {
