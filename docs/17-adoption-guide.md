@@ -51,8 +51,8 @@ The runtime build can be evaluated on its own. For a working agent, begin with o
 ## 1. Reconstruct and check the runtime
 
 Choose a version in the [runtime index](../runtime/README.md). For
-[OpenClaw 2026.11.13](../runtime/releases/2026.11.13/README.md) or
-[2026.11.12](../runtime/releases/2026.11.12/README.md), the reader
+[OpenClaw 2026.11.13](../runtime/releases/2026.11.13-public.2/README.md) or
+[2026.11.12](../runtime/releases/2026.11.12-public.2/README.md), the reader
 checks each patch in order against its expected Git tree. For R96, the reader
 applies the reference patch pinned in the [R96 manifest](../runtime/manifest.json).
 Record the reconstructed source in a local commit and compare its tree with

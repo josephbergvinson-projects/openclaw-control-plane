@@ -1,0 +1,187 @@
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.per-day-rate-limit.test.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.per-day-rate-limit.test.ts
+index 853c871c9179fa35c5ed7d84794d0611c1366952..0d7dcbc47b18d28d17cdcf3914ce04d4dcd99430 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.per-day-rate-limit.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.per-day-rate-limit.test.ts
+@@ -66,6 +66,7 @@ it.each(["assistant", "prompt", "coerced"] as const)(
+     const code = "rate_limit_exceeded";
+     const error = Object.assign(new Error(message), { status: 400, code });
+     const recovery = recoverRateLimit({
++      noTools: true,
+       errorMessage: message,
+       errorCode: code,
+       fallbackConfigured: true,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts
+index a3925cf0433fae383be47d6a7e74a0f07b499f4b..4dc03416e037d4928a2f8fc00d40cb6d737a4253 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.quota-continuation.test.ts
+@@ -47,6 +47,30 @@ function quotaProfiles(profileIds = ["openai:primary", "openai:backup"], pinned
+ const quotaError = "Codex error: The usage limit has been reached";
+ 
+ describe("quota recovery preserves committed work", () => {
++  it("leaves the active profile alone when the provider rejects the request itself", async () => {
++    const profiles = quotaProfiles();
++    const errorMessage =
++      "400 This prompt is longer than the free tier allows for a single request.";
++    const code = "rate_limit_exceeded";
++    const result = await recoverAfterTransportDrop({
++      errorMessage,
++      errorCode: code,
++      diagnostics: [],
++      content: [],
++      terminal: {
++        kind: "failed",
++        source: "prompt",
++        error: Object.assign(new Error(errorMessage), { status: 400, code }),
++      },
++      authProfileId: profiles.selected,
++      failoverRetryController: profiles.controller,
++    });
++    expect(result.recovery.action).toBe("proceed");
++    expect(profiles.markFailure).not.toHaveBeenCalled();
++    expect(profiles.advanceAuthProfile).not.toHaveBeenCalled();
++    expect(result.continueFromCurrentTranscript).not.toHaveBeenCalled();
++  });
++
+   it("rotates an automatic profile and continues the settled transcript without replaying the write", async () => {
+     const profiles = quotaProfiles();
+     const fixture = await recoverAfterTransportDrop({
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.ts
+index 2466ce14a15ed651b595ab0c0c733f57e2b08582..ee78dcce89719ffb31f3157ce0e084d29c8d3b24 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.ts
+@@ -2,7 +2,6 @@ import { isResponsesOutputLimitToolCallError } from "@openclaw/ai/diagnostics";
+ import { isContextOverflow } from "@openclaw/ai/internal/runtime";
+ import { isCompactionReplayCheckpoint } from "@openclaw/ai/transports";
+ import { emitAgentEvent } from "../../../infra/agent-events.js";
+-import { emitDiagnosticsTimelineEvent } from "../../../infra/diagnostics-timeline.js";
+ import { formatErrorMessage, toErrorObject } from "../../../infra/errors.js";
+ import { isTransientNetworkError } from "../../../infra/retryable-network-errors.js";
+ import { isRetryableAssistantError, isTerminalAssistantError } from "../../../llm/utils/retry.js";
+@@ -41,6 +40,7 @@ import { resolveCompactionLiveModelSelection } from "./compaction-live-model-sel
+ import type { createEmbeddedRunCompactionRuntime } from "./compaction-runtime.js";
+ import type { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
+ import type { PreparedEmbeddedRunInput } from "./execution-context.js";
++import { createRecoveryDecisionRecorder } from "./execution-phase-diagnostics.js";
+ import type { createEmbeddedRunFailoverRetryController } from "./failover-retry-controller.js";
+ import { buildErrorAgentMeta } from "./helpers.js";
+ import { hasComposedVisibleAnswerAfterSettledTools } from "./incomplete-turn-classification.js";
+@@ -139,43 +139,11 @@ export async function recoverEmbeddedRunAttempt(input: {
+     promptErrorSource === "precheck" && attempt.preflightRecovery?.pressure === "maintenance";
+   // Project decisions at their existing return points; diagnostics never decide
+   // replay safety or imply that recorded tool results prove settled side effects.
+-  const recordRecoveryDecision = (
+-    decision: "accepted" | "rejected",
+-    reason:
+-      | "hook_block"
+-      | "live_model_switch"
+-      | "timeout_recovery"
+-      | "transient_retry"
+-      | "item_conflict"
+-      | "replay_unsafe"
+-      | "overflow_recovery"
+-      | "overflow_unrecoverable"
+-      | "harness_retry"
+-      | "harness_retry_unavailable"
+-      | "prompt_failure"
+-      | "prompt_recovery"
+-      | "boundary_maintenance"
+-      | "quota_profile_continuation"
+-      | "no_recovery",
+-  ) => {
+-    emitDiagnosticsTimelineEvent(
+-      {
+-        type: "mark",
+-        name: "model.recovery.decision",
+-        runId: params.runId,
+-        attributes: {
+-          decision,
+-          reason,
+-          replaySafe: currentAttemptReplaySafe,
+-          allToolCallsRecorded: settledEvidence.allToolCallsRecorded,
+-          allToolsProvenSettled: settledEvidence.allToolsProvenSettled,
+-          parkedCodeModeRun: settledEvidence.parkedCodeModeRun,
+-          intentionalTermination: settledEvidence.intentionalTermination,
+-        },
+-      },
+-      { config: params.config },
+-    );
+-  };
++  const recordRecoveryDecision = createRecoveryDecisionRecorder(
++    params,
++    currentAttemptReplaySafe,
++    settledEvidence,
++  );
+   const asyncActivity = hasAsyncActivity(attempt.toolMetas);
+   const toolsAllowContinuation =
+     !settledEvidence.intentionalTermination &&
+@@ -627,6 +595,8 @@ export async function recoverEmbeddedRunAttempt(input: {
+   // remain on this continuation path until the candidates are exhausted.
+   if (
+     failureReason === "rate_limit" &&
++    retryFailure?.kind === "reason" &&
++    retryFailure.sameModelRetry !== false &&
+     params.modelRun !== true &&
+     params.promptMode !== "none" &&
+     !externalAbort &&
+diff --git a/src/agents/embedded-agent-runner/run/execution-phase-diagnostics.ts b/src/agents/embedded-agent-runner/run/execution-phase-diagnostics.ts
+index f2dda8f5244133705e338b38731483e376803d75..7476533598e755270c29b95c4f9f591276fbb70c 100644
+--- a/src/agents/embedded-agent-runner/run/execution-phase-diagnostics.ts
++++ b/src/agents/embedded-agent-runner/run/execution-phase-diagnostics.ts
+@@ -2,6 +2,8 @@ import {
+   areDiagnosticsEnabledForProcess,
+   emitDiagnosticEvent,
+ } from "../../../infra/diagnostic-events.js";
++import { emitDiagnosticsTimelineEvent } from "../../../infra/diagnostics-timeline.js";
++import type { resolveSettledToolBatchEvidence } from "./incomplete-turn-recovery.js";
+ import type { RunEmbeddedAgentParams } from "./params.js";
+ 
+ type ExecutionPhaseCallback = NonNullable<RunEmbeddedAgentParams["onExecutionPhase"]>;
+@@ -37,3 +39,48 @@ export function withExecutionPhaseDiagnostics<T extends ExecutionPhaseParams>(
+   };
+   return { ...params, onExecutionPhase, onSessionIdChanged };
+ }
++
++/** Record decisions made by recovery alongside the tool evidence available at that boundary. */
++export function createRecoveryDecisionRecorder(
++  params: Pick<RunEmbeddedAgentParams, "runId" | "config">,
++  currentAttemptReplaySafe: boolean,
++  settledEvidence: ReturnType<typeof resolveSettledToolBatchEvidence>,
++) {
++  return (
++    decision: "accepted" | "rejected",
++    reason:
++      | "hook_block"
++      | "live_model_switch"
++      | "timeout_recovery"
++      | "transient_retry"
++      | "item_conflict"
++      | "replay_unsafe"
++      | "overflow_recovery"
++      | "overflow_unrecoverable"
++      | "harness_retry"
++      | "harness_retry_unavailable"
++      | "prompt_failure"
++      | "prompt_recovery"
++      | "boundary_maintenance"
++      | "quota_profile_continuation"
++      | "no_recovery",
++  ) => {
++    emitDiagnosticsTimelineEvent(
++      {
++        type: "mark",
++        name: "model.recovery.decision",
++        runId: params.runId,
++        attributes: {
++          decision,
++          reason,
++          replaySafe: currentAttemptReplaySafe,
++          allToolCallsRecorded: settledEvidence.allToolCallsRecorded,
++          allToolsProvenSettled: settledEvidence.allToolsProvenSettled,
++          parkedCodeModeRun: settledEvidence.parkedCodeModeRun,
++          intentionalTermination: settledEvidence.intentionalTermination,
++        },
++      },
++      { config: params.config },
++    );
++  };
++}

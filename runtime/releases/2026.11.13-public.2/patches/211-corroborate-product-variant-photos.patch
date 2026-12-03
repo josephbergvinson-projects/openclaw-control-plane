@@ -1,0 +1,459 @@
+diff --git a/extensions/web-readability/web-content-extractor.runtime.ts b/extensions/web-readability/web-content-extractor.runtime.ts
+index a9e1e3209a21cd99b784e2c95a2a5766bf363466..d03fa2023a482ad87394094b074dfb994fd0742c 100644
+--- a/extensions/web-readability/web-content-extractor.runtime.ts
++++ b/extensions/web-readability/web-content-extractor.runtime.ts
+@@ -122,93 +122,192 @@ function normalizedLabel(value: string | null): string {
+   return (value ?? "").trim().replace(/\s+/gu, " ").toLowerCase();
+ }
+ 
+-// Prefer the product's own microdata scope. Some documents declare the primary
+-// product in JSON-LD but leave both the heading and gallery outside an itemscope.
+-function identifiesPrimaryProduct(
+-  document: Document,
+-  scope: Element | null,
+-  name: string,
+-): boolean {
+-  if (scope) {
+-    return /(?:^|\s)https?:\/\/schema\.org\/Product(?:\s|$)/u.test(
+-      scope.getAttribute("itemtype") ?? "",
+-    );
+-  }
+-  let matched = false;
+-  for (const script of document.head.querySelectorAll('script[type="application/ld+json"]')) {
++const PRODUCT_SCOPE =
++  '[itemscope][itemtype~="https://schema.org/Product"], [itemscope][itemtype~="http://schema.org/Product"]';
++
++function values(value: unknown): unknown[] {
++  return Array.isArray(value) ? value : [value];
++}
++
++function isObject(value: unknown): value is Record<string, unknown> {
++  return value !== null && typeof value === "object" && !Array.isArray(value);
++}
++
++function hasSchemaType(record: Record<string, unknown>, type: string): boolean {
++  return values(record["@type"]).some(
++    (value) =>
++      value === type ||
++      value === `https://schema.org/${type}` ||
++      value === `http://schema.org/${type}`,
++  );
++}
++
++// Visit graph entries and declared ProductGroup variants. Embedded recommendations,
++// images and offers belong to their own records and are not additional products.
++function productRecords(document: Document): Record<string, unknown>[] {
++  const products: Record<string, unknown>[] = [];
++  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+     try {
+-      const data = JSON.parse(script.textContent ?? "");
+-      const records: unknown[] = Array.isArray(data)
+-        ? data
+-        : [data, ...(Array.isArray(data?.["@graph"]) ? data["@graph"] : [])];
+-      for (const record of records) {
+-        if (!record || typeof record !== "object" || !("@type" in record) || !("name" in record)) {
++      const pending = values(JSON.parse(script.textContent ?? ""));
++      while (pending.length) {
++        const record = pending.pop();
++        if (!isObject(record)) {
+           continue;
+         }
+-        if (
+-          record["@type"] === "Product" &&
+-          typeof record.name === "string" &&
+-          normalizedLabel(record.name) === name
+-        ) {
+-          if (matched) {
+-            return false;
++        if (hasSchemaType(record, "ProductGroup")) {
++          for (const variant of values(record.hasVariant)) {
++            pending.push(variant);
++          }
++        } else if (hasSchemaType(record, "Product")) {
++          products.push(record);
++        }
++        if (record["@graph"]) {
++          for (const member of values(record["@graph"])) {
++            pending.push(member);
+           }
+-          matched = true;
+         }
+       }
+     } catch {
+       // Malformed metadata supplies no product identity.
+     }
+   }
+-  return matched;
++  return products;
+ }
+ 
+-// Readability can discard the product gallery when it selects the description.
+-// Return one corroborated source link; the caller decides whether to inspect it.
+-function primaryProductPhoto(document: Document, pageUrl: string): string | null | undefined {
+-  const heading = document.querySelector('main h1[itemprop~="name"]');
+-  const main = heading?.closest("main");
+-  if (!heading || !main || main.querySelectorAll("h1").length !== 1) {
++// An explicit Product URL owns its identity. Its own offers can supply that URL
++// only when they agree. Missing and malformed declarations remain distinguishable.
++function productUrls(record: Record<string, unknown>, base: string): Set<string | undefined> {
++  const declared =
++    record.url !== undefined
++      ? [record.url]
++      : values(record.offers)
++          .filter(isObject)
++          .filter((offer) => hasSchemaType(offer, "Offer"))
++          .map((offer) => offer.url)
++          .filter((url) => url !== undefined);
++  return new Set(
++    declared.map((value) =>
++      typeof value === "string" && value.trim() && !value.trim().startsWith("#")
++        ? URL.parse(value, base)?.href.split("#")[0]
++        : undefined,
++    ),
++  );
++}
++
++function imageUrl(src: unknown, base: string): string | undefined {
++  if (typeof src !== "string" || !src.trim() || src.length > 2048) {
+     return undefined;
+   }
+-  const name = normalizedLabel(heading.textContent);
+-  const scope = heading.closest("[itemscope]");
+-  if (!name || !identifiesPrimaryProduct(document, scope, name)) {
++  const url = URL.parse(src, base);
++  return url &&
++    url.href.length <= 2048 &&
++    ["https:", "http:"].includes(url.protocol) &&
++    !url.username &&
++    !url.password
++    ? url.href
++    : undefined;
++}
++
++function declaredImageUrls(value: unknown, base: string): Set<string> {
++  const urls = new Set<string>();
++  for (const entry of values(value)) {
++    const src = isObject(entry) ? (entry.contentUrl ?? entry.url) : entry;
++    const url = imageUrl(src, base);
++    if (url) {
++      urls.add(url);
++    }
++  }
++  return urls;
++}
++
++// Report one visible gallery image or a photo explicitly declared by this page's Product.
++// Products sharing a name can differ by query URL and SKU, including on microdata pages.
++function primaryProductPhoto(document: Document, pageUrl: string) {
++  const base = document.baseURI || pageUrl;
++  const page = URL.parse(pageUrl);
++  if (!page) {
+     return undefined;
+   }
+-  const images = main.querySelectorAll('img[itemprop~="image"]');
+-  if (!images.length) {
++  page.hash = "";
++  const main = document.querySelector("main") ?? document.body;
++  const headings = main.querySelectorAll("h1");
++  const heading = headings.length === 1 ? headings[0] : undefined;
++  const name = normalizedLabel(heading?.textContent ?? null);
++  const scope = heading?.closest(PRODUCT_SCOPE) ?? null;
++  const records = productRecords(document).map((record) => ({
++    record,
++    urls: productUrls(record, base),
++  }));
++  const exact = records.filter(({ urls }) => urls.size === 1 && urls.has(page.href));
++  const named = name
++    ? records.filter(
++        ({ record }) => typeof record.name === "string" && normalizedLabel(record.name) === name,
++      )
++    : [];
++  if (!scope && !exact.length && !named.length) {
+     return undefined;
+   }
++
++  const skuElement = Array.from(scope?.querySelectorAll('[itemprop~="sku"]') ?? []).find(
++    (element) => element.closest("[itemscope]") === scope,
++  );
++  const sku = (
++    skuElement?.getAttribute("value") ??
++    skuElement?.getAttribute("content") ??
++    skuElement?.textContent
++  )?.trim();
++  const candidates = (exact.length ? exact : named.filter(({ urls }) => urls.size === 0)).filter(
++    ({ record }) => !sku || record.sku === undefined || record.sku === sku,
++  );
++  if ((exact.length || named.length) && candidates.length !== 1) {
++    return null;
++  }
++  const record = candidates[0]?.record;
++  const exactRecord = exact.length > 0;
+   const canonical = document.querySelector('link[rel~="canonical"]')?.getAttribute("href");
+-  const base = document.baseURI || pageUrl;
+-  if (canonical && URL.parse(canonical, base)?.href === pageUrl.split("#")[0]) {
+-    for (const image of images) {
+-      if (image.closest("[itemscope]") !== scope) {
++  const canonicalUrl = canonical ? URL.parse(canonical, base) : null;
++  // A family canonical may omit the query only when the Product itself names the exact variant.
++  const familyCanonical =
++    exactRecord && page.search !== "" && canonicalUrl?.href === page.href.split("?")[0];
++  if (canonical ? canonicalUrl?.href !== page.href && !familyCanonical : !exactRecord) {
++    return null;
++  }
++
++  const declared = record?.image === undefined ? undefined : declaredImageUrls(record.image, base);
++  const images = main.querySelectorAll(declared ? "img[src]" : 'img[itemprop~="image"]');
++  for (const image of images) {
++    if (image.closest(PRODUCT_SCOPE) !== scope) {
++      continue;
++    }
++    const url = imageUrl(image.getAttribute("src"), base);
++    if (!url) {
++      continue;
++    }
++    if (declared) {
++      if (!declared.has(url)) {
+         continue;
+       }
++    } else {
++      // Without a declared image keep the conservative labelled-microdata fallback.
+       const alt = normalizedLabel(image.getAttribute("alt"));
+-      const src = image.getAttribute("src")?.trim();
+       if (
+-        !src ||
+-        src.length > 2048 ||
++        !name ||
+         !(alt === name || (alt.startsWith(name) && /^\s+[|–—-]\s+/u.test(alt.slice(name.length))))
+       ) {
+         continue;
+       }
+-      const url = URL.parse(src, base);
+-      if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+-        continue;
+-      }
+-      // Linked recommendation tiles can advertise a different item with the same name.
+-      const href = image.closest("a[href]")?.getAttribute("href");
+-      if (href && !href.startsWith("#") && URL.parse(href, base)?.href !== url.href) {
+-        continue;
+-      }
+-      return url.href;
+     }
++    const href = image.closest("a[href]")?.getAttribute("href");
++    if (href && !href.startsWith("#") && URL.parse(href, base)?.href !== url) {
++      continue;
++    }
++    return { label: "Product photo", url };
++  }
++  const metadataPhoto = exactRecord ? declared?.values().next().value : undefined;
++  if (metadataPhoto) {
++    return { label: "Declared product photo", url: metadataPhoto };
+   }
+-  return null;
++  return images.length ? null : undefined;
+ }
+ 
+ export async function extractReadabilityContent(
+@@ -242,8 +341,8 @@ export async function extractReadabilityContent(
+     if (photo === null) {
+       resultText +=
+         "\n\nThe page includes product images, but none could be matched to the requested item.";
+-    } else if (photo && !text.includes(photo)) {
+-      resultText += `\n\nProduct photo: ${photo}`;
++    } else if (photo && !text.includes(photo.url)) {
++      resultText += `\n\n${photo.label}: ${photo.url}`;
+     }
+     return { text: resultText, title: title ?? rendered.title };
+   } catch {
+diff --git a/extensions/web-readability/web-content-extractor.test.ts b/extensions/web-readability/web-content-extractor.test.ts
+index d7466ed8acbaa4c9b013fa219874fa0787a94a41..32eec032a9546b74b9e397a88e3f922b3ffd05ff 100644
+--- a/extensions/web-readability/web-content-extractor.test.ts
++++ b/extensions/web-readability/web-content-extractor.test.ts
+@@ -23,10 +23,39 @@ const PRODUCT_HTML = `<!doctype html><html><head><title>Leather sling bag</title
+ <article><p>The leather sling bag has five zipped pockets at the front. The textured leather strap and silver fastenings distinguish this model from the other sling bags in the collection.</p></article>
+ </main></body></html>`;
+ 
+-async function extractArticle(html: string, extractMode: "text" | "markdown" = "text") {
++const LAMP_URL = "https://example.com/lamp?finish=red";
++const LAMP_RECORD = {
++  "@type": "Product",
++  name: "Workshop lamp",
++  url: LAMP_URL,
++  sku: "LAMP-R",
++  image: { "@type": "ImageObject", contentUrl: "/photos/red.jpg" },
++};
++const BLUE_LAMP_RECORD = {
++  ...LAMP_RECORD,
++  url: "/lamp?finish=blue",
++  sku: "LAMP-B",
++  image: "/photos/blue.jpg",
++};
++const LAMP_HTML = `<!doctype html><html><head><title>Workshop lamp</title>
++<link rel="canonical" href="${LAMP_URL}">
++<script type="application/ld+json">${JSON.stringify(LAMP_RECORD)}</script></head>
++<body><main><h1>Workshop lamp</h1><figure><img src="/photos/red.jpg" alt="Workshop lamp, front view"></figure>
++<article><p>The red finish has a smooth shade and a movable handle. The height adjustment lets the lamp stand on the bench and illuminate the entire work surface during assembly.</p></article></main></body></html>`;
++
++function offerVariant(product: typeof LAMP_RECORD | typeof BLUE_LAMP_RECORD, url = product.url) {
++  const { sku, name, image } = product;
++  return { "@type": "Product", sku, name, image, offers: { "@type": "Offer", url } };
++}
++
++async function extractArticle(
++  html: string,
++  extractMode: "text" | "markdown" = "text",
++  url = "https://example.com/article",
++) {
+   const result = await createReadabilityWebContentExtractor().extract({
+     html,
+-    url: "https://example.com/article",
++    url,
+     extractMode,
+   });
+   assert(result, "expected readability extraction result");
+@@ -45,6 +74,146 @@ describe("web readability extractor", () => {
+     },
+   );
+ 
++  it("corroborates an ordinary gallery image with the exact variant's structured image", async () => {
++    const html = LAMP_HTML.replace(
++      JSON.stringify(LAMP_RECORD),
++      JSON.stringify({ "@graph": [BLUE_LAMP_RECORD, LAMP_RECORD] }),
++    );
++    const result = await extractArticle(html, "text", LAMP_URL);
++    expect(result.text).toContain("Product photo: https://example.com/photos/red.jpg");
++  });
++
++  it.each([
++    [
++      "ProductGroup variants",
++      { "@type": "ProductGroup", hasVariant: [BLUE_LAMP_RECORD, LAMP_RECORD] },
++    ],
++    [
++      "multiple types",
++      [{ ...LAMP_RECORD, "@type": ["IndividualProduct", "Product"] }, BLUE_LAMP_RECORD],
++    ],
++    [
++      "variant-owned offers",
++      {
++        "@graph": [
++          {
++            "@type": "ProductGroup",
++            hasVariant: [offerVariant(LAMP_RECORD), offerVariant(BLUE_LAMP_RECORD)],
++          },
++        ],
++      },
++    ],
++  ])("recognizes the selected variant in %s", async (_label, data) => {
++    const result = await extractArticle(
++      LAMP_HTML.replace(JSON.stringify(LAMP_RECORD), JSON.stringify(data)),
++      "text",
++      LAMP_URL,
++    );
++    expect(result.text).toContain("Product photo: https://example.com/photos/red.jpg");
++  });
++
++  it.each([
++    [
++      "different products with a shared offer URL",
++      [offerVariant(LAMP_RECORD), offerVariant(BLUE_LAMP_RECORD, LAMP_URL)],
++    ],
++    [
++      "one product with ambiguous offer URLs",
++      {
++        ...LAMP_RECORD,
++        url: undefined,
++        offers: [LAMP_URL, BLUE_LAMP_RECORD.url].map((url) => ({ "@type": "Offer", url })),
++      },
++    ],
++    ["unrelated nested recommendation", { "@type": "CollectionPage", mentions: LAMP_RECORD }],
++  ])("omits photos for %s", async (_label, data) => {
++    const result = await extractArticle(
++      LAMP_HTML.replace(JSON.stringify(LAMP_RECORD), JSON.stringify(data)),
++      "text",
++      LAMP_URL,
++    );
++    expect(result.text).not.toMatch(/product photo:/i);
++  });
++
++  it.each([false, true])(
++    "rejects a same-name record for another query variant (microdata %s)",
++    async (scoped) => {
++      let html = LAMP_HTML.replace(JSON.stringify(LAMP_RECORD), JSON.stringify(BLUE_LAMP_RECORD))
++        .replace("<h1>", '<h1 itemprop="name">')
++        .replace("<img ", '<img itemprop="image" ')
++        .replace("Workshop lamp, front view", "Workshop lamp | front view")
++        .replace('src="/photos/red.jpg"', 'src="/photos/blue.jpg"');
++      if (scoped) {
++        const script = `<script type="application/ld+json">${JSON.stringify(BLUE_LAMP_RECORD)}</script>`;
++        html = html
++          .replace(script, "")
++          .replace(
++            "<main>",
++            `<main itemscope itemtype="https://schema.org/Product"><span itemprop="sku">LAMP-R</span>${script}`,
++          );
++      }
++      const result = await extractArticle(html, "text", LAMP_URL);
++      expect(result.text).toContain("The red finish");
++      expect(result.text).not.toMatch(/product photo:/i);
++    },
++  );
++
++  it("uses only the primary scope's SKU to distinguish records with the same name and URL", async () => {
++    const blue = { ...LAMP_RECORD, sku: "LAMP-B", image: "/photos/blue.jpg" };
++    const scoped = LAMP_HTML.replace(
++      "<main>",
++      '<main itemscope itemtype="https://schema.org/Product"><aside itemscope itemtype="https://schema.org/Product"><span itemprop="sku">LAMP-B</span></aside><span itemprop="sku">LAMP-R</span>',
++    );
++    const photos = [blue, LAMP_RECORD];
++    const matched = await extractArticle(
++      scoped.replace(JSON.stringify(LAMP_RECORD), JSON.stringify(photos)),
++      "text",
++      LAMP_URL,
++    );
++    expect(matched.text).toContain("Product photo: https://example.com/photos/red.jpg");
++    const conflict = await extractArticle(
++      scoped.replace(JSON.stringify(LAMP_RECORD), JSON.stringify(blue)),
++      "text",
++      LAMP_URL,
++    );
++    expect(conflict.text).not.toMatch(/product photo:/i);
++  });
++
++  it("keeps a similarly labelled undeclared image out of the primary gallery", async () => {
++    const html = LAMP_HTML.replace(
++      '<img src="/photos/red.jpg"',
++      '<img itemprop="image" src="/photos/blue.jpg"',
++    ).replace("Workshop lamp, front view", "Workshop lamp | front view");
++    const result = await extractArticle(html, "text", LAMP_URL);
++    expect(result.text).not.toContain("Product photo:");
++    expect(result.text).toContain("Declared product photo: https://example.com/photos/red.jpg");
++  });
++
++  it("distinguishes declared media from a hidden or sibling gallery photo", async () => {
++    const html = LAMP_HTML.replace("<figure>", "<figure hidden>").replace(
++      "</figure>",
++      '</figure><aside itemscope itemtype="https://schema.org/Product"><img src="/photos/red.jpg" alt="Workshop lamp"></aside>',
++    );
++    const result = await extractArticle(html, "text", LAMP_URL);
++    expect(result.text).not.toContain("Product photo:");
++    expect(result.text).toContain("Declared product photo: https://example.com/photos/red.jpg");
++  });
++
++  it("recovers the exact variant's declared image with a family canonical and no static gallery", async () => {
++    const html = LAMP_HTML.replace(
++      `rel="canonical" href="${LAMP_URL}"`,
++      'rel="canonical" href="/lamp"',
++    )
++      .replace("<h1>Workshop lamp</h1>", "")
++      .replace(/<figure>.*?<\/figure>/, "")
++      .replace("</head>", '<meta property="og:image" content="/photos/family.jpg"></head>');
++    const result = await extractArticle(html, "text", LAMP_URL);
++    expect(result.text).toContain("Declared product photo: https://example.com/photos/red.jpg");
++    expect(result.text).not.toContain("family.jpg");
++    const otherVariant = await extractArticle(html, "text", LAMP_URL.replace("red", "blue"));
++    expect(otherVariant.text).not.toContain("photos/red.jpg");
++  });
++
+   it.each([
+     ["conflicting canonical", 'href="/article"', 'href="/other-variant"'],
+     [

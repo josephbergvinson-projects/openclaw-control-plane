@@ -1,0 +1,237 @@
+diff --git a/docs/nodes/computer-use.md b/docs/nodes/computer-use.md
+index 8f212472070856df35e2e511561aab8ec2a68a5e..85eed8360721e2544529db4159e6ad4a97e3db76 100644
+--- a/docs/nodes/computer-use.md
++++ b/docs/nodes/computer-use.md
+@@ -113,6 +113,8 @@ The signed macOS app bundles the pinned universal `cua-driver` executable and of
+ 
+ The app waits until the private socket accepts connections before advertising CUA readiness. Its TypeScript node worker starts only the unprivileged MCP proxy against that socket and maps the same typed `computer.act` v2 actions used on other platforms. Permission changes restart the daemon, and provider changes, disabling Computer Control, app shutdown, or an unexpected child exit remove the advertised CUA commands until a fresh generation is ready.
+ 
++If the proxy times out during startup or loses its connection, the current request reports the error. The next request opens a fresh proxy in the same execution. Refresh window and screen references before using them again. If a previous action lost its response, inspect the desktop to see whether it took effect.
++
+ #### Trust model
+ 
+ The Gateway is the authorization chokepoint; the driver is a dumb effector. OpenClaw deliberately leaves the daemon unceilinged and authorizes computer use above it through tool exposure, the dangerous-command allowlist, device and command pairing approval, node-local provider enablement, and OS permissions. This is the same authorization boundary used by the shipped Peekaboo fulfiller.
+diff --git a/extensions/cua-computer/src/commands.ts b/extensions/cua-computer/src/commands.ts
+index f424a10085b864f615ea5a450581a08aa2b5873b..582058603d099fb13f57a9416799d9473668bae3 100644
+--- a/extensions/cua-computer/src/commands.ts
++++ b/extensions/cua-computer/src/commands.ts
+@@ -441,7 +441,7 @@ export function createCuaComputerProvider(): ComputerUseProvider {
+       if (stopped) {
+         throw new Error("COMPUTER_DRIVER_UNAVAILABLE: cua-computer is stopping");
+       }
+-      const executionDriver = createDriver();
++      let executionDriver = createDriver();
+       const resources = createLazyCuaExecutionResources();
+       const executionState: CuaExecutionState = { resources, recording: {} };
+       const queue = new KeyedAsyncQueue();
+@@ -453,6 +453,12 @@ export function createCuaComputerProvider(): ComputerUseProvider {
+         };
+         assertAuthority();
+         try {
++          // The queue admits a new request after the old proxy's terminal outcome.
++          if (executionDriver.isRetired?.()) {
++            await executionDriver.dispose();
++            assertAuthority();
++            executionDriver = createDriver();
++          }
+           await executionDriver.prepareExecution?.(signal, assertAuthority);
+         } finally {
+           // Released recording ownership must not survive an interrupted renewal.
+diff --git a/extensions/cua-computer/src/driver-client.ts b/extensions/cua-computer/src/driver-client.ts
+index c08d8bac824b99c16fead4d7a4d4f3ef53f92219..f75888ae36cfe624bf8fba71c7b8a17996154603 100644
+--- a/extensions/cua-computer/src/driver-client.ts
++++ b/extensions/cua-computer/src/driver-client.ts
+@@ -50,6 +50,7 @@ export type ScrollDirection = (typeof ScrollDirection)[keyof typeof ScrollDirect
+ 
+ export type CuaDriverSession = Pick<DirectCuaDriverSession, keyof DirectCuaDriverSession> & {
+   readonly generation: string;
++  isRetired?(): boolean;
+   prepareAvailability?(): Promise<void>;
+   prepareExecution?(signal?: AbortSignal, assertAuthority?: () => void): Promise<void>;
+   resetAvailabilityCache(): void;
+diff --git a/extensions/cua-computer/src/mcp-driver-client.test.ts b/extensions/cua-computer/src/mcp-driver-client.test.ts
+index 6279556e6b835cbb6e0f160b962c2ca43446b69f..72d5b4ed56321fbee088fb368b3e2d0299b7ab37 100644
+--- a/extensions/cua-computer/src/mcp-driver-client.test.ts
++++ b/extensions/cua-computer/src/mcp-driver-client.test.ts
+@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
+ import { pipeline } from "node:stream/promises";
+ import { fileURLToPath } from "node:url";
+ import { describe, expect, it, onTestFinished, vi } from "vitest";
+-import { execution } from "./commands.test-helpers.js";
++import { execution, macOsEndpoint } from "./commands.test-helpers.js";
+ import { CUA_DRIVER_CONTRACT_FIXTURES } from "./cua-driver-contract.test-fixtures.js";
+ import { ClickButton } from "./driver-client.js";
+ import { projectedToolDetails } from "./driver-result.js";
+@@ -128,6 +128,23 @@ function managedDriver(options: Parameters<typeof createCuaMcpDriver>[0]) {
+   return driver;
+ }
+ 
++async function openProxyExecution(endpoint: FakeEndpoint) {
++  const { createCuaComputerProvider } = await import("./commands.js");
++  const env = macOsEndpoint({ binaryPath: endpoint.binaryPath, socketPath: endpoint.socketPath });
++  const previous = process.env.OPENCLAW_CUA_DRIVER_ENDPOINT;
++  const platform = vi.spyOn(process, "platform", "get").mockReturnValueOnce("darwin");
++  try {
++    vi.stubEnv("OPENCLAW_CUA_DRIVER_ENDPOINT", env.OPENCLAW_CUA_DRIVER_ENDPOINT);
++    const provider = createCuaComputerProvider();
++    const computer = await provider.openExecution({ executionId: "retry-test" });
++    onTestFinished(() => computer.close("completion"));
++    return computer;
++  } finally {
++    platform.mockRestore();
++    vi.stubEnv("OPENCLAW_CUA_DRIVER_ENDPOINT", previous);
++  }
++}
++
+ function toolCalls(endpoint: FakeEndpoint, name: string) {
+   return endpoint.requests.filter(
+     (request) => request.method === "tools/call" && request.params?.name === name,
+@@ -414,28 +431,61 @@ describe.runIf(process.platform !== "win32")("CUA MCP proxy transport", () => {
+     await driver.dispose();
+   });
+ 
+-  it("retires a pending initialize at the shared startup deadline", async () => {
++  it("opens a fresh proxy on the next call after the startup deadline", async () => {
+     const deadline = new AbortController();
++    let handshakes = 0;
+     const endpoint = await createFakeEndpoint((request) => {
+       if (request.method === "initialize") {
+-        deadline.abort(new Error("fixture startup deadline"));
++        if (++handshakes === 1) {
++          deadline.abort(new Error("fixture startup deadline"));
++        } else {
++          request.reply({ protocolVersion: "2025-06-18" });
++        }
++      } else if (request.method === "tools/call") {
++        request.reply(toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows));
+       }
+     });
+     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+-    const driver = managedDriver(endpoint);
++    const computer = await openProxyExecution(endpoint);
+     try {
+-      await expect(driver.getDesktopState()).rejects.toThrow(
++      await expect(computer.snapshot('{"format":"png"}')).rejects.toThrow(
+         "COMPUTER_DRIVER_UNAVAILABLE: CUA MCP initialize timed out after 10000ms",
+       );
+       expect(received(endpoint, "initialize")).toBe(true);
+-      expect(driver.isAvailable()).toBe(false);
+       expect(received(endpoint, "notifications/initialized")).toBe(false);
++      timeout.mockRestore();
++      const action = JSON.stringify({ action: "list_windows" });
++      const windows = await Promise.all([computer.act(action), computer.act(action)]);
++      expect(windows.map((value) => JSON.parse(value).details.windows.length)).toEqual([1, 1]);
++      expect(handshakes).toBe(2);
++      expect(toolCalls(endpoint, "get_desktop_state")).toHaveLength(0);
++      expect(toolCalls(endpoint, "start_session")).toHaveLength(1);
++      expect(toolCalls(endpoint, "list_windows")).toHaveLength(2);
+     } finally {
+       timeout.mockRestore();
+-      await driver.dispose();
+     }
+   });
+ 
++  it("reconnects after a lost action response without replaying it or accepting the old window", async () => {
++    const endpoint = await createSessionEndpoint((request) => {
++      if (request.params?.name === "bring_to_front") {
++        request.write("not-json\n");
++      } else if (request.method === "tools/call") {
++        request.reply(toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows));
++      }
++    });
++    const computer = await openProxyExecution(endpoint);
++    const discover = JSON.stringify({ action: "list_windows" });
++    const initial = JSON.parse(await computer.act(discover)).details.windows[0].windowRef;
++    const action = JSON.stringify({ action: "bring_to_front", windowRef: initial });
++    await expect(computer.act(action)).rejects.toThrow("invalid JSON");
++    await expect(computer.act(action)).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    const fresh = JSON.parse(await computer.act(discover)).details.windows[0].windowRef;
++    expect(fresh).not.toBe(initial);
++    expect(toolCalls(endpoint, "bring_to_front")).toHaveLength(1);
++    expect(toolCalls(endpoint, "start_session")).toHaveLength(2);
++  });
++
+   it.each([
+     ["disposal", "COMPUTER_DRIVER_UNAVAILABLE: CUA MCP proxy is stopping"],
+     ["timeout", "COMPUTER_DRIVER_UNAVAILABLE: CUA MCP tools/call timed out after 120000ms"],
+diff --git a/extensions/cua-computer/src/mcp-driver-client.ts b/extensions/cua-computer/src/mcp-driver-client.ts
+index ca14257c8a97eb79341cd328fbfda6ae06e3556e..9baea4d695989a3cbe118f102054d15f54da520a 100644
+--- a/extensions/cua-computer/src/mcp-driver-client.ts
++++ b/extensions/cua-computer/src/mcp-driver-client.ts
+@@ -230,7 +230,7 @@ class McpCuaDriverSession implements CuaDriverSession {
+   private readonly publicSession = `openclaw-${randomUUID()}`;
+   private startPromise: Promise<void> | undefined;
+   private started = false;
+-  private disposed = false;
++  private disposal?: Promise<void>;
+ 
+   private resolved?: Awaited<ReturnType<typeof createClient>>;
+ 
+@@ -243,7 +243,11 @@ class McpCuaDriverSession implements CuaDriverSession {
+   }
+ 
+   isAvailable(): boolean {
+-    return !this.disposed && this.resolved?.isAvailable() === true;
++    return !this.disposal && this.resolved?.isAvailable() === true;
++  }
++
++  isRetired(): boolean {
++    return this.resolved?.isRetired() === true;
+   }
+ 
+   resetAvailabilityCache(): void {}
+@@ -342,11 +346,11 @@ class McpCuaDriverSession implements CuaDriverSession {
+     );
+   }
+ 
+-  async dispose(): Promise<void> {
+-    if (this.disposed) {
+-      return;
+-    }
+-    this.disposed = true;
++  dispose(): Promise<void> {
++    return (this.disposal ??= this.closeClient());
++  }
++
++  private async closeClient(): Promise<void> {
+     let failure: unknown = await this.startPromise?.catch((error: unknown) => error);
+     try {
+       const client = await this.client;
+@@ -426,7 +430,7 @@ class McpCuaDriverSession implements CuaDriverSession {
+     signal?: AbortSignal,
+   ): Promise<CuaToolResult> {
+     const client = await this.client;
+-    if (this.disposed && name !== "end_session") {
++    if (this.disposal && name !== "end_session") {
+       throw driverUnavailable("cua-computer is stopping");
+     }
+     return normalizeMcpToolResult(
+@@ -443,7 +447,7 @@ class McpCuaDriverSession implements CuaDriverSession {
+   }
+ 
+   private async ensureStarted(signal?: AbortSignal): Promise<void> {
+-    if (this.disposed) {
++    if (this.disposal) {
+       throw driverUnavailable("cua-computer is stopping");
+     }
+     this.startPromise ??= this.tool("start_session", {}, signal)
+diff --git a/src/agents/mcp-stdio-client.ts b/src/agents/mcp-stdio-client.ts
+index acdee01560d6e7161267dfe259678b890297d923..afe459f7c3f948c7ad650bc3f4f34bb191781e7a 100644
+--- a/src/agents/mcp-stdio-client.ts
++++ b/src/agents/mcp-stdio-client.ts
+@@ -41,6 +41,7 @@ export type McpStdioClientParams = {
+ 
+ export type McpStdioClient = {
+   isAvailable(): boolean;
++  isRetired(): boolean;
+   readonly cleanupResult?: ProcessCleanupResult;
+   request(
+     method: string,
+@@ -249,6 +250,7 @@ export function createMcpStdioClient(params: McpStdioClientParams): McpStdioClie
+ 
+   return {
+     isAvailable: () => available && !failure && !stopped,
++    isRetired: () => Boolean(failure) || stopped,
+     get cleanupResult() {
+       return transport.cleanupResult;
+     },

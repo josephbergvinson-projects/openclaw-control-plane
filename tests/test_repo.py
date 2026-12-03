@@ -23,6 +23,29 @@ PROVENANCE_LEVELS = {"policy-only", "helper-backed", "runtime-backed", "live-pro
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_november_public_editions_preserve_reference_and_archive_identities(self) -> None:
+        releases = ROOT / "runtime/releases"
+        fixture = "extensions/browser/src/browser/routes/operator-login-handoff.chromium.test.ts"
+        for version in ("2026.11.12", "2026.11.13"):
+            with self.subTest(version=version):
+                historical = json.loads((releases / version / "manifest.json").read_text())
+                edition = releases / (version + "-public.2")
+                current = json.loads((edition / "manifest.json").read_text())
+                self.assertEqual(historical["upstream"], current["upstream"])
+                for section, reference in (("source", "referenceCommit"),
+                                           ("nativeDistribution", "referenceCommit"),
+                                           ("nativeCompanion", "sourceCommit")):
+                    self.assertEqual(historical[section][reference], current[section][reference])
+                self.assertEqual(historical["nativeDistribution"]["artifact"], current["nativeDistribution"]["artifact"])
+                self.assertIn(fixture, current["source"]["normalization"]["paths"])
+                self.assertIn(fixture, current["nativeCompanion"]["normalization"]["paths"])
+                accounts = []
+                for step in current["patch"]["series"]:
+                    for change in (edition / "patches" / step["file"]).read_bytes().split(b"diff --git ")[1:]:
+                        if change.startswith(f"a/{fixture} b/{fixture}\n".encode()):
+                            accounts.extend(re.findall(rb'^\+\s*const account = "([^"]+)";$', change, re.M))
+                self.assertEqual([b"operator@example.test"], accounts)
+
     def test_repository_checks_pass(self) -> None:
         files = VALIDATOR.candidate_files()
         findings = []

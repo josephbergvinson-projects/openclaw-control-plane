@@ -1,0 +1,712 @@
+diff --git a/packages/agent-core/src/agent-loop-steering.ts b/packages/agent-core/src/agent-loop-steering.ts
+index 8e5fb5f5ebafff4693fb794e8c95772f29516bd1..dd4f7c3f0965f44c451b98c13672e9258ac94eac 100644
+--- a/packages/agent-core/src/agent-loop-steering.ts
++++ b/packages/agent-core/src/agent-loop-steering.ts
+@@ -4,6 +4,7 @@ import {
+   commitInternalToolTurnInput,
+   getInternalSteeringQueueObserver,
+   getInternalSyncSteeringGetter,
++  type InternalSteeringDrainPhase,
+ } from "./internal-hooks.js";
+ import { isOpenClawSystemUpdateMessage, orderSystemUpdateMessages } from "./operator-messages.js";
+ import type { AgentContext, AgentLoopConfig, AgentMessage } from "./types.js";
+@@ -42,12 +43,13 @@ export async function commitInputMessages(
+ 
+ export function getSteeringAtCheckpoint(
+   config: AgentLoopConfig,
++  phase: InternalSteeringDrainPhase = "model-boundary",
+ ): AgentMessage[] | Promise<AgentMessage[]> {
+   const callback = config.getSteeringMessages;
+   if (!callback) {
+     return [];
+   }
+-  return getInternalSyncSteeringGetter(callback)?.() ?? callback.call(config);
++  return getInternalSyncSteeringGetter(callback)?.(phase) ?? callback.call(config);
+ }
+ 
+ export function createStreamedSteeringConfig(config: AgentLoopConfig) {
+@@ -60,7 +62,7 @@ export function createStreamedSteeringConfig(config: AgentLoopConfig) {
+       }
+       // Batches retain a drained FIFO batch until injection; empty sync drains stay uncached
+       // so an overlapping checkpoint drains again instead of reusing a stale empty snapshot.
+-      const steering = getSteeringAtCheckpoint(config);
++      const steering = getSteeringAtCheckpoint(config, "preemptive");
+       if (Array.isArray(steering)) {
+         if (steering.length > 0) {
+           streamedSteering = Promise.resolve(steering);
+diff --git a/packages/agent-core/src/agent-loop.ts b/packages/agent-core/src/agent-loop.ts
+index c5395aca6d07a6ca2e1aad0c12b6636187bc9274..d307ebd6f115d01cb24f3805cd2ff94676cb94e7 100644
+--- a/packages/agent-core/src/agent-loop.ts
++++ b/packages/agent-core/src/agent-loop.ts
+@@ -608,7 +608,7 @@ async function executeToolCallGroups(
+ 
+   while (cursor < toolCalls.length) {
+     if (sequential && batch.toolPlan.executionStarted && !batch.signal?.aborted) {
+-      const steering = getSteeringAtCheckpoint(batch.config);
++      const steering = getSteeringAtCheckpoint(batch.config, "preemptive");
+       steeringMessages = Array.isArray(steering) ? steering : await steering;
+     }
+     if (steeringMessages.length > 0) {
+@@ -653,7 +653,7 @@ async function executeToolCallGroups(
+ 
+       const hasReady = entries.some((entry) => "kind" in entry);
+       if (sequential && batch.toolPlan.executionStarted && hasReady && !batch.signal?.aborted) {
+-        const steering = getSteeringAtCheckpoint(batch.config);
++        const steering = getSteeringAtCheckpoint(batch.config, "preemptive");
+         steeringMessages = Array.isArray(steering) ? steering : await steering;
+       }
+       for (const [index, entry] of entries.entries()) {
+@@ -746,7 +746,7 @@ async function executeToolCallGroups(
+ 
+   // Steering accepted while tools ran must outrank the stop hook in either mode.
+   if (!fatal && !batch.signal?.aborted && steeringMessages.length === 0) {
+-    const steering = getSteeringAtCheckpoint(batch.config);
++    const steering = getSteeringAtCheckpoint(batch.config, "preemptive");
+     steeringMessages = Array.isArray(steering) ? steering : await steering;
+   }
+   const skippedReason = fatal ? "admission" : steeringMessages.length > 0 ? "steering" : undefined;
+diff --git a/packages/agent-core/src/agent.ts b/packages/agent-core/src/agent.ts
+index 78637d676ecc4e820d01f49b519c0d08892c9106..e0516087350ac67b3eaac1d8bb1b65b12ce91342 100644
+--- a/packages/agent-core/src/agent.ts
++++ b/packages/agent-core/src/agent.ts
+@@ -17,6 +17,8 @@ import {
+   getInternalToolRepeatPolicy,
+   getInternalRepetitionGuard,
+   getInternalToolTurnCompletion,
++  isInternalPreemptiveSteeringMessage,
++  type InternalSteeringDrainPhase,
+   setInternalBeforeRequest,
+ } from "./internal-hooks.js";
+ import { PendingMessageQueue } from "./pending-message-queue.js";
+@@ -487,18 +489,20 @@ export class Agent {
+   private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
+     const steeringQueue = this.steeringQueue;
+     let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
+-    const drainSteeringMessages = () => {
++    const drainSteeringMessages = (phase: InternalSteeringDrainPhase = "model-boundary") => {
+       if (skipInitialSteeringPoll) {
+         skipInitialSteeringPoll = false;
+         return [];
+       }
+-      return this.steeringQueue.drain();
++      return this.steeringQueue.drain(
++        phase === "preemptive" ? isInternalPreemptiveSteeringMessage : undefined,
++      );
+     };
+     const getSteeringMessages = attachInternalSyncSteeringGetter(
+       async () => drainSteeringMessages(),
+       drainSteeringMessages,
+       {
+-        peek: () => this.steeringQueue.peek(),
++        peek: () => this.steeringQueue.peek(isInternalPreemptiveSteeringMessage),
+         subscribe: (listener) => this.steeringQueue.subscribe(listener),
+         drainContext: () => [
+           ...this.steeringQueue.drainContext(),
+diff --git a/packages/agent-core/src/internal-hooks.ts b/packages/agent-core/src/internal-hooks.ts
+index 21e55a214ef5e0275c6ab2fbf27e5cc08a3dcd0b..e4ef3516dea2ab7b1ce0cfb60290c780858f6280 100644
+--- a/packages/agent-core/src/internal-hooks.ts
++++ b/packages/agent-core/src/internal-hooks.ts
+@@ -80,7 +80,27 @@ export function commitInternalToolTurnInput(
+ }
+ 
+ type InternalSteeringGetter = NonNullable<AgentLoopConfig["getSteeringMessages"]>;
+-type InternalSyncSteeringGetter = () => AgentMessage[];
++export type InternalSteeringDeliveryBoundary = "after-tool-batch";
++export type InternalSteeringDrainPhase = "preemptive" | "model-boundary";
++const afterToolBatchMessages = new WeakSet<AgentMessage>();
++
++/** Scheduling is attached to this exact message and never persisted in the transcript. */
++export function setInternalSteeringDeliveryBoundary(
++  message: AgentMessage,
++  boundary: InternalSteeringDeliveryBoundary | undefined,
++): void {
++  if (boundary === "after-tool-batch") {
++    afterToolBatchMessages.add(message);
++  } else {
++    afterToolBatchMessages.delete(message);
++  }
++}
++
++export function isInternalPreemptiveSteeringMessage(message: AgentMessage): boolean {
++  return !afterToolBatchMessages.has(message);
++}
++
++type InternalSyncSteeringGetter = (phase: InternalSteeringDrainPhase) => AgentMessage[];
+ const syncSteeringGetterByCallback = new WeakMap<
+   InternalSteeringGetter,
+   InternalSyncSteeringGetter
+diff --git a/packages/agent-core/src/pending-message-queue.ts b/packages/agent-core/src/pending-message-queue.ts
+index 405db98ee4cadfd81a9fc2613f7e2969630eba5a..9df1f754e2160d1f1534a5a436a306c1bb4cb3a3 100644
+--- a/packages/agent-core/src/pending-message-queue.ts
++++ b/packages/agent-core/src/pending-message-queue.ts
+@@ -50,11 +50,11 @@ export class PendingMessageQueue {
+     };
+   }
+ 
+-  peek(): readonly AgentMessage[] {
++  peek(eligible?: (message: AgentMessage) => boolean): readonly AgentMessage[] {
+     // A tool checkpoint fixes the next injection batch while the response is live.
+     // Later input must wait for that batch to commit before it can reach the provider.
+     const messages = (this.inFlight.length > 0 ? this.inFlight : this.messages).filter(
+-      (message) => !isOpenClawSystemUpdateMessage(message),
++      (message) => !isOpenClawSystemUpdateMessage(message) && (eligible?.(message) ?? true),
+     );
+     return messages.slice(0, this.mode === "all" ? undefined : 1);
+   }
+@@ -80,8 +80,10 @@ export class PendingMessageQueue {
+     return this.messages.some(matches) || this.inFlight.some(matches);
+   }
+ 
+-  drain(): AgentMessage[] {
+-    const input = this.messages.filter((message) => !isOpenClawSystemUpdateMessage(message));
++  drain(eligible?: (message: AgentMessage) => boolean): AgentMessage[] {
++    const matches = (message: AgentMessage) =>
++      !isOpenClawSystemUpdateMessage(message) && (eligible?.(message) ?? true);
++    const input = this.messages.filter(matches);
+     let count = this.mode === "all" ? input.length : 1;
+     // Submitted input already belongs to one provider continuation. Later queued
+     // messages must not rewrite that continuation's context before it completes.
+@@ -89,7 +91,7 @@ export class PendingMessageQueue {
+     if (boundary > 0) {
+       count = Math.min(count, boundary);
+     }
+-    return this.drainMatching(count, (message) => !isOpenClawSystemUpdateMessage(message));
++    return this.drainMatching(count, matches);
+   }
+ 
+   drainContext(): AgentMessage[] {
+diff --git a/src/agents/embedded-agent-runner/run/attempt-queue-message.ts b/src/agents/embedded-agent-runner/run/attempt-queue-message.ts
+index a7b840617e84f6589644d26b7ed00a749c5d8a25..0a4c6e20c0e4e430a80691c05409ba9286652544 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-queue-message.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-queue-message.ts
+@@ -32,10 +32,37 @@ type EmbeddedAgentActiveSessionSteerTarget = {
+   agent?: Partial<
+     Pick<AgentSession["agent"], "cancelSteeringMessage" | "getToolInterruptionStatus">
+   >;
++  messages?: AgentSession["messages"];
++  sessionManager?: Pick<AgentSession["sessionManager"], "getLeafEntry" | "getEntry">;
+   steer: AgentSession["steer"];
+   subscribe: AgentSession["subscribe"];
+ };
+ 
++function completedAssistantTurn(message: AgentSession["messages"][number] | undefined): boolean {
++  return (
++    message?.role === "assistant" &&
++    message.stopReason === "stop" &&
++    message.endTurn !== false &&
++    !message.content.some((item) => item.type === "toolCall")
++  );
++}
++
++function hasCompletedAssistantResponse(session: EmbeddedAgentActiveSessionSteerTarget): boolean {
++  const latest = session.messages?.at(-1);
++  if (latest) {
++    return completedAssistantTurn(latest);
++  }
++  const manager = session.sessionManager;
++  let entry = manager?.getLeafEntry();
++  while (entry) {
++    if (entry.type === "message") {
++      return completedAssistantTurn(entry.message);
++    }
++    entry = entry.parentId ? manager?.getEntry(entry.parentId) : undefined;
++  }
++  return false;
++}
++
+ /** Control only the queued input held by this exact active session. */
+ export function createPendingSteerToolControl(
+   activeSession: Pick<AgentSession, "agent">,
+@@ -255,6 +282,17 @@ async function steerWithTranscriptLifecycle(
+         return;
+       }
+       const type = event.type;
++      if (
++        options.deliveryBoundary === "after-tool-batch" &&
++        type === "turn_end" &&
++        completedAssistantTurn(event.message)
++      ) {
++        rejectAfterCancellation(
++          "active session completed before task checkpoint delivery",
++          "steering_closed",
++        );
++        return;
++      }
+       if (type === "agent_settled" || type === "agent_handoff") {
+         const handedOff = type === "agent_handoff";
+         const message = `active session ${handedOff ? "handed off" : "ended"} before queued steering message was committed to the transcript`;
+@@ -318,6 +356,7 @@ async function steerWithTranscriptLifecycle(
+       currentInboundContext,
+       prepareInjection,
+       onAccepted,
++      options.deliveryBoundary,
+     );
+     void steering.then(
+       () => {
+@@ -403,6 +442,18 @@ export async function steerActiveSessionWithOptionalDeliveryWait(
+   onAccepted?: () => void,
+   closedSignal?: AbortSignal,
+ ): Promise<void | EmbeddedAgentQueueMessageResult> {
++  const taskCheckpoint =
++    options?.deliveryBoundary === "after-tool-batch" && options.isInboundUserMessage === false;
++  const canAdmit = taskCheckpoint
++    ? () => !hasCompletedAssistantResponse(activeSession) && (canInject?.() ?? true)
++    : canInject;
++  if (taskCheckpoint && hasCompletedAssistantResponse(activeSession)) {
++    notifyQueueObserver(() => options.onQueueAccepted?.(false));
++    throw new MessageInjectionTargetUnavailableError(
++      "active session completed before task checkpoint acceptance",
++      "steering_closed",
++    );
++  }
+   const isInboundUserMessage = options?.isInboundUserMessage === true;
+   const mayAnswerPendingQuestion = options?.allowPendingUserInputAnswer !== false;
+   const isPlainTextAnswer = !hasPromptImageInput(options);
+@@ -445,10 +496,11 @@ export async function steerActiveSessionWithOptionalDeliveryWait(
+         options?.media,
+         options?.imageOrder,
+         options?.queueIdentity,
+-        canInject,
++        canAdmit,
+         options?.currentInboundContext,
+         prepareInjection,
+         onAccepted,
++        options?.deliveryBoundary,
+       );
+     } catch (error) {
+       if (!hasAcceptedSteeringCustody(error)) {
+@@ -464,7 +516,7 @@ export async function steerActiveSessionWithOptionalDeliveryWait(
+       activeSession,
+       text,
+       options,
+-      canInject,
++      canAdmit,
+       prepareInjection,
+       onAccepted,
+       closedSignal,
+diff --git a/src/agents/sessions/agent-session-checkpoint-admission.test.ts b/src/agents/sessions/agent-session-checkpoint-admission.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..452e87f6547a5fac74a80e1cedb626dbf486e6d7
+--- /dev/null
++++ b/src/agents/sessions/agent-session-checkpoint-admission.test.ts
+@@ -0,0 +1,378 @@
++import {
++  createAssistantMessageEventStream,
++  type Context,
++  type Model,
++  type SimpleStreamOptions,
++} from "openclaw/plugin-sdk/llm";
++import { Type } from "typebox";
++import { describe, expect, it, vi } from "vitest";
++import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
++import { createTestUserTurnTranscriptTarget } from "../../sessions/user-turn-transcript.test-support.js";
++import { createDeferredCore } from "../../shared/deferred.js";
++import { steerActiveSessionWithOptionalDeliveryWait } from "../embedded-agent-runner/run/attempt-queue-message.js";
++import {
++  createAssistant,
++  createAssistantResultStream,
++  createTestSession,
++  registerAgentSessionLoopTestLifecycle,
++  streamMocks,
++  testModel,
++} from "./agent-session-loop-correctness.test-support.js";
++
++registerAgentSessionLoopTestLifecycle();
++
++const checkpointText = "Report the concrete progress, then continue this task.";
++
++async function createToolCheckpointHarness(toolExecution: "sequential" | "parallel") {
++  const responseStarted = createDeferredCore();
++  const toolStarted = createDeferredCore();
++  const releaseTool = createDeferredCore();
++  const firstResponse = createAssistantMessageEventStream();
++  const requests: Context["messages"][] = [];
++  const providerSteer = vi.fn(async () => false);
++  streamMocks.streamSimple.mockImplementation(
++    (model: Model, context: Context, options?: SimpleStreamOptions) => {
++      requests.push([...context.messages]);
++      if (requests.length === 1) {
++        options?.onActiveResponse?.({ steer: providerSteer, needsContinuation: () => false });
++        firstResponse.push({ type: "start", partial: createAssistant(model, []) });
++        responseStarted.resolve();
++        return firstResponse;
++      }
++      if (requests.length !== 2) {
++        throw new Error("unexpected third provider request");
++      }
++      return createAssistantResultStream(
++        createAssistant(model, [{ type: "text", text: "Work complete." }]),
++      );
++    },
++  );
++  const execute = vi.fn(async (toolCallId: string) => {
++    if (toolCallId === "first") {
++      toolStarted.resolve();
++      await releaseTool.promise;
++    }
++    return { content: [{ type: "text" as const, text: `${toolCallId} completed` }], details: {} };
++  });
++  const { session, sessionManager } = await createTestSession({
++    customTools: [
++      {
++        name: "inspect",
++        label: "Inspect",
++        description: "Inspect a fixture.",
++        parameters: Type.Object({}),
++        execute,
++      },
++    ],
++  });
++  session.agent.toolExecution = toolExecution;
++  session.agent.steeringMode = "all";
++  const finishResponse = () => {
++    firstResponse.push({
++      type: "done",
++      reason: "toolUse",
++      message: createAssistant(
++        testModel,
++        [
++          { type: "toolCall", id: "first", name: "inspect", arguments: {} },
++          { type: "toolCall", id: "second", name: "inspect", arguments: {} },
++        ],
++        "toolUse",
++      ),
++    });
++    firstResponse.end();
++  };
++  return {
++    session,
++    sessionManager,
++    responseStarted,
++    toolStarted,
++    releaseTool,
++    finishResponse,
++    requests,
++    execute,
++    providerSteer,
++  };
++}
++
++function queueCheckpoint(
++  session: Awaited<ReturnType<typeof createTestSession>>["session"],
++  signal?: AbortSignal,
++) {
++  const accepted = createDeferredCore();
++  const settled = vi.fn();
++  const outcome = Promise.allSettled([
++    steerActiveSessionWithOptionalDeliveryWait(session, checkpointText, {
++      isInboundUserMessage: false,
++      deliveryBoundary: "after-tool-batch",
++      queueIdentity: "live-checkpoint",
++      waitForTranscriptCommit: true,
++      abortSignal: signal,
++      onQueueAccepted: () => accepted.resolve(),
++      onQueueSettled: settled,
++    }),
++  ]);
++  return { accepted: accepted.promise, outcome, settled };
++}
++
++describe("native AgentSession synthetic checkpoint admission", () => {
++  it.each([
++    ["sequential", "before-tools"],
++    ["parallel", "before-tools"],
++    ["sequential", "during-tool"],
++    ["parallel", "during-tool"],
++  ] as const)(
++    "delivers a checkpoint after %s tools without skipping work (%s)",
++    async (mode, arrival) => {
++      const h = await createToolCheckpointHarness(mode);
++      const prompt = h.session.prompt("inspect both fixtures");
++      await h.responseStarted.promise;
++      if (arrival === "during-tool") {
++        h.finishResponse();
++        await h.toolStarted.promise;
++      }
++      const checkpoint = queueCheckpoint(h.session);
++      await checkpoint.accepted;
++      const queuedUserCount = h.sessionManager
++        .getBranch()
++        .filter((entry) => entry.type === "message" && entry.message.role === "user").length;
++      if (arrival === "before-tools") {
++        h.finishResponse();
++      }
++      h.releaseTool.resolve();
++      await prompt;
++      expect(queuedUserCount).toBe(1);
++      await expect(checkpoint.outcome).resolves.toEqual([
++        { status: "fulfilled", value: undefined },
++      ]);
++      expect(h.execute.mock.calls.map(([id]) => id)).toEqual(["first", "second"]);
++      const nextRequest = h.requests[1];
++      expect(nextRequest?.filter((message) => message.role === "toolResult")).toMatchObject([
++        { toolCallId: "first", isError: false },
++        { toolCallId: "second", isError: false },
++      ]);
++      expect(nextRequest?.at(-1)).toMatchObject({
++        role: "user",
++        content: [{ type: "text", text: checkpointText }],
++      });
++      expect(
++        h.session.messages.filter(
++          (message) =>
++            message.role === "user" && JSON.stringify(message.content).includes(checkpointText),
++        ),
++      ).toHaveLength(1);
++      expect(h.session.pendingMessageCount).toBe(0);
++      expect(checkpoint.settled).toHaveBeenCalledOnce();
++      expect(h.requests).toHaveLength(2);
++      expect(h.providerSteer).not.toHaveBeenCalled();
++    },
++  );
++
++  it.each(["sequential", "parallel"] as const)(
++    "keeps the admitted %s tool prefix and prioritizes an urgent steer over a checkpoint",
++    async (mode) => {
++      const h = await createToolCheckpointHarness(mode);
++      const prompt = h.session.prompt("inspect both fixtures");
++      await h.responseStarted.promise;
++      const checkpoint = queueCheckpoint(h.session);
++      await checkpoint.accepted;
++      await h.session.steer("Stop these inspections and change direction.");
++      h.finishResponse();
++      h.releaseTool.resolve();
++      await prompt;
++      // The native loop deliberately launches its first executable call (or
++      // parallel cohort) before polling steering. A maintenance checkpoint must
++      // neither change that contract nor outrank the later human correction.
++      expect(h.execute.mock.calls.map(([id]) => id)).toEqual(
++        mode === "sequential" ? ["first"] : ["first", "second"],
++      );
++      expect(h.requests[1]?.filter((message) => message.role === "toolResult")).toMatchObject([
++        { toolCallId: "first", isError: false },
++        { toolCallId: "second", isError: mode === "sequential" },
++      ]);
++      expect(
++        h.requests[1]
++          ?.filter((message) => message.role === "user")
++          .map((message) => message.content),
++      ).toEqual([
++        [{ type: "text", text: "inspect both fixtures" }],
++        [{ type: "text", text: "Stop these inspections and change direction." }],
++      ]);
++      await expect(checkpoint.outcome).resolves.toEqual([
++        {
++          status: "rejected",
++          reason: expect.objectContaining({
++            message: "active session completed before task checkpoint delivery",
++          }),
++        },
++      ]);
++      expect(h.session.pendingMessageCount).toBe(0);
++      const persistedUsers = h.sessionManager
++        .getBranch()
++        .filter((entry) => entry.type === "message" && entry.message.role === "user");
++      expect(persistedUsers).toHaveLength(2);
++      expect(JSON.stringify(persistedUsers)).not.toContain(checkpointText);
++      expect(
++        JSON.stringify(persistedUsers).match(/Stop these inspections and change direction\./g),
++      ).toHaveLength(1);
++      expect(checkpoint.settled).toHaveBeenCalledOnce();
++    },
++  );
++
++  it("withdraws an aborted checkpoint during an active tool without skipping the remaining tool", async () => {
++    const h = await createToolCheckpointHarness("sequential");
++    const prompt = h.session.prompt("inspect both fixtures");
++    await h.responseStarted.promise;
++    h.finishResponse();
++    await h.toolStarted.promise;
++    const controller = new AbortController();
++    const checkpoint = queueCheckpoint(h.session, controller.signal);
++    await checkpoint.accepted;
++    controller.abort();
++    await expect(checkpoint.outcome).resolves.toEqual([
++      {
++        status: "rejected",
++        reason: expect.objectContaining({
++          message: "queued steering message was cancelled before delivery",
++        }),
++      },
++    ]);
++    h.releaseTool.resolve();
++    await prompt;
++    expect(h.execute.mock.calls.map(([id]) => id)).toEqual(["first", "second"]);
++    expect(JSON.stringify(h.sessionManager.getBranch())).not.toContain(checkpointText);
++    expect(h.session.pendingMessageCount).toBe(0);
++  });
++
++  it("rejects checkpoint delivery when the actual transcript append fails", async () => {
++    const h = await createToolCheckpointHarness("parallel");
++    const prompt = h.session.prompt("inspect both fixtures");
++    const promptOutcome = Promise.allSettled([prompt]);
++    await h.responseStarted.promise;
++    const checkpoint = queueCheckpoint(h.session);
++    await checkpoint.accepted;
++    const append = h.sessionManager.appendMessageAsync.bind(h.sessionManager);
++    const persistenceError = new Error("fixture checkpoint append failed");
++    vi.spyOn(h.sessionManager, "appendMessageAsync").mockImplementation(
++      async (message, ...args) => {
++        if (message.role === "user" && JSON.stringify(message.content).includes(checkpointText)) {
++          throw persistenceError;
++        }
++        return await append(message, ...args);
++      },
++    );
++    h.finishResponse();
++    h.releaseTool.resolve();
++    await expect(checkpoint.outcome).resolves.toEqual([
++      { status: "rejected", reason: persistenceError },
++    ]);
++    await promptOutcome;
++    expect(h.execute).toHaveBeenCalledTimes(2);
++    expect(h.requests).toHaveLength(1);
++    expect(JSON.stringify(h.sessionManager.getBranch())).not.toContain(checkpointText);
++  });
++
++  it("refuses synthetic checkpoints at the final response before transcript persistence or provider reservation", async () => {
++    const finalText = "The complete meeting notes remain the final result.";
++    const providerSteer = vi.fn(async () => true);
++    const responseStarted = createDeferredCore();
++    const recorderStarted = createDeferredCore();
++    const releaseRecorder = createDeferredCore();
++    const response = createAssistantMessageEventStream();
++    streamMocks.streamSimple.mockImplementation(
++      (model: Model, _context: Context, options?: SimpleStreamOptions) => {
++        options?.onActiveResponse?.({ steer: providerSteer, needsContinuation: () => false });
++        response.push({ type: "start", partial: createAssistant(model, []) });
++        responseStarted.resolve();
++        return response;
++      },
++    );
++    const { session, sessionManager } = await createTestSession();
++    const finalCheckpointText = "synthetic task progress checkpoint";
++    const recorder = createUserTurnTranscriptRecorder({
++      input: { text: finalCheckpointText },
++      target: createTestUserTurnTranscriptTarget(),
++    });
++    vi.spyOn(recorder, "resolveMessage").mockImplementation(async () => {
++      recorderStarted.resolve();
++      await releaseRecorder.promise;
++      return undefined;
++    });
++    let checkpoint: Promise<PromiseSettledResult<unknown>[]> | undefined;
++    const unsubscribe = session.subscribe((event) => {
++      if (event.type === "message_end" && event.message.role === "assistant" && !checkpoint) {
++        // Runtime response is complete before this listener; the transcript append follows it.
++        checkpoint = Promise.allSettled([
++          steerActiveSessionWithOptionalDeliveryWait(session, finalCheckpointText, {
++            isInboundUserMessage: false,
++            deliveryBoundary: "after-tool-batch",
++            queueIdentity: "final-checkpoint",
++            waitForTranscriptCommit: true,
++          }),
++        ]);
++        releaseRecorder.resolve();
++      }
++    });
++    const prompt = session.prompt("summarize the meeting");
++    const promptSettled = Promise.allSettled([prompt]);
++    await responseStarted.promise;
++    const delayedCheckpoint = Promise.allSettled([
++      steerActiveSessionWithOptionalDeliveryWait(session, finalCheckpointText, {
++        isInboundUserMessage: false,
++        deliveryBoundary: "after-tool-batch",
++        queueIdentity: "prepared-checkpoint",
++        userTurnTranscriptRecorder: recorder,
++        waitForTranscriptCommit: true,
++      }),
++    ]);
++    await recorderStarted.promise;
++    response.push({
++      type: "done",
++      reason: "stop",
++      message: createAssistant(testModel, [{ type: "text", text: finalText }]),
++    });
++    response.end();
++    try {
++      await prompt;
++      expect(checkpoint).toBeDefined();
++      await expect(checkpoint).resolves.toEqual([
++        {
++          status: "rejected",
++          reason: expect.objectContaining({
++            message: "active session completed before task checkpoint acceptance",
++          }),
++        },
++      ]);
++      await expect(delayedCheckpoint).resolves.toEqual([
++        {
++          status: "rejected",
++          reason: expect.objectContaining({
++            message: expect.stringMatching(
++              /^active session (is finalizing|completed before task checkpoint delivery)$/,
++            ),
++          }),
++        },
++      ]);
++      expect(providerSteer).not.toHaveBeenCalled();
++      expect(streamMocks.streamSimple).toHaveBeenCalledOnce();
++      expect(session.pendingMessageCount).toBe(0);
++      expect(session.agent.state.messages.at(-1)).toMatchObject({
++        role: "assistant",
++        content: [{ type: "text", text: finalText }],
++      });
++      expect(JSON.stringify(sessionManager.getBranch())).not.toContain(finalCheckpointText);
++      await expect(
++        steerActiveSessionWithOptionalDeliveryWait(session, finalCheckpointText, {
++          isInboundUserMessage: false,
++          deliveryBoundary: "after-tool-batch",
++          waitForTranscriptCommit: true,
++        }),
++      ).rejects.toThrow("active session completed before task checkpoint acceptance");
++    } finally {
++      releaseRecorder.resolve();
++      unsubscribe();
++      await promptSettled;
++      await delayedCheckpoint;
++    }
++  });
++});
+diff --git a/src/agents/sessions/agent-session-prompting.ts b/src/agents/sessions/agent-session-prompting.ts
+index fecc1413831e74084d805a5d48f1a46423f1cc81..4e75204f7404ad0e8f45bd42c9ca9a494d148ce2 100644
+--- a/src/agents/sessions/agent-session-prompting.ts
++++ b/src/agents/sessions/agent-session-prompting.ts
+@@ -1,4 +1,8 @@
+ import { readFileSync } from "node:fs";
++import {
++  setInternalSteeringDeliveryBoundary,
++  type InternalSteeringDeliveryBoundary,
++} from "../../../packages/agent-core/src/internal-hooks.js";
+ import {
+   enqueueMessageInjection,
+   MessageInjectionAcceptedUnconfirmedError,
+@@ -513,6 +517,7 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
+     currentInboundContext?: CurrentInboundPromptContext,
+     prepareInjection?: () => Promise<void>,
+     onAccepted?: () => void,
++    deliveryBoundary?: InternalSteeringDeliveryBoundary,
+   ): Promise<void> {
+     if (text.startsWith("/")) {
+       this.throwIfExtensionCommand(text);
+@@ -532,6 +537,7 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
+         queueIdentity,
+         currentInboundContext,
+       );
++      setInternalSteeringDeliveryBoundary(message, deliveryBoundary);
+       let notify: (() => void) | undefined;
+       let failure: { error: unknown } | undefined;
+       try {
+diff --git a/src/sessions/session-controller.backend-contracts.ts b/src/sessions/session-controller.backend-contracts.ts
+index b145bb5d4dbc2038ccdb027d0f296427ea3f0103..4ffd579257af780d8a78b446fee66c9bb711dc06 100644
+--- a/src/sessions/session-controller.backend-contracts.ts
++++ b/src/sessions/session-controller.backend-contracts.ts
+@@ -37,6 +37,8 @@ export type ReplyBackendQueueMessageOptions = {
+   /** Prepared context for this queue item, separate from its transcript and answer text. */
+   currentInboundContext?: CurrentInboundPromptContext;
+   steeringMode?: "all";
++  /** Host progress can wait for a model boundary without preempting approved tool calls. */
++  deliveryBoundary?: "after-tool-batch";
+   /** True when this queue item came from the channel's current user turn. */
+   isInboundUserMessage?: boolean;
+   /** Host-captured human reply identity, independent of pending-question eligibility. */

@@ -1,0 +1,593 @@
+diff --git a/extensions/discord/src/voice/follow-recording.test.ts b/extensions/discord/src/voice/follow-recording.test.ts
+index a620799916da2e022ed849b4700ce7d1031e616c..9be0fd4c8cad120b416b10643ebab95bd338add6 100644
+--- a/extensions/discord/src/voice/follow-recording.test.ts
++++ b/extensions/discord/src/voice/follow-recording.test.ts
+@@ -31,7 +31,7 @@ const summary: TranscriptsSummary = {
+   title: "Release review and publication",
+   generatedAt: "2026-10-03T13:00:00Z",
+   participants: ["Speaker"],
+-  overview: "The release needs review.",
++  overview: "The release needs review.\n\nThe date is still open.",
+   decisions: ["Review first"],
+   actionItems: ["Speaker will review"],
+   risks: [],
+@@ -202,20 +202,18 @@ Voice room: General
+ 
+ The release needs review.
+ 
+-### Recorded speakers
++The date is still open.
+ 
++### Recorded speakers
+ - Speaker
+ 
+ ### Decisions
+-
+ - Review first
+ 
+ ### Action items
+-
+ - Speaker will review
+ 
+ ### Risks and open questions
+-
+ - None captured`);
+     expect(text).not.toContain("private-session");
+     expect(text).not.toContain("utterances");
+@@ -417,7 +415,7 @@ The release needs review.
+     await f.depart();
+     await f.waitForNotes();
+     expect(mocks.send.mock.calls[1]?.[1]).toContain("Speaker will review");
+-    expect(mocks.send.mock.calls[1]?.[1]).toContain("### Recorded speakers\n\n- None captured");
++    expect(mocks.send.mock.calls[1]?.[1]).toContain("### Recorded speakers\n- None captured");
+   });
+   it("posts an honest no-speech outcome and labels bounded model notes partial", async () => {
+     const f = fixture();
+diff --git a/extensions/discord/src/voice/follow-recording.ts b/extensions/discord/src/voice/follow-recording.ts
+index 22480048d6d2a9eb3656b1501ff52581302be0c0..1aef7a5a3a9e06596dbea4cbf7e0353621d1ee50 100644
+--- a/extensions/discord/src/voice/follow-recording.ts
++++ b/extensions/discord/src/voice/follow-recording.ts
+@@ -44,8 +44,8 @@ function renderMinutes(params: {
+   timeZone: string;
+ }): string {
+   const { summary, session, names, timeZone } = params;
+-  const list = (items: string[]) =>
+-    items.length ? items.map((item) => `- ${item}`).join("\n") : "- None captured";
++  const section = (heading: string, items: string[]) =>
++    `### ${heading}\n${items.length ? items.map((item) => `- ${item}`).join("\n") : "- None captured"}`;
+   const modeled = summary?.source === "model";
+   const empty = summary?.utteranceCount === 0;
+   const started = formatZonedTimestamp(new Date(session.startedAt), { timeZone });
+@@ -58,10 +58,7 @@ function renderMinutes(params: {
+     `Server: ${names.server ? displayName(names.server) : `Name unavailable (ID ${session.source.guildId})`}`,
+     `Voice room: ${names.room ? displayName(names.room) : `Name unavailable (ID ${session.source.channelId})`}`,
+   ].join("\n");
+-  const participants = [
+-    "### Recorded speakers",
+-    list((summary?.participants ?? []).map(displayName)),
+-  ];
++  const participants = section("Recorded speakers", (summary?.participants ?? []).map(displayName));
+   if (!modeled) {
+     return [
+       `## ${empty ? "Recording ended — no speech captured" : "Recording saved — meeting notes unavailable"}`,
+@@ -69,7 +66,7 @@ function renderMinutes(params: {
+       empty
+         ? "No transcribed speech was captured, so there are no meeting notes."
+         : "I couldn’t generate reliable meeting notes. The transcript is saved; no analytical summary is being published.",
+-      ...participants,
++      participants,
+     ].join("\n\n");
+   }
+   return [
+@@ -79,13 +76,10 @@ function renderMinutes(params: {
+       ? ["Partial notes: some source audio or recorded discussion was unavailable for analysis."]
+       : []),
+     summary.overview,
+-    ...participants,
+-    "### Decisions",
+-    list(summary.decisions),
+-    "### Action items",
+-    list(summary.actionItems),
+-    "### Risks and open questions",
+-    list(summary.risks),
++    participants,
++    section("Decisions", summary.decisions),
++    section("Action items", summary.actionItems),
++    section("Risks and open questions", summary.risks),
+   ].join("\n\n");
+ }
+ 
+diff --git a/extensions/discord/src/voice/playback-recording.test.ts b/extensions/discord/src/voice/playback-recording.test.ts
+index 17e59f5ee9839b83b4eacda6b7008e94a7a36e3c..7f55a9e2de3b623f5a22ec65b0309ced04313f76 100644
+--- a/extensions/discord/src/voice/playback-recording.test.ts
++++ b/extensions/discord/src/voice/playback-recording.test.ts
+@@ -38,6 +38,7 @@ function fixture() {
+     },
+   };
+   const entry = {
++    readAudioInputBudget: () => ({ enabled: true, maxBytes: 16_384 }),
+     transcripts: capture,
+     sessionLifecycle: { status: "active" },
+   } as VoiceSessionEntry;
+@@ -60,6 +61,20 @@ function fixture() {
+ }
+ 
+ describe("played assistant recording custody", () => {
++  it.each([true, false])(
++    "binds the current audio budget at admission (enabled %s)",
++    async (enabled) => {
++      const f = fixture();
++      f.entry.readAudioInputBudget = () =>
++        enabled ? { enabled: true, maxBytes: 32_768 } : { enabled: false };
++      const output = f.owner.create();
++      expect(mocks.constructors).toHaveBeenCalledWith(
++        expect.objectContaining({ maxBytes: enabled ? 32_768 : 0 }),
++      );
++      await output.finish();
++    },
++  );
++
+   it("does not adopt a capture that starts after response admission", async () => {
+     const f = fixture();
+     f.entry.transcripts = undefined;
+diff --git a/extensions/discord/src/voice/playback-recording.ts b/extensions/discord/src/voice/playback-recording.ts
+index 91820b611f226057425880ad254af740c14b3feb..1a17503dc7020120153b2da2b6e08217702429c6 100644
+--- a/extensions/discord/src/voice/playback-recording.ts
++++ b/extensions/discord/src/voice/playback-recording.ts
+@@ -45,8 +45,10 @@ export class DiscordVoicePlaybackRecording {
+       sourceCapture?.onPlaybackIncomplete?.();
+       logger.warn(`discord voice: playback recording failed: ${formatErrorMessage(error)}`);
+     };
++    const audioInputBudget = entry.readAudioInputBudget();
+     const recording = new DiscordVoiceRecording({
+       ...this.params,
++      maxBytes: audioInputBudget.enabled ? audioInputBudget.maxBytes : 0,
+       readConfig: createRuntimeConfigReader(this.params.cfg),
+       isInputComplete: () => true,
+       minimumSeconds: () => 0,
+diff --git a/extensions/discord/src/voice/session.ts b/extensions/discord/src/voice/session.ts
+index 45353e453419bff128f139baaa36aab880d67996..7b4741e852c3e6c4f16b30f4f8f6290c4d6a2ae9 100644
+--- a/extensions/discord/src/voice/session.ts
++++ b/extensions/discord/src/voice/session.ts
+@@ -1,3 +1,4 @@
++import type { PluginRuntime } from "openclaw/plugin-sdk/channel-core";
+ import type { DiscordAccountConfig } from "openclaw/plugin-sdk/config-contracts";
+ import type { resolveAgentRoute } from "openclaw/plugin-sdk/routing";
+ import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
+diff --git a/extensions/discord/src/voice/transcripts-recording.test.ts b/extensions/discord/src/voice/transcripts-recording.test.ts
+index a347cb106c7dfcc740e89da618cbd624d4b1be6d..864145c859ae62b25cc4fc83b5cfbbeaf458e7d3 100644
+--- a/extensions/discord/src/voice/transcripts-recording.test.ts
++++ b/extensions/discord/src/voice/transcripts-recording.test.ts
+@@ -26,7 +26,7 @@ defineDiscordVoiceTests((harness) => {
+     stopTranscripts,
+     decodeOpusStreamChunksMock,
+     transcribeAudioFileMock,
+-    realtimeSessionMock,
++    sentAudioCount,
+     agentCommandMock,
+     loggerWarnMock,
+     controlRealtimeVoiceAgentRunMock,
+@@ -83,7 +83,7 @@ defineDiscordVoiceTests((harness) => {
+         } else {
+           expectConnectedStatus(f.manager, "1001");
+           await f.audio("100000000000000001", 1);
+-          expect(realtimeSessionMock.sendAudio).not.toHaveBeenCalled();
++          expect(sentAudioCount()).toBe(0);
+           expect(f.sink).toHaveBeenCalledOnce();
+         }
+       } finally {
+@@ -125,7 +125,7 @@ defineDiscordVoiceTests((harness) => {
+       ]);
+       expect(decodeOpusStreamChunksMock).toHaveBeenCalledTimes(3);
+       expect(transcribeAudioFileMock).toHaveBeenCalledTimes(3);
+-      expect(realtimeSessionMock.sendAudio).toHaveBeenCalled();
++      expect(sentAudioCount()).toBeGreaterThan(0);
+       await emitFinalRealtimeUserTranscript(lastRealtimeBridgeParams(), "ambient mixed final");
+       await emitFinalRealtimeUserTranscript(lastRealtimeBridgeParams(), "second mixed final");
+       expect(f.sink).toHaveBeenCalledTimes(3);
+@@ -143,7 +143,7 @@ defineDiscordVoiceTests((harness) => {
+     await Promise.all([f.audio("100000000000000001", 1), f.audio("guest", 2)]);
+     expect(f.sink).toHaveBeenCalledTimes(2);
+     expect(player.stop).toHaveBeenCalledTimes(stopCalls);
+-    expect(realtimeSessionMock.sendAudio).not.toHaveBeenCalled();
++    expect(sentAudioCount()).toBe(0);
+     expect(agentCommandMock).not.toHaveBeenCalled();
+     expect(controlRealtimeVoiceAgentRunMock).not.toHaveBeenCalled();
+     expect(player.play).not.toHaveBeenCalled();
+@@ -158,7 +158,7 @@ defineDiscordVoiceTests((harness) => {
+     expect(f.sink).toHaveBeenCalledTimes(2);
+     expect(agentCommandMock).toHaveBeenCalledOnce();
+     expect(controlRealtimeVoiceAgentRunMock).not.toHaveBeenCalled();
+-    expect(realtimeSessionMock.sendAudio).not.toHaveBeenCalled();
++    expect(sentAudioCount()).toBe(0);
+   });
+ 
+   it.each([
+@@ -267,7 +267,7 @@ defineDiscordVoiceTests((harness) => {
+           await params.onChunk(packet, packet);
+         }
+       });
+-      const audioCalls = realtimeSessionMock.sendAudio.mock.calls.length;
++      const audioCalls = sentAudioCount();
+       const receiving = f.begin("100000000000000001");
+       const stream = f.streams.get("100000000000000001")!;
+       stream.write(Buffer.alloc(96_000, 8));
+@@ -294,7 +294,7 @@ defineDiscordVoiceTests((harness) => {
+         await f.entry.processingQueue;
+         expect(f.entry.receiveRecovery.decryptFailureCount).toBe(2);
+         if (ownFailure) {
+-          expect(realtimeSessionMock.sendAudio.mock.calls.length).toBe(audioCalls);
++          expect(sentAudioCount()).toBe(audioCalls);
+           expect(f.sink).toHaveBeenCalledOnce();
+         } else {
+           expect(f.sink).toHaveBeenCalledTimes(2);
+@@ -668,7 +668,7 @@ defineDiscordVoiceTests((harness) => {
+     expect(f.sink).not.toHaveBeenCalled();
+     expect(replacement).not.toHaveBeenCalled();
+     expect(transcribeAudioFileMock).not.toHaveBeenCalled();
+-    expect(realtimeSessionMock.sendAudio).not.toHaveBeenCalled();
++    expect(sentAudioCount()).toBe(0);
+     expect(agentCommandMock).not.toHaveBeenCalled();
+   });
+ 
+@@ -730,7 +730,7 @@ defineDiscordVoiceTests((harness) => {
+       const nextSink = vi.fn();
+       try {
+         stream.write(Buffer.alloc(96_000, 1));
+-        await vi.waitFor(() => expect(realtimeSessionMock.sendAudio).toHaveBeenCalled());
++        await vi.waitFor(() => expect(sentAudioCount()).toBeGreaterThan(0));
+         await startTranscripts(f.manager, nextSink, "notes-2");
+         stream.write(Buffer.alloc(96_000, 2));
+       } finally {
+@@ -757,7 +757,7 @@ defineDiscordVoiceTests((harness) => {
+     expect(f.streams.has("guest")).toBe(true);
+     f.streams.get("guest")!.end(Buffer.alloc(96_000, 2));
+     await vi.waitFor(() => expect(f.sink).toHaveBeenCalledOnce());
+-    expect(realtimeSessionMock.sendAudio).not.toHaveBeenCalled();
++    expect(sentAudioCount()).toBe(0);
+     expect(agentCommandMock).not.toHaveBeenCalled();
+   });
+ 
+@@ -806,7 +806,7 @@ defineDiscordVoiceTests((harness) => {
+       await f.begin("guest");
+       expect(f.streams.size).toBe(0);
+       expect(transcribeAudioFileMock).not.toHaveBeenCalled();
+-      expect(realtimeSessionMock.sendAudio).not.toHaveBeenCalled();
++      expect(sentAudioCount()).toBe(0);
+       expect(agentCommandMock).not.toHaveBeenCalled();
+     },
+   );
+@@ -891,7 +891,7 @@ defineDiscordVoiceTests((harness) => {
+       expect(f.sink).not.toHaveBeenCalled();
+       expect(replacement).not.toHaveBeenCalled();
+       expect(agentCommandMock).not.toHaveBeenCalled();
+-      expect(realtimeSessionMock.sendAudio).not.toHaveBeenCalled();
++      expect(sentAudioCount()).toBe(0);
+     },
+   );
+ 
+diff --git a/extensions/discord/src/voice/voice-session.ts b/extensions/discord/src/voice/voice-session.ts
+index 84b4c7e4cf288f84fb7e285ed6e02ede793e483c..a619efd8eb7ab3269ffc9f35892c0b1c969219f5 100644
+--- a/extensions/discord/src/voice/voice-session.ts
++++ b/extensions/discord/src/voice/voice-session.ts
+@@ -7,6 +7,7 @@ import { formatMention } from "../mentions.js";
+ import { parseDiscordTarget } from "../target-parsing.js";
+ import { DiscordAudioTransport } from "./audio-transport.js";
+ import { stopVoiceCaptureState } from "./capture-state.js";
++import { resolveDiscordGuildVoiceAccountConfig } from "./config.js";
+ import { resolveDiscordVoiceRealtimeAgentContext } from "./ingress.js";
+ import type { DiscordVoiceMembershipTracker } from "./membership.js";
+ import { DAVE_RECEIVE_PASSTHROUGH_INITIAL_EXPIRY_SECONDS } from "./receive-recovery.js";
+@@ -29,12 +30,17 @@ import type { DiscordVoiceReceive } from "./voice-receive.js";
+ 
+ const logger = createSubsystemLogger("discord/voice");
+ 
++type RealtimeBootstrap = {
++  bootstrapContextInstructions?: string;
++  ownerBootstrapContextInstructions?: string;
++};
++
+ function isVoiceSessionStopped(entry: VoiceSessionEntry): boolean {
+   return entry.sessionLifecycle.status === "stopped";
+ }
+ 
+ export class DiscordVoiceSessions {
+-  private readonly pendingStops = new Set<Promise<void>>();
++  private readonly pendingStops = new Map<string, Promise<void>>();
+   private readonly transports = new Map<string, DiscordAudioTransport>();
+ 
+   async stopTransport(guildId: string, audio = this.transports.get(guildId)): Promise<void> {
+@@ -53,6 +59,10 @@ export class DiscordVoiceSessions {
+     private readonly params: {
+       accountId: string;
+       botUserId?: string;
++      bindPlaybackCapture?: (
++        entry: VoiceSessionEntry,
++        onCapture: Parameters<import("./realtime-playback-recordings.js").BindPlaybackCapture>[0],
++      ) => import("./transcripts-source.js").DiscordCaptureReceiptReader;
+       readConfig: () => OpenClawConfig;
+       client: Client;
+       destroyed: () => boolean;
+@@ -75,7 +85,7 @@ export class DiscordVoiceSessions {
+     await Promise.allSettled(
+       [...this.transports.keys()].map((guildId) => this.stopTransport(guildId)),
+     );
+-    await Promise.allSettled(this.pendingStops);
++    await Promise.allSettled(this.pendingStops.values());
+   }
+ 
+   refreshGuildRoster(guildId: string): void {
+@@ -149,10 +159,19 @@ export class DiscordVoiceSessions {
+         existing.realtimeLifecycle.status !== "active" &&
+         existing.realtimeLifecycle.status !== "starting"
+       ) {
+-        const realtimeError = await this.attachRealtimeSession(existing, voiceMode, {
+-          requireLiveEntry: true,
+-          isCurrent: authority?.isCurrent,
+-        });
++        const bootstrap = await this.prepareRealtimeBootstrap(existing.route, guildId);
++        if (!bootstrap.ok) {
++          return { ...failedJoinResult(bootstrap.message), retryOnNextVisit: true };
++        }
++        const realtimeError = await this.attachRealtimeSession(
++          existing,
++          voiceMode,
++          bootstrap.context,
++          {
++            requireLiveEntry: true,
++            isCurrent: authority?.isCurrent,
++          },
++        );
+         if (realtimeError) {
+           return failedJoinResult(realtimeError);
+         }
+@@ -165,14 +184,6 @@ export class DiscordVoiceSessions {
+         channelId,
+       };
+     }
+-    if (existing) {
+-      logVoiceVerbose(`join: replacing existing session for guild ${guildId}`);
+-      await this.leave(
+-        { guildId },
+-        { preserveFollowState: options?.preserveFollowState, disposition: "abort" },
+-      );
+-    }
+-
+     const resolved = await this.resolveChannel(params);
+     // Leave or replacement wins over a lookup that failed after this join lost ownership.
+     if (authority && !authority.isCurrent()) {
+@@ -188,56 +199,6 @@ export class DiscordVoiceSessions {
+       return { ok: false, message: "Discord voice plugin is not available." };
+     }
+ 
+-    const { createAudioInputBudgetReader } =
+-      await import("openclaw/plugin-sdk/media-understanding-runtime");
+-    if (authority && !authority.isCurrent()) {
+-      return failedJoinResult("Discord voice join was cancelled.");
+-    }
+-    const readAudioInputBudget = createAudioInputBudgetReader(this.params.readConfig);
+-    const adapterCreator = voicePlugin.getGatewayAdapterCreator(guildId);
+-    const daveEncryption = voiceConfig?.daveEncryption;
+-    const decryptionFailureTolerance = voiceConfig?.decryptionFailureTolerance;
+-    const connectReadyTimeoutMs = voiceConfig?.connectTimeoutMs ?? VOICE_CONNECT_READY_TIMEOUT_MS;
+-    const reconnectGraceMs = voiceConfig?.reconnectGraceMs ?? VOICE_RECONNECT_GRACE_MS;
+-    logVoiceVerbose(
+-      `join: DAVE settings encryption=${daveEncryption === false ? "off" : "on"} tolerance=${
+-        decryptionFailureTolerance ?? "default"
+-      } connectTimeout=${connectReadyTimeoutMs}ms reconnectGrace=${reconnectGraceMs}ms`,
+-    );
+-    await this.stopTransport(guildId);
+-    // Leave/destroy can win while the previous worker is releasing its sockets.
+-    // Revalidate before a replacement can send a new voice-state update.
+-    if (this.params.destroyed() || authority?.isCurrent() === false) {
+-      return failedJoinResult("Discord voice join was cancelled.");
+-    }
+-    const audio = new DiscordAudioTransport(
+-      {
+-        guildId,
+-        channelId,
+-        group: "openclaw:" + this.params.accountId,
+-        selfDeaf: false,
+-        selfMute: false,
+-        daveEncryption,
+-        decryptionFailureTolerance,
+-        connectTimeoutMs: connectReadyTimeoutMs,
+-        reconnectGraceMs,
+-        captureSilenceGraceMs: voiceConfig?.captureSilenceGraceMs ?? CAPTURE_FINALIZE_GRACE_MS,
+-        realtime: isDiscordRealtimeVoiceMode(voiceMode),
+-      },
+-      adapterCreator,
+-    );
+-    this.transports.set(guildId, audio);
+-    try {
+-      await audio.ready;
+-    } catch (error) {
+-      await this.stopTransport(guildId);
+-      return failedJoinResult("Failed to join voice channel: " + formatErrorMessage(error));
+-    }
+-    if (this.params.destroyed() || authority?.isCurrent() === false) {
+-      await this.stopTransport(guildId);
+-      return failedJoinResult("Discord voice join was cancelled.");
+-    }
+-
+     const sessionChannelId = channelInfo.id;
+     // Use the voice channel id as the session channel so text chat in the voice channel
+     // shares the same session as spoken audio.
+@@ -288,11 +249,82 @@ export class DiscordVoiceSessions {
+         agentSessionTarget = parsed.normalized;
+       }
+     } catch (err) {
+-      await this.stopTransport(guildId);
+       return failedJoinResult(
+         `Failed to resolve Discord voice agent session: ${formatErrorMessage(err)}`,
+       );
+     }
++    let realtimeBootstrap: RealtimeBootstrap = {};
++    if (!options?.captureOnly && isDiscordRealtimeVoiceMode(voiceMode)) {
++      const bootstrap = await this.prepareRealtimeBootstrap(route, guildId);
++      if (this.params.destroyed() || authority?.isCurrent() === false) {
++        return failedJoinResult("Discord voice join was cancelled.");
++      }
++      if (!bootstrap.ok) {
++        return { ...failedJoinResult(bootstrap.message), retryOnNextVisit: true };
++      }
++      realtimeBootstrap = bootstrap.context;
++    }
++
++    if (existing) {
++      logVoiceVerbose(`join: replacing existing session for guild ${guildId}`);
++      await this.leave(
++        { guildId },
++        { preserveFollowState: options?.preserveFollowState, disposition: "abort" },
++      );
++    }
++
++    const { createAudioInputBudgetReader } =
++      await import("openclaw/plugin-sdk/media-understanding-runtime");
++    if (authority && !authority.isCurrent()) {
++      return failedJoinResult("Discord voice join was cancelled.");
++    }
++    const readAudioInputBudget = createAudioInputBudgetReader(this.params.readConfig);
++    const adapterCreator = voicePlugin.getGatewayAdapterCreator(guildId);
++    const daveEncryption = voiceConfig?.daveEncryption;
++    const decryptionFailureTolerance = voiceConfig?.decryptionFailureTolerance;
++    const connectReadyTimeoutMs = voiceConfig?.connectTimeoutMs ?? VOICE_CONNECT_READY_TIMEOUT_MS;
++    const reconnectGraceMs = voiceConfig?.reconnectGraceMs ?? VOICE_RECONNECT_GRACE_MS;
++    logVoiceVerbose(
++      `join: DAVE settings encryption=${daveEncryption === false ? "off" : "on"} tolerance=${
++        decryptionFailureTolerance ?? "default"
++      } connectTimeout=${connectReadyTimeoutMs}ms reconnectGrace=${reconnectGraceMs}ms`,
++    );
++    // A retiring guild entry leaves the active map before its provider closes.
++    // Hold the new voice-state update until the provider and Discord audio have both settled.
++    await Promise.all([this.stopTransport(guildId), this.pendingStops.get(guildId)]);
++    // Leave/destroy can win while the previous worker is releasing its sockets.
++    // Revalidate before a replacement can send a new voice-state update.
++    if (this.params.destroyed() || authority?.isCurrent() === false) {
++      return failedJoinResult("Discord voice join was cancelled.");
++    }
++    const audio = new DiscordAudioTransport(
++      {
++        guildId,
++        channelId,
++        group: "openclaw:" + this.params.accountId,
++        selfDeaf: false,
++        selfMute: false,
++        daveEncryption,
++        decryptionFailureTolerance,
++        connectTimeoutMs: connectReadyTimeoutMs,
++        reconnectGraceMs,
++        captureSilenceGraceMs: voiceConfig?.captureSilenceGraceMs ?? CAPTURE_FINALIZE_GRACE_MS,
++        realtime: isDiscordRealtimeVoiceMode(voiceMode),
++      },
++      adapterCreator,
++    );
++    this.transports.set(guildId, audio);
++    try {
++      await audio.ready;
++    } catch (error) {
++      await this.stopTransport(guildId);
++      return failedJoinResult("Failed to join voice channel: " + formatErrorMessage(error));
++    }
++    if (this.params.destroyed() || authority?.isCurrent() === false) {
++      await this.stopTransport(guildId);
++      return failedJoinResult("Discord voice join was cancelled.");
++    }
++
+     logger.info(
+       `discord voice: joining guild=${guildId} channel=${channelId} mode=${voiceMode} agent=${route.agentId} voiceSession=${voiceRoute.sessionKey} supervisorSession=${route.sessionKey} agentSessionMode=${agentSessionMode}${agentSessionTarget ? ` agentSessionTarget=${agentSessionTarget}` : ""} voiceModel=${voiceConfig?.model ?? "route-default"} realtimeProvider=${voiceConfig?.realtime?.provider ?? "auto"} realtimeModel=${voiceConfig?.realtime?.model ?? "provider-default"} realtimeVoice=${voiceConfig?.realtime?.speakerVoice ?? voiceConfig?.realtime?.speakerVoiceId ?? "provider-default"}`,
+     );
+@@ -333,9 +365,11 @@ export class DiscordVoiceSessions {
+         this.params.onSessionStopped(entry, reason);
+       });
+       const completion = stopCompletion;
+-      this.pendingStops.add(completion);
++      this.pendingStops.set(guildId, completion);
+       const forget = () => {
+-        this.pendingStops.delete(completion);
++        if (this.pendingStops.get(guildId) === completion) {
++          this.pendingStops.delete(guildId);
++        }
+       };
+       void completion.then(forget, (error: unknown) => {
+         forget();
+@@ -391,7 +425,7 @@ export class DiscordVoiceSessions {
+     };
+     audio.on("stopped", destroyedHandler);
+     if (!entry.captureOnly && isDiscordRealtimeVoiceMode(voiceMode)) {
+-      const realtimeError = await this.attachRealtimeSession(entry, voiceMode, {
++      const realtimeError = await this.attachRealtimeSession(entry, voiceMode, realtimeBootstrap, {
+         isCurrent: authority?.isCurrent,
+       });
+       if (realtimeError) {
+@@ -463,16 +497,39 @@ export class DiscordVoiceSessions {
+     };
+   }
+ 
++  private async prepareRealtimeBootstrap(
++    route: VoiceSessionEntry["route"],
++    guildId: string,
++  ): Promise<{ ok: true; context: RealtimeBootstrap } | { ok: false; message: string }> {
++    try {
++      const params = {
++        discordConfig: resolveDiscordGuildVoiceAccountConfig(this.params.discordConfig, guildId),
++        cfg: this.params.readConfig(),
++        entry: { route },
++      };
++      const bootstrapContextInstructions = await resolveDiscordVoiceRealtimeAgentContext(params);
++      const ownerBootstrapContextInstructions = await resolveDiscordVoiceRealtimeAgentContext({
++        ...params,
++        senderIsOwner: true,
++      });
++      return {
++        ok: true,
++        context: { bootstrapContextInstructions, ownerBootstrapContextInstructions },
++      };
++    } catch (error) {
++      return {
++        ok: false,
++        message: `Failed to start Discord realtime voice: ${formatErrorMessage(error)}`,
++      };
++    }
++  }
++
+   private async attachRealtimeSession(
+     entry: VoiceSessionEntry,
+     voiceMode: Exclude<DiscordVoiceMode, "stt-tts">,
++    bootstrap: RealtimeBootstrap,
+     options?: { requireLiveEntry?: boolean; isCurrent?: () => boolean },
+   ): Promise<string | undefined> {
+-    const bootstrapContextInstructions = await resolveDiscordVoiceRealtimeAgentContext({
+-      ...this.params,
+-      cfg: this.params.readConfig(),
+-      entry,
+-    });
+     const isCurrent = () =>
+       !isVoiceSessionStopped(entry) &&
+       options?.isCurrent?.() !== false &&
+@@ -481,10 +538,24 @@ export class DiscordVoiceSessions {
+       return "Discord realtime voice session stopped before startup completed.";
+     }
+     const { DiscordRealtimeVoiceSession } = await import("./realtime-session.runtime.js");
++    const bindPlaybackCapture = this.params.bindPlaybackCapture;
+     const realtime = new DiscordRealtimeVoiceSession({
++      botUserId: this.params.botUserId,
++      resolveAssistantSpeaker: async () => {
++        const id = this.params.botUserId;
++        const user = id ? await this.params.client.fetchUser(id).catch(() => undefined) : undefined;
++        return { label: user?.globalName ?? user?.username ?? "OpenClaw" };
++      },
++      bindCaptureReceipts: bindPlaybackCapture
++        ? (onCapture) => bindPlaybackCapture(entry, onCapture)
++        : undefined,
+       ...this.params,
++      discordConfig: resolveDiscordGuildVoiceAccountConfig(
++        this.params.discordConfig,
++        entry.guildId,
++      ),
+       cfg: this.params.readConfig(),
+-      bootstrapContextInstructions,
++      ...bootstrap,
+       entry,
+       getHumanParticipantCount: () =>
+         this.params.membership.countHumanParticipants(entry, this.params.botUserId),

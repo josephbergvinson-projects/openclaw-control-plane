@@ -1,0 +1,160 @@
+diff --git a/src/state/openclaw-state-db-schema-version.ts b/src/state/openclaw-state-db-schema-version.ts
+index ed294ea4635152b04f7a9257c32c48cc85ee753a..a077abcd0d23ada8b80d0c64d740d8f294ca9841 100644
+--- a/src/state/openclaw-state-db-schema-version.ts
++++ b/src/state/openclaw-state-db-schema-version.ts
+@@ -65,13 +65,21 @@ export function readStateSchemaContentVersion(
+     physicalUserVersion ??
+     getAdmittedSqliteSchemaFacts(db)?.userVersion ??
+     readSqliteUserVersion(db);
+-  const contentVersion = parseStateSchemaContentVersion(
+-    tableExists(db, "config_machine_state") ? readRow(db)?.value_json : undefined,
+-  );
++  const contentVersion = readPersistedStateSchemaContentVersion(db, readRow);
+   rememberStateSchemaVersionAdmission(db, { userVersion: version, contentVersion });
+   return Math.max(published ?? version, contentVersion);
+ }
+ 
++/** Read the stored marker inside the caller's SQLite snapshot. */
++export function readPersistedStateSchemaContentVersion(
++  db: EngineConnection,
++  readRow: StateSchemaContentVersionRowReader = readStateSchemaContentVersionRow,
++): number {
++  return parseStateSchemaContentVersion(
++    tableExists(db, "config_machine_state") ? readRow(db)?.value_json : undefined,
++  );
++}
++
+ export function readStateSchemaContentVersionRow(db: EngineConnection) {
+   return contentVersionQuery(db)().rows[0];
+ }
+diff --git a/src/state/openclaw-state-schema-preflight.test.ts b/src/state/openclaw-state-schema-preflight.test.ts
+index 011141f6487be2d9ccbb3ae5f36f0e43ebce82bd..c6d7fa7b94738b4fd2dc2b89dce52b26872baa92 100644
+--- a/src/state/openclaw-state-schema-preflight.test.ts
++++ b/src/state/openclaw-state-schema-preflight.test.ts
+@@ -1,9 +1,11 @@
+ import { afterEach, expect, it } from "vitest";
+ import { trackSqliteStatementExecutions } from "../../test/helpers/sqlite-statement-execution-counter.js";
+ import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
++import { requireNodeSqlite } from "../infra/node-sqlite.js";
+ import { runSqliteReadOperationSync } from "../infra/sqlite-schema-facts.js";
+ import { requireNativeSqliteDatabase } from "../test-utils/native-sqlite.js";
+ import { OPENCLAW_STATE_SCHEMA_VERSION } from "./openclaw-state-db-contract.js";
++import { CONTENT_VERSION_KEY } from "./openclaw-state-db-schema-version.js";
+ import {
+   closeOpenClawStateDatabaseForTest,
+   openOpenClawStateDatabase,
+@@ -56,3 +58,38 @@ it("reuses admitted headers while observing writes and retaining explicit verifi
+     probes.restore();
+   }
+ });
++
++it("verifies a committed content marker from an independent writer before admitting a restart", () => {
++  const env = { OPENCLAW_STATE_DIR: tempDirs.make("state-external-admission-") };
++  const state = openOpenClawStateDatabase({ env });
++  const database = requireNativeSqliteDatabase(state.db);
++  const inspect = () =>
++    runSqliteReadOperationSync(
++      database,
++      () =>
++        inspectStateDatabaseSchema(database, {
++          pathname: state.path,
++          supportedVersion: OPENCLAW_STATE_SCHEMA_VERSION,
++          scope: "state",
++          purpose: "runtime",
++          verifyCurrentSchemaShape: true,
++        }).schemas,
++    );
++  expect(inspect()).toEqual({ incompatible: [], indeterminate: [] });
++  const { DatabaseSync } = requireNodeSqlite();
++  const writer = new DatabaseSync(state.path);
++  try {
++    const next = OPENCLAW_STATE_SCHEMA_VERSION + 1;
++    writer
++      .prepare(
++        "INSERT OR REPLACE INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES (?, ?, ?)",
++      )
++      .run(CONTENT_VERSION_KEY, JSON.stringify(next), Date.now());
++    expect(inspect()).toMatchObject({
++      incompatible: [{ kind: "state", foundVersion: next }],
++      indeterminate: [],
++    });
++  } finally {
++    writer.close();
++  }
++});
+diff --git a/src/state/openclaw-state-schema-preflight.ts b/src/state/openclaw-state-schema-preflight.ts
+index 6bcb9b43b380abbbb319938e3f64e1eba3786209..320ebed2490e023d123aed668f9c4befe2b58a57 100644
+--- a/src/state/openclaw-state-schema-preflight.ts
++++ b/src/state/openclaw-state-schema-preflight.ts
+@@ -30,7 +30,10 @@ import {
+ } from "./openclaw-state-db-maintenance.js";
+ import { normalizeOpenClawStateSchemaReadError } from "./openclaw-state-db-schema-migration-required.js";
+ import { assertCanonicalStateSchemaShape } from "./openclaw-state-db-schema-repair.js";
+-import { readStateSchemaContentVersion } from "./openclaw-state-db-schema-version.js";
++import {
++  readPersistedStateSchemaContentVersion,
++  readStateSchemaContentVersion,
++} from "./openclaw-state-db-schema-version.js";
+ import { inspectOpenClawStateOwnershipFromDatabase } from "./openclaw-state-ownership.js";
+ import { inspectCurrentStateStartupSchema } from "./openclaw-state-schema-inspection.js";
+ import { readStateSchemaPublicationBlocker } from "./openclaw-state-schema-publication.js";
+@@ -74,6 +77,31 @@ export function inspectStateDatabaseSchema(
+       admitSqliteSchema(database);
+       cleanClose = getStateRuntimeSchemaAdmission(database)?.startupReady === true;
+     }
++    // A checkpoint or another process can change these markers outside this admission's lifetime.
++    const verifyPersisted =
++      cleanClose || input.verifyCurrentSchemaShape || input.requireStartupMigrationReadiness;
++    const admitted = getStateSchemaVersionAdmission(database);
++    const stateVersion = verifyPersisted
++      ? readSqliteUserVersion(database)
++      : (admitted?.userVersion ??
++        getAdmittedSqliteSchemaFacts(database)?.userVersion ??
++        readSqliteUserVersion(database));
++    // A newer writer may have changed the marker table itself. Its header is enough to refuse it.
++    const storedContent =
++      verifyPersisted && stateVersion <= OPENCLAW_STATE_SCHEMA_VERSION
++        ? readPersistedStateSchemaContentVersion(database)
++        : undefined;
++    if (
++      cleanClose &&
++      (admitted?.userVersion !== stateVersion || admitted.contentVersion !== storedContent)
++    ) {
++      cleanClose = false;
++    }
++    const readContentVersion = () =>
++      storedContent === undefined
++        ? readStateSchemaContentVersion(database, stateVersion)
++        : Math.max(stateVersion, storedContent);
++    const contentVersion = stateVersion > supportedVersion ? stateVersion : readContentVersion();
+     const metrics: StateSchemaInspection["startupMetrics"] = input.requireStartupMigrationReadiness
+       ? (inspection.startupMetrics = {
+           stateIntegrityCheckCount: 0,
+@@ -81,16 +109,6 @@ export function inspectStateDatabaseSchema(
+           stateSealCount: Number(cleanClose),
+         })
+       : undefined;
+-    const admittedVersion =
+-      input.purpose === "maintenance" && input.verifyCurrentSchemaShape
+-        ? undefined
+-        : (getStateSchemaVersionAdmission(database)?.userVersion ??
+-          getAdmittedSqliteSchemaFacts(database)?.userVersion);
+-    const stateVersion = admittedVersion ?? readSqliteUserVersion(database);
+-    const contentVersion =
+-      stateVersion > supportedVersion
+-        ? stateVersion
+-        : readStateSchemaContentVersion(database, stateVersion);
+     if (contentVersion > supportedVersion) {
+       const writerAppVersion = readSqliteWriterAppVersion(database);
+       schemas.incompatible.push({
+@@ -107,9 +125,7 @@ export function inspectStateDatabaseSchema(
+     }
+     // An older target may have taken the header-only path; this build still needs the content marker.
+     const migrationVersion =
+-      stateVersion > supportedVersion
+-        ? readStateSchemaContentVersion(database, stateVersion)
+-        : contentVersion;
++      stateVersion > supportedVersion ? readContentVersion() : contentVersion;
+     if (migrationVersion < supportedVersion) {
+       schemas.pendingMigrations = [
+         { kind: "state", path: pathname, foundVersion: stateVersion, supportedVersion },
