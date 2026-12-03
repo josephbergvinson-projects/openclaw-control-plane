@@ -1,0 +1,170 @@
+diff --git a/src/agents/embedded-agent-runner/prompt-cache-request-observer.ts b/src/agents/embedded-agent-runner/prompt-cache-request-observer.ts
+index 2677a7cbc31d4f4bd82303dae0ddd4fcce9678d0..e8bf2e5b27cfb5d6f0a99348d6925acfabee8fad 100644
+--- a/src/agents/embedded-agent-runner/prompt-cache-request-observer.ts
++++ b/src/agents/embedded-agent-runner/prompt-cache-request-observer.ts
+@@ -46,6 +46,20 @@ export type PromptCacheRequestObservation = {
+   };
+ };
+ 
++/** Only the immediately preceding, unchanged request owns the current fixed costs. */
++export function matchMeasuredRequestContext(
++  previous: MeasuredRequestContext | undefined,
++  request: Pick<PromptCacheObservationStart, "requestIndex" | "prefixUnchanged" | "changes">,
++): MeasuredRequestContext | undefined {
++  return previous?.requestIndex === request.requestIndex - 1 &&
++    request.prefixUnchanged &&
++    (request.changes ?? []).every(
++      ({ code }) => code === "pruning" || code === "aggregateToolResultTruncation",
++    )
++    ? previous
++    : undefined;
++}
++
+ /** Pairs foreground request inputs with completion usage before billing aggregation. */
+ export function createPromptCacheRequestObserver(
+   params: Omit<
+diff --git a/src/agents/embedded-agent-runner/run/attempt-stream.ts b/src/agents/embedded-agent-runner/run/attempt-stream.ts
+index 0ba7211b365a68b12de45fe640e23ce40cea1684..a3e295c2cb1ed37cf6cf31e0a7972ea1f3289bc8 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-stream.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-stream.ts
+@@ -1,3 +1,4 @@
++import { matchMeasuredRequestContext } from "../prompt-cache-request-observer.js";
+ import { measuredRequestPressure } from "@openclaw/ai/internal/openai";
+ import type { FirstStreamEventInternalOptions } from "@openclaw/ai/internal/runtime";
+ import type { CompactionReplayRejection } from "@openclaw/ai/transports";
+@@ -476,14 +477,7 @@ export function installEmbeddedAttemptStreamGuards(
+     ) => {
+       const previous = cacheObserver.getContextUsage();
+       const request = await cacheObserver.onModelRequest(args[0], args[1], args[2]);
+-      const previousRequest =
+-        previous?.requestIndex === request.requestIndex - 1 &&
+-        request.prefixUnchanged &&
+-        (request.changes ?? []).every(
+-          ({ code }) => code === "pruning" || code === "aggregateToolResultTruncation",
+-        )
+-          ? previous
+-          : undefined;
++      const previousRequest = matchMeasuredRequestContext(previous, request);
+       const pressure = await contextGuards.checkMidTurnPrecheck({
+         context: args[1],
+         fixedTokenPressure: args[3],
+diff --git a/src/agents/embedded-agent-runner/run/preemptive-compaction.fixed-cost.test.ts b/src/agents/embedded-agent-runner/run/preemptive-compaction.fixed-cost.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7a2cfb8444af0208242b6980be1eca1db2d0bfb
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/preemptive-compaction.fixed-cost.test.ts
+@@ -0,0 +1,67 @@
++import { describe, expect, it } from "vitest";
++import {
++  createPromptCacheRequestObserver,
++  matchMeasuredRequestContext,
++} from "../prompt-cache-request-observer.js";
++import { resolveProjectedRequestPressure } from "./preemptive-compaction.js";
++
++const model = { provider: "openai", id: "measured-model", api: "openai-responses" } as const;
++const previousUsage = { state: "available", promptTokens: 188_883, totalTokens: 190_030 } as const;
++const user = { role: "user" as const, content: "Inspect the five records.", timestamp: 1 };
++const tool = (description: string) => ({
++  name: "read",
++  description,
++  parameters: { type: "object", properties: { path: { type: "string" } } },
++});
++const tail = [6_726, 13_743, 6_767, 13_833, 50_687].map((length, i) => ({
++  role: "toolResult" as const,
++  toolName: "read",
++  toolCallId: `r-${i}`,
++  isError: false,
++  timestamp: i + 2,
++  content: [{ type: "text" as const, text: "x".repeat(length) }],
++}));
++
++describe("provider-measured fixed cost before the next request", () => {
++  it.each(["same", "changed system", "changed tool", "unavailable usage"] as const)(
++    "uses only the current measured prefix (%s)",
++    async (variation) => {
++      const observer = createPromptCacheRequestObserver(
++        { sessionId: `fixed-cost-${variation}`, streamStrategy: "test" },
++        () => {},
++      );
++      const first = {
++        systemPrompt: "s".repeat(45_000),
++        tools: [tool("Read record fields.")],
++        messages: [user],
++      };
++      await observer.onModelRequest(model, first);
++      observer.onModelUsage({
++        contextUsage: variation === "unavailable usage" ? { state: "unavailable" } : previousUsage,
++      });
++      const next = {
++        systemPrompt: variation === "changed system" ? "Instructions changed." : first.systemPrompt,
++        tools:
++          variation === "changed tool" ? [tool("Read a different record schema.")] : first.tools,
++        messages: [user, ...tail],
++      };
++      const request = await observer.onModelRequest(model, next);
++      const previousRequest = matchMeasuredRequestContext(observer.getContextUsage(), request);
++      const result = resolveProjectedRequestPressure({
++        context: next,
++        previousRequest,
++        contextTokenBudget: 272_000,
++        reserveTokens: 20_000,
++      });
++      if (variation === "same") {
++        expect(result.pressureSource).toBe("provider_context_usage");
++        expect(result.estimatedPromptTokens).toBeGreaterThan(190_030);
++        expect(result.estimatedPromptTokens).toBeLessThan(252_000);
++        expect(result.route).toBe("fits");
++      } else {
++        expect(previousRequest).toBeUndefined();
++        expect(result.pressureSource).toBe("transcript_estimate");
++      }
++    },
++  );
++});
+diff --git a/src/agents/embedded-agent-runner/run/preemptive-compaction.test.ts b/src/agents/embedded-agent-runner/run/preemptive-compaction.test.ts
+index a28d62d088bc7cbd64a4736646fc060e736d8bd3..6d420aafe8d6c633fe3ab4fefab0ffb5b7bff7e1 100644
+--- a/src/agents/embedded-agent-runner/run/preemptive-compaction.test.ts
++++ b/src/agents/embedded-agent-runner/run/preemptive-compaction.test.ts
+@@ -638,11 +638,7 @@ describe("preemptive-compaction", () => {
+     expect(withTools.overflowTokens).toBeGreaterThan(0);
+   });
+ 
+-  it("does not double-count tool schema tokens when a provider boundary is available", () => {
+-    // The provider boundary totalTokens already includes the tool schemas from
+-    // its request. Adding toolSchemaTokens again would over-count an unchanged
+-    // catalog. This test verifies the fix: when a provider boundary exists,
+-    // toolSchemaTokens are not added on top of the boundary total.
++  it("includes current tool schemas when persisted usage has no catalog identity", () => {
+     const providerTotal = 100_000;
+     const messages = [
+       makeProviderAssistant({ promptTokens: 80_000, totalTokens: providerTotal }),
+@@ -669,8 +665,10 @@ describe("preemptive-compaction", () => {
+       toolSchemaTokens,
+     });
+ 
+-    // With a provider boundary, tool schema tokens must not inflate the estimate.
+-    expect(withToolSchema.estimatedPromptTokens).toBe(withoutToolSchema.estimatedPromptTokens);
++    expect(withToolSchema.estimatedPromptTokens).toBe(
++      withoutToolSchema.estimatedPromptTokens + toolSchemaTokens,
++    );
++    expect(withToolSchema.route).not.toBe("fits");
+     expect(withToolSchema.pressureSource).toBe("provider_context_usage");
+   });
+ 
+diff --git a/src/agents/embedded-agent-runner/run/preemptive-compaction.ts b/src/agents/embedded-agent-runner/run/preemptive-compaction.ts
+index 3969fb506060687da3ce3a2f822fd4c9eaab7f52..1628da1c469a7cc03bedf8e83f8e55ab32d9a028 100644
+--- a/src/agents/embedded-agent-runner/run/preemptive-compaction.ts
++++ b/src/agents/embedded-agent-runner/run/preemptive-compaction.ts
+@@ -169,9 +169,9 @@ function estimateTranscriptBoundaryTokenPressure(
+     estimatedPromptTokens:
+       (measuredTokens ?? 0) +
+       Math.ceil(locallyEstimatedTokens * SAFETY_MARGIN) +
+-      // A saved replay prefix does not bind today's tool definitions. Reserve
+-      // their current size even when covered conversation usage is measured.
+-      (boundary && !replay ? 0 : toolSchemaTokens),
++      // A persisted usage total has no identity for today's tool catalog.
++      // The live, matched-request path above already accounts for unchanged tools.
++      toolSchemaTokens,
+     source:
+       measuredTokens !== undefined
+         ? "provider_context_usage"

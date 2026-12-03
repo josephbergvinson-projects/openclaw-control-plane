@@ -1,0 +1,224 @@
+diff --git a/packages/worker-runtime/src/worker-task-error.ts b/packages/worker-runtime/src/worker-task-error.ts
+index 38ec5e41e6613e7657b11324af6d246af0b928d5..cc3132a6edc5b4499860b40a75381a0982fc421e 100644
+--- a/packages/worker-runtime/src/worker-task-error.ts
++++ b/packages/worker-runtime/src/worker-task-error.ts
+@@ -41,18 +41,26 @@ export function workerTaskRetirementError(taskError: Error | undefined, failure:
+ export function workerTaskTimeoutError(
+   exchange: { name: string; sent: boolean } | undefined,
+   workerUrl: URL,
++  phase: "queued" | "preparation" | "host-callback" | "worker-pending",
+ ): WorkerTaskError {
++  // URLs may contain private directories, query parameters, or inline worker source.
++  const worker =
++    workerUrl.protocol === "file:"
++      ? workerUrl.pathname
++          .split("/")
++          .at(-1)
++          ?.replace(/[^a-zA-Z0-9._-]/g, "_")
++          .slice(0, 96) || "worker"
++      : `${workerUrl.protocol.slice(0, 32)} worker`;
+   let callback = exchange?.sent === false ? exchange.name : undefined;
+   if (callback === "unknown") {
+-    callback =
+-      workerUrl.protocol === "file:"
+-        ? workerUrl.pathname.split("/").at(-1)?.slice(0, 96) || "worker"
+-        : `${workerUrl.protocol} worker`;
++    callback = worker;
+   }
++  const detail = ` (worker: ${worker}; phase: ${phase})`;
+   const error = new WorkerTaskError(
+-    callback
++    (callback
+       ? `worker task timed out waiting for host callback ${callback}`
+-      : "worker task timed out",
++      : "worker task timed out") + detail,
+     "timeout",
+   );
+   if (callback) {
+diff --git a/packages/worker-runtime/src/worker-task-pool-core.ts b/packages/worker-runtime/src/worker-task-pool-core.ts
+index a4ad410576f18ddb6f55547ca304215756596815..a204cd69cfb5dba730b052f0f14a9c2be40ea99c 100644
+--- a/packages/worker-runtime/src/worker-task-pool-core.ts
++++ b/packages/worker-runtime/src/worker-task-pool-core.ts
+@@ -617,7 +617,17 @@ export class WorkerTaskPoolCore<Input, Output> {
+     if (task.done) {
+       return;
+     }
+-    this.cancel(task, workerTaskTimeoutError(task.exchange, this.options.workerUrl));
++    // Snapshot before cancellation clears task state. Prepared input does not prove
++    // worker execution (or any provider request) has started.
++    const phase =
++      task.exchange?.sent === false
++        ? "host-callback"
++        : task.startedAt === undefined
++          ? "queued"
++          : task.preparedAt === undefined
++            ? "preparation"
++            : "worker-pending";
++    this.cancel(task, workerTaskTimeoutError(task.exchange, this.options.workerUrl, phase));
+   };
+ 
+   private cancel(task: Task<Input, Output>, error: Error): void {
+diff --git a/packages/worker-runtime/src/worker-task-pool-owned.ts b/packages/worker-runtime/src/worker-task-pool-owned.ts
+index 5a719edfbe081ba0013735018c74a3bd6fda8dc2..10cba8847aea1e874205aa7bd105af799b6596b6 100644
+--- a/packages/worker-runtime/src/worker-task-pool-owned.ts
++++ b/packages/worker-runtime/src/worker-task-pool-owned.ts
+@@ -14,7 +14,7 @@ export function createWorkerHostExchange<Input, Output>(
+   task: Task<Input, Output>,
+   request: unknown,
+ ): NonNullable<Task<Input, Output>["exchange"]> {
+-  const name = isRecord(request) ? (request.kind ?? request.type) : request;
++  const name = isRecord(request) ? (request.kind ?? request.type) : undefined;
+   return (task.exchange = {
+     id: ++task.exchangeSequence,
+     // Retain only a bounded operation label, never callback payloads or paths.
+diff --git a/src/infra/worker-task-pool.preparation.test.ts b/src/infra/worker-task-pool.preparation.test.ts
+index 45b551359ac404574c7f052022a2d5c78dc0cbe9..18cc87ebc07e92c13e698946ce8f758c55f2a6fc 100644
+--- a/src/infra/worker-task-pool.preparation.test.ts
++++ b/src/infra/worker-task-pool.preparation.test.ts
+@@ -71,6 +71,51 @@ function createPool(options: Partial<WorkerTaskPoolOptions<string>> = {}) {
+   return pool;
+ }
+ 
++it.each([
++  {
++    url: "file:///private-directory/prep%0Aworker.js?private-query#private-fragment",
++    label: "prep_0Aworker.js",
++  },
++  {
++    url: `file:///private-directory/${"w".repeat(128)}.js?private-query#private-fragment`,
++    label: "w".repeat(96),
++  },
++  {
++    url: "data:text/javascript,private-inline-source?private-query#private-fragment",
++    label: "data: worker",
++  },
++])("reports a bounded module label during held preparation ($label)", async ({ url, label }) => {
++  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
++  const pool = createPool({ workerUrl: new URL(url) });
++  const preparation = createDeferredCore<string>();
++  const consumed = vi.fn();
++  const result = pool.run(() => preparation.promise, {
++    timeoutMs: 10,
++    onInputConsumed: consumed,
++  });
++  const outcome = result.catch((error: unknown) => error);
++  try {
++    await vi.advanceTimersByTimeAsync(10);
++    expect(await outcome).toMatchObject({
++      name: "WorkerTaskError",
++      code: "timeout",
++      message: `worker task timed out (worker: ${label}; phase: preparation)`,
++    });
++    expect(workers).toHaveLength(0);
++    expect(consumed).not.toHaveBeenCalled();
++    expect(pool.getSnapshot().pendingTasks).toBe(1);
++    preparation.resolve("private-input");
++    await pool.close();
++    expect(consumed).toHaveBeenCalledOnce();
++    expect(workers).toHaveLength(0);
++    expect(pool.getSnapshot().pendingTasks).toBe(0);
++  } finally {
++    preparation.resolve("private-input");
++    await pool.close();
++    vi.useRealTimers();
++  }
++});
++
+ it.each([
+   {
+     budget: "pool pending tasks",
+diff --git a/src/infra/worker-task-pool.retained.test.ts b/src/infra/worker-task-pool.retained.test.ts
+index 02f5668a98ebc5e4319e1f205fecb345212bda3e..a7aed96aff93311f7e2f77fc30f1a2afacbc1bc8 100644
+--- a/src/infra/worker-task-pool.retained.test.ts
++++ b/src/infra/worker-task-pool.retained.test.ts
+@@ -376,7 +376,9 @@ it("enforces the existing task deadline while the caller cannot run timers and j
+   const successor = pool.startTask({ retain: "successor" }, {});
+   try {
+     serviceUntil(blocked, barrier.entered);
+-    expect(() => read(blocked)).toThrow("worker task timed out");
++    expect(() => read(blocked)).toThrow(
++      "worker task timed out (worker: worker-task-pool.resources.test-support.ts; phase: worker-pending)",
++    );
+     read(blocked.release());
+     const reply = read(successor);
+     expect(reply.keys).toEqual(["successor"]);
+diff --git a/src/infra/worker-task-pool.test-support.ts b/src/infra/worker-task-pool.test-support.ts
+index 6830a6403c662cf27c2d7775c4c896910ef2f26e..6b0a66d65619dd03d57de6f230d563e42fcc27a6 100644
+--- a/src/infra/worker-task-pool.test-support.ts
++++ b/src/infra/worker-task-pool.test-support.ts
+@@ -10,6 +10,7 @@ export type PoolFixtureInput = {
+   readEngineSelection?: boolean;
+   exchanges?: number;
+   opaqueRequest?: boolean;
++  rawRequest?: boolean;
+   consumeInput?: boolean;
+   notifications?: number;
+   counters?: SharedArrayBuffer;
+@@ -47,10 +48,11 @@ async function runFixture(input: unknown, channel?: WorkerTaskChannel) {
+   if (input.exchanges && channel) {
+     channel.consumeInput();
+     for (let index = 0; index < Number(input.exchanges); index++) {
+-      const response = await channel.request({
+-        kind: input.opaqueRequest ? undefined : "fixture-exchange",
+-        label: input.label,
+-      });
++      const response = await channel.request(
++        input.rawRequest
++          ? "synthetic-private-request"
++          : { kind: input.opaqueRequest ? undefined : "fixture-exchange", label: input.label },
++      );
+       if (response.input instanceof ArrayBuffer) {
+         input.buffer = response.input;
+       }
+diff --git a/src/infra/worker-task-pool.test.ts b/src/infra/worker-task-pool.test.ts
+index 4e245496c27dee2aa508a34bea8f7e38139b8b6f..333fef7afbb4092da318a6327dfb59c3e2d57875 100644
+--- a/src/infra/worker-task-pool.test.ts
++++ b/src/infra/worker-task-pool.test.ts
+@@ -71,7 +71,7 @@ it("rotates after native exit while preserving queued order, deadlines, and CPU
+     return { label: "next" };
+   }, {});
+   const expiry = expect(pool.run({ label: "expired" }, { timeoutMs: 20 })).rejects.toThrow(
+-    "timed out",
++    `worker task timed out (worker: ${path.basename(workerUrl.pathname)}; phase: queued)`,
+   );
+   const rotation = pool.rotate();
+   expect(pool.rotate()).toBe(rotation);
+@@ -266,13 +266,14 @@ it("keeps host cancellation callbacks in the admitted caller context", async ()
+ });
+ 
+ it.each([
+-  { replies: [], deadline: 1_000, opaqueRequest: false },
+-  { replies: [1_000], deadline: 1_000, opaqueRequest: false },
+-  { replies: [50, 1_000], deadline: 950, opaqueRequest: false },
+-  { replies: [], deadline: 1_000, opaqueRequest: true },
++  { replies: [], deadline: 1_000, opaqueRequest: false, rawRequest: false },
++  { replies: [1_000], deadline: 1_000, opaqueRequest: false, rawRequest: false },
++  { replies: [50, 1_000], deadline: 950, opaqueRequest: false, rawRequest: false },
++  { replies: [], deadline: 1_000, opaqueRequest: true, rawRequest: false },
++  { replies: [], deadline: 1_000, opaqueRequest: false, rawRequest: true },
+ ])(
+-  "keeps the caller deadline through host waits with $replies replies (opaque=$opaqueRequest)",
+-  async ({ replies, deadline, opaqueRequest }) => {
++  "keeps the caller deadline through host waits with $replies replies (opaque=$opaqueRequest raw=$rawRequest)",
++  async ({ replies, deadline, opaqueRequest, rawRequest }) => {
+     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+     const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+     const pool = createPool({ idleTimeoutMs: 0 });
+@@ -282,7 +283,7 @@ it.each([
+     );
+     const signals: AbortSignal[] = [];
+     const result = pool.run(
+-      { label: "deadline", exchanges: replies.length + 1, opaqueRequest },
++      { label: "deadline", exchanges: replies.length + 1, opaqueRequest, rawRequest },
+       {
+         timeoutMs: 1_000,
+         onRequest: (_value, { signal }) => {
+@@ -309,7 +310,7 @@ it.each([
+       expect(signals.at(-1)?.aborted).toBe(true);
+       expect(signals.at(-1)?.reason).toMatchObject({ code: "timeout" });
+       expect(warning).toHaveBeenCalledExactlyOnceWith(
+-        `worker task timed out waiting for host callback ${opaqueRequest ? path.basename(workerUrl.pathname) : "fixture-exchange"}`,
++        `worker task timed out waiting for host callback ${opaqueRequest || rawRequest ? path.basename(workerUrl.pathname) : "fixture-exchange"} (worker: ${path.basename(workerUrl.pathname)}; phase: host-callback)`,
+         { code: "WORKER_HOST_CALLBACK_TIMEOUT" },
+       );
+       expect(await outcome).toEqual([

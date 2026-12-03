@@ -1,0 +1,173 @@
+diff --git a/docs/channels/discord/messaging.md b/docs/channels/discord/messaging.md
+index e4c4bee3722791bf51b59ca64c22c6a29addb423..6bfaf8f8e5bac819c5b4aac397854c4acdeae150 100644
+--- a/docs/channels/discord/messaging.md
++++ b/docs/channels/discord/messaging.md
+@@ -30,6 +30,12 @@ During recovery, native bot mentions sent within the last 15 minutes take priori
+ over other pending messages. An active claim or retry backoff can still delay them.
+ Ambient messages remain queued and pass through normal preflight and history recording.
+ 
++Message-tool history reads preserve Discord's newest-to-oldest order. A full page
++can include `nextBefore` for older history, `nextAfter` for newer history, or both
++for an `around` read. These are possible continuation anchors, not a guarantee
++that another message exists; pass one as `before` or `after` on a subsequent read.
++Exact `messageId` reads do not return history cursors.
++
+ ## Message behavior
+ 
+ <AccordionGroup>
+diff --git a/extensions/discord/src/actions/runtime.messaging.messages.test.ts b/extensions/discord/src/actions/runtime.messaging.messages.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b96263c91a382b29fddf4f9fdb76fe1a7d216ed6
+--- /dev/null
++++ b/extensions/discord/src/actions/runtime.messaging.messages.test.ts
+@@ -0,0 +1,130 @@
++import type { APIMessage } from "discord-api-types/v10";
++import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { fetchMessageDiscord, readMessagesDiscord } from "../send.js";
++import { handleDiscordAction } from "./runtime.js";
++
++vi.mock("../send.js", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("../send.js")>()),
++  fetchChannelInfoDiscord: vi.fn(async () => ({ id: "222", type: 0, guild_id: "111" })),
++  fetchGuildInfoDiscord: vi.fn(async () => ({ id: "111", name: "Fixture" })),
++  readMessagesDiscord: vi.fn(),
++  fetchMessageDiscord: vi.fn(),
++}));
++
++const cfg: OpenClawConfig = {
++  channels: {
++    discord: {
++      token: "test-token",
++      groupPolicy: "allowlist",
++      guilds: { "111": { channels: { "222": { enabled: true } } } },
++    },
++  },
++};
++
++function message(id: string): APIMessage {
++  return {
++    id,
++    channel_id: "222",
++    content: "source",
++    timestamp: "2026-01-15T10:00:00.000Z",
++    edited_timestamp: null,
++    tts: false,
++    mention_everyone: false,
++    mentions: [],
++    mention_roles: [],
++    attachments: [],
++    embeds: [],
++    pinned: false,
++    type: 0,
++    author: {
++      id: "200000000000000001",
++      username: "fixture",
++      discriminator: "0",
++      avatar: null,
++      global_name: null,
++    },
++  };
++}
++
++beforeEach(() => vi.clearAllMocks());
++
++describe("Discord history page continuations", () => {
++  it.each([
++    {
++      name: "after",
++      params: { after: "100000000000000000", limit: 3 },
++      count: 3,
++      expected: { nextAfter: "100000000000000003" },
++    },
++    {
++      name: "before",
++      params: { before: "100000000000000004", limit: 3 },
++      count: 3,
++      expected: { nextBefore: "100000000000000001" },
++    },
++    {
++      name: "latest with the default limit",
++      params: {},
++      count: 50,
++      expected: { nextBefore: "100000000000000001" },
++    },
++    {
++      name: "latest with a clamped limit",
++      params: { limit: 200 },
++      count: 100,
++      expected: { nextBefore: "100000000000000001" },
++    },
++    {
++      name: "around with an extra centered result",
++      params: { around: "100000000000000002", limit: 2 },
++      count: 3,
++      expected: {
++        nextBefore: "100000000000000001",
++        nextAfter: "100000000000000003",
++      },
++    },
++    { name: "short", params: { limit: 3 }, count: 2, expected: {} },
++    { name: "empty", params: { limit: 3 }, count: 0, expected: {} },
++  ])(
++    "offers only possible history continuations for a $name page",
++    async ({ params, count, expected }) => {
++      const messages = Array.from({ length: count }, (_, index) =>
++        message(String(100000000000000000n + BigInt(count - index))),
++      );
++      vi.mocked(readMessagesDiscord).mockResolvedValueOnce(messages);
++      const result = await handleDiscordAction(
++        { action: "readMessages", channelId: "222", ...params },
++        cfg,
++      );
++      expect(readMessagesDiscord).toHaveBeenCalledTimes(1);
++      expect(fetchMessageDiscord).not.toHaveBeenCalled();
++      expect(result.details).toMatchObject({ ok: true, channelId: "222", messages, ...expected });
++      for (const key of ["nextBefore", "nextAfter"] as const) {
++        if (!(key in expected)) {
++          expect(result.details).not.toHaveProperty(key);
++        }
++      }
++      expect(result.details).not.toHaveProperty("hasMore");
++      expect(result.details).not.toHaveProperty("complete");
++    },
++  );
++
++  it("keeps exact message reads separate from history pagination", async () => {
++    vi.mocked(fetchMessageDiscord).mockResolvedValueOnce(message("100000000000000002"));
++    const result = await handleDiscordAction(
++      {
++        action: "readMessages",
++        channelId: "222",
++        messageId: "100000000000000002",
++        limit: 1,
++        after: "100000000000000000",
++      },
++      cfg,
++    );
++    expect(fetchMessageDiscord).toHaveBeenCalledTimes(1);
++    expect(readMessagesDiscord).not.toHaveBeenCalled();
++    expect(result.details).not.toHaveProperty("nextBefore");
++    expect(result.details).not.toHaveProperty("nextAfter");
++  });
++});
+diff --git a/extensions/discord/src/actions/runtime.messaging.messages.ts b/extensions/discord/src/actions/runtime.messaging.messages.ts
+index 4062d0b296cfb64acd0bd1ad96d4cf4a711d9892..bc3b47357f05cafc0515c38d2c3d034db70b15d1 100644
+--- a/extensions/discord/src/actions/runtime.messaging.messages.ts
++++ b/extensions/discord/src/actions/runtime.messaging.messages.ts
+@@ -108,10 +108,15 @@ export async function handleDiscordMessageManagementAction(ctx: DiscordMessaging
+             ),
+           ]
+         : await discordMessagingActionRuntime.readMessagesDiscord(channelId, query, ctx.withOpts());
++      // Discord returns newest first. A full page offers possible continuations,
++      // not proof of more history; around may return one extra centered message.
++      const pageFull = !messageId && messages.length >= Math.min(query.limit ?? 50, 100);
+       return jsonResult({
+         ok: true,
+         channelId,
+         messages: messages.map((message) => ctx.normalizeMessage(message)),
++        ...(pageFull && !query.after ? { nextBefore: messages.at(-1)?.id } : {}),
++        ...(pageFull && (query.after || query.around) ? { nextAfter: messages[0]?.id } : {}),
+       });
+     }
+     case "editMessage": {
