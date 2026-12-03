@@ -23,14 +23,14 @@ the effective selection.
 
 | Setting | Value and purpose |
 |---|---|
-| Main model | `openai/gpt-6-astra`, OpenClaw runtime, no automatic fallback. |
+| Main model | `openai/gpt-6.2-astra`, OpenClaw runtime, no automatic fallback. |
 | Main reasoning | `xhigh` for ordinary turns; supported conversation/task choices can override the defaults. |
 | Fast mode | Global default `false`; inline, session and per-agent overrides take precedence. |
 | Subagents | Delegation guidance is `suggest`; the configured child default is GPT-6 Astra/`xhigh`. Supported task overrides and native precedence below still apply. Limits remain eight concurrent subagents and four main runs. |
 | Scheduled inference | This example selects GPT-6 Astra/`xhigh` in the separately owned heartbeat and dreaming fields. Saved agent-turn payloads retain their own selections; pure command jobs need no scheduler model. |
 | Interactive helpers | This example explicitly selects GPT-6 Astra/`xhigh` for active memory. Utility calls use GPT-6 Astra and inherit its configured effort unless overridden. |
 | Image understanding | GPT-6 Astra in `imageModel`, separate from image generation. |
-| Image generation | `openai/gpt-image-2.5-flare` in `mediaModels.image`. |
+| Image generation | `openai/gpt-image-2.6-flare` in `mediaModels.image`. |
 | Bootstrap sizes | 180,000 characters per file and 400,000 total. These are loader limits, not a model's token window. |
 | Compaction | Safeguard mode, strict identifier preservation, 48,000 recent tokens, six recent turns, explicit `low` summary effort, quality guard with one retry. |
 | Compaction trigger | Native context pressure and overflow recovery; the optional active-transcript byte threshold is unset. |

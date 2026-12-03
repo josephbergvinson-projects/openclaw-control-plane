@@ -81,7 +81,7 @@ useful team participation and authenticated operator authority. Its
 [SOUL](../examples/company-workspace/SOUL.md) and
 [WRITING](../examples/company-workspace/WRITING.md) point to the maintained shared
 style without importing a private USER profile or personal memory.
-Its [TOOLS](../examples/company-workspace/TOOLS.md) describes capability-aware
+Its [tools reference](../examples/company-workspace/runbook/tools-reference.md) describes capability-aware
 retrieval. These are optional examples, not an automatically activated agent.
 Adapt the guild and operator identifiers, source bindings and available tools.
 

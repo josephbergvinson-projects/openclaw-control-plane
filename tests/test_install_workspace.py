@@ -50,7 +50,7 @@ class WorkspaceInstallTests(unittest.TestCase):
         self.assertTrue((self.destination / "scripts/operator_contract.py").is_file())
         config = json.loads((self.destination / "config/openclaw.json").read_text())
         self.assertEqual(str(self.destination), config["agents"]["defaults"]["workspace"])
-        self.assertEqual("openai/gpt-image-2.5-flare", config["agents"]["defaults"]["mediaModels"]["image"]["primary"])
+        self.assertEqual("openai/gpt-image-2.6-flare", config["agents"]["defaults"]["mediaModels"]["image"]["primary"])
         compaction = config["agents"]["defaults"]["compaction"]
         self.assertEqual(300, compaction["timeoutSeconds"])
         self.assertEqual((48000, 6, "low"),
@@ -118,11 +118,11 @@ class WorkspaceInstallTests(unittest.TestCase):
         files = INSTALLER.make_plan(self.destination)
         config = json.loads(files[Path("config/openclaw.json")][0])
         defaults = config["agents"]["defaults"]
-        model = "openai/gpt-6-astra"
+        model = "openai/gpt-6.2-astra"
         self.assertEqual({"primary": model, "fallbacks": []}, defaults["model"])
         self.assertEqual({"primary": model, "fallbacks": []}, defaults["imageModel"])
-        self.assertEqual(["openai/gpt-6.1-sol", model], defaults["modelPolicy"]["allow"])
-        self.assertEqual([model], list(defaults["models"]))
+        self.assertEqual(["openai/gpt-6.1-sol", "openai/gpt-6-astra", model], defaults["modelPolicy"]["allow"])
+        self.assertEqual(["openai/gpt-6-astra", model], list(defaults["models"]))
         self.assertEqual("xhigh", defaults["thinkingDefault"])
         self.assertEqual("xhigh", defaults["models"][model]["params"]["thinking"])
         self.assertEqual("openclaw", defaults["models"][model]["agentRuntime"]["id"])
@@ -149,8 +149,15 @@ class WorkspaceInstallTests(unittest.TestCase):
         self.assertEqual("https://chatgpt.com/backend-api", provider["baseUrl"])
         self.assertEqual("openai-chatgpt-responses", provider["api"])
         self.assertNotIn("apiKey", provider)
-        self.assertEqual(1, len(provider["models"]))
-        model = provider["models"][0]
+        by_id = {row["id"]: row for row in provider["models"]}
+        self.assertEqual({"gpt-6.1-sol", "gpt-6.2-astra"}, set(by_id))
+        primary = by_id["gpt-6.2-astra"]
+        self.assertEqual(provider["api"], primary["api"])
+        self.assertEqual(["text", "image"], primary["input"])
+        self.assertEqual((872000, 272000), (primary["contextWindow"], primary["contextTokens"]))
+        self.assertEqual("xhigh", primary["compat"]["reasoningEffortMap"]["xhigh"])
+        self.assertIn("ultra", primary["compat"]["supportedReasoningEfforts"])
+        model = by_id["gpt-6.1-sol"]
         self.assertEqual("gpt-6.1-sol", model["id"])
         self.assertEqual("openai-chatgpt-responses", model["api"])
         self.assertEqual(["text", "image"], model["input"])

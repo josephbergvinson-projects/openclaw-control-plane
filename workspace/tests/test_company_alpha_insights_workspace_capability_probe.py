@@ -11,9 +11,9 @@ from pathlib import Path
 
 from routing_test_support import fixture_root
 ROOT = fixture_root()
-SCRIPT = ROOT / "scripts" / 'company_alpha_gigabrain_capability_probe.py'
+SCRIPT = ROOT / "scripts" / 'company_alpha_insights_workspace_capability_probe.py'
 SPEC = importlib.util.spec_from_file_location(
-    'company_alpha_gigabrain_capability_probe',
+    'company_alpha_insights_workspace_capability_probe',
     SCRIPT,
 )
 assert SPEC is not None and SPEC.loader is not None
@@ -45,13 +45,13 @@ def route_loader() -> tuple[str, Path]:
 
 def credential_loader(_path: Path) -> dict[str, str]:
     return {
-        'COMPANY_ALPHA_GIGABRAIN_METABASE_URL': probe_module.EXPECTED_ORIGIN,
-        'COMPANY_ALPHA_GIGABRAIN_METABASE_USER': TEST_IDENTITY,
-        'COMPANY_ALPHA_GIGABRAIN_METABASE_PASSWORD': "private-password",
+        'COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_URL': probe_module.EXPECTED_ORIGIN,
+        'COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_USER': TEST_IDENTITY,
+        'COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_PASSWORD': "private-password",
     }
 
 
-class CompanyAlphaGigabrainCapabilityProbeTests(unittest.TestCase):
+class CompanyAlphaInsightsWorkspaceCapabilityProbeTests(unittest.TestCase):
     def test_exact_identity_probe_compares_full_identities_without_emitting_them(
         self,
     ) -> None:
@@ -539,7 +539,7 @@ class CompanyAlphaGigabrainCapabilityProbeTests(unittest.TestCase):
 
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
         self.assertEqual(credential_path, probe_module.DEFAULT_ENV_FILE)
-        self.assertNotEqual(digest, hashlib.sha256(b"company-alpha-gigabrain").hexdigest())
+        self.assertNotEqual(digest, hashlib.sha256(b"company-alpha-insights-workspace").hexdigest())
 
     def test_registry_status_and_mechanics_expose_bounded_read_modes(self) -> None:
         registry = json.loads(
@@ -579,7 +579,7 @@ class CompanyAlphaGigabrainCapabilityProbeTests(unittest.TestCase):
         self.assertIn("Synthetic", readiness["evidence"])
         self.assertNotIn(TEST_IDENTITY, json.dumps(readiness, sort_keys=True))
 
-        helper_source = (ROOT / "scripts/company_alpha_gigabrain_capability_probe.py").read_text()
+        helper_source = (ROOT / "scripts/company_alpha_insights_workspace_capability_probe.py").read_text()
         self.assertIn('"--metadata"', helper_source)
         self.assertIn('"--query-card"', helper_source)
 

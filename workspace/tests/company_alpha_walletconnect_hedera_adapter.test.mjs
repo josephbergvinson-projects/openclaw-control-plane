@@ -13,7 +13,7 @@ import {
 const ORIGIN = "https://dev.company-alpha.example.invalid";
 const CHAIN_ID = "hedera:testnet";
 const ACCOUNT_ID = operatorBinding("services.wallets.hedera_testnet.account_id");
-const CONTRACT_ID = "0.0.19264";
+const CONTRACT_ID = "0.0.9000002";
 const TRANSACTION_ID = `${ACCOUNT_ID}@1787932000.123456789`;
 const MIRROR_TRANSACTION_ID = `${ACCOUNT_ID}-1787932000-123456789`;
 const PAIRING_URI = `wc:${"a".repeat(64)}@2?relay-protocol=irn&symKey=${"b".repeat(64)}`;
@@ -260,7 +260,7 @@ function runtimeFixture({
           account: ACCOUNT_ID,
           balance: balanceReads === 1 ? "1000000000" : "899000000",
           tokens: [{
-            token_id: "0.0.1183558",
+            token_id: "0.0.9000003",
             balance: balanceReads === 1 ? "1000" : "50001000",
           }],
         }],
@@ -289,7 +289,7 @@ function runtimeFixture({
           }],
           token_transfers: [{
             account: ACCOUNT_ID,
-            token_id: "0.0.1183558",
+            token_id: "0.0.9000003",
             amount: "50000000",
             is_approval: false,
           }],
@@ -397,7 +397,7 @@ test("adapter pairs, signs, settles, and closes one request", async () => {
   assert.equal(settlement.contract_result.contract_id, CONTRACT_ID);
   assert.equal(settlement.deltas.hbar_tinybar, "-101000000");
   assert.deepEqual(settlement.deltas.tokens, [{
-    token_id: "0.0.1183558",
+    token_id: "0.0.9000003",
     amount: "50000000",
   }]);
   assert.deepEqual(close, {

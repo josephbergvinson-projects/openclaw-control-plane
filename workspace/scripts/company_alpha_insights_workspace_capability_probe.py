@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-'Read-only exact-identity and saved-question access for CompanyAlpha Gigabrain.'
+'Read-only exact-identity and saved-question access for CompanyAlpha Insights Workspace.'
 
 from __future__ import annotations
 
@@ -40,26 +40,26 @@ except ModuleNotFoundError:  # Direct execution from scripts/.
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_PATH = ROOT / "registry" / "integration_routes.json"
-ROUTE_ID = 'company-alpha-gigabrain-metabase-api'
-SYSTEM_ID = 'company-alpha-gigabrain'
+ROUTE_ID = 'company-alpha-insights-workspace-metabase-api'
+SYSTEM_ID = 'company-alpha-insights-workspace'
 CREDENTIAL_HANDLE_ID = 'metabase.company_alpha.api'
-SCHEMA = 'openclaw.company-alpha-gigabrain-metabase-probe.v1'
-READ_SCHEMA = 'openclaw.company-alpha-gigabrain-metabase-read.v1'
+SCHEMA = 'openclaw.company-alpha-insights-workspace-metabase-probe.v1'
+READ_SCHEMA = 'openclaw.company-alpha-insights-workspace-metabase-read.v1'
 CANONICAL_USERNAME = _operator_binding("identifiers.host_user")
 CANONICAL_HOME = Path(_operator_binding('paths.host_home'))
 DEFAULT_ENV_FILE = Path(
-    _operator_binding('paths.routing_company_alpha_gigabrain_metabase_env')
+    _operator_binding('paths.routing_company_alpha_insights_workspace_metabase_env')
 )
 EXPECTED_ORIGIN = _operator_binding('services.company_alpha_analytics.origin')
-USER_AGENT = 'OpenClaw-CompanyAlpha-Gigabrain/1.0'
+USER_AGENT = 'OpenClaw-CompanyAlpha-InsightsWorkspace/1.0'
 MAX_ENV_FILE_BYTES = 16 * 1024
 MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024
 MAX_METADATA_RESULTS = 50
 MAX_QUERY_ROWS = 100
 REQUIRED_ENV_KEYS = {
-    'COMPANY_ALPHA_GIGABRAIN_METABASE_URL',
-    'COMPANY_ALPHA_GIGABRAIN_METABASE_USER',
-    'COMPANY_ALPHA_GIGABRAIN_METABASE_PASSWORD',
+    'COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_URL',
+    'COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_USER',
+    'COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_PASSWORD',
 }
 EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
@@ -223,7 +223,7 @@ def load_registered_route_contract() -> tuple[str, Path]:
     if (
         route.get("system") != SYSTEM_ID
         or route.get("required_principal") != 'company-alpha'
-        or route.get("required_account") != 'company-alpha-gigabrain'
+        or route.get("required_account") != 'company-alpha-insights-workspace'
         or route.get("operations") != expected_operations
     ):
         raise ProbeFailure("registry_route_binding_mismatch")
@@ -406,13 +406,13 @@ def open_exact_session(
     credentials = credential_loader(credential_path)
     result["credential_contract_bound"] = True
 
-    origin = credentials['COMPANY_ALPHA_GIGABRAIN_METABASE_URL'].rstrip("/")
+    origin = credentials['COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_URL'].rstrip("/")
     result["endpoint_matches_expected"] = origin == EXPECTED_ORIGIN
     if origin != EXPECTED_ORIGIN:
         raise ProbeFailure("credential_origin_mismatch")
 
     configured_identity = canonical_email(
-        credentials['COMPANY_ALPHA_GIGABRAIN_METABASE_USER']
+        credentials['COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_USER']
     )
     if configured_identity is None:
         raise ProbeFailure("credential_identity_invalid")
@@ -421,8 +421,8 @@ def open_exact_session(
         "POST",
         "/api/session",
         {
-            "username": credentials['COMPANY_ALPHA_GIGABRAIN_METABASE_USER'],
-            "password": credentials['COMPANY_ALPHA_GIGABRAIN_METABASE_PASSWORD'],
+            "username": credentials['COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_USER'],
+            "password": credentials['COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_PASSWORD'],
         },
         None,
     )
@@ -466,8 +466,8 @@ def open_exact_session(
         session_token=session_token,
         provider_identity_sha256=provider_digest,
         private_values=(
-            credentials['COMPANY_ALPHA_GIGABRAIN_METABASE_USER'],
-            credentials['COMPANY_ALPHA_GIGABRAIN_METABASE_PASSWORD'],
+            credentials['COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_USER'],
+            credentials['COMPANY_ALPHA_INSIGHTS_WORKSPACE_METABASE_PASSWORD'],
             provider_identity,
             session_token,
         ),
@@ -731,7 +731,7 @@ def query_saved_card(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='Use the exact read-only CompanyAlpha Gigabrain route'
+        description='Use the exact read-only CompanyAlpha Insights Workspace route'
     )
     parser.add_argument(
         "--json",

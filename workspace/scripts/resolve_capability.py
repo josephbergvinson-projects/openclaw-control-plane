@@ -295,15 +295,15 @@ JIRA_SUCCESS_SIGNAL_FIELDS = frozenset(
     }
 )
 JIRA_PROVIDER_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]*")
-GIGABRAIN_PROBE_ID = 'company-alpha-gigabrain-metabase-api-probe'
-GIGABRAIN_PROBE_ARGV = (
+INSIGHTS_WORKSPACE_PROBE_ID = 'company-alpha-insights-workspace-metabase-api-probe'
+INSIGHTS_WORKSPACE_PROBE_ARGV = (
     _operator_binding('paths.python_binary'),
     "-E",
     "-s",
-    'scripts/company_alpha_gigabrain_capability_probe.py',
+    'scripts/company_alpha_insights_workspace_capability_probe.py',
     "--json",
 )
-GIGABRAIN_SUCCESS_SIGNAL_FIELDS = frozenset(
+INSIGHTS_WORKSPACE_SUCCESS_SIGNAL_FIELDS = frozenset(
     {
         "schema",
         "route",
@@ -1587,19 +1587,19 @@ def exact_probe_argv(preferred: dict[str, Any] | None) -> tuple[str, ...] | None
         ):
             return None
         return PERSONAL_DATA_NEON_PROBE_ARGV
-    elif probe_id == GIGABRAIN_PROBE_ID:
+    elif probe_id == INSIGHTS_WORKSPACE_PROBE_ID:
         if (
             preferred.get("route_id")
-            != 'company-alpha-gigabrain-metabase-api'
-            or preferred.get("system") != 'company-alpha-gigabrain'
+            != 'company-alpha-insights-workspace-metabase-api'
+            or preferred.get("system") != 'company-alpha-insights-workspace'
             or preferred.get("required_principal") != 'company-alpha'
-            or preferred.get("required_account") != 'company-alpha-gigabrain'
+            or preferred.get("required_account") != 'company-alpha-insights-workspace'
             or preferred.get("native_lane_kind") != "supported_cli"
             or preferred.get("probe_safe_lane") != "local-read-network-read"
-            or parsed != GIGABRAIN_PROBE_ARGV
+            or parsed != INSIGHTS_WORKSPACE_PROBE_ARGV
         ):
             return None
-        return GIGABRAIN_PROBE_ARGV
+        return INSIGHTS_WORKSPACE_PROBE_ARGV
     elif probe_id == GOOGLE_SEARCH_CONSOLE_PERSONAL_PROBE_ID:
         if (
             preferred.get("route_id")
@@ -1774,17 +1774,17 @@ def _parse_company_alpha_docs_probe_signal(
     return ("read",), ("docs-read", "docs-search")
 
 
-def _parse_gigabrain_probe_signal(
+def _parse_insights_workspace_probe_signal(
     preferred: dict[str, Any], payload: Any
 ) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     if (
-        exact_probe_argv(preferred) != GIGABRAIN_PROBE_ARGV
+        exact_probe_argv(preferred) != INSIGHTS_WORKSPACE_PROBE_ARGV
         or not isinstance(payload, dict)
-        or set(payload) != GIGABRAIN_SUCCESS_SIGNAL_FIELDS
+        or set(payload) != INSIGHTS_WORKSPACE_SUCCESS_SIGNAL_FIELDS
         or payload.get("schema")
-        != 'openclaw.company-alpha-gigabrain-metabase-probe.v1'
+        != 'openclaw.company-alpha-insights-workspace-metabase-probe.v1'
         or payload.get("route") != preferred.get("route_id")
-        or payload.get("system") != 'company-alpha-gigabrain'
+        or payload.get("system") != 'company-alpha-insights-workspace'
         or payload.get("credential_handle_id") != 'metabase.company_alpha.api'
         or payload.get("endpoint_origin_expected")
         != _operator_binding('services.company_alpha_analytics.origin')
@@ -2551,8 +2551,8 @@ def parse_exact_probe_signal(
         return _parse_personal_data_neon_probe_signal(preferred, payload)
     if probe_id == COMPANY_ALPHA_DOCS_PROBE_ID:
         return _parse_company_alpha_docs_probe_signal(preferred, payload)
-    if probe_id == GIGABRAIN_PROBE_ID:
-        return _parse_gigabrain_probe_signal(preferred, payload)
+    if probe_id == INSIGHTS_WORKSPACE_PROBE_ID:
+        return _parse_insights_workspace_probe_signal(preferred, payload)
     if probe_id == GOOGLE_SEARCH_CONSOLE_PERSONAL_PROBE_ID:
         return _parse_google_search_console_personal_probe_signal(
             preferred, payload
