@@ -1,0 +1,576 @@
+diff --git a/extensions/web-readability/web-content-extractor.runtime.ts b/extensions/web-readability/web-content-extractor.runtime.ts
+index 21d71096dd9d342cf7a8511448fb567c338e9f36..40319c3cac26f3672e8ed75e3a9075850b6f38e7 100644
+--- a/extensions/web-readability/web-content-extractor.runtime.ts
++++ b/extensions/web-readability/web-content-extractor.runtime.ts
+@@ -221,24 +221,48 @@ function declaredImageUrls(value: unknown, base: string): Set<string> {
+   return urls;
+ }
+ 
++const GALLERY_REGION = `section, article, main, [role=main], body, ${PRODUCT_SCOPE}`;
++const NON_PRODUCT_REGION =
++  "aside, nav, footer, header, dialog, [role=navigation], [role=complementary], [role=dialog]";
++const GALLERY_CARD = "figure, li, [role=listitem], [role=group]";
++
++function galleryTerms(value: string | null) {
++  return normalizedLabel(value)
++    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
++    .trim();
++}
++
++function galleryImageUrl(
++  image: Element,
++  card: Element,
++  base: string,
++  pageUrl: string,
++  groupLinks: Element[] = [],
++) {
++  const src = image.getAttribute("src")?.trim();
++  const url = src?.startsWith("#") ? undefined : imageUrl(src, base);
++  const links = [card.closest("a[href]"), ...card.querySelectorAll("a[href]"), ...groupLinks];
++  return url &&
++    links.every((link) => {
++      const href = link?.getAttribute("href");
++      const dest = href && !href.startsWith("#") ? URL.parse(href, base)?.href : pageUrl;
++      return dest === url || dest?.split("#")[0] === pageUrl;
++    })
++    ? url
++    : undefined;
++}
++
+ // The gallery is source evidence, separate from the Product's declared image.
+ // Keep the page's own labels so same-family views remain distinguishable.
+ function labelledGallery(heading: Element | undefined, base: string, pageUrl: string) {
+-  const region = `section, article, main, [role=main], body, ${PRODUCT_SCOPE}`;
+-  const owner = heading?.closest(region);
++  const owner = heading?.closest(GALLERY_REGION);
+   if (!heading || !owner) {
+     return undefined;
+   }
+-  const words = (value: string | null) =>
+-    ` ${normalizedLabel(value)
+-      .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
+-      .trim()} `;
++  const words = (value: string | null) => ` ${galleryTerms(value)} `;
+   const title = words(heading.textContent);
+   const belongs = (element: Element) =>
+-    element.closest(region) === owner &&
+-    !element.closest(
+-      "aside, nav, footer, header, dialog, [role=navigation], [role=complementary], [role=dialog]",
+-    );
++    element.closest(GALLERY_REGION) === owner && !element.closest(NON_PRODUCT_REGION);
+   const options = Array.from(
+     owner.querySelectorAll("input[type=radio][checked], select:not([multiple]) option[selected]"),
+   )
+@@ -257,7 +281,7 @@ function labelledGallery(heading: Element | undefined, base: string, pageUrl: st
+   }
+   const lines = new Set<string>();
+   for (const image of owner.querySelectorAll("img[alt][src]")) {
+-    const card = image.closest("figure, li, [role=listitem], [role=group]");
++    const card = image.closest(GALLERY_CARD);
+     const label = stripInvisibleUnicode(image.getAttribute("alt") ?? "")
+       .trim()
+       .replace(/\s+/gu, " ");
+@@ -271,17 +295,8 @@ function labelledGallery(heading: Element | undefined, base: string, pageUrl: st
+     ) {
+       continue;
+     }
+-    const src = image.getAttribute("src")?.trim();
+-    const url = src?.startsWith("#") ? undefined : imageUrl(src, base);
+-    const links = [card.closest("a[href]"), ...card.querySelectorAll("a[href]")];
+-    if (
+-      !url ||
+-      links.some((link) => {
+-        const href = link?.getAttribute("href");
+-        const dest = href && !href.startsWith("#") ? URL.parse(href, base)?.href : pageUrl;
+-        return dest !== url && dest?.split("#")[0] !== pageUrl;
+-      })
+-    ) {
++    const url = galleryImageUrl(image, card, base, pageUrl);
++    if (!url) {
+       continue;
+     }
+     lines.add(`Gallery image labelled ${JSON.stringify(label)}: ${url}`);
+@@ -292,9 +307,277 @@ function labelledGallery(heading: Element | undefined, base: string, pageUrl: st
+   return [...lines].join("\n") || undefined;
+ }
+ 
++function offerFinishNames(
++  record: Record<string, unknown>,
++  title: string,
++  base: string,
++  pageUrl: string,
++) {
++  const offers = values(record.offers);
++  if (offers.length < 2 || offers.length > 64) {
++    return undefined;
++  }
++  const bySku = new Map<string, string>();
++  for (const offer of offers) {
++    if (
++      !isObject(offer) ||
++      !hasSchemaType(offer, "Offer") ||
++      typeof offer.sku !== "string" ||
++      !offer.sku.trim() ||
++      offer.itemOffered !== undefined ||
++      (offer.name !== undefined &&
++        (typeof offer.name !== "string" || galleryTerms(offer.name) !== title)) ||
++      (offer.url !== undefined &&
++        (typeof offer.url !== "string" || URL.parse(offer.url, base)?.href !== pageUrl))
++    ) {
++      return undefined;
++    }
++    const description = offer.disambiguatingDescription ?? offer.color;
++    if (typeof description !== "string" || !description.trim() || description.length > 192) {
++      return undefined;
++    }
++    const terms = galleryTerms(description);
++    const sku = offer.sku.trim();
++    const previous = bySku.get(sku);
++    if (!terms || (previous !== undefined && previous !== terms)) {
++      return undefined;
++    }
++    bySku.set(sku, terms);
++  }
++  return new Set(bySku.values()).size >= 2 ? [...bySku.values()] : undefined;
++}
++
++const VARIANT_PROPERTIES = [
++  "sku",
++  "mpn",
++  "gtin",
++  "gtin8",
++  "gtin12",
++  "gtin13",
++  "gtin14",
++  "color",
++  "size",
++  "material",
++  "pattern",
++  "isVariantOf",
++  "inProductGroupWithID",
++];
++
++function identifiesSingleProduct(main: Element, title: string, base: string, pageUrl: string) {
++  const owners = new Set(
++    Array.from(main.querySelectorAll("h1"))
++      .filter((heading) => galleryTerms(heading.textContent) === title)
++      .map((heading) => heading.closest(PRODUCT_SCOPE)),
++  );
++  for (const scope of new Set([...owners, ...main.querySelectorAll(PRODUCT_SCOPE)])) {
++    if (!scope) {
++      continue;
++    }
++    const properties = new Map<string, string>();
++    for (const element of scope.querySelectorAll("[itemprop]")) {
++      // An Offer's SKU belongs to the nested Offer, even inside a Product.
++      if (element.parentElement?.closest("[itemscope]") !== scope) {
++        continue;
++      }
++      const value =
++        element.getAttribute("content") ??
++        element.getAttribute("href") ??
++        element.getAttribute("value") ??
++        element.getAttribute("itemid") ??
++        element.textContent;
++      if (value?.trim() || element.hasAttribute("itemscope")) {
++        for (const property of (element.getAttribute("itemprop") ?? "").split(/\s+/u)) {
++          properties.set(property, value?.trim() ?? "");
++        }
++      }
++    }
++    if (!VARIANT_PROPERTIES.some((key) => properties.has(key))) {
++      continue;
++    }
++    const url = properties.get("url") ?? scope.getAttribute("itemid");
++    if (
++      owners.has(scope) ||
++      (url &&
++        URL.parse(url, base)?.href === pageUrl &&
++        galleryTerms(properties.get("name") ?? "") === title)
++    ) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// Associate each caption/link with the nearest container that owns images. Wrappers
++// with identical membership form one card or group. A sibling card's own caption
++// stays with that sibling, while a heading or destination for a whole gallery
++// applies to each image in it.
++function familyGalleryContext(owner: Element, images: Iterable<Element>) {
++  const counts = new Map<Element, number>();
++  for (const image of images) {
++    counts.set(image, 1);
++  }
++  const elements = owner.querySelectorAll("*");
++  for (let i = elements.length - 1; i >= 0; i--) {
++    const element = elements.item(i);
++    const count = counts.get(element);
++    const parent = element.parentElement;
++    if (count && parent) {
++      counts.set(parent, (counts.get(parent) ?? 0) + count);
++    }
++  }
++  function boundary(start: Element) {
++    let element = start;
++    const count = counts.get(element);
++    while (
++      element.parentElement &&
++      element.parentElement !== owner &&
++      counts.get(element.parentElement) === count
++    ) {
++      element = element.parentElement;
++    }
++    return element;
++  }
++  const byContainer = new Map<Element, Element[]>();
++  const selector = "a[href], figcaption, h1, h2, h3, h4, h5, h6, [role=heading]";
++  for (const signal of owner.querySelectorAll(selector)) {
++    let container: Element | null = signal;
++    while (container && container !== owner && !counts.has(container)) {
++      container = container.parentElement;
++    }
++    if (container && container !== owner) {
++      const key = boundary(container);
++      const existing = byContainer.get(key);
++      if (existing) {
++        existing.push(signal);
++      } else {
++        byContainer.set(key, [signal]);
++      }
++    }
++  }
++  return (image: Element) => {
++    const card = boundary(image);
++    const groups = new Set([card]);
++    if (card.parentElement && card.parentElement !== owner) {
++      groups.add(boundary(card.parentElement));
++    }
++    // Explicit figure/list/group ownership can span several smaller galleries.
++    for (let p = card.parentElement; p && p !== owner; p = p.parentElement) {
++      if (p.matches(GALLERY_CARD)) {
++        groups.add(boundary(p));
++      }
++    }
++    return { card, signals: [...groups].flatMap((group) => byContainer.get(group) ?? []) };
++  };
++}
++
++// A family URL may declare one default photo while offering several separately
++// identified finishes. Keep each corroborated gallery label as source evidence.
++function familyOfferGallery(
++  main: Element,
++  record: Record<string, unknown>,
++  base: string,
++  pageUrl: string,
++  readIdentityMain: () => Element | undefined,
++) {
++  const title = typeof record.name === "string" ? galleryTerms(record.name) : "";
++  const headings = Array.from(main.querySelectorAll("h1"));
++  const heading = headings[0];
++  const owner = heading?.closest(GALLERY_REGION);
++  if (
++    !title ||
++    !heading ||
++    !owner ||
++    headings.some(
++      (h) => galleryTerms(h.textContent) !== title || h.closest(GALLERY_REGION) !== owner,
++    ) ||
++    VARIANT_PROPERTIES.some((key) => record[key] !== undefined && record[key] !== "")
++  ) {
++    return undefined;
++  }
++  const choices = offerFinishNames(record, title, base, pageUrl);
++  if (!choices) {
++    return undefined;
++  }
++  if (heading.closest(PRODUCT_SCOPE) || main.querySelector(PRODUCT_SCOPE)) {
++    // Visibility sanitization deliberately removes meta tags. The original Product
++    // can still identify one SKU. Consult it only to veto sibling associations;
++    // all returned URLs, labels, offers and article content come from sanitized HTML.
++    const identityMain = readIdentityMain();
++    if (!identityMain || identifiesSingleProduct(identityMain, title, base, pageUrl)) {
++      return undefined;
++    }
++  }
++  const photos = new Map<string, string>();
++  let remainingChars = 4096;
++  const images = owner.querySelectorAll('img[itemprop~="image"][alt][src]');
++  const contextFor = familyGalleryContext(owner, images);
++  for (const image of images) {
++    if (image.closest(GALLERY_REGION) !== owner || image.closest(NON_PRODUCT_REGION)) {
++      continue;
++    }
++    const label = stripInvisibleUnicode(image.getAttribute("alt") ?? "")
++      .trim()
++      .replace(/\s+/gu, " ");
++    const terms = galleryTerms(label);
++    const finish = terms.startsWith(`${title} `)
++      ? terms.slice(title.length + 1)
++      : terms.endsWith(` ${title}`)
++        ? terms.slice(0, -title.length - 1)
++        : "";
++    // A shorter multiword label can identify one offer (e.g. a two-tone finish).
++    // Preserve its actual wording; never resolve an ambiguous prefix.
++    const exact = choices.filter((choice) => choice === finish);
++    const matching = exact.length
++      ? exact
++      : choices.filter((choice) => finish.includes(" ") && choice.startsWith(`${finish} `));
++    if (label.length > 192 || photos.has(finish) || matching.length !== 1) {
++      continue;
++    }
++    const { card, signals } = contextFor(image);
++    const captions = signals.filter((signal) => signal.localName !== "a");
++    if (
++      captions.some((caption) => {
++        const captionTerms = galleryTerms(caption.textContent);
++        return (
++          captionTerms &&
++          captionTerms !== finish &&
++          captionTerms !== title &&
++          captionTerms !== `${title} ${finish}` &&
++          captionTerms !== `${finish} ${title}`
++        );
++      })
++    ) {
++      continue;
++    }
++    const url = galleryImageUrl(
++      image,
++      card,
++      base,
++      pageUrl,
++      signals.filter((signal) => signal.localName === "a"),
++    );
++    if (url) {
++      const line = `Gallery image labelled ${JSON.stringify(label)}: ${url}`;
++      if (line.length > remainingChars) {
++        continue;
++      }
++      remainingChars -= line.length + 1;
++      photos.set(finish, line);
++      if (photos.size === 12) {
++        break;
++      }
++    }
++  }
++  return [...photos.values()].join("\n") || undefined;
++}
++
+ // Prefer a visible matched photo or a photo explicitly declared by this page's Product.
+ // Products sharing a name can differ by query URL and SKU, including on microdata pages.
+-function productImageEvidence(document: Document, pageUrl: string) {
++function productImageEvidence(
++  document: Document,
++  pageUrl: string,
++  readIdentityMain: () => Element | undefined,
++) {
+   const base = document.baseURI || pageUrl;
+   const page = URL.parse(pageUrl);
+   if (!page) {
+@@ -345,6 +628,11 @@ function productImageEvidence(document: Document, pageUrl: string) {
+     return null;
+   }
+ 
++  const familyGallery =
++    exactRecord && record && !page.search && canonicalUrl?.href === page.href
++      ? familyOfferGallery(main, record, base, page.href, readIdentityMain)
++      : undefined;
++  const withGallery = (photo: string) => (familyGallery ? `${photo}\n${familyGallery}` : photo);
+   const declared = record?.image === undefined ? undefined : declaredImageUrls(record.image, base);
+   const images = main.querySelectorAll(declared ? "img[src]" : 'img[itemprop~="image"]');
+   for (const image of images) {
+@@ -373,13 +661,14 @@ function productImageEvidence(document: Document, pageUrl: string) {
+     if (href && !href.startsWith("#") && URL.parse(href, base)?.href !== url) {
+       continue;
+     }
+-    return `Product photo: ${url}`;
++    return withGallery(`Product photo: ${url}`);
+   }
+   const metadataPhoto = exactRecord ? declared?.values().next().value : undefined;
+   if (metadataPhoto) {
+-    return `Declared product photo: ${metadataPhoto}`;
++    return withGallery(`Declared product photo: ${metadataPhoto}`);
+   }
+   return (
++    familyGallery ??
+     (!declared ? labelledGallery(heading, base, page.href) : undefined) ??
+     (images.length ? null : undefined)
+   );
+@@ -400,7 +689,19 @@ export async function extractReadabilityContent(
+     const readOriginal = () => parseHTML(cleanHtml, { location: { href: request.url } }).document;
+     const document = readOriginal();
+     resolveDocumentBase(document, request.url);
+-    const evidence = productImageEvidence(document, request.url);
++    const evidence = productImageEvidence(document, request.url, () => {
++      if (
++        request.html.length > READABILITY_MAX_HTML_CHARS ||
++        exceedsEstimatedHtmlNestingDepth(request.html, READABILITY_MAX_ESTIMATED_NESTING_DEPTH)
++      ) {
++        return undefined;
++      }
++      const original =
++        request.html === cleanHtml
++          ? document
++          : parseHTML(request.html, { location: { href: request.url } }).document;
++      return original.querySelector("main") ?? original.body;
++    });
+     const reader = new Readability(document, {
+       serializer: collectionSerializer(document, readOriginal),
+     });
+diff --git a/extensions/web-readability/web-content-extractor.test.ts b/extensions/web-readability/web-content-extractor.test.ts
+index a885796387ad396c97ebe8cfd1b55f00acac85ac..9549aa297216010084930bb0ea43b73db355332b 100644
+--- a/extensions/web-readability/web-content-extractor.test.ts
++++ b/extensions/web-readability/web-content-extractor.test.ts
+@@ -244,6 +244,150 @@ describe("web readability extractor", () => {
+     );
+   });
+ 
++  describe("labelled photos on a product family URL", () => {
++    const url = "https://example.com/studio";
++    const name = "Studio lamp";
++    const offer = (sku: string, finish: string, color: string) => ({
++      "@type": "Offer",
++      name,
++      sku,
++      disambiguatingDescription: finish,
++      color,
++    });
++    const offers = [
++      offer("s1", "Indigo Blue & Stone", "Blue"),
++      offer("s2", "Turquoise Blue", "Blue"),
++      offer("s3", "Carbon Black", "Black"),
++    ];
++    const photo = (label: string, src: string) =>
++      `<figure><img itemprop="image" alt="${label}" src="${src}"></figure>`;
++    const input = (record: Record<string, unknown> = {}, target = url) =>
++      `<!doctype html><html><head><link rel="canonical" href="${target}">
++       <script type="application/ld+json">${JSON.stringify({
++         "@type": "Product",
++         name,
++         url: target,
++         image: "/media/default.jpg",
++         offers,
++         ...record,
++       })}</script></head><body><main><h1>${name}</h1><h1>${name}</h1>
++       ${photo("Studio lamp Indigo Blue &amp; Stone", "/media/combined.jpg")}
++       ${photo("Studio lamp Indigo Blue", "/media/indigo.jpg")}
++       ${photo("Turquoise Blue Studio lamp", "/media/turquoise.jpg")}
++       ${photo("Carbon Black Studio lamp", "/media/black.jpg")}
++       ${photo("Studio lamp Blue", "/media/generic.jpg")}
++       <article><p>The adjustable shade illuminates the desk surface. Several finishes are offered for the studio lamp.</p></article>
++       </main></body></html>`;
++    it.each(["text", "markdown"] as const)(
++      "keeps the declared photo and the exact page labels in %s",
++      async (mode) => {
++        const unrelated = [
++          `<aside>${photo("Studio lamp Carbon Black", "/other-aside.jpg")}</aside>`,
++          `<nav>${photo("Studio lamp Indigo Blue", "/other-nav.jpg")}</nav>`,
++          `<div itemscope itemtype="https://schema.org/Product">${photo("Studio lamp Carbon Black", "/nested.jpg")}</div>`,
++          '<figure><img itemprop="image" alt="Studio lamp Carbon Black" src="/related.jpg"><a href="/other-lamp">Related</a></figure>',
++          '<figure><img itemprop="image" alt="Studio lamp Carbon Black" src="/scale-drawing.jpg"><figcaption>Installation drawing with measurements</figcaption></figure>',
++          '<div><div><img itemprop="image" alt="Studio lamp Carbon Black" src="/replacement-shade.jpg"></div><a href="/replacement-shade">Carbon Black replacement shade for Studio lamp</a></div>',
++          '<div><div><img itemprop="image" alt="Studio lamp Carbon Black" src="/shade-front.jpg"></div><div><img itemprop="image" alt="Studio lamp Carbon Black" src="/shade-back.jpg"></div><a href="/replacement-shade">Replacement shade for Studio lamp</a></div>',
++          `<div role="group"><h2>Dimension drawings</h2>${photo("Studio lamp Turquoise Blue", "/front-drawing.jpg")}${photo("Studio lamp Carbon Black", "/side-drawing.jpg")}</div>`,
++          photo("Studio lamp Carbon Black", "https://credential@example.com/private.jpg"),
++          photo("Studio lamp Carbon Black", "data:image/png,placeholder"),
++          photo("Other studio lamp Carbon Black", "/another-product.jpg"),
++        ].join("");
++        // Put conflicting images before genuine ones to exercise provenance and safe URL checks.
++        const html = input().replace("<h1>Studio lamp</h1>", "<h1>Studio lamp</h1>" + unrelated);
++        const result = await extractArticle(html, mode, url);
++        expect(result.text).toContain(
++          "Declared product photo: https://example.com/media/default.jpg",
++        );
++        expect(
++          result.text.split("\n").filter((line) => line.startsWith("Gallery image labelled")),
++        ).toEqual([
++          'Gallery image labelled "Studio lamp Indigo Blue & Stone": https://example.com/media/combined.jpg',
++          'Gallery image labelled "Studio lamp Indigo Blue": https://example.com/media/indigo.jpg',
++          'Gallery image labelled "Turquoise Blue Studio lamp": https://example.com/media/turquoise.jpg',
++          'Gallery image labelled "Carbon Black Studio lamp": https://example.com/media/black.jpg',
++        ]);
++      },
++    );
++
++    it("honors a separate Product on this URL with a selected SKU", async () => {
++      const selection = `<div itemscope itemtype="https://schema.org/Product"><link itemprop="url" href="${url}">
++        <meta itemprop="name" content="${name}"><meta itemprop="sku" content="s3"></div>`;
++      const result = await extractArticle(
++        input().replace("</h1>", "</h1>" + selection),
++        "text",
++        url,
++      );
++      expect(result.text).toContain("Declared product photo:");
++      expect(result.text).not.toContain("Gallery image labelled");
++      const other = selection.replace(url, url + "-other");
++      const independent = await extractArticle(
++        input().replace("</h1>", "</h1>" + other),
++        "text",
++        url,
++      );
++      expect(independent.text).toContain("/media/turquoise.jpg");
++    });
++
++    it("honors a non-visible metadata SKU belonging to the heading's Product", async () => {
++      const html = input().replace(
++        "<main>",
++        '<main itemscope itemtype="https://schema.org/Product"><meta itemprop="sku" content="s3">',
++      );
++      const result = await extractArticle(html, "text", url);
++      expect(result.text).toContain("Declared product photo:");
++      expect(result.text).not.toContain("Gallery image labelled");
++    });
++
++    it("keeps a family gallery when only the nested Offer owns a SKU", async () => {
++      const nested =
++        '<div itemprop="offers" itemscope itemtype="https://schema.org/Offer"><meta itemprop="sku" content="s3"></div>';
++      const html = input()
++        .replace("<main>", '<main itemscope itemtype="https://schema.org/Product">')
++        .replace("</h1>", "</h1>" + nested);
++      const result = await extractArticle(html, "text", url);
++      expect(result.text).toContain("/media/indigo.jpg");
++      expect(result.text).toContain("/media/black.jpg");
++    });
++
++    it("omits shared color strings and ambiguous abbreviated finishes", async () => {
++      const ambiguous = [
++        offer("s1", "Indigo Blue & Stone", "Blue"),
++        offer("s2", "Indigo Blue & Sand", "Blue"),
++        { "@type": "Offer", name, sku: "s3", color: "Blue" },
++        { "@type": "Offer", name, sku: "s4", color: "Blue" },
++      ];
++      const result = await extractArticle(input({ offers: ambiguous }), "text", url);
++      expect(result.text).toContain("/media/combined.jpg");
++      expect(result.text).not.toContain("/media/indigo.jpg");
++      expect(result.text).not.toContain("/media/generic.jpg");
++    });
++
++    it.each([
++      ["identified SKU", { sku: "s3" }, url],
++      ["selected color", { color: "Carbon Black" }, url],
++      ["explicit variant parent", { isVariantOf: { "@id": "/family" } }, url],
++      ["variant query", {}, url + "?finish=carbon"],
++      ["one offer", { offers: [offers[0]] }, url],
++      ["other variant URL", { offers: [offers[0], { ...offers[1], url: "/other-lamp" }] }, url],
++      [
++        "conflicting descriptions of one SKU",
++        { offers: [offers[0], { ...offers[1], sku: "s1" }] },
++        url,
++      ],
++    ] as const)(
++      "preserves the declared photo without joining siblings for %s",
++      async (_label, record, target) => {
++        const result = await extractArticle(input(record, target), "text", target);
++        expect(result.text).toContain(
++          "Declared product photo: https://example.com/media/default.jpg",
++        );
++        expect(result.text).not.toContain("Gallery image labelled");
++      },
++    );
++  });
++
+   it("corroborates an ordinary gallery image with the exact variant's structured image", async () => {
+     const html = LAMP_HTML.replace(
+       JSON.stringify(LAMP_RECORD),
