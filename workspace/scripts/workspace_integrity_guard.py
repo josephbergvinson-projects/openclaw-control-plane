@@ -94,6 +94,7 @@ RECONCILED_DRIFT = 'reconciled'
 # Unresolved conflicts, source deletions/type changes and unclassified paths
 # require review. Ordinary source edits are work, not an integrity failure.
 OPERATOR_DECISION_DRIFT = 'operator_decision'
+UNMERGED_STATUSES = frozenset({'DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'})
 SAFE_REMOVE_CLASS = 'safe-remove'
 RETAINED_STATE_CLASS = 'retained-state'
 DRIFT_DISPOSITIONS = (
@@ -109,13 +110,43 @@ DRIFT_DISPOSITIONS = (
 def name_a_few(paths: tuple[str, ...], limit: int = 5) -> str:
     """Name the first few paths and count the rest, for a chat-sized line."""
 
-    unique = sorted(set(paths))
+    unique = list(dict.fromkeys(paths))
     if not unique:
         return 'nothing'
     if len(unique) <= limit:
         return ', '.join(unique)
     remaining = len(unique) - limit
     return ', '.join(unique[:limit]) + f' and {remaining} more'
+
+
+def workspace_review_message(entries: tuple[str, ...]) -> str:
+    groups: dict[str, list[str]] = {
+        'in conflict': [], 'deleted': [], 'type-changed': [], 'modified': [],
+        'untracked': [], 'other': [],
+    }
+    for entry in entries:
+        parsed = parse_porcelain_line(entry)
+        status = parsed['status']
+        if status in UNMERGED_STATUSES:
+            label = 'in conflict'
+        elif 'D' in status:
+            label = 'deleted'
+        elif 'T' in status:
+            label = 'type-changed'
+        elif status.strip() in {'M', 'MM'}:
+            label = 'modified'
+        elif status == '??':
+            label = 'untracked'
+        else:
+            label = 'other'
+        groups[label].append(parsed['path'])
+
+    counts = ', '.join(f'{len(paths)} {label}' for label, paths in groups.items() if paths)
+    # Put conflicts and destructive-looking changes ahead of ordinary edits.
+    priority = [path for label in ('in conflict', 'deleted', 'type-changed') for path in sorted(groups[label])]
+    paths = priority or sorted(path for group in groups.values() for path in group)
+    noun = 'path' if len(entries) == 1 else 'paths'
+    return f'Workspace check found {len(entries)} {noun} for review ({counts}). Review {name_a_few(tuple(paths))}.'
 
 
 def surface_blockers(spec: SurfaceSpec) -> list[str]:
@@ -338,7 +369,7 @@ def classify_root_drift(
         item = classify_item(parse_porcelain_line(entry), root, policy)
         classification = item['classification']
         path = item['path']
-        if item['status'] in {'DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'}:
+        if item['status'] in UNMERGED_STATUSES:
             disposition = OPERATOR_DECISION_DRIFT
             reason = f'{path}:unmerged'
         elif classification == RETAINED_STATE_CLASS:
@@ -535,13 +566,11 @@ def main() -> int:
         if item.disposition == RECONCILED_DRIFT
         for reason in item.reasons
     )
-    operator_paths = tuple(
-        reason.split(':', 1)[0]
-        for item in drift
-        if item.disposition == OPERATOR_DECISION_DRIFT
-        for reason in item.reasons
+    operator_entries = tuple(
+        entry for item in drift if item.disposition == OPERATOR_DECISION_DRIFT for entry in item.entries
     )
-    attention = bool(operator_paths or cleanup.attention)
+    review_message = workspace_review_message(operator_entries) if operator_entries else ''
+    attention = bool(operator_entries or cleanup.attention)
     result = (
         'workspace_integrity_failed'
         if failed
@@ -549,13 +578,12 @@ def main() -> int:
         if attention
         else 'success'
     )
-    waiting_on_you = name_a_few(operator_paths)
     if failed:
         next_step = (
             'restore missing canonical root paths or fix cleanup errors, then rerun workspace integrity guard'
         )
-    elif operator_paths:
-        next_step = f'review unclassified or conflicted paths: {waiting_on_you}; preserve source edits'
+    elif review_message:
+        next_step = review_message
     elif attention:
         next_step = 'review the scan attention entries recorded in the artifact'
     else:
@@ -587,8 +615,8 @@ def main() -> int:
             problems.append('source-state checking or generated-file cleanup failed')
         print(f'Workspace check failed: {"; ".join(problems)}. Source edits and task work were preserved; details were saved locally.')
         return 1
-    if operator_paths:
-        print(f'Workspace check preserved unclassified or conflicted files for review: {waiting_on_you}. Nothing was reverted.')
+    if review_message:
+        print(review_message)
     if cleanup.attention:
         location_word = 'location' if len(cleanup.attention) == 1 else 'locations'
         print(f'Workspace check could not inspect {len(cleanup.attention)} {location_word}; those paths were left untouched.')

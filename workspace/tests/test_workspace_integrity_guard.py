@@ -361,7 +361,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((root / 'tracked.txt').exists())
             self.assertTrue((root / 'untracked.txt').exists())
-            self.assertIn('preserved unclassified or conflicted files for review', output[0])
+            self.assertIn('2 paths for review (1 modified, 1 untracked)', output[0])
             self.assertNotIn('git_drift=', output[0])
             self.assertNotIn(' M tracked.txt', output[0])
             self.assertNotIn('?? untracked.txt', output[0])
@@ -373,7 +373,19 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             self.assertEqual(payload['git_drift'][0]['disposition'], guard.OPERATOR_DECISION_DRIFT)
             # The operator is told exactly which paths are waiting on a decision.
             self.assertIn('tracked.txt, untracked.txt', output[0])
-            self.assertIn('Nothing was reverted.', output[0])
+            self.assertEqual(payload['next'], output[0])
+
+    def test_review_names_conflicts_and_deletions_ahead_of_routine_changes(self):
+        message = guard.workspace_review_message((
+            ' M a.txt', '?? b.txt', 'UD conflict:name.txt', ' D deleted.txt', ' T link', 'A  added.txt',
+        ))
+        self.assertIn('1 in conflict, 1 deleted, 1 type-changed, 1 modified, 1 untracked, 1 other', message)
+        self.assertIn('Review conflict:name.txt, deleted.txt, link.', message)
+        self.assertNotIn('Review a.txt', message)
+        crowded = guard.workspace_review_message(('UU z-conflict', *(f' D deleted-{i}' for i in range(8))))
+        self.assertIn('Review z-conflict, deleted-0', crowded)
+        self.assertIn('and 4 more', crowded)
+
 
     def test_retained_root_state_is_reported_without_attention(self):
         with tempfile.TemporaryDirectory() as tmp:
