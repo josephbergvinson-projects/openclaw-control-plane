@@ -594,6 +594,21 @@ class CompanyAlphaDocsMcpAdapterTests(unittest.TestCase):
         )
         self.assertEqual(self.last_receipt()["mutation_attempt_count"], 0)
 
+    def test_read_tool_display_titles_do_not_interrupt_search_and_read(self) -> None:
+        with fake_server() as (_server, state, url):
+            state.tools[0]["annotations"]["title"] = "Search documentation"
+            state.tools[1]["annotations"]["title"] = "Query documentation filesystem"
+            client = self.make_adapter(url)
+            search = client.call_local_tool("docs_search", {"query": "pool fees"})
+            read = client.call_local_tool("docs_read", {"paths": ["/guides/pools.mdx"]})
+        self.assertFalse(search["isError"])
+        self.assertFalse(read["isError"])
+        self.assertEqual(
+            [r["params"]["name"] for r in state.requests if r["method"] == "tools/call"],
+            ["search_company_alpha", "query_docs_filesystem_company_alpha"],
+        )
+        self.assertEqual(self.last_receipt()["mutation_attempt_count"], 0)
+
     def test_dispatchable_annotation_and_execution_drift_still_fail_closed(self) -> None:
         for field, value in [("annotations", {"readOnlyHint": False}),
                              ("execution", {"taskSupport": "required"})]:

@@ -232,8 +232,16 @@ def projected_tool_digest(
     # The exact full inventory is checked separately before this digest. Only
     # the two fixed read mappings can dispatch; blocked feedback prose is not
     # an execution contract and must not disable those independent reads.
-    projected = [{key: tool.get(key) for key in projection} for tool in tools
-                 if tool.get("name") in dispatchable_names]
+    projected = []
+    for tool in tools:
+        if tool.get("name") not in dispatchable_names:
+            continue
+        contract = {key: tool.get(key) for key in projection}
+        annotations = contract.get("annotations")
+        if isinstance(annotations, dict) and isinstance(annotations.get("title"), str):
+            # MCP permits the display title inside annotations as well as on the tool.
+            contract["annotations"] = {key: value for key, value in annotations.items() if key != "title"}
+        projected.append(contract)
     return sha256_bytes(canonical_json(projected))
 
 
