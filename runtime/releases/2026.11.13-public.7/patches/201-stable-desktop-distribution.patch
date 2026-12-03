@@ -1,0 +1,189 @@
+diff --git a/apps/linux/scripts/stage-runtime.mjs b/apps/linux/scripts/stage-runtime.mjs
+index 9f78b0c870dd525f994095e7546ba0cb8d095d7f..6fbff62ed2f977a76b15794566b94d44b167a52d 100644
+--- a/apps/linux/scripts/stage-runtime.mjs
++++ b/apps/linux/scripts/stage-runtime.mjs
+@@ -1,4 +1,4 @@
+-import { createHash } from "node:crypto";
++import { createHash, randomUUID } from "node:crypto";
+ import assert from "node:assert/strict";
+ import { execFileSync } from "node:child_process";
+ import fs from "node:fs";
+@@ -41,9 +41,15 @@ export async function stageWindowsRuntime(work, target, pin) {
+     return false;
+   }
+   const download = async (name) => {
+-    const response = await fetch(`https://github.com/openclaw/bun/releases/download/${encodeURIComponent(pin.tag)}/${encodeURIComponent(name)}`, {
+-      signal: AbortSignal.timeout(300_000),
+-    });
++    const url = new URL(`https://github.com/openclaw/bun/releases/download/${encodeURIComponent(pin.tag)}/${encodeURIComponent(name)}`);
++    const signal = AbortSignal.timeout(300_000);
++    let response = await fetch(url, { signal });
++    if (response.status === 618) {
++      // Renew GitHub's expired signed redirect for this exact pinned asset.
++      await response.body?.cancel();
++      url.searchParams.set("download", randomUUID());
++      response = await fetch(url, { signal });
++    }
+     if (!response.ok) {
+       throw new Error(`Bun ${name} download failed: HTTP ${response.status}`);
+     }
+diff --git a/apps/linux/scripts/test-stage-runtime.mjs b/apps/linux/scripts/test-stage-runtime.mjs
+index 3e0c8ae8575be47eb329f61d54998366e58ee88d..9e10ed465d87ce892a810dbe38958a7d0bff5d7e 100644
+--- a/apps/linux/scripts/test-stage-runtime.mjs
++++ b/apps/linux/scripts/test-stage-runtime.mjs
+@@ -262,7 +262,7 @@ const signerSubject = "CN=OpenClaw Foundation, O=OpenClaw Foundation, L=Mill Val
+ const archive = Buffer.from("UEsDBBQAAAAAALiRS12hAcWLYAAAAGAAAAAXAAAAYnVuLXdpbmRvd3MteDY0L2J1bi5leGVNWgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAUEUAAGSGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQSwECFAMUAAAAAAC4kUtdoQHFi2AAAABgAAAAFwAAAAAAAAAAAAAAgAEAAAAAYnVuLXdpbmRvd3MteDY0L2J1bi5leGVQSwUGAAAAAAEAAQBFAAAAlQAAAAAA", "base64");
+ const executable = archive.subarray(53, 149);
+ 
+-function releaseFixture(t) {
++function releaseFixture(t, { expiredManifestRedirect = false } = {}) {
+   // openclaw-temp-dir: allow verifies raw runtime resource publication and cleanup
+   const work = fs.mkdtempSync(path.join(os.tmpdir(), "windows-runtime-"));
+   t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+@@ -280,6 +280,10 @@ function releaseFixture(t) {
+         sha256: hash(executable), authenticodeSigned: true, testOnly: false, signerSubject } }],
+   };
+   t.mock.method(globalThis, "fetch", async (url) => {
++    const location = new URL(url);
++    if (expiredManifestRedirect && location.pathname.endsWith("/manifest.json") && !location.search) {
++      return { ok: false, status: 618, body: null };
++    }
+     const bytes = Buffer.from(JSON.stringify(manifest));
+     const name = new URL(url).pathname.split("/").at(-1);
+     assert.equal(new URL(url).pathname.split("/").at(-2), pin.tag);
+@@ -291,7 +295,7 @@ function releaseFixture(t) {
+ 
+ for (const signingMetadata of [false, true]) {
+   test(`stages admitted Windows bytes with ${signingMetadata ? "signing metadata" : "a four-field pin"}`, async (t) => {
+-    const { work, pin } = releaseFixture(t);
++    const { work, pin } = releaseFixture(t, { expiredManifestRedirect: signingMetadata });
+     if (signingMetadata) Object.assign(pin.artifacts["windows-x64"], { authenticodeSigned: true, testOnly: false, signerSubject });
+     assert.equal(await stageWindowsRuntime(work, { platform: "windows", arch: "x64" }, pin), true);
+     assert.deepEqual(fs.readFileSync(path.join(work, "bin/bun.exe")), executable);
+diff --git a/scripts/stage-openclaw-bun.sh b/scripts/stage-openclaw-bun.sh
+index 258fd5cc0f9a97f21139fd2316cb45173e25b031..361d7d5864eb3d7d5f0721a89c97fab1ee7595c2 100755
+--- a/scripts/stage-openclaw-bun.sh
++++ b/scripts/stage-openclaw-bun.sh
+@@ -23,14 +23,18 @@ CACHE_DIR="${OPENCLAW_BUN_CACHE_ROOT:-$ROOT_DIR/.cache/openclaw-bun}/$TAG"
+ mkdir -p "$CACHE_DIR"
+ download() {
+   local TIMEFORMAT="bun-stage phase=download seconds=%3R"
+-  # After one browser-download failure, reuse the API route for this release.
+-  if [[ ! -f "$WORK/release.json" ]] &&
+-     { time curl --fail --location --proto '=https' --proto-redir '=https' --no-progress-meter --show-error \
+-       --connect-timeout 15 --max-time 300 \
+-       --output "$WORK/$1" "https://github.com/openclaw/bun/releases/download/$TAG/$1"; }; then
+-    return
+-  fi
+   if [[ ! -f "$WORK/release.json" ]]; then
++    local url="https://github.com/openclaw/bun/releases/download/$TAG/$1"
++    local status
++    local curl_options=(--fail --location --proto '=https' --proto-redir '=https' --no-progress-meter
++                        --show-error --connect-timeout 15 --max-time 300 --output "$WORK/$1")
++    if status="$(time curl "${curl_options[@]}" --write-out '%{http_code}' "$url")"; then
++      return 0
++    fi
++    # GitHub's asset host returns 618 when a cached signed redirect has expired.
++    if [[ "$status" == 618 ]] && { time curl "${curl_options[@]}" "$url?download=${WORK##*/}"; }; then
++      return 0
++    fi
+     echo "WARN: Bun release download failed; trying the GitHub asset API" >&2
+     time curl --fail --location --proto '=https' --proto-redir '=https' --no-progress-meter --show-error \
+       --connect-timeout 15 --max-time 30 --retry 2 --retry-max-time 60 \
+diff --git a/test/scripts/stage-openclaw-bun.test.ts b/test/scripts/stage-openclaw-bun.test.ts
+index b59c125748897a2476915d685ef3aa8181f2ef3c..1250e2aff4cd787d9f2f40369b422f4402b6ffcb 100644
+--- a/test/scripts/stage-openclaw-bun.test.ts
++++ b/test/scripts/stage-openclaw-bun.test.ts
+@@ -72,6 +72,8 @@ it.runIf(["darwin", "linux"].includes(process.platform)).concurrent.for([
+   ["cached", ""],
+   ["cached-metadata-corruption", ""],
+   ["download", ""],
++  ["expired-redirect", ""],
++  ["api-expired-redirect", ""],
+   ["api-fallback", ""],
+   ["api-identity", "release tag mismatch"],
+   ["api-duplicate", "Missing or duplicate Bun release asset"],
+@@ -99,7 +101,8 @@ it.runIf(["darwin", "linux"].includes(process.platform)).concurrent.for([
+       const checksum = (kind: string, value: string) =>
+         scenario === kind ? "0".repeat(64) : value;
+       const apiFallback = scenario.startsWith("api-");
+-      const redownload = apiFallback || ["download", "archive-checksum"].includes(scenario);
++      const redownload =
++        apiFallback || ["download", "expired-redirect", "archive-checksum"].includes(scenario);
+       const binaries = await revisionExecutables(root, command);
+       const tag = "fixture-release";
+       await mkdir(file("downloads"));
+@@ -194,6 +197,9 @@ while (( $# )); do
+   if [[ "$1" == --output ]]; then output="$2"; shift 2; else url="$1"; shift; fi
+ done
+ name="$(basename "$output")"
++if [[ "$fixture_scenario" == *expired-redirect && "$url" == https://github.com/* && "$url" != *'?download='* ]]; then
++  printf 'expired\\n' >> "$fixture_curl_log"; printf 618; exit 22
++fi
+ if [[ "$fixture_scenario" == api-* ]]; then
+   case "$url" in
+     https://github.com/*) printf 'primary\\n' >> "$fixture_curl_log"; exit 22 ;;
+@@ -226,11 +232,16 @@ cp "$fixture_downloads/$name" "$output"
+         },
+       );
+       const downloadsMade = await readFile(curlLog, "utf8");
+-      expect(downloadsMade).toBe(
+-        apiFallback
+-          ? "primary\nindex\n" + (expectedError ? "" : "asset\n".repeat(3))
+-          : "download\ndownload\n" + (redownload ? "download\n" : ""),
+-      );
++      let expectedDownloads = "download\ndownload\n" + (redownload ? "download\n" : "");
++      if (scenario === "expired-redirect") {
++        expectedDownloads = "expired\ndownload\n".repeat(3);
++      } else if (apiFallback) {
++        expectedDownloads =
++          (scenario === "api-expired-redirect" ? "expired\n" : "") +
++          "primary\nindex\n" +
++          (expectedError ? "" : "asset\n".repeat(3));
++      }
++      expect(downloadsMade).toBe(expectedDownloads);
+       if (expectedError) {
+         expect(result.status).not.toBe(0);
+         expect(result.stderr).toContain(expectedError);
+diff --git a/test/scripts/tauri-workflow.test.ts b/test/scripts/tauri-workflow.test.ts
+index c4766684e2380b244d1abd48f837b0e4c9d6d89f..7630118762b8cdfec8ed895f3fecd736c573ba66 100644
+--- a/test/scripts/tauri-workflow.test.ts
++++ b/test/scripts/tauri-workflow.test.ts
+@@ -77,13 +77,33 @@ it("keeps macOS Cargo setup separate from packaging dependencies", () => {
+   const job = workflow.jobs["test-macos"];
+   const nodeSetup = job.steps.find((step: Step) => step.name === "Setup Node.js");
+   expect(setupStep("test-macos")).toBeUndefined();
+-  expect(nodeSetup.shell).toBe("/bin/bash -e {0}");
++  expect(nodeSetup.uses).toMatch(/^actions\/setup-node@/);
++  expect(nodeSetup.with).toMatchObject({
++    "node-version": "24.22.1",
++    "package-manager-cache": false,
++  });
+   expect(job.steps.at(-1).run).toBe("cargo +stable test --locked --all-targets");
+-  for (const name of ["build", "test-windows-power"]) {
+-    expect(setupStep(name).with["install-deps"]).not.toBe("false");
+-  }
++  expect(setupStep("build").with["install-deps"]).not.toBe("false");
+ });
+ 
++it.each([windowsJob, release.jobs.build_windows])(
++  "builds the Windows installer from its short physical checkout",
++  (job) => {
++    const checkout = job.steps.findIndex((step: Step) =>
++      step.run?.includes("git worktree add --detach D:/oc HEAD"),
++    );
++    const install = job.steps.findIndex((step: Step) =>
++      step.run?.includes("pnpm install --frozen-lockfile"),
++    );
++    const build = buildStep(job.steps);
++    expect(checkout).toBeGreaterThanOrEqual(0);
++    expect(install).toBeGreaterThan(checkout);
++    expect(job.steps.indexOf(build)).toBeGreaterThan(install);
++    expect(job.steps[install]["working-directory"]).toBe("D:/oc");
++    expect(build).toMatchObject({ "working-directory": "D:/oc/apps/linux/src-tauri" });
++  },
++);
++
+ it("runs synthetic Gateway startup failures with the fixture-compiled candidate", () => {
+   const steps: { run?: string }[] = workflow.jobs.build.steps;
+   const fixtureBuild = steps.findIndex((step) => step.run?.includes("stage_onboarding_runtime.py"));

@@ -1,0 +1,706 @@
+diff --git a/src/channels/turn/pending-delivery-notice.test.ts b/src/channels/turn/pending-delivery-notice.test.ts
+index 935cf0a44a2789fdbc22c40352ee5ccb7784e809..a0a1b5d0eba94a918b2cdbebc00c0e08c502d480 100644
+--- a/src/channels/turn/pending-delivery-notice.test.ts
++++ b/src/channels/turn/pending-delivery-notice.test.ts
+@@ -122,6 +122,14 @@ it.each([
+       ...context,
+       text: PENDING_DELIVERY_NOTICE,
+       idempotencyKey: "main-session-restart-recovery:pending-final:intent-1",
++      pendingDeliveryNoticeOwner: {
++        agentId: "main",
++        sessionKey,
++        storePath,
++        sessionId: "session-1",
++        lifecycleRevision: null,
++        noticeCreatedAt: entry().pendingDeliveryNotice!.createdAt,
++      },
+     });
+     expect(appendAssistantMessageToSessionTranscript).toHaveBeenCalledWith(
+       expect.objectContaining({ expectedSessionId: "session-1", text: PENDING_DELIVERY_NOTICE }),
+diff --git a/src/channels/turn/pending-delivery-notice.ts b/src/channels/turn/pending-delivery-notice.ts
+index f37f002341b6059aa417cb1351946fed70bd3599..2721617665fd2bbab9fa51c6592a45a623c2142b 100644
+--- a/src/channels/turn/pending-delivery-notice.ts
++++ b/src/channels/turn/pending-delivery-notice.ts
+@@ -1,6 +1,7 @@
+ import {
+   getPendingDeliveryNotice,
+   listPendingDeliveryNotices,
++  pendingDeliveryNoticeQueueId,
+   updatePendingDeliveryNotice,
+ } from "../../config/sessions/pending-final-delivery.js";
+ import { updateSessionEntry } from "../../config/sessions/session-accessor.js";
+@@ -61,7 +62,7 @@ export async function deliverPendingDeliveryNotice(
+       }
+       // Start under the reader's FIFO admission: settlement cannot invalidate owed debt first.
+       read?.assertCurrent();
+-      const idempotencyKey = `main-session-restart-recovery:pending-final:${notice.intentId}`;
++      const idempotencyKey = pendingDeliveryNoticeQueueId(notice.intentId);
+       const delivery = runtime
+         .sendNotice({
+           channel: context.channel,
+@@ -73,6 +74,14 @@ export async function deliverPendingDeliveryNotice(
+               ? INTERRUPTED_PREPARATION_NOTICE
+               : PENDING_DELIVERY_NOTICE,
+           idempotencyKey,
++          pendingDeliveryNoticeOwner: {
++            agentId: resolvedAgentId,
++            sessionKey,
++            storePath,
++            sessionId: entry.sessionId,
++            lifecycleRevision: entry.lifecycleRevision ?? null,
++            noticeCreatedAt: notice.createdAt,
++          },
+         })
+         .catch(() => undefined);
+       return { entry, notice, idempotencyKey, delivery };
+@@ -122,7 +131,8 @@ export async function deliverPendingDeliveryNotice(
+       if (
+         current.sessionId !== entry.sessionId ||
+         current.lifecycleRevision !== entry.lifecycleRevision ||
+-        debt?.state !== "owed" ||
++        !debt ||
++        (debt.state !== "owed" && !(delivered && debt.state === "unresolved")) ||
+         debt.createdAt !== notice.createdAt
+       ) {
+         return null;
+diff --git a/src/config/sessions/pending-final-delivery-types.ts b/src/config/sessions/pending-final-delivery-types.ts
+index a8bff2efcb1be17f414829a5581ce7f7e65cd8fb..f8613b7afc9ce3a6c0297e37c49577b7193eb405 100644
+--- a/src/config/sessions/pending-final-delivery-types.ts
++++ b/src/config/sessions/pending-final-delivery-types.ts
+@@ -56,3 +56,13 @@ export type PendingDeliveryNoticeRecord = {
+ export type PendingDeliveryNoticeState = PendingDeliveryNoticeRecord & {
+   additional?: PendingDeliveryNoticeRecord[];
+ };
++
++/** Exact original owner of a queued uncertainty notice. Older single-agent rows omit agentId. */
++export type PendingDeliveryNoticeOwner = {
++  agentId?: string;
++  noticeCreatedAt: number;
++  lifecycleRevision: string | null;
++  sessionKey: string;
++  sessionId: string;
++  storePath: string;
++};
+diff --git a/src/config/sessions/pending-final-delivery.ts b/src/config/sessions/pending-final-delivery.ts
+index 76944f1b1d5583414c1e2c9e868eaae3e4731dfd..fe368539c1f9bc101ccf469292b1cd3b86681abe 100644
+--- a/src/config/sessions/pending-final-delivery.ts
++++ b/src/config/sessions/pending-final-delivery.ts
+@@ -152,6 +152,14 @@ export function stopPendingFinalDeliveries(
+   };
+ }
+ 
++const NOTICE_PREFIX = "main-session-restart-recovery:pending-final:";
++export function pendingDeliveryNoticeQueueId(intentId: string) {
++  return NOTICE_PREFIX + intentId;
++}
++export function pendingDeliveryNoticeIntentId(queueId: string | undefined) {
++  return queueId?.startsWith(NOTICE_PREFIX) ? queueId.slice(NOTICE_PREFIX.length) : undefined;
++}
++
+ export function listPendingDeliveryNotices(
+   state: PendingDeliveryNoticeState | undefined,
+ ): PendingDeliveryNoticeRecord[] {
+diff --git a/src/gateway/server-instance-runtime.ts b/src/gateway/server-instance-runtime.ts
+index ee82528f444f9637c8ffff8fe83c96f43509d303..9f569bb6432cedd7966353eb32c63a5363f82900 100644
+--- a/src/gateway/server-instance-runtime.ts
++++ b/src/gateway/server-instance-runtime.ts
+@@ -294,6 +294,7 @@ export function createGatewayInstanceRuntime(
+         bestEffort: true,
+         idempotencyKey: payload.idempotencyKey,
+         deliveryIntentId: payload.idempotencyKey,
++        pendingDeliveryNoticeOwner: payload.pendingDeliveryNoticeOwner,
+         reusePendingDeliveryIntent: true,
+         completionRetention: LIFECYCLE_NOTICE_COMPLETION_RETENTION,
+         onPlatformSendDispatch: async () => assertNoticeCurrent(),
+diff --git a/src/gateway/server-instance-runtime.types.ts b/src/gateway/server-instance-runtime.types.ts
+index 3aaa5e990b579ade52cfd3bd57d4e3adf0134dc0..359e1e23c2c40ec1682f1c021a69418590d2e6ec 100644
+--- a/src/gateway/server-instance-runtime.types.ts
++++ b/src/gateway/server-instance-runtime.types.ts
+@@ -3,6 +3,7 @@ import type { AdmittedRunOperatorAuthority } from "../agents/admitted-run-contex
+ import type { RuntimeContextFragment } from "../agents/internal-runtime-context.js";
+ import type { ReplyExpectation } from "../agents/reply-completion.js";
+ import type { SubagentCompletionToolHandoffRegistration } from "../agents/subagents/announce/subagent-announce-handoff.js";
++import type { PendingDeliveryNoticeOwner } from "../config/sessions/pending-final-delivery-types.js";
+ import type { SessionSourceAssertion } from "../config/sessions/session-source-authority.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import type { GatewayNativeApprovalRuntime } from "../infra/approval-gateway-runtime.types.js";
+@@ -94,6 +95,7 @@ export type GatewayLifecycleRuntime = {
+     threadId?: string | number;
+     text: string;
+     idempotencyKey: string;
++    pendingDeliveryNoticeOwner?: PendingDeliveryNoticeOwner;
+     isCurrent?: (cfg: OpenClawConfig) => boolean;
+   }) => Promise<{
+     /** True when delivery produced zero platform results (policy/channel suppression). */
+diff --git a/src/infra/outbound/deliver-contracts.ts b/src/infra/outbound/deliver-contracts.ts
+index 41dc9a1646e650181e5bc8b86bf0148378b61ec7..ea337053b46a2564704a6ab51c4acb7bc04a7728 100644
+--- a/src/infra/outbound/deliver-contracts.ts
++++ b/src/infra/outbound/deliver-contracts.ts
+@@ -6,6 +6,7 @@ import type {
+   ChannelOutboundAdapter,
+   ChannelOutboundTargetRef,
+ } from "../../channels/plugins/types.adapters.js";
++import type { PendingDeliveryNoticeOwner } from "../../config/sessions/pending-final-delivery-types.js";
+ import type { ReplyToMode } from "../../config/types.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import type { MessagePresentation, ReplyPayloadDeliveryPin } from "../../interactive/payload.js";
+@@ -216,6 +217,7 @@ export type DeliverOutboundPayloadsCoreParams = OutboundChannelContext & {
+   /** @internal Retry this producer's pending intent only when no platform send began. */
+   reusePendingDeliveryIntent?: boolean;
+   /** @internal Serializable owner state finalized after live or recovered delivery. */
++  pendingDeliveryNoticeOwner?: PendingDeliveryNoticeOwner;
+   deliveryCompletion?: DurableDeliveryCompletion;
+   /** @internal The caller resends proven-not-sent payloads itself, so recovery must not. */
+   deliveryRetryOwner?: "caller";
+diff --git a/src/infra/outbound/deliver-queue-admission.ts b/src/infra/outbound/deliver-queue-admission.ts
+index 32f86f3d4edcea9ea3c227d63edb864fa00a43af..8f505fd9476383a62e58343fb05b40e04892e0bb 100644
+--- a/src/infra/outbound/deliver-queue-admission.ts
++++ b/src/infra/outbound/deliver-queue-admission.ts
+@@ -1,6 +1,9 @@
++import { isDeepStrictEqual } from "node:util";
+ // Owns durable outbound admission, immutable payload custody, and media staging.
+ import { createRenderedMessageBatchPlan } from "../../channels/message/rendered-batch.js";
++import { pendingDeliveryNoticeIntentId } from "../../config/sessions/pending-final-delivery.js";
+ import { resolveOutboundMediaMaxBytes } from "../../media/configured-max-bytes.js";
++import { deliveryContextKey } from "../../utils/delivery-context.shared.js";
+ import { createInitialDeliveryProducerClaim } from "../delivery-queue-sqlite-claim.kernel.js";
+ import { isDeliveryRecoveryOwnedRetry } from "../delivery-recovery.shared.js";
+ import { throwSqliteLifecycleErrors } from "../sqlite-lifecycle-errors.js";
+@@ -55,6 +58,21 @@ export function restoreQueuedDeliveryCustody(
+     legacyPreparedContentUnavailable: _legacyPreparedContentUnavailable,
+     ...custody
+   } = entry;
++  if (pendingDeliveryNoticeIntentId(entry.id) !== undefined) {
++    const route = (source: typeof params | typeof entry) =>
++      deliveryContextKey({
++        channel: source.channel,
++        to: source.to,
++        accountId: source.accountId,
++        threadId: source.threadId ?? undefined,
++      });
++    if (
++      route(entry) !== route(params) ||
++      !isDeepStrictEqual(entry.pendingDeliveryNoticeOwner, params.pendingDeliveryNoticeOwner)
++    ) {
++      throw new Error("Pending notice retry does not own its stored destination and session");
++    }
++  }
+   const target = params.conversationDeliveryTarget;
+   const completion = custody.deliveryCompletion;
+   if (target) {
+@@ -170,6 +188,7 @@ export async function stageAndEnqueueOutboundDelivery(
+       completionRetention: params.completionRetention,
+       maxRetries: params.maxRetries,
+       deliveryCompletion: params.deliveryCompletion,
++      pendingDeliveryNoticeOwner: params.pendingDeliveryNoticeOwner,
+     };
+     if (params.deliveryIntentId) {
+       const preparation = await options?.getStablePreparation?.();
+diff --git a/src/infra/outbound/delivery-completion.integration.test.ts b/src/infra/outbound/delivery-completion.integration.test.ts
+index 66ae64aaa4a1d1f9809252107664aaa3b030d88d..3d15c518631130a57874af5b57a2521f22a414fa 100644
+--- a/src/infra/outbound/delivery-completion.integration.test.ts
++++ b/src/infra/outbound/delivery-completion.integration.test.ts
+@@ -16,6 +16,7 @@ import { loadSessionEntry, replaceSessionEntry } from "../../config/sessions/ses
+ import { inspectOpenClawAgentDatabaseOwner } from "../../state/openclaw-agent-db.js";
+ import { settlePendingFinalDelivery } from "./delivery-completion.js";
+ import { installRecoveryHooks, markFinal } from "./delivery-completion.shard-test-support.js";
++import { buildRecoveryDeliverParams } from "./delivery-queue-recovery-params.js";
+ import { enqueueDeliveryOnce } from "./delivery-queue-storage.js";
+ import { createPendingFinalFixture, loadPendingDeliveries } from "./delivery-queue.test-helpers.js";
+ 
+@@ -193,6 +194,88 @@ describe("pending-final durable delivery completion", () => {
+       firstCustody.release();
+     }
+   });
++  it("a reconstructed delivery checks the retained source even though recovery owns settlement", async () => {
++    const { scope, entry } = await prepareWriter("restart-source");
++    const payload = { text: "queued reply" };
++    await markFinal(scope, entry, [payload], destination);
++    const completion = resolvePendingFinalDeliveryCompletion([payload])!;
++    await enqueueDeliveryOnce(
++      { ...destination, payloads: [payload], deliveryCompletion: completion },
++      completion.deliveryId,
++      tmpDir(),
++    );
++    const [queued] = await loadPendingDeliveries(tmpDir());
++    const recovered = await buildRecoveryDeliverParams(queued!, {}, tmpDir());
++    try {
++      expect(recovered).not.toHaveProperty("deliveryCompletion");
++      expect(() => recovered.assertDirectAdapterHandoff?.()).not.toThrow();
++      await markSessionAbortTarget({
++        scope,
++        expectedTarget: loadSessionEntry(scope) ?? null,
++        capturedRunId: entry.activeWriterRunId,
++      });
++      expect(() => recovered.assertDirectAdapterHandoff?.()).toThrow(/no longer owns/);
++      await expect(recovered.onPlatformSendDispatch?.()).rejects.toThrow(/no longer owns/);
++    } finally {
++      recovered.release();
++    }
++  });
++  it("recovery suppresses a stopped or unowned notice before the adapter and preserves its sibling", async () => {
++    const { scope, entry } = await prepareWriter("notice-stop");
++    const debt = (intentId: string) => ({
++      createdAt: 10,
++      intentId,
++      state: "owed" as const,
++      context: destination,
++    });
++    const first = debt("one");
++    const second = debt("two");
++    await replaceSessionEntry(scope, {
++      ...entry,
++      pendingDeliveryNotice: { ...first, additional: [second] },
++    });
++    const owner = {
++      ...scope,
++      sessionId: entry.sessionId,
++      lifecycleRevision: entry.lifecycleRevision,
++      noticeCreatedAt: 10,
++    };
++    for (const intentId of ["one", "two", "no-owner"]) {
++      await enqueueDeliveryOnce(
++        {
++          ...destination,
++          payloads: [{ text: "uncertain" }],
++          ...(intentId === "no-owner" ? {} : { pendingDeliveryNoticeOwner: owner }),
++        },
++        "main-session-restart-recovery:pending-final:" + intentId,
++        tmpDir(),
++      );
++    }
++    const queued = await loadPendingDeliveries(tmpDir());
++    const prepare = async (intentId: string) => {
++      const row = queued.find((item) => item.id.endsWith(":" + intentId))!;
++      return await buildRecoveryDeliverParams(row, {}, tmpDir());
++    };
++    const one = await prepare("one");
++    const two = await prepare("two");
++    const unowned = await prepare("no-owner");
++    try {
++      expect(() => one.assertDirectAdapterHandoff?.()).not.toThrow();
++      expect(() => two.assertDirectAdapterHandoff?.()).not.toThrow();
++      expect(() => unowned.assertDirectAdapterHandoff?.()).toThrow(/no longer owns/);
++      await replaceSessionEntry(scope, {
++        ...entry,
++        pendingDeliveryNotice: { ...first, state: "stopped", additional: [second] },
++      });
++      expect(() => one.assertDirectAdapterHandoff?.()).toThrow(/no longer owns/);
++      expect(() => two.assertDirectAdapterHandoff?.()).not.toThrow();
++    } finally {
++      unowned.release();
++      two.release();
++      one.release();
++    }
++  });
++
+   it("revokes prepared direct delivery after a writer commit without host SQL", async () => {
+     const { scope, entry, authority } = await prepareWriter("replaced-writer");
+     const sql = observeHostDataSql();
+diff --git a/src/infra/outbound/delivery-queue-recovery-params.ts b/src/infra/outbound/delivery-queue-recovery-params.ts
+index 4dd1a26357daaa5d8ce16331ab057f47cfc56e81..e03467bcb51736e50f887a619808f33d57fbcb38 100644
+--- a/src/infra/outbound/delivery-queue-recovery-params.ts
++++ b/src/infra/outbound/delivery-queue-recovery-params.ts
+@@ -3,6 +3,7 @@ import {
+   assertSessionWriterDeliveryAuthorized,
+   prepareSessionWriterDeliveryAuthority,
+ } from "../../auto-reply/reply/session-writer-delivery-authority.js";
++import { pendingDeliveryNoticeIntentId } from "../../config/sessions/pending-final-delivery.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { GatewayOperatorAccessDeniedError } from "../../gateway/operator-access-policy.js";
+ import { parseCommandOwnerReference } from "../../state/user-channel-authorization-reference.js";
+@@ -15,6 +16,8 @@ import { PlatformMessageNotDispatchedError } from "./deliver-types.js";
+ import { preparePluginNoticeOwnerCheck } from "./delivery-completion.js";
+ import { projectQueuedDeliveryOptions } from "./delivery-queue-projection.js";
+ import type { QueuedDelivery } from "./delivery-queue-types.js";
++import { preparePendingFinalDispatch } from "./pending-final-dispatch.js";
++import { preparePendingNoticeDispatch } from "./pending-notice-dispatch.js";
+ import { preparedOutboundPayloads } from "./prepared-batch.js";
+ 
+ export async function buildRecoveryDeliverParams(
+@@ -24,6 +27,12 @@ export async function buildRecoveryDeliverParams(
+   producerClaimId?: string,
+   stateContext?: DeliveryQueueStateContext,
+ ) {
++  const destination = {
++    channel: entry.channel,
++    to: entry.to,
++    accountId: entry.accountId,
++    threadId: entry.threadId ?? undefined,
++  };
+   const conversationCompletion =
+     entry.deliveryCompletion?.kind === "conversation" ? entry.deliveryCompletion : undefined;
+   const pendingFinal =
+@@ -65,6 +74,32 @@ export async function buildRecoveryDeliverParams(
+     pendingFinal?.storePath,
+     resolveDeliveryQueueStateEnv(stateDir, stateContext),
+   );
++  let final: Awaited<ReturnType<typeof preparePendingFinalDispatch>> | undefined;
++  let notice: Awaited<ReturnType<typeof preparePendingNoticeDispatch>> | undefined;
++  try {
++    if (pendingFinal) {
++      final = await preparePendingFinalDispatch(
++        pendingFinal,
++        destination,
++        resolveDeliveryQueueStateEnv(stateDir, stateContext),
++        entry.accountId,
++      );
++    }
++    const intentId = pendingDeliveryNoticeIntentId(entry.id);
++    if (intentId !== undefined) {
++      notice = await preparePendingNoticeDispatch({
++        owner: entry.pendingDeliveryNoticeOwner,
++        intentId,
++        destination,
++        defaultAccountId: entry.accountId,
++        env: resolveDeliveryQueueStateEnv(stateDir, stateContext),
++      });
++    }
++  } catch (error) {
++    final?.release();
++    writer.release();
++    throw error;
++  }
+   const assertCurrent = () => {
+     try {
+       if (pendingFinal?.commandOwnerReference !== undefined && !owner?.isCurrent(cfg)) {
+@@ -75,6 +110,8 @@ export async function buildRecoveryDeliverParams(
+       throw rejection(error);
+     }
+     assertSessionWriterDeliveryAuthorized(writer.authority);
++    final?.assertCurrent();
++    notice?.assertCurrent();
+     try {
+       assertPluginOwner?.();
+     } catch (error) {
+@@ -85,7 +122,11 @@ export async function buildRecoveryDeliverParams(
+     }
+   };
+   return {
+-    release: writer.release,
++    release() {
++      notice?.release();
++      final?.release();
++      writer.release();
++    },
+     cfg,
+     ...projectQueuedDeliveryOptions(entry),
+     ...(entry.queuePolicy !== undefined ? { queuePolicy: entry.queuePolicy } : {}),
+@@ -112,13 +153,14 @@ export async function buildRecoveryDeliverParams(
+         }
+       : {}),
+     // Recovery retains completion settlement and reconstructs its original authority at I/O.
+-    ...(pendingFinal || pluginNotice
++    ...(pendingFinal || pluginNotice || notice
+       ? {
+           onDirectAdapterHandoff: async () => assertCurrent(),
+           assertDirectAdapterHandoff: assertCurrent,
+           onPlatformSendDispatch: async () => assertCurrent(),
+         }
+       : {}),
++    pendingDeliveryNoticeOwner: entry.pendingDeliveryNoticeOwner,
+     deliveryQueueId: entry.id,
+     deliveryQueueStateDir: stateDir,
+     ...(producerClaimId ? { deliveryProducerClaimId: producerClaimId } : {}),
+diff --git a/src/infra/outbound/delivery-queue-storage.ts b/src/infra/outbound/delivery-queue-storage.ts
+index 213b07bdd2fa2e4d85bed2be0b1146d983f25f93..1852f52f85076d953ad6d4381dc3729a8aaab99d 100644
+--- a/src/infra/outbound/delivery-queue-storage.ts
++++ b/src/infra/outbound/delivery-queue-storage.ts
+@@ -120,6 +120,7 @@ function createQueuedDelivery(
+     reply: params.reply,
+     sessionGeneration: params.sessionGeneration,
+     deliveryCompletion: params.deliveryCompletion,
++    pendingDeliveryNoticeOwner: params.pendingDeliveryNoticeOwner,
+     completionRetention: params.completionRetention,
+     ...(retainOnFailure ? { retainOnFailure: true as const } : {}),
+     legacyUnknownSendReconciliation: params.legacyUnknownSendReconciliation,
+diff --git a/src/infra/outbound/delivery-queue-types.ts b/src/infra/outbound/delivery-queue-types.ts
+index 29ed1e09b5f5068d8285f9bd6ae5363eeddb948e..c8e475bc31c9f3a431896a484d25be6d3f306c61 100644
+--- a/src/infra/outbound/delivery-queue-types.ts
++++ b/src/infra/outbound/delivery-queue-types.ts
+@@ -8,6 +8,7 @@ import type {
+   OutboundReplyFacts,
+   RenderedMessageBatchPlan,
+ } from "../../channels/message/types.js";
++import type { PendingDeliveryNoticeOwner } from "../../config/sessions/pending-final-delivery-types.js";
+ import type { SessionTranscriptDeliveryMirror } from "../../config/sessions/transcript-mirror.js";
+ import type { ReplyToMode } from "../../config/types.js";
+ import type { PluginHookReplyPayloadSendingContext } from "../../plugins/hook-types.js";
+@@ -113,6 +114,7 @@ export type QueuedDeliveryPayload = {
+   session?: OutboundSessionContext;
+   gatewayClientScopes?: readonly string[];
+   preparedMessageId?: string;
++  pendingDeliveryNoticeOwner?: PendingDeliveryNoticeOwner;
+   deliveryCompletion?: DurableDeliveryCompletion;
+   completionRetention?: DeliveryQueueCompletionRetention;
+   legacyUnknownSendReconciliation?: Exclude<
+diff --git a/src/infra/outbound/message.ts b/src/infra/outbound/message.ts
+index 09831e82e12a839f674a71e115588f516087d781..6caa91019ca833651769ef0c0bc31e86418c6a2b 100644
+--- a/src/infra/outbound/message.ts
++++ b/src/infra/outbound/message.ts
+@@ -78,6 +78,7 @@ type MessageSendParams = Pick<
+   | "onTranscriptDiagnostic"
+   | "assertTranscriptCurrent"
+   | "deliveryCompletion"
++  | "pendingDeliveryNoticeOwner"
+   | "reusePendingDeliveryIntent"
+   | "deliveryRetryOwner"
+   | "completionRetention"
+@@ -393,6 +394,7 @@ export async function sendMessage(params: MessageSendParams): Promise<MessageSen
+         preparedMessageId: params.preparedMessageId,
+         deliveryIntentId: params.deliveryIntentId ?? params.idempotencyKey,
+         deliveryCompletion: params.deliveryCompletion,
++        pendingDeliveryNoticeOwner: params.pendingDeliveryNoticeOwner,
+         transcriptRoute: params.transcriptRoute,
+         transcriptExpectedGeneration: params.transcriptExpectedGeneration,
+         transcriptProvenance: params.transcriptProvenance,
+diff --git a/src/infra/outbound/pending-final-dispatch.ts b/src/infra/outbound/pending-final-dispatch.ts
+index 6ec20df5593d51cd70cff3e01f8376116f26efa6..4385c4d563dd99d8e6551f8ec2271e34810e2e03 100644
+--- a/src/infra/outbound/pending-final-dispatch.ts
++++ b/src/infra/outbound/pending-final-dispatch.ts
+@@ -1,9 +1,8 @@
+ import { resolveChannelDefaultAccountId } from "../../channels/plugins/helpers.js";
+-import { getPendingFinalDelivery } from "../../config/sessions/pending-final-delivery.js";
+-import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
+-import { resolveSqliteSessionKey } from "../../config/sessions/session-accessor.sqlite-scope.js";
+-import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
+-import { captureSessionEntryMetadataRead } from "../../config/sessions/session-entry-source-authority.js";
++import {
++  getPendingFinalDelivery,
++  pendingDeliveryNoticeIntentId,
++} from "../../config/sessions/pending-final-delivery.js";
+ import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
+ import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
+ import { deliveryContextKey } from "../../utils/delivery-context.shared.js";
+@@ -13,6 +12,8 @@ import { resolveOutboundChannelPlugin } from "./channel-resolution.js";
+ import type { InternalDeliverOutboundPayloadsParams } from "./deliver-contracts.js";
+ import { PlatformMessageNotDispatchedError } from "./deliver-types.js";
+ import type { DurableDeliveryCompletion } from "./delivery-queue-types.js";
++import { preparePendingNoticeDispatch } from "./pending-notice-dispatch.js";
++import { retainDeliveryEntry } from "./retained-delivery-entry.js";
+ 
+ type Completion = Extract<DurableDeliveryCompletion, { kind: "pending-final" }>;
+ type Dispatch = () => Promise<void>;
+@@ -86,56 +87,23 @@ export async function preparePendingFinalDispatch(
+       );
+     },
+   });
+-  const memory = captureSessionEntryMetadataRead(scope, () => {});
+-  if (memory) {
+-    return bind(
+-      () => memory.readCurrent(),
+-      () => {},
+-    );
+-  }
+-  let release = () => {};
+-  try {
+-    return await withSessionEntryReadOnlyInWorker(
+-      scope,
+-      () => {},
+-      async (read, owner) => {
+-        if (!read.ok) {
+-          throw read.error;
+-        }
+-        if (!owner.source) {
+-          return bind(
+-            () => undefined,
+-            () => {},
+-          );
+-        }
+-        // A changed sibling has no authority over this physical delivery. Retain its exact
+-        // source through asynchronous send preparation and recheck at synchronous handoff.
+-        const retained = retainPreparedSessionEntryPredicate({
+-          databaseIdentity: `file:${owner.source.databaseIdentity}`,
+-          sessionKey: resolveSqliteSessionKey(completion.sessionKey, owner.source.agentId),
+-          entry: read.value,
+-          matches: (_before, after) => {
+-            const state = readPart(after);
+-            return state === "queued" || state === "prepared" || state === "unknown";
+-          },
+-        });
+-        release = retained.release;
+-        return bind(
+-          () => (retained.isCurrent() ? retained.readRetainedEntry() : undefined),
+-          retained.release,
+-        );
+-      },
+-    );
+-  } catch (error) {
+-    release();
+-    throw error;
+-  }
++  return await retainDeliveryEntry(
++    scope,
++    (entry) => {
++      const state = readPart(entry);
++      return state === "queued" || state === "prepared" || state === "unknown";
++    },
++    bind,
++  );
+ }
+ 
+ export async function prepareOutboundPendingFinalDispatch(
+   params: InternalDeliverOutboundPayloadsParams,
+ ) {
+-  if (params.deliveryCompletion?.kind !== "pending-final") {
++  const noticeId = pendingDeliveryNoticeIntentId(params.deliveryIntentId);
++  const completion =
++    params.deliveryCompletion?.kind === "pending-final" ? params.deliveryCompletion : undefined;
++  if (!completion && noticeId === undefined) {
+     return undefined;
+   }
+   const plugin = resolveOutboundChannelPlugin({
+@@ -150,15 +118,26 @@ export async function prepareOutboundPendingFinalDispatch(
+     params.skipQueue && params.deliveryQueueId && params.deliveryQueueOwner
+       ? params.accountId
+       : plugin && resolveChannelDefaultAccountId({ plugin, cfg: params.cfg });
+-  return await preparePendingFinalDispatch(
+-    params.deliveryCompletion,
+-    {
+-      channel: params.channel,
+-      to: params.to,
+-      accountId: params.accountId,
+-      threadId: params.threadId ?? undefined,
+-    },
+-    resolveDeliveryQueueStateEnv(params.deliveryQueueStateDir, params.deliveryQueueStateContext),
+-    defaultAccountId,
++  const destination = {
++    channel: params.channel,
++    to: params.to,
++    accountId: params.accountId,
++    threadId: params.threadId ?? undefined,
++  };
++  const env = resolveDeliveryQueueStateEnv(
++    params.deliveryQueueStateDir,
++    params.deliveryQueueStateContext,
+   );
++  if (noticeId !== undefined) {
++    return await preparePendingNoticeDispatch({
++      owner: params.pendingDeliveryNoticeOwner,
++      intentId: noticeId,
++      destination,
++      env,
++      defaultAccountId,
++    });
++  }
++  return completion
++    ? await preparePendingFinalDispatch(completion, destination, env, defaultAccountId)
++    : undefined;
+ }
+diff --git a/src/infra/outbound/pending-notice-dispatch.ts b/src/infra/outbound/pending-notice-dispatch.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..92f81c987a9dd42f854a05ee9b94057482a72994
+--- /dev/null
++++ b/src/infra/outbound/pending-notice-dispatch.ts
+@@ -0,0 +1,50 @@
++import type { PendingDeliveryNoticeOwner } from "../../config/sessions/pending-final-delivery-types.js";
++import { getPendingDeliveryNotice } from "../../config/sessions/pending-final-delivery.js";
++import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
++import { deliveryContextKey, type DeliveryContext } from "../../utils/delivery-context.shared.js";
++import { PlatformMessageNotDispatchedError } from "./deliver-types.js";
++import { retainDeliveryEntry } from "./retained-delivery-entry.js";
++
++export async function preparePendingNoticeDispatch(params: {
++  intentId: string;
++  owner?: PendingDeliveryNoticeOwner;
++  destination: DeliveryContext;
++  defaultAccountId?: string;
++  env?: NodeJS.ProcessEnv;
++}) {
++  const { owner, intentId } = params;
++  const refuse = () => {
++    throw new PlatformMessageNotDispatchedError(
++      "Original uncertainty notice no longer owns this delivery",
++      { cause: undefined, retryable: false },
++    );
++  };
++  if (!owner || !intentId) {
++    // A queued notice from a release without an owner can only reconcile an existing
++    // receiver receipt. Never bind it to the current session or destination by inference.
++    return { assertCurrent: refuse, release() {} };
++  }
++  const destination = deliveryContextKey(params.destination);
++  const matches = (entry: SessionEntry | undefined) => {
++    const notice = getPendingDeliveryNotice(entry?.pendingDeliveryNotice, intentId);
++    return Boolean(
++      entry &&
++      entry.sessionId === owner.sessionId &&
++      (entry.lifecycleRevision ?? null) === owner.lifecycleRevision &&
++      notice?.state === "owed" &&
++      notice.createdAt === owner.noticeCreatedAt &&
++      deliveryContextKey({
++        ...notice.context,
++        accountId: notice.context.accountId ?? params.defaultAccountId,
++      }) === destination,
++    );
++  };
++  return await retainDeliveryEntry({ ...owner, env: params.env }, matches, (read, release) => ({
++    release,
++    assertCurrent() {
++      if (!matches(read())) {
++        refuse();
++      }
++    },
++  }));
++}
+diff --git a/src/infra/outbound/retained-delivery-entry.ts b/src/infra/outbound/retained-delivery-entry.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..db3232a09643f7f91418d8f791d09a944a7834de
+--- /dev/null
++++ b/src/infra/outbound/retained-delivery-entry.ts
+@@ -0,0 +1,55 @@
++import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
++import { resolveSqliteSessionKey } from "../../config/sessions/session-accessor.sqlite-scope.js";
++import type { SessionEntryReadScope } from "../../config/sessions/session-accessor.types.js";
++import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
++import { captureSessionEntryMetadataRead } from "../../config/sessions/session-entry-source-authority.js";
++import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
++
++export async function retainDeliveryEntry<T>(
++  scope: SessionEntryReadScope,
++  matches: (entry: SessionEntry | undefined) => boolean,
++  bind: (read: () => SessionEntry | undefined, release: () => void) => T,
++): Promise<T> {
++  const memory = captureSessionEntryMetadataRead(scope, () => {});
++  if (memory) {
++    return bind(
++      () => memory.readCurrent(),
++      () => {},
++    );
++  }
++  let release = () => {};
++  try {
++    return await withSessionEntryReadOnlyInWorker(
++      { ...scope, readConsistency: "latest", hydrateSkillPromptRefs: false, projection: "list" },
++      () => {},
++      async (read, owner) => {
++        if (!read.ok) {
++          throw read.error;
++        }
++        if (!owner.source) {
++          return bind(
++            () => undefined,
++            () => {},
++          );
++        }
++        // A changed sibling has no authority over this physical delivery. Retain its exact
++        // source through asynchronous send preparation and recheck at synchronous handoff.
++        const retained = retainPreparedSessionEntryPredicate({
++          databaseIdentity: `file:${owner.source.databaseIdentity}`,
++          sessionKey: resolveSqliteSessionKey(scope.sessionKey, owner.source.agentId),
++          entry: read.value,
++          projection: "list",
++          matches: (_before, after) => matches(after),
++        });
++        release = retained.release;
++        return bind(
++          () => (retained.isCurrent() ? retained.readRetainedEntry() : undefined),
++          retained.release,
++        );
++      },
++    );
++  } catch (error) {
++    release();
++    throw error;
++  }
++}

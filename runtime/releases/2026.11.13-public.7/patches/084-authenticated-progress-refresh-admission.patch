@@ -1,0 +1,108 @@
+diff --git a/src/agents/embedded-agent-runner/run/attempt-queue-message.ts b/src/agents/embedded-agent-runner/run/attempt-queue-message.ts
+index 0a4c6e20c0e4e430a80691c05409ba9286652544..ce9601a19e7d8914850b5d418c5bac6bf5788462 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-queue-message.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-queue-message.ts
+@@ -442,8 +442,8 @@ export async function steerActiveSessionWithOptionalDeliveryWait(
+   onAccepted?: () => void,
+   closedSignal?: AbortSignal,
+ ): Promise<void | EmbeddedAgentQueueMessageResult> {
+-  const taskCheckpoint =
+-    options?.deliveryBoundary === "after-tool-batch" && options.isInboundUserMessage === false;
++  // A source-owned refresh can retain its requester's authority while waiting for tools.
++  const taskCheckpoint = options?.deliveryBoundary === "after-tool-batch";
+   const canAdmit = taskCheckpoint
+     ? () => !hasCompletedAssistantResponse(activeSession) && (canInject?.() ?? true)
+     : canInject;
+diff --git a/src/agents/sessions/agent-session-checkpoint-admission.test.ts b/src/agents/sessions/agent-session-checkpoint-admission.test.ts
+index 452e87f6547a5fac74a80e1cedb626dbf486e6d7..940f6b86e49def72e15208bad0ac8e12a14235f3 100644
+--- a/src/agents/sessions/agent-session-checkpoint-admission.test.ts
++++ b/src/agents/sessions/agent-session-checkpoint-admission.test.ts
+@@ -272,7 +272,9 @@ describe("native AgentSession synthetic checkpoint admission", () => {
+     expect(JSON.stringify(h.sessionManager.getBranch())).not.toContain(checkpointText);
+   });
+ 
+-  it("refuses synthetic checkpoints at the final response before transcript persistence or provider reservation", async () => {
++  it.each([false, true])(
++    "refuses host checkpoints at the final response before transcript persistence or provider reservation (requester=%s)",
++    async (isInboundUserMessage) => {
+     const finalText = "The complete meeting notes remain the final result.";
+     const providerSteer = vi.fn(async () => true);
+     const responseStarted = createDeferredCore();
+@@ -304,7 +306,8 @@ describe("native AgentSession synthetic checkpoint admission", () => {
+         // Runtime response is complete before this listener; the transcript append follows it.
+         checkpoint = Promise.allSettled([
+           steerActiveSessionWithOptionalDeliveryWait(session, finalCheckpointText, {
+-            isInboundUserMessage: false,
++            isInboundUserMessage,
++          allowPendingUserInputAnswer: false,
+             deliveryBoundary: "after-tool-batch",
+             queueIdentity: "final-checkpoint",
+             waitForTranscriptCommit: true,
+@@ -318,7 +321,8 @@ describe("native AgentSession synthetic checkpoint admission", () => {
+     await responseStarted.promise;
+     const delayedCheckpoint = Promise.allSettled([
+       steerActiveSessionWithOptionalDeliveryWait(session, finalCheckpointText, {
+-        isInboundUserMessage: false,
++        isInboundUserMessage,
++          allowPendingUserInputAnswer: false,
+         deliveryBoundary: "after-tool-batch",
+         queueIdentity: "prepared-checkpoint",
+         userTurnTranscriptRecorder: recorder,
+@@ -363,7 +367,8 @@ describe("native AgentSession synthetic checkpoint admission", () => {
+       expect(JSON.stringify(sessionManager.getBranch())).not.toContain(finalCheckpointText);
+       await expect(
+         steerActiveSessionWithOptionalDeliveryWait(session, finalCheckpointText, {
+-          isInboundUserMessage: false,
++          isInboundUserMessage,
++          allowPendingUserInputAnswer: false,
+           deliveryBoundary: "after-tool-batch",
+           waitForTranscriptCommit: true,
+         }),
+diff --git a/src/gateway/server-methods/chat-send-message-injection.test.ts b/src/gateway/server-methods/chat-send-message-injection.test.ts
+index 943b96f94f92109da56715c8f85adc34efa566b2..6dd665da0e34928ec1078a2837eeee823830da5a 100644
+--- a/src/gateway/server-methods/chat-send-message-injection.test.ts
++++ b/src/gateway/server-methods/chat-send-message-injection.test.ts
+@@ -672,6 +672,9 @@ describe("gateway steer contract after the injection-start fence", () => {
+       params.context.chatRunState.hasAbortMarker = () => false;
+       await expect(finalizeAcceptedChatSendMessageInjection(params)).resolves.toBe(true);
+       expect(queueMessage).toHaveBeenCalledOnce();
++      expect(queueMessage.mock.calls[0]?.[1]?.deliveryBoundary).toBe(
++        statusOnly === true ? "after-tool-batch" : undefined,
++      );
+       expect(cancel).not.toHaveBeenCalled();
+       expect(operation.abortSignal.aborted).toBe(false);
+       expect(operation.phase).toBe("running");
+diff --git a/src/gateway/server-methods/chat-send-message-injection.ts b/src/gateway/server-methods/chat-send-message-injection.ts
+index 92ac0bf7102ed0d60b9e2e46255c3012d9827444..839a24f6706fc4cde0d8adaa047a8f700acb87b3 100644
+--- a/src/gateway/server-methods/chat-send-message-injection.ts
++++ b/src/gateway/server-methods/chat-send-message-injection.ts
+@@ -317,7 +317,11 @@ export function createChatSendMessageInjectionStarter(params: {
+             cfg.messages?.queue?.allowCollaborativeSteering === true &&
+             (!ctx.InputProvenance || ctx.InputProvenance.kind === "external_user"),
+           ...(isProgressCardRefreshInputProvenance(ctx.InputProvenance)
+-            ? { allowPendingUserInputAnswer: false as const, debounceMs: 0 }
++            ? {
++                allowPendingUserInputAnswer: false as const,
++                debounceMs: 0,
++                deliveryBoundary: "after-tool-batch" as const,
++              }
+             : {}),
+           ...(preparedJoin
+             ? { toolAuthorityFingerprint: preparedJoin.fingerprint }
+diff --git a/src/gateway/server-methods/progress-card-refresh.integration.test.ts b/src/gateway/server-methods/progress-card-refresh.integration.test.ts
+index daf92811c6a6fad5c9a46141a197f7b12d9dfbed..8a65548531b4c26bfec7b83f8af7f23d6c28b0d3 100644
+--- a/src/gateway/server-methods/progress-card-refresh.integration.test.ts
++++ b/src/gateway/server-methods/progress-card-refresh.integration.test.ts
+@@ -403,7 +403,11 @@ describe("registered progress refresh admission", () => {
+       const queueMessage = vi.fn<ReplyBackendMessageInjectionV2["queueMessage"]>(
+         async (_text, options, assertCurrent) => {
+           assertCurrent();
+-          expect(options).toMatchObject({ isInboundUserMessage: false, debounceMs: 0 });
++          expect(options).toMatchObject({
++            isInboundUserMessage: false,
++            debounceMs: 0,
++            deliveryBoundary: "after-tool-batch",
++          });
+           expect(await options?.userTurnTranscriptRecorder?.resolveMessage()).toMatchObject({
+             display: false,
+           });

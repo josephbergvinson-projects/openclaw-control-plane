@@ -20,6 +20,7 @@ Earlier changes are summarized in the [history index](../docs/history/README.md)
 | OpenClaw 2026.11.13, later release branch | Codex 0.172 | [Source 25dd273e and Darwin/companion e848f196](releases/2026.11.13-public.4/README.md) |
 | OpenClaw 2026.11.13, named product gallery extraction | Codex 0.172 | [Source cdf26560 and Darwin/companion b04566d2](releases/2026.11.13-public.5/README.md) |
 | OpenClaw 2026.11.13, required file references after compaction | Codex 0.172 | [Source 8893f06e and Darwin/companion b59b0f7c](releases/2026.11.13-public.6/README.md) |
+| OpenClaw 2026.11.13, gateway diagnostics, private recall, file lists, product specifications and skill reads | Codex 0.172 | [Source 806951d8 and Darwin/companion 02341487](releases/2026.11.13-public.7/README.md) |
 | OpenClaw 2026.10.4, R96 | Codex 0.160 | [R96 reference manifest](manifest.json) |
 
 The earlier November 13 reference reconstructs source `f6ecb7b2` and Darwin/companion `8239cfb2`. [November 13 edition 2](releases/2026.11.13-public.2/README.md)

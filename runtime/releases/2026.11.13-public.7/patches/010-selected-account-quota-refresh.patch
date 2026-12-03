@@ -1,0 +1,213 @@
+diff --git a/src/agents/auth-profiles/usage-reduction.ts b/src/agents/auth-profiles/usage-reduction.ts
+index b49725bfdd38cd38943c3ffdbc36b37834f1b159..cbd6fde25ba0ddeb80434c9314247b4721970256 100644
+--- a/src/agents/auth-profiles/usage-reduction.ts
++++ b/src/agents/auth-profiles/usage-reduction.ts
+@@ -102,6 +102,22 @@ function applyWhamCooldownResult(params: {
+   };
+ }
+ 
++export function matchesWhamBlockGeneration(
++  stats: ProfileUsageStats | undefined,
++  generation: ProfileUsageStats | undefined,
++): boolean {
++  return (
++    stats?.blockedUntil === generation?.blockedUntil &&
++    stats?.blockedReason === generation?.blockedReason &&
++    stats?.blockedSource === generation?.blockedSource &&
++    stats?.blockedModel === generation?.blockedModel &&
++    stats?.blockedScope === generation?.blockedScope &&
++    stats?.lastProbeAt === generation?.lastProbeAt &&
++    stats?.lastFailureAt === generation?.lastFailureAt &&
++    stats?.lastRateLimitAt === generation?.lastRateLimitAt
++  );
++}
++
+ export function reconcileWhamBlock(
+   stats: ProfileUsageStats,
+   result: WhamCooldownProbeResult,
+diff --git a/src/agents/auth-profiles/usage.test.ts b/src/agents/auth-profiles/usage.test.ts
+index 05269e12aaa6fe80dfb6227afb61587a50c5d136..2996b06f7455f96a7868f2918df7b82c9c581bca 100644
+--- a/src/agents/auth-profiles/usage.test.ts
++++ b/src/agents/auth-profiles/usage.test.ts
+@@ -340,6 +340,53 @@ describe("markAuthProfileFailure — WHAM-aware Codex cooldowns", () => {
+     return store;
+   }
+ 
++  it.each([200, 401])(
++    "refreshes a rejected bearer once and requires a fresh capacity observation (retry %s)",
++    async (status) => {
++      const now = Date.now();
++      const store = codexStore(blockedStats(now));
++      const refreshed = { ...oauthProfile(store), access: "renewed-access" };
++      mockLockedUpdatesForStore(store);
++      resolveApiKeyForProfileMock.mockImplementation(async (params) => {
++        expect(params).toMatchObject({
++          profileId: codexId,
++          forceRefresh: true,
++          allowProfileFallback: false,
++        });
++        params.validateOAuthCredential?.(refreshed);
++        store.profiles[codexId] = refreshed;
++        return resolvedCredential(refreshed);
++      });
++      mockWhamResponse(401);
++      mockWhamResponse(status, status === 200 ? whamResponse(false) : undefined);
++      const result = await reprobe(store);
++      expect(resolveApiKeyForProfileMock).toHaveBeenCalledOnce();
++      expect(fetchMock).toHaveBeenCalledTimes(2);
++      expect(fetchMock.mock.calls[1]?.[1].headers.Authorization).toBe("Bearer renewed-access");
++      expect(store.usageStats?.[codexId]?.blockedReason).toBe(
++        status === 200 ? undefined : "subscription_limit",
++      );
++      expect(result).toEqual(status === 200 ? undefined : { requiresAuthPreparation: true });
++    },
++  );
++
++  it("preserves a newer subscription block observed during rejected bearer recovery", async () => {
++    const now = Date.now();
++    const store = codexStore(blockedStats(now));
++    const refreshed = { ...oauthProfile(store), access: "renewed-access" };
++    mockLockedUpdatesForStore(store);
++    resolveApiKeyForProfileMock.mockImplementation(async () => {
++      store.profiles[codexId] = refreshed;
++      store.usageStats![codexId]!.blockedUntil = now + 172_800_000;
++      return resolvedCredential(refreshed);
++    });
++    mockWhamResponse(401);
++    await reprobe(store);
++    expect(resolveApiKeyForProfileMock).toHaveBeenCalledOnce();
++    expect(fetchMock).toHaveBeenCalledOnce();
++    expect(store.usageStats?.[codexId]?.blockedUntil).toBe(now + 172_800_000);
++  });
++
+   it.each([true, false])(
+     "shares expired-credential recovery and waits for quota capacity (available: %s)",
+     async (available) => {
+diff --git a/src/agents/auth-profiles/usage.ts b/src/agents/auth-profiles/usage.ts
+index bb4f549fc2092cb30ab1378ab58835f0da10dbe5..15dce6e8b8d190d44b802886326d88faf716964f 100644
+--- a/src/agents/auth-profiles/usage.ts
++++ b/src/agents/auth-profiles/usage.ts
+@@ -26,6 +26,7 @@ import { readProviderJsonResponse } from "../provider-http-errors.js";
+ import { resolveProviderRequestHeaders } from "../provider-request-config.js";
+ import { persistInlineAuthFailure } from "./inline-usage.js";
+ import { isSettledOAuthRefreshFailure } from "./oauth-refresh-failure.js";
++import { isSafeOAuthOwnerRefreshResult } from "./oauth-shared.js";
+ import { resolveAuthProfileOrder } from "./order.js";
+ import { resolveSharedAuthStorePath } from "./path-resolve.js";
+ import { preparePersonalAuthProfileUsage } from "./personal-usage.js";
+@@ -48,6 +49,7 @@ import type {
+ import { runAuthProfileUsage } from "./usage-lifecycle.js";
+ import {
+   isSameWhamCredential,
++  matchesWhamBlockGeneration,
+   reconcileWhamBlock,
+   resolveActiveWindowUntil,
+   type WhamCooldownProbeResult,
+@@ -275,9 +277,12 @@ async function runWhamHalfOpenReprobe(params: {
+   expectedProfile: OAuthCredential;
+   startedAt: number;
+ }): Promise<WhamReprobeResult> {
++  const expectedGeneration = structuredClone(params.store.usageStats?.[params.profileId]);
+   let expectedProfile = params.expectedProfile;
+-  if (!isFutureDateTimestampMs(expectedProfile.expires)) {
+-    // A due quota check may outlive its bearer; the credential owner renews it.
++  const neededAuthPreparation = !isFutureDateTimestampMs(expectedProfile.expires);
++  if (neededAuthPreparation) {
++    // A due quota check may outlive its bearer. The credential owner renews it;
++    // only a fresh usage observation can release the unchanged subscription block.
+     const { resolveApiKeyForProfile } = await import("./oauth.js");
+     const resolved = await resolveApiKeyForProfile({
+       store: params.store,
+@@ -299,6 +304,7 @@ async function runWhamHalfOpenReprobe(params: {
+       const currentStats = freshStore.usageStats?.[params.profileId];
+       if (
+         !currentStats ||
++        !matchesWhamBlockGeneration(currentStats, expectedGeneration) ||
+         !isSameWhamCredential(expectedProfile, currentProfile) ||
+         !shouldProbeWhamForFailure(currentProfile, "rate_limit") ||
+         !shouldHalfOpenProbeWhamBlock({
+@@ -322,20 +328,67 @@ async function runWhamHalfOpenReprobe(params: {
+   if (!didClaim || !claimedStats) {
+     return undefined;
+   }
+-  const result = await probeWhamForCooldown(expectedProfile, params.profileId);
++  const blockGeneration = structuredClone(claimedStats);
++  const readClaimedStats = (freshStore: AuthProfileStore) => {
++    const currentStats = freshStore.usageStats?.[params.profileId];
++    return currentStats?.blockedReason === "subscription_limit" &&
++      matchesWhamBlockGeneration(currentStats, blockGeneration) &&
++      isSameWhamCredential(expectedProfile, freshStore.profiles[params.profileId])
++      ? currentStats
++      : undefined;
++  };
++  let result = await probeWhamForCooldown(expectedProfile, params.profileId);
++  if (result.cooldownClassification === "wham_token_expired") {
++    if (neededAuthPreparation) {
++      return { requiresAuthPreparation: true };
++    }
++    // A rejected bearer can precede its advertised expiry. Renew it once through
++    // its credential owner; only fresh quota evidence can release this claim.
++    const { resolveApiKeyForProfile } = await import("./oauth.js");
++    const ownsClaim = async () =>
++      Boolean(
++        readClaimedStats(
++          await loadAuthProfileStoreWithoutExternalProfilesAsync(params.agentDir, {
++            profileId: params.profileId,
++          }),
++        ),
++      );
++    if (!(await ownsClaim())) {
++      return undefined;
++    }
++    const resolved = await resolveApiKeyForProfile({
++      store: params.store,
++      profileId: params.profileId,
++      agentDir: params.agentDir,
++      cfg: params.cfg,
++      forceRefresh: true,
++      allowProfileFallback: false,
++      validateOAuthCredential: (credential) => {
++        if (!isSafeOAuthOwnerRefreshResult(params.expectedProfile, credential)) {
++          throw new Error("Quota recovery credential identity changed");
++        }
++      },
++    });
++    if (!shouldProbeWhamForFailure(resolved?.credential, "rate_limit")) {
++      return { requiresAuthPreparation: true };
++    }
++    expectedProfile = resolved.credential;
++    if (!(await ownsClaim())) {
++      return undefined;
++    }
++    result = await probeWhamForCooldown(expectedProfile, params.profileId);
++    if (result.cooldownClassification === "wham_token_expired") {
++      return { requiresAuthPreparation: true };
++    }
++  }
+   if (!result.available && !result.blockedUntil) {
+     return undefined;
+   }
+   const updated = await updateOwnedAuthProfileUsage(params.store, params.profileId, {
+     agentDir: params.agentDir,
+     updater: (freshStore) => {
+-      const currentProfile = freshStore.profiles[params.profileId];
+-      const currentStats = freshStore.usageStats?.[params.profileId];
+-      if (
+-        !currentStats ||
+-        currentStats.blockedReason !== "subscription_limit" ||
+-        !isSameWhamCredential(expectedProfile, currentProfile)
+-      ) {
++      const currentStats = readClaimedStats(freshStore);
++      if (!currentStats) {
+         return false;
+       }
+       Object.assign(currentStats, reconcileWhamBlock(currentStats, result, params.startedAt));
+@@ -384,7 +437,7 @@ export async function maybeReprobeWhamBlockedProfiles(params: {
+         task = runWhamHalfOpenReprobe({
+           ...params,
+           profileId,
+-          expectedProfile: profile,
++          expectedProfile: structuredClone(profile),
+           startedAt: now,
+         })
+           .catch((error: unknown) => {
