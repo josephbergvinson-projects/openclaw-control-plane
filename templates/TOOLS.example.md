@@ -214,7 +214,7 @@ Apply AGENTS.md's Boundaries section to the actual challenge. Use an existing au
 
 ## Authorized wallet and economic operations
 
-A request naming or plainly implying a QA flow, trade, order or other on-chain outcome can authorize the required connection, approvals, signatures and submission within its economic intent. Select the registered account and proportionate route/details from current context. Do not demand duplicate packages or magic wording for routine steps already authorized.
+A request naming or plainly implying a QA flow, trade, order or other on-chain outcome can authorize the required connection, approvals, signatures and submission within its economic intent. Ordinary contract deployment and state-changing scripts require a registered signer route that supports the operation on the requested account and network. Verify that effects on contracts and assets are within the requester’s authority and risk limits. Select the registered account and proportionate route/details from current context. Do not demand duplicate packages or magic wording for routine steps already authorized.
 
 Verify the current origin, network and account. Check available human-readable transaction details against the requested action and use the trusted application's generated transaction. A staging hostname does not establish a test network. A separately enabled first-party QA grant is limited to its declared site/account/network scope and smallest practical transaction; it is not a universal trading grant.
 
