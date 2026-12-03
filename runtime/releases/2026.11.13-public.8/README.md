@@ -1,6 +1,8 @@
 # OpenClaw 2026.11.13 public edition 8
 
-This edition improves complementary skill reads, memory extraction, command titles, requester follow-ups during an active turn, and verification of final message delivery. The manifest records gateway source `b35d2d5b051f` and Apple Silicon distribution `87832775fa8d`. [Manifest](manifest.json) · [Preceding edition](../2026.11.13-public.7/README.md)
+This edition improves complementary skill reads, memory-prefix extraction, command titles, active requester follow-ups and final delivery verification. It reports losses in the selected compaction checkpoint, preserves recent messages when the summary ceiling increases, and carries the unanswered request through a recoverable session overflow. Memory search displays the matching passage in long source chunks. The manifest records gateway source `a6195e174e5b` and Apple Silicon distribution `870b17438775`. [Manifest](manifest.json) · [Preceding edition](../2026.11.13-public.7/README.md)
+
+The initial candidate paired gateway `b35d2d5b051f` with Darwin `87832775fa8d`. Its gateway and native package builds passed. The Linux check found three unnecessary exports, `ActiveRequesterInput`, `ActiveRequesterInputResult` and `captureDeliveryPlacementEvidence`. The subsequent source change kept the types and helper within their owning modules. [Original Linux check](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/runs/47162241171/job/144452625036)
 
 From this control-plane repository, use a clean, independent checkout of upstream tag `v2026.11.13`. The following commands reconstruct the source and Apple Silicon companion inputs.
 
