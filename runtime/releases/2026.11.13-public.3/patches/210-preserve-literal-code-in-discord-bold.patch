@@ -1,0 +1,149 @@
+diff --git a/extensions/discord/src/markdown.ts b/extensions/discord/src/markdown.ts
+index 03b986f78f4dd468d0bcf7f0cc1b767488229591..c24df1075e10f95ff703f186645c5db9c2be6d2f 100644
+--- a/extensions/discord/src/markdown.ts
++++ b/extensions/discord/src/markdown.ts
+@@ -5,18 +5,27 @@ import { findDiscordUrlRanges } from "./url-ranges.js";
+ 
+ type PositionedMarkdownNode = {
+   type: string;
++  value?: string;
+   children?: PositionedMarkdownNode[];
+   position?: { start: { offset?: number }; end: { offset?: number } };
+ };
+ 
++type DiscordBoldSpan = {
++  start: number;
++  end: number;
++  parent?: DiscordBoldSpan;
++  underscore: boolean;
++  omit: boolean;
++};
++
+ const DISCORD_NATIVE_TOKEN_RE = /<a?:[A-Za-z0-9_]+:\d+>|<\/[^>]+:\d+>/giu;
+ 
+ function normalizeDiscordBold(markdown: string): string {
+   // This outbound contract is CommonMark: `__x__` is bold, never Discord-native underline.
+-  if (!markdown.includes("__")) {
++  if (!markdown.includes("__") && !(markdown.includes("`") && markdown.includes("**"))) {
+     return markdown;
+   }
+-  const spans: Array<{ start: number; end: number }> = [];
++  const spans: DiscordBoldSpan[] = [];
+   const contentEdits: Array<{
+     spanId: number;
+     start: number;
+@@ -27,7 +36,8 @@ function normalizeDiscordBold(markdown: string): string {
+   const starEmphasisDelimiters = new Set<number>();
+   const astLinkRanges: Array<{ start: number; end: number }> = [];
+   const sourceTree = fromMarkdown(markdown) as PositionedMarkdownNode;
+-  const pending: Array<{ node: PositionedMarkdownNode; spanId?: number }> = [{ node: sourceTree }];
++  const pending: Array<{ node: PositionedMarkdownNode; spanId?: number; bold?: DiscordBoldSpan }> =
++    [{ node: sourceTree }];
+   for (let event = pending.pop(); event; event = pending.pop()) {
+     const { node } = event;
+     const start = node.position?.start.offset;
+@@ -43,16 +53,22 @@ function normalizeDiscordBold(markdown: string): string {
+     }
+     let spanId = event.spanId;
+     let enteredSpan = false;
+-    if (
+-      node.type === "strong" &&
+-      start !== undefined &&
+-      end !== undefined &&
+-      markdown.startsWith("__", start) &&
+-      markdown.slice(end - 2, end) === "__"
+-    ) {
+-      spanId = spans.length;
+-      spans.push({ start, end });
+-      enteredSpan = true;
++    let bold = event.bold;
++    if (node.type === "strong" && start !== undefined && end !== undefined) {
++      const underscore = markdown.startsWith("__", start);
++      bold = { start, end, parent: bold, underscore, omit: false };
++      if (underscore) {
++        spanId = spans.length;
++        enteredSpan = true;
++      }
++      spans.push(bold);
++    }
++    if (node.type === "inlineCode" && node.value?.includes("**")) {
++      // Discord can close bold on these literal stars before it recognizes the backticks.
++      // Remove only the enclosing strong delimiters so code and subsequent prose stay intact.
++      for (let outer = bold; outer && !outer.omit; outer = outer.parent) {
++        outer.omit = true;
++      }
+     }
+     if (spanId !== undefined && start !== undefined && end !== undefined) {
+       if (
+@@ -102,15 +118,16 @@ function normalizeDiscordBold(markdown: string): string {
+     for (let index = children.length - 1; index >= 0; index -= 1) {
+       const child = children[index];
+       if (child) {
+-        pending.push({ node: child, spanId });
++        pending.push({ node: child, spanId, bold });
+       }
+     }
+   }
+-  if (spans.length === 0) {
++  const needsEdit = (span: DiscordBoldSpan) => span.underscore || span.omit;
++  if (!spans.some(needsEdit)) {
+     return markdown;
+   }
+   const strongInteriorStartByEnd = new Map<number, number>();
+-  for (const span of spans) {
++  for (const span of spans.filter(needsEdit)) {
+     const interiorStart = span.start + 2;
+     strongInteriorStartByEnd.set(
+       span.end,
+@@ -149,15 +166,17 @@ function normalizeDiscordBold(markdown: string): string {
+     });
+   const edits = [
+     ...spans.flatMap((span, spanId) =>
+-      [span.start, span.end - 2].map((start) => ({
+-        spanId,
+-        start,
+-        marker: "**",
+-        consume: 2,
+-        delimiter: true,
+-      })),
++      needsEdit(span)
++        ? [span.start, span.end - 2].map((start) => ({
++            spanId,
++            start,
++            marker: span.omit ? "" : "**",
++            consume: 2,
++            delimiter: true,
++          }))
++        : [],
+     ),
+-    ...contentEdits,
++    ...contentEdits.filter((edit) => !spans[edit.spanId]?.omit),
+     // oxlint-disable-next-line unicorn/no-array-sort -- The spread creates a private array.
+   ].sort((left, right) => left.start - right.start);
+   const renderEdits = (selectedEdits: typeof edits) => {
+diff --git a/extensions/discord/src/send.sends-basic-channel-messages.test.ts b/extensions/discord/src/send.sends-basic-channel-messages.test.ts
+index 5b32605cb549e28c85581a9045ae65acea15d4e9..2b7e71a5bd82702097f8df7da1cd77ff92e37827 100644
+--- a/extensions/discord/src/send.sends-basic-channel-messages.test.ts
++++ b/extensions/discord/src/send.sends-basic-channel-messages.test.ts
+@@ -108,6 +108,21 @@ function sendHarness(messageIds: string[] = [], channel?: ChannelType, failure?:
+ }
+ 
+ const DISCORD_MARKDOWN_GOLDENS = [
++  [
++    "keeps masked inline code and following prose out of a Discord bold delimiter",
++    "See **test label (`******SAMPLE`)**. Next, use **`public`**.",
++    "See test label (`******SAMPLE`). Next, use **`public`**.",
++  ],
++  [
++    "keeps recursive globs literal and preserves neighboring bold and whitespace",
++    "__Run `src/**/*.ts` and `docs/**/a.md` today__. Keep **`*.txt`** and `**/dist`.",
++    "Run `src/**/*.ts` and `docs/**/a.md` today. Keep **`*.txt`** and `**/dist`.",
++  ],
++  [
++    "keeps nested emphasis, link destinations and code fences intact",
++    "**outer __[_keep_ `lib/**/file`](https://example.test)__ and *detail***.\n\n```md\n**`**/*.ts`**\n```",
++    "outer [_keep_ `lib/**/file`](https://example.test) and *detail*.\n\n```md\n**`**/*.ts`**\n```",
++  ],
+   [
+     "normalizes nested CommonMark emphasis and strong spans",
+     "__*nested italic*__ __foo*bar*baz__ __a*x*.__ __foo**bar**baz__ __outer __inner__ tail__",

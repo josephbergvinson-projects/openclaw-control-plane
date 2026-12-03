@@ -1,0 +1,145 @@
+diff --git a/src/skills/loading/skill-contract.ts b/src/skills/loading/skill-contract.ts
+index 2bd545ed44af67a09ccc7ac5a1e336a2f67ed11e..1d05b3420e7b33fc463d54edf87da073cee34e9d 100644
+--- a/src/skills/loading/skill-contract.ts
++++ b/src/skills/loading/skill-contract.ts
+@@ -1,6 +1,7 @@
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import type { SourceInfo } from "../../agents/sessions/source-info.js";
+ import { decodeXml, escapeXml } from "../../shared/xml.js";
++import { NODE_SKILL_LOADING_INSTRUCTIONS } from "../node-skill-location-note.js";
+ import { resolveSkillReadPath } from "../workspace-skill-read-path.js";
+ 
+ export type SkillResourceRootIdentity = { realPath: string; dev: string; ino: string };
+@@ -107,10 +108,19 @@ function formatSkillCatalog(
+   if (skills.length === 0) {
+     return "";
+   }
++  // Standalone readers retain each complete note. Factor only the native suffix in a catalog.
++  const suffix = ` ${NODE_SKILL_LOADING_INSTRUCTIONS}`;
++  const sharedNotes = new Set(
++    skills.filter(
++      (skill) => skill.source === "openclaw-node" && skill.locationNote?.endsWith(suffix),
++    ),
++  );
++  const shareInstructions = sharedNotes.size > 1;
+   const lines = [
+     "\n\nThe following skills provide specialized instructions for specific tasks.",
+     loadingInstructions,
+     "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
++    ...(shareInstructions ? [NODE_SKILL_LOADING_INSTRUCTIONS] : []),
+     "",
+     "<available_skills>",
+   ];
+@@ -123,7 +133,11 @@ function formatSkillCatalog(
+     }
+     lines.push(`    <location>${escapeXml(resolveSkillReadPath(skill))}</location>`);
+     if (skill.locationNote) {
+-      lines.push(`    <location_note>${escapeXml(skill.locationNote)}</location_note>`);
++      const note =
++        shareInstructions && sharedNotes.has(skill)
++          ? skill.locationNote.slice(0, -suffix.length)
++          : skill.locationNote;
++      lines.push(`    <location_note>${escapeXml(note)}</location_note>`);
+     }
+     lines.push("  </skill>");
+   }
+diff --git a/src/skills/node-skill-location-note.ts b/src/skills/node-skill-location-note.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..059f1c30000cb68709d1648970328e10353fd6de
+--- /dev/null
++++ b/src/skills/node-skill-location-note.ts
+@@ -0,0 +1,2 @@
++export const NODE_SKILL_LOADING_INSTRUCTIONS =
++  "For node:// skills, read SKILL.md with the normal read tool at the listed location. Do not use file_fetch, which accepts only approved absolute node paths. If read is unavailable, run cat SKILL.md with the listed exec target and workdir. Use the same target and workdir for referenced files and bins. The node host resolves the workdir to its local skill directory.";
+diff --git a/src/skills/runtime/remote-skills.test.ts b/src/skills/runtime/remote-skills.test.ts
+index 0ab27c318fd4b65852e26e9806649a60b007e5b5..7727fcaae5bc35a35a93600575fb6d105e32e81b 100644
+--- a/src/skills/runtime/remote-skills.test.ts
++++ b/src/skills/runtime/remote-skills.test.ts
+@@ -74,9 +74,9 @@ describe("node-hosted skill snapshots", () => {
+     const snapshot = await buildSkillSnapshot("/workspace", { entries });
+     expect(snapshot.skills.map((skill) => skill.name)).toEqual(["release-helper"]);
+     expect(snapshot.prompt).toContain(
+-      "Read this SKILL.md with the normal read tool at its exact node:// location",
++      "read SKILL.md with the normal read tool at the listed location",
+     );
+-    expect(snapshot.prompt).toContain("do not use file_fetch");
++    expect(snapshot.prompt).toContain("Do not use file_fetch");
+     expect(snapshot.prompt).toContain("exec host=node node=node-1");
+     expect(snapshot.prompt).toContain("workdir=node://node-1/skills/release-helper");
+     expect(snapshot.prompt).toContain("node://node-1/skills/release-helper/SKILL.md");
+@@ -91,6 +91,30 @@ describe("node-hosted skill snapshots", () => {
+     expect(getSkillsSnapshotVersion()).toBeGreaterThan(connectedVersion);
+   });
+ 
++  it("shares catalog loading instructions while keeping each node binding and standalone note", async () => {
++    for (const nodeId of ["node-a", "node-b"]) {
++      connect(nodeId, { displayName: "Build Mac" });
++      replaceRemoteNodeSkills({
++        nodeId,
++        skills: [nodeSkill("release-helper", "Prepare a release")],
++      });
++    }
++    const entries = mergeRemoteNodeSkillEntries([localEntry("release-helper")], { canExec: true });
++    const snapshot = await buildSkillSnapshot("/workspace", { entries });
++    expect(snapshot.prompt.match(/run cat SKILL\.md/gu)).toHaveLength(1);
++    expect(snapshot.skills.map((skill) => skill.name)).toHaveLength(3);
++    for (const nodeId of ["node-a", "node-b"]) {
++      const location = `node://${nodeId}/skills/release-helper/SKILL.md`;
++      const target = `exec host=node node=${nodeId} with workdir=node://${nodeId}/skills/release-helper`;
++      expect(snapshot.prompt).toContain(`<location>${location}</location>`);
++      expect(snapshot.prompt).toContain(target);
++      const skill = snapshot.resolvedSkills?.find((candidate) => candidate.filePath === location);
++      expect(skill?.locationNote).toContain(target);
++      expect(skill?.locationNote).toContain("run cat SKILL.md");
++      expect(skill?.readContent).toBe(content("release-helper", "Prepare a release"));
++    }
++  });
++
+   it("prefixes node skills on local and cross-node collisions", () => {
+     for (const nodeId of ["node-a", "node-b"]) {
+       connect(nodeId, { connId: nodeId.slice(-1) });
+@@ -178,7 +202,9 @@ describe("node-hosted skill snapshots", () => {
+     const firstVersion = getSkillsSnapshotVersion();
+     const firstSkill = remoteEntries()[0]!.skill;
+     expect(firstSkill.contentHash).toEqual(expect.any(String));
+-    expect(firstSkill.locationNote).toContain("Build Mac (node-1)");
++    expect(firstSkill.locationNote).toContain(
++      "Node-hosted on Build Mac. Use exec host=node node=node-1",
++    );
+ 
+     publish("first", "First");
+     expect(getSkillsSnapshotVersion()).toBe(firstVersion);
+diff --git a/src/skills/runtime/remote-skills.ts b/src/skills/runtime/remote-skills.ts
+index d07dbafd7b669fbfc3f428c0cd9a069c7e093a92..a98e6d9b2308516440b9d38c6f2c4fbdb62d6286 100644
+--- a/src/skills/runtime/remote-skills.ts
++++ b/src/skills/runtime/remote-skills.ts
+@@ -4,6 +4,7 @@ import { sha256Hex } from "../../infra/crypto-digest.js";
+ import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import { resolveNodeIdFromNodeList } from "../../shared/node-resolve.js";
+ import { parseSkillFrontmatter, resolveSkillInvocationPolicy } from "../loading/frontmatter.js";
++import { NODE_SKILL_LOADING_INSTRUCTIONS } from "../node-skill-location-note.js";
+ import type { ParsedSkillFrontmatter, SkillEntry } from "../types.js";
+ import { bumpSkillsSnapshotVersion } from "./refresh-state.js";
+ 
+@@ -172,7 +173,7 @@ function remoteSkillLocation(nodeId: string, name: string): string {
+ function locatorNote(node: RemoteSkillNode, skillName: string): string {
+   const label = node.displayName?.trim() || node.nodeId;
+   const cwd = remoteSkillLocation(node.nodeId, skillName).slice(0, -"/SKILL.md".length);
+-  return `Node-hosted on ${label} (${node.nodeId}). Read this SKILL.md with the normal read tool at its exact node:// location; do not use file_fetch, which only accepts approved absolute node paths. If read is unavailable, use exec host=node node=${node.nodeId} with workdir=${cwd} to run cat SKILL.md. Run referenced files and bins with the same exec target and workdir; the node host resolves that locator to the node-local skill directory.`;
++  return `Node-hosted on ${label}. Use exec host=node node=${node.nodeId} with workdir=${cwd}. ${NODE_SKILL_LOADING_INSTRUCTIONS}`;
+ }
+ 
+ export function mergeRemoteNodeSkillEntries(
+diff --git a/src/skills/types.ts b/src/skills/types.ts
+index 87395e27e7f5484bf5ad40f3da32baa07d0a49c0..34f3735a47e0eb2c46ddd0f459a8426937638852 100644
+--- a/src/skills/types.ts
++++ b/src/skills/types.ts
+@@ -131,7 +131,7 @@ export type SkillEligibilityContext = {
+   };
+ };
+ 
+-export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 8;
++export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 9;
+ 
+ export type SkillSnapshot = {
+   librarySelections?: import("../../packages/gateway-protocol/src/schema/skill-library.js").SkillLibrarySelection[];

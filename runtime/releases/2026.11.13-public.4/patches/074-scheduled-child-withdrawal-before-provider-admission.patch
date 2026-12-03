@@ -1,0 +1,467 @@
+diff --git a/src/agents/subagents/announce/subagent-announce-output.ts b/src/agents/subagents/announce/subagent-announce-output.ts
+index 1bffdb441baab4914ad01903796e7bbd8ba7c1be..9c86acc8f172b8b14f3eb543f12ebb82c7d545e2 100644
+--- a/src/agents/subagents/announce/subagent-announce-output.ts
++++ b/src/agents/subagents/announce/subagent-announce-output.ts
+@@ -344,7 +344,7 @@ export async function captureSubagentCompletionReply(
+ 
+ type AnnounceRunReader = (runId: string) => SubagentRunRecord | undefined;
+ 
+-async function prepareAnnounceRunReader(runIds: string[]): Promise<AnnounceRunReader> {
++export async function prepareAnnounceRunReader(runIds: string[]): Promise<AnnounceRunReader> {
+   const prepared = await prepareSubagentRunsSnapshotForRunIds(subagentRuns, runIds);
+   return (runId) => {
+     const current = prepared.consume((runs) => runs.get(runId));
+diff --git a/src/cron/isolated-agent/run-child-yield.ts b/src/cron/isolated-agent/run-child-yield.ts
+index 0bbfd93c51fbc846aa2e7e786a3462223ca8e233..8adee615f657f6f73679bcb323342d367d4e2557 100644
+--- a/src/cron/isolated-agent/run-child-yield.ts
++++ b/src/cron/isolated-agent/run-child-yield.ts
+@@ -1,7 +1,10 @@
+ import { racePromiseWithAbortSignal } from "@openclaw/retry";
+ import type { AcceptedSessionSpawn } from "../../agents/accepted-session-spawn.js";
+ import { resolveSubagentRequesterAgentId } from "../../agents/subagent-requester-owner.js";
+-import { readChildCompletionFindings } from "../../agents/subagents/announce/subagent-announce-output.js";
++import {
++  prepareAnnounceRunReader,
++  readChildCompletionFindings,
++} from "../../agents/subagents/announce/subagent-announce-output.js";
+ import { SubagentAnnouncePreparationConflictError } from "../../agents/subagents/announce/subagent-announce-result.js";
+ import { SUBAGENT_ENDED_REASON_KILLED } from "../../agents/subagents/registry/subagent-lifecycle-events.js";
+ import { subscribeSubagentRunChanges } from "../../agents/subagents/registry/subagent-registry-publication.js";
+@@ -12,6 +15,18 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
+ import { listDescendantRunsForRequester } from "./run-subagent-registry.runtime.js";
+ 
++class ScheduledChildFindingsChanged extends Error {}
++
++function canReturnChildResult(row: SubagentRunRecord | undefined) {
++  return (
++    row !== undefined &&
++    !row.killIntent &&
++    !row.killReconciliation &&
++    row.endedReason !== SUBAGENT_ENDED_REASON_KILLED &&
++    row.suppressAnnounceReason !== "killed"
++  );
++}
++
+ /** Only the children accepted by this prompt can return findings to its scheduled parent. */
+ export async function waitForCronChildFindings(params: {
+   children: readonly AcceptedSessionSpawn[];
+@@ -45,12 +60,7 @@ export async function waitForCronChildFindings(params: {
+         if (!latest) {
+           throw new Error("Scheduled child no longer belongs to the original occurrence");
+         }
+-        if (
+-          !latest.killIntent &&
+-          !latest.killReconciliation &&
+-          latest.endedReason !== SUBAGENT_ENDED_REASON_KILLED &&
+-          latest.suppressAnnounceReason !== "killed"
+-        ) {
++        if (canReturnChildResult(latest)) {
+           current.push(latest);
+         }
+       }
+@@ -58,9 +68,12 @@ export async function waitForCronChildFindings(params: {
+         throw new Error("All children of the yielded scheduled turn were cancelled");
+       }
+       if (current.every(isRequesterSettleMemberReady)) {
+-        const findings = await readChildCompletionFindings(current);
++        const read = await prepareAnnounceRunReader(current.map((row) => row.runId));
++        const findings = await readChildCompletionFindings(current, read);
++        const stillCurrent = () =>
++          findings.isCurrent() && current.every((row) => canReturnChildResult(read(row.runId)));
+         params.assertCurrent();
+-        if (!findings.isCurrent()) {
++        if (!stillCurrent()) {
+           continue;
+         }
+         return {
+@@ -69,8 +82,10 @@ export async function waitForCronChildFindings(params: {
+             .join("\n\n"),
+           assertCurrent: () => {
+             params.assertCurrent();
+-            if (!findings.isCurrent()) {
+-              throw new Error("Scheduled child findings changed before the parent resumed");
++            if (!stillCurrent()) {
++              throw new ScheduledChildFindingsChanged(
++                "Scheduled child findings changed before the parent resumed",
++              );
+             }
+           },
+         };
+@@ -88,3 +103,23 @@ export async function waitForCronChildFindings(params: {
+     }
+   }
+ }
++
++export type ScheduledChildContinuation = Awaited<
++  ReturnType<typeof prepareScheduledChildContinuation>
++>;
++
++export async function prepareScheduledChildContinuation(
++  params: Parameters<typeof waitForCronChildFindings>[0] & { exitWake?: string },
++) {
++  const findings = await waitForCronChildFindings(params);
++  let admitted = false;
++  return {
++    prompt: [params.exitWake, findings.prompt].filter(Boolean).join("\n\n"),
++    assertCurrent: findings.assertCurrent,
++    onAdmitted: () => {
++      admitted = true;
++    },
++    // Once the resumed model or its tools gained authority, never replay that attempt.
++    mayRefresh: (error: unknown) => !admitted && error instanceof ScheduledChildFindingsChanged,
++  };
++}
+diff --git a/src/cron/isolated-agent/run-executor.ts b/src/cron/isolated-agent/run-executor.ts
+index 6dd3f1c34a1008954c7c2ecc920d11df6e261c5a..cbd901db3ebe77afec3fbc48c2ac01a9e2eebf49 100644
+--- a/src/cron/isolated-agent/run-executor.ts
++++ b/src/cron/isolated-agent/run-executor.ts
+@@ -6,6 +6,7 @@ import {
+ } from "../../agents/media-generation-activity.js";
+ import type { VerboseLevel } from "../../auto-reply/thinking.js";
+ import { withSessionTurn } from "../../sessions/session-controller.admission.js";
++import type { ScheduledChildContinuation } from "./run-child-yield.js";
+ import {
+   LiveSessionModelSwitchError,
+   logWarn,
+@@ -91,15 +92,21 @@ async function executeCronRunOwned(params: CronRunExecutionParams): Promise<Cron
+     sessionKey: params.runSessionKey,
+   });
+   const consumedChildren = new Set<string>();
+-  let assertFindingsCurrent: (() => void) | undefined;
++  let prepareContinuation: (() => Promise<ScheduledChildContinuation>) | undefined;
+   let prompt = params.commandBody;
+   while (true) {
++    let continuation: ScheduledChildContinuation | undefined;
+     try {
+       promptMediaTaskIds = getGeneratedMediaTaskIdsForSessionKey(params.runSessionKey);
+       assertCurrent();
+-      assertFindingsCurrent?.();
+-      execution = await runPrompt(prompt, runStartedAt, assertFindingsCurrent);
++      continuation = await prepareContinuation?.();
++      if (continuation) {
++        continuation.assertCurrent();
++        prompt = continuation.prompt;
++      }
++      execution = await runPrompt(prompt, runStartedAt, continuation);
+       assertCurrent();
++      continuation?.assertCurrent();
+       const children =
+         execution.runResult.meta?.yielded &&
+         !execution.runResult.meta.error &&
+@@ -110,25 +117,25 @@ async function executeCronRunOwned(params: CronRunExecutionParams): Promise<Cron
+           : [];
+       const exitWake = execution.runResult.meta?.yielded ? await execYield.next(signal) : undefined;
+       if (children.length) {
+-        const { waitForCronChildFindings } = await import("./run-child-yield.js");
+-        const findings = await waitForCronChildFindings({
+-          children,
+-          agentId: params.agentId,
+-          runId: params.runId,
+-          sessionKey: params.runSessionKey,
+-          config: params.cfg,
+-          signal,
+-          assertCurrent,
+-        });
+         for (const child of children) {
+           consumedChildren.add(child.runId);
+         }
+-        assertFindingsCurrent = findings.assertCurrent;
+-        prompt = [exitWake, findings.prompt].filter(Boolean).join("\n\n");
++        const { prepareScheduledChildContinuation } = await import("./run-child-yield.js");
++        prepareContinuation = () =>
++          prepareScheduledChildContinuation({
++            children,
++            agentId: params.agentId,
++            runId: params.runId,
++            sessionKey: params.runSessionKey,
++            config: params.cfg,
++            signal,
++            assertCurrent,
++            exitWake,
++          });
+         continue;
+       }
+       if (exitWake) {
+-        assertFindingsCurrent = undefined;
++        prepareContinuation = undefined;
+         prompt = exitWake;
+         continue;
+       }
+@@ -137,6 +144,9 @@ async function executeCronRunOwned(params: CronRunExecutionParams): Promise<Cron
+       }
+       break;
+     } catch (err) {
++      if (continuation?.mayRefresh(err)) {
++        continue;
++      }
+       if (
+         !(err instanceof LiveSessionModelSwitchError) ||
+         hasNewGeneratedMediaTaskForSessionKey(params.runSessionKey, promptMediaTaskIds)
+diff --git a/src/cron/isolated-agent/run-prompt-executor.ts b/src/cron/isolated-agent/run-prompt-executor.ts
+index d9a28ee08dd054eb7283feed24cac2a53d9cec2a..cd16583256d849f9ea3cecff2872d07121e0c640 100644
+--- a/src/cron/isolated-agent/run-prompt-executor.ts
++++ b/src/cron/isolated-agent/run-prompt-executor.ts
+@@ -75,9 +75,7 @@ import type { CronCompletedPromptRun } from "./run.types.js";
+ 
+ type CronEmbeddedRuntime = typeof import("./run-embedded.runtime.js");
+ 
+-const cronEmbeddedRuntimeLoader = createLazyImportLoader<CronEmbeddedRuntime>(
+-  () => import("./run-embedded.runtime.js"),
+-);
++const cronEmbeddedRuntimeLoader = createLazyImportLoader(() => import("./run-embedded.runtime.js"));
+ 
+ function hasCliSessionReuseMetadata(binding: CliSessionBinding): boolean {
+   return Object.entries(binding).some(([key, value]) => key !== "sessionId" && value !== undefined);
+@@ -155,7 +153,7 @@ export function createCronPromptExecutor(params: CronPromptExecutorParams) {
+   return async (
+     promptText: string,
+     runStartedAt: number,
+-    assertFindingsCurrent?: () => void,
++    continuation?: { assertCurrent: () => void; onAdmitted: () => void },
+   ): Promise<CronCompletedPromptRun> => {
+     let currentContextSnapshot: CronCompletedPromptRun["currentContextSnapshot"];
+     using inferenceLease = new DisposableStack();
+@@ -207,8 +205,9 @@ export function createCronPromptExecutor(params: CronPromptExecutorParams) {
+       operatorAuthority: params.operatorAuthority,
+       admissionSource: params.admissionSource,
+       // A child running in its parent's workspace loses every effect once that parent resets.
++      onAdmitted: continuation?.onAdmitted,
+       assertSourceCurrent:
+-        assertFindingsCurrent ??
++        continuation?.assertCurrent ??
+         (params.occurrence.childParent?.binding
+           ? params.occurrence.childParent.assertCurrent
+           : undefined),
+diff --git a/src/cron/isolated-agent/run.child-yield.test.ts b/src/cron/isolated-agent/run.child-yield.test.ts
+index 73d9708e28f56f3dee519b2a82f5cbedf0e52a64..0b338f0958aa27b41eb78c4bc7def2221b5b5a18 100644
+--- a/src/cron/isolated-agent/run.child-yield.test.ts
++++ b/src/cron/isolated-agent/run.child-yield.test.ts
+@@ -33,95 +33,144 @@ type Request = Pick<
+ describe("scheduled parent child results", () => {
+   setupRunCronIsolatedAgentTurnSuite();
+ 
+-  it.each(["embedded", "cli"] as const)(
+-    "resumes the same %s parent through two cohorts and a model switch",
+-    async (runner) => {
+-      await withOpenClawTestState(
+-        { scenario: "minimal", env: { OPENCLAW_TEST_READ_SUBAGENT_RUNS_FROM_SQLITE: "1" } },
+-        async () => {
+-          h.isCliProviderMock.mockReturnValue(runner === "cli");
+-          h.mockRunCronFallbackPassthrough();
+-          h.listDescendantRunsForRequesterMock.mockImplementation(
+-            registry.listDescendantRunsForRequester,
+-          );
+-          h.pickLastNonEmptyTextFromPayloadsMock.mockImplementation(
+-            (payloads: Array<{ text?: string }>) => payloads.at(-1)?.text,
+-          );
+-          const stored = new Map<string, SubagentRunRecord>();
+-          const prompts: Request[] = [];
+-          const model = runner === "cli" ? h.runCliAgentMock : h.runEmbeddedAgentMock;
+-          model.mockImplementation(async (request: Request) => {
+-            prompts.push(request);
+-            if (prompts.length === 2) {
++  it.each([
++    ["embedded", "model switch"],
++    ["cli", "model switch"],
++    ["embedded", "cancel before admission"],
++    ["cli", "cancel after admission"],
++  ] as const)("resumes the original %s parent on %s", async (runner, boundary) => {
++    await withOpenClawTestState(
++      { scenario: "minimal", env: { OPENCLAW_TEST_READ_SUBAGENT_RUNS_FROM_SQLITE: "1" } },
++      async () => {
++        h.isCliProviderMock.mockReturnValue(runner === "cli");
++        h.mockRunCronFallbackPassthrough();
++        h.listDescendantRunsForRequesterMock.mockImplementation(
++          registry.listDescendantRunsForRequester,
++        );
++        h.pickLastNonEmptyTextFromPayloadsMock.mockImplementation(
++          (payloads: Array<{ text?: string }>) => payloads.at(-1)?.text,
++        );
++        const stored = new Map<string, SubagentRunRecord>();
++        const prompts: Request[] = [];
++        const model = runner === "cli" ? h.runCliAgentMock : h.runEmbeddedAgentMock;
++        model.mockImplementation(async (request: Request) => {
++          prompts.push(request);
++          const admission = request.preparedRunAdmission;
++          if (!admission || !request.sessionKey || !request.agentId) {
++            throw new Error("Missing scheduled caller");
++          }
++          if (prompts.length === 2) {
++            if (boundary === "model switch") {
+               throw new LiveSessionModelSwitchError({ provider: "openai", model: "switched" });
+             }
+-            if (prompts.length === 4) {
+-              return { payloads: [{ text: "Final parent synthesis" }], meta: { durationMs: 1 } };
++            if (boundary === "cancel after admission") {
++              await admission.admit("gateway");
+             }
+-            const admission = request.preparedRunAdmission;
+-            if (!admission || !request.sessionKey || !request.agentId) {
+-              throw new Error("Missing scheduled caller");
++            const sibling = stored.get("withdrawn")!;
++            stored.set(sibling.runId, { ...sibling, endedReason: "subagent-killed" });
++            persistRegistryFixture(stored, [sibling.runId]);
++            if (boundary === "cancel before admission") {
++              await admission.admit("gateway");
++            } else {
++              admission.assertSourceCurrent();
+             }
+-            await admission.admit("gateway");
+-            const instance = admission.operationalRunInstance;
+-            const group = prompts.length === 1 ? 1 : 2;
+-            const row = createSubagentStoreRunFixture({
+-              runId: `child-${group}`,
+-              childSessionKey: `agent:main:subagent:child-${group}`,
+-              requesterSessionKey: request.sessionKey,
+-              requesterTurnRunId: request.runId,
+-              requesterAgentId: request.agentId,
+-              completion: {
+-                required: true,
+-                resultText: `verified finding ${group}`,
+-                terminalReply: { disposition: "visible", text: `verified finding ${group}` },
+-              },
+-            });
+-            stored.set(row.runId, row);
+-            persistRegistryFixture(stored);
+-            const receipts = mergeAcceptedSessionSpawnsForRun(instance, [
+-              {
+-                runId: row.runId,
+-                childSessionKey: row.childSessionKey,
+-                expectsCompletionMessage: true,
+-              },
+-            ]);
+-            const onYield = vi.fn();
+-            const tool = createSessionsYieldTool({
+-              sessionId: request.sessionId,
+-              onYield,
+-              claimYield: createRequesterYieldCallback({
+-                requesterAgentId: request.agentId,
+-                requesterTurnRunId: request.runId,
+-                requesterSessionKey: request.sessionKey,
+-                operationalRunInstance: instance,
+-              }),
+-            });
+-            await tool.execute("yield", {});
+-            expect(onYield).toHaveBeenCalledExactlyOnceWith("Turn yielded.", undefined, undefined, {
+-              resumesInPlace: true,
+-            });
+-            return { meta: { durationMs: 1, yielded: true }, acceptedSessionSpawns: receipts };
++            throw new Error("A withdrawn finding reached the parent");
++          }
++          await admission.admit("gateway");
++          if (prompts.length === 4) {
++            return { payloads: [{ text: "Final parent synthesis" }], meta: { durationMs: 1 } };
++          }
++          if (prompts.length > 4) {
++            throw new Error("Unexpected duplicate parent turn");
++          }
++          const instance = admission.operationalRunInstance;
++          const group = prompts.length === 1 ? 1 : 2;
++          const row = createSubagentStoreRunFixture({
++            runId: `child-${group}`,
++            childSessionKey: `agent:main:subagent:child-${group}`,
++            requesterSessionKey: request.sessionKey,
++            requesterTurnRunId: request.runId,
++            requesterAgentId: request.agentId,
++            completion: {
++              required: true,
++              resultText: `verified finding ${group}`,
++              terminalReply: { disposition: "visible", text: `verified finding ${group}` },
++            },
+           });
+-          const result = await runCron(
+-            makeIsolatedAgentParamsFixture({
+-              message: "Compare the delegated findings and give a judgment.",
+-            }),
++          const cohort = [row];
++          if (group === 1 && boundary !== "model switch") {
++            cohort.push(
++              createSubagentStoreRunFixture({
++                ...row,
++                runId: "withdrawn",
++                childSessionKey: "agent:main:subagent:withdrawn",
++                completion: { required: true, resultText: "withdrawn evidence" },
++              }),
++            );
++          }
++          for (const child of cohort) {
++            stored.set(child.runId, child);
++          }
++          persistRegistryFixture(
++            stored,
++            cohort.map((child) => child.runId),
+           );
+-          expect(result.status, result.error).toBe("ok");
+-          expect(prompts).toHaveLength(4);
+-          expect(prompts[1]!.prompt).toContain("verified finding 1");
++          const receipts = mergeAcceptedSessionSpawnsForRun(
++            instance,
++            cohort.map((child) => ({
++              runId: child.runId,
++              childSessionKey: child.childSessionKey,
++              expectsCompletionMessage: true,
++            })),
++          );
++          const onYield = vi.fn();
++          const tool = createSessionsYieldTool({
++            sessionId: request.sessionId,
++            onYield,
++            claimYield: createRequesterYieldCallback({
++              requesterAgentId: request.agentId,
++              requesterTurnRunId: request.runId,
++              requesterSessionKey: request.sessionKey,
++              operationalRunInstance: instance,
++            }),
++          });
++          await tool.execute("yield", {});
++          expect(onYield).toHaveBeenCalledExactlyOnceWith("Turn yielded.", undefined, undefined, {
++            resumesInPlace: true,
++          });
++          return { meta: { durationMs: 1, yielded: true }, acceptedSessionSpawns: receipts };
++        });
++        const result = await runCron(
++          makeIsolatedAgentParamsFixture({
++            message: "Compare the delegated findings and give a judgment.",
++          }),
++        );
++        if (boundary === "cancel after admission") {
++          expect(result.status).toBe("error");
++          expect(result.error).toContain("Scheduled child findings changed");
++          expect(prompts).toHaveLength(2);
++          expect(h.dispatchCronDeliveryMock).not.toHaveBeenCalled();
++          return;
++        }
++        expect(result.status, result.error).toBe("ok");
++        expect(prompts).toHaveLength(4);
++        expect(prompts[1]!.prompt).toContain("verified finding 1");
++        if (boundary === "model switch") {
+           expect(prompts[2]!.prompt).toBe(prompts[1]!.prompt);
+           expect(prompts[2]!.model).toBe("switched");
+-          expect(prompts[3]!.prompt).toContain("verified finding 2");
+-          expect(new Set(prompts.map((request) => request.sessionId)).size).toBe(1);
+-          expect(new Set(prompts.map((request) => request.runId)).size).toBe(1);
+-          expect(prompts.at(-1)!.timeoutMs).toBeLessThan(prompts[0]!.timeoutMs);
+-          expect(h.dispatchCronDeliveryMock).toHaveBeenCalledExactlyOnceWith(
+-            expect.objectContaining({ synthesizedText: "Final parent synthesis" }),
+-          );
+-        },
+-      );
+-    },
+-  );
++        } else {
++          expect(prompts[1]!.prompt).toContain("withdrawn evidence");
++          expect(prompts[2]!.prompt).not.toContain("withdrawn evidence");
++          expect(prompts[2]!.prompt).toContain("verified finding 1");
++        }
++        expect(prompts[3]!.prompt).toContain("verified finding 2");
++        expect(new Set(prompts.map((request) => request.sessionId)).size).toBe(1);
++        expect(new Set(prompts.map((request) => request.runId)).size).toBe(1);
++        expect(prompts.at(-1)!.timeoutMs).toBeLessThan(prompts[0]!.timeoutMs);
++        expect(h.dispatchCronDeliveryMock).toHaveBeenCalledExactlyOnceWith(
++          expect.objectContaining({ synthesizedText: "Final parent synthesis" }),
++        );
++      },
++    );
++  });
+ });
