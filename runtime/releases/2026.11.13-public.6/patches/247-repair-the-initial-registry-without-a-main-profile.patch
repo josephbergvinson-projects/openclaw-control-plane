@@ -1,0 +1,331 @@
+diff --git a/src/gateway/session-sharing-facts-read.ts b/src/gateway/session-sharing-facts-read.ts
+index d01041c55ecaf1d7451cdb27bc04a92eee15d2ee..aeca7efa9e09020ba383d3bfe79b53ac7e0a99df 100644
+--- a/src/gateway/session-sharing-facts-read.ts
++++ b/src/gateway/session-sharing-facts-read.ts
+@@ -14,7 +14,10 @@ import { createSessionStoreRegistryMutationFilter } from "../config/sessions/ses
+ import type { observeDiagnosticsTimelinePhases } from "../infra/diagnostics-timeline.js";
+ import { getSqliteDatabaseAdmissionSourceForPath } from "../infra/sqlite-database-admission.js";
+ import type { DatabasePathIdentity } from "../infra/sqlite-worker-identity.js";
+-import { assertDatabaseFileIdentity } from "../infra/sqlite-worker-identity.js";
++import {
++  assertDatabaseFileIdentity,
++  readDatabasePathIdentity,
++} from "../infra/sqlite-worker-identity.js";
+ import { OPENCLAW_AGENT_SCHEMA_VERSION } from "../state/openclaw-agent-db-contract.js";
+ import { prepareOpenClawAgentDatabaseRegistrySnapshotRead } from "../state/openclaw-agent-db-registry-listing.js";
+ import { registerOpenClawAgentDatabaseReadCandidateResource } from "../state/openclaw-agent-db-resources.js";
+@@ -187,6 +190,37 @@ export function createSessionSharingFactAcquisition(
+       }
+       return getPendingOpenClawAgentDatabasePreparation(candidate.physicalPath);
+     },
++    completedFirstUseCandidates(this: void, candidates: readonly SessionStoreReadCandidate[]) {
++      const completed = new Map<string, DatabasePathIdentity>();
++      if (!params.inspection) {
++        for (const candidate of candidates) {
++          const source = getSqliteDatabaseAdmissionSourceForPath(candidate.path);
++          if (source?.canonicalPath === candidate.physicalPath) {
++            completed.set(candidate.path, {
++              ...source.identity,
++              canonicalPath: source.canonicalPath,
++            });
++          }
++        }
++      }
++      return completed;
++    },
++    async requalifyMissingCandidate(
++      this: void,
++      candidate: SessionStoreReadCandidate,
++      completed: DatabasePathIdentity | undefined,
++    ) {
++      const current = await readDatabasePathIdentity(candidate.path);
++      if (
++        completed &&
++        (current.key !== completed.key ||
++          current.birthtime !== completed.birthtime ||
++          current.canonicalPath !== candidate.physicalPath)
++      ) {
++        throw new SessionMutationFactsUnavailableError();
++      }
++      return current;
++    },
+     retainCandidate(candidate: SessionStoreReadCandidate) {
+       for (const pathname of new Set([candidate.path, candidate.physicalPath])) {
+         params.releases.push(
+diff --git a/src/gateway/session-sharing-preparation.canonical-missing.test.ts b/src/gateway/session-sharing-preparation.canonical-missing.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..948dfdd84f6c78e46d16f529b0d4a88e265c8d67
+--- /dev/null
++++ b/src/gateway/session-sharing-preparation.canonical-missing.test.ts
+@@ -0,0 +1,179 @@
++import fs from "node:fs";
++import { expect, it, vi } from "vitest";
++import {
++  awaitGateBeforeSettlement,
++  createDeferred,
++  withinTest,
++} from "../../test/helpers/promise.js";
++import { setRuntimeConfigSnapshot } from "../config/config.js";
++import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
++import { replaceSessionEntrySync } from "../config/sessions/session-accessor.js";
++import { resolveUnsuffixedSqliteTargetFromSessionStorePath } from "../config/sessions/session-sqlite-target-paths.js";
++import * as workerResources from "../config/sessions/session-transcript-worker-resources.js";
++import { prepareOpenClawAgentDatabaseRegistrySnapshotRead } from "../state/openclaw-agent-db-registry-listing.js";
++import { resolveOpenClawAgentSqlitePath } from "../state/openclaw-agent-db.js";
++import { prepareOpenClawAgentDatabaseExecution } from "../state/openclaw-agent-execution.js";
++import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
++import {
++  prepareSessionMutationFacts,
++  SessionMutationFactsUnavailableError,
++} from "./session-sharing-preparation.js";
++
++function holdNextInventory() {
++  const entered = createDeferred();
++  const release = createDeferred();
++  const discover = workerResources.prepareSessionStoreCandidatesInWorker;
++  vi.spyOn(workerResources, "prepareSessionStoreCandidatesInWorker").mockImplementationOnce(
++    async (...args) => {
++      const result = await discover(...args);
++      entered.resolve();
++      await release.promise;
++      return result;
++    },
++  );
++  return { entered: entered.promise, release: () => release.resolve() };
++}
++
++it.for([false, true])(
++  "qualifies a late canonical store without adopting a new row (row=%s)",
++  async (newRow, { signal }) => {
++    await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
++      const cfg = { agents: { entries: { main: {} } } };
++      await state.writeConfig(cfg);
++      setRuntimeConfigSnapshot(cfg);
++      const storePath = resolveOpenClawAgentSqlitePath({ agentId: "main", env: state.env });
++      expect(fs.existsSync(storePath)).toBe(false);
++      await prepareOpenClawAgentDatabaseRegistrySnapshotRead({ env: state.env }).read();
++      const inventory = holdNextInventory();
++      const pending = prepareSessionMutationFacts({
++        cfg,
++        agentId: "main",
++        sessionKey: "agent:main:main",
++        allowMissing: true,
++      });
++      void pending.catch(() => undefined);
++      let opening: ReturnType<typeof prepareOpenClawAgentDatabaseExecution> | undefined;
++      try {
++        await withinTest(
++          awaitGateBeforeSettlement(
++            inventory.entered,
++            pending,
++            "facts settled before inventory hold",
++          ),
++          signal,
++        );
++        opening = prepareOpenClawAgentDatabaseExecution(
++          { agentId: "main", path: storePath, env: state.env },
++          () => {},
++        );
++        await opening;
++        if (newRow) {
++          replaceSessionEntrySync(
++            { agentId: "main", sessionKey: "agent:main:main", storePath },
++            { sessionId: "new-configured-row", updatedAt: 100 },
++          );
++        }
++        inventory.release();
++        if (newRow) {
++          await expect(pending).rejects.toBeInstanceOf(SessionMutationFactsUnavailableError);
++        } else {
++          expect((await pending).readCurrent(cfg).target).toBeNull();
++        }
++        expect(fs.existsSync(storePath)).toBe(true);
++      } finally {
++        inventory.release();
++        await Promise.allSettled([opening]);
++        await pending.then(
++          (prepared) => prepared.release(),
++          () => undefined,
++        );
++        vi.restoreAllMocks();
++      }
++    });
++  },
++);
++
++it.for([
++  { allowMissing: false, newRow: false },
++  { allowMissing: true, newRow: false },
++  { allowMissing: false, newRow: true },
++  { allowMissing: true, newRow: true },
++])(
++  "retains fallback or conflicts with a competing store ($allowMissing/$newRow)",
++  async ({ allowMissing, newRow }, { signal }) => {
++    await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
++      const cfg = {
++        agents: { entries: { main: {} } },
++        session: { store: state.statePath("configured", "{agentId}.json") },
++      };
++      await state.writeConfig(cfg);
++      setRuntimeConfigSnapshot(cfg);
++      const sessionKey = "agent:main:main";
++      const fallbackPath = resolveOpenClawAgentSqlitePath({ agentId: "main", env: state.env });
++      const configuredStore = resolveSessionStorePathCore(cfg.session.store, {
++        agentId: "main",
++        env: state.env,
++      });
++      const configuredPath =
++        resolveUnsuffixedSqliteTargetFromSessionStorePath(configuredStore).path;
++      replaceSessionEntrySync(
++        { agentId: "main", sessionKey, storePath: fallbackPath },
++        { sessionId: "original-fallback-row", updatedAt: 1 },
++      );
++      const request = { cfg, agentId: "main", sessionKey };
++      const baseline = await prepareSessionMutationFacts(request);
++      let originalSource: string | undefined;
++      try {
++        const before = baseline.readCurrent(cfg);
++        expect(before.target.entry.sessionId).toBe("original-fallback-row");
++        originalSource = before.sourcePath;
++      } finally {
++        baseline.release();
++      }
++      expect(fs.existsSync(configuredPath)).toBe(false);
++      const inventory = holdNextInventory();
++      const pending = allowMissing
++        ? prepareSessionMutationFacts({ ...request, allowMissing: true })
++        : prepareSessionMutationFacts(request);
++      void pending.catch(() => undefined);
++      let opening: ReturnType<typeof prepareOpenClawAgentDatabaseExecution> | undefined;
++      try {
++        await withinTest(
++          awaitGateBeforeSettlement(
++            inventory.entered,
++            pending,
++            "facts settled before inventory hold",
++          ),
++          signal,
++        );
++        opening = prepareOpenClawAgentDatabaseExecution(
++          { agentId: "main", path: configuredPath, env: state.env },
++          () => {},
++        );
++        await opening;
++        if (newRow) {
++          replaceSessionEntrySync(
++            { agentId: "main", sessionKey, storePath: configuredPath },
++            { sessionId: "new-configured-row", updatedAt: 100 },
++          );
++        }
++        inventory.release();
++        if (newRow) {
++          await expect(pending).rejects.toBeInstanceOf(SessionMutationFactsUnavailableError);
++        } else {
++          const after = (await pending).readCurrent(cfg);
++          expect(after.target?.entry.sessionId).toBe("original-fallback-row");
++          expect(after.sourcePath).toBe(originalSource);
++        }
++      } finally {
++        inventory.release();
++        await Promise.allSettled([opening]);
++        await pending.then(
++          (prepared) => prepared.release(),
++          () => undefined,
++        );
++        vi.restoreAllMocks();
++      }
++    });
++  },
++);
+diff --git a/src/gateway/session-sharing-preparation.ts b/src/gateway/session-sharing-preparation.ts
+index 3cbd19d100be86e6676ece67751ee1d8556647a1..627894c6287e42325323e03e8b0e26958f33baf8 100644
+--- a/src/gateway/session-sharing-preparation.ts
++++ b/src/gateway/session-sharing-preparation.ts
+@@ -348,7 +348,7 @@ export async function prepareSessionMutationFacts(
+       capturedSources,
+       agentId,
+       environment.env,
+-      () => (facts?.target === null ? missingDatabaseIdentity : undefined),
++      () => (facts === undefined || facts.target === null ? missingDatabaseIdentity : undefined),
+     );
+     const preparedInventory = await prepareSessionStoreCandidatesInWorker(
+       {
+@@ -374,6 +374,16 @@ export async function prepareSessionMutationFacts(
+           identity: candidate.identity ?? (await readDatabasePathIdentity(candidate.path)),
+         })),
+     );
++    const missingIdentityFor = (storePath: string) => {
++      const databasePath = resolveUnsuffixedSqliteTargetFromSessionStorePath(storePath).path;
++      return candidateIdentities.find(
++        ({ candidate, identity }) =>
++          candidate.path === databasePath && identity.birthtime === undefined,
++      )?.identity.key;
++    };
++    // A creator can finish registration after inventory observes the configured store's absence.
++    const configuredStore = discoveryInventory.paths.get(agentId)?.configured;
++    missingDatabaseIdentity = configuredStore ? missingIdentityFor(configuredStore) : undefined;
+     assertActive();
+     assertRoutingCurrent(params.cfg);
+     registryScope.registryDiscovery = discoveryInventory.registryDiscovery;
+@@ -414,7 +424,10 @@ export async function prepareSessionMutationFacts(
+         preparations.push(pending);
+       }
+     }
+-    if (preparations.length > 0) {
++    const completedFirstUse = acquisition.completedFirstUseCandidates(
++      missingCandidates.map(({ candidate }) => candidate),
++    );
++    if (preparations.length > 0 || completedFirstUse.size > 0) {
+       // Discovery already joins native preparation; capture its registry witness afterward.
+       beforeDiscovery = true;
+       waitingForStorage = true;
+@@ -450,6 +463,10 @@ export async function prepareSessionMutationFacts(
+             ).candidates
+           : undefined;
+       for (const captured of missingCandidates) {
++        const completed = completedFirstUse.get(captured.candidate.path);
++        if (preparations.length === 0 && !completed) {
++          continue;
++        }
+         const candidate = refreshed?.find(
+           (item) => !item.scope && item.path === captured.candidate.path,
+         );
+@@ -460,7 +477,10 @@ export async function prepareSessionMutationFacts(
+           captured.identity = candidate.identity;
+           captured.candidate.identity = candidate.identity;
+         } else {
+-          captured.identity = await readDatabasePathIdentity(captured.candidate.path);
++          captured.identity = await acquisition.requalifyMissingCandidate(
++            captured.candidate,
++            completed,
++          );
+           captured.candidate.identity = captured.identity;
+           assertActive();
+           assertRoutingCurrent(params.cfg);
+@@ -574,13 +594,7 @@ export async function prepareSessionMutationFacts(
+       if (!params.allowMissing) {
+         throw new SessionMutationFactsUnavailableError();
+       }
+-      const selectedDatabase = resolveUnsuffixedSqliteTargetFromSessionStorePath(
+-        selected.storePath,
+-      );
+-      missingDatabaseIdentity = candidateIdentities.find(
+-        ({ candidate, identity }) =>
+-          candidate.path === selectedDatabase.path && identity.birthtime === undefined,
+-      )?.identity.key;
++      missingDatabaseIdentity = missingIdentityFor(selected.storePath);
+       facts = {
+         target: null,
+         membership: new Set(),
+diff --git a/test/vitest/vitest.gateway-server-paths.mjs b/test/vitest/vitest.gateway-server-paths.mjs
+index 7591e393c80f607f982be8c25ea7a9adc59183f4..f4d500a61591f8656bc431a1f1cdf57c6851f2f8 100644
+--- a/test/vitest/vitest.gateway-server-paths.mjs
++++ b/test/vitest/vitest.gateway-server-paths.mjs
+@@ -327,6 +327,7 @@ export const gatewayDatabaseWorkerTestFiles = [
+   "src/gateway/session-sharing-committed-read.test.ts",
+   "src/gateway/session-sharing-creation-receipts.test.ts",
+   "src/gateway/session-sharing-groups.test.ts",
++  "src/gateway/session-sharing-preparation.canonical-missing.test.ts",
+   "src/gateway/session-sharing-preparation.creation-settlement.test.ts",
+   "src/gateway/session-sharing-preparation.test.ts",
+   "src/gateway/session-sharing-publication.integration.test.ts",

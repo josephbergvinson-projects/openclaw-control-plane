@@ -1,0 +1,164 @@
+diff --git a/src/agents/harness/node-execution-authority.ts b/src/agents/harness/node-execution-authority.ts
+index 6c57c74e3ce5253ed8b2ee7e58a6e0b7f5c35d85..515b44052d4f46a7c588740812f406900faf6ce6 100644
+--- a/src/agents/harness/node-execution-authority.ts
++++ b/src/agents/harness/node-execution-authority.ts
+@@ -13,6 +13,7 @@ import {
+   getPluginRuntimeGatewayRequestScope,
+ } from "../../plugins/runtime/gateway-request-scope.js";
+ import type { EmbeddedRunAttemptParams } from "../embedded-agent-runner/run/types.js";
++import { usesLocalOwnerPermission } from "../owner-permission-default.js";
+ 
+ type HostAttempt = Partial<EmbeddedRunAttemptParams> &
+   Pick<EmbeddedRunAttemptParams, "admittedRunContext" | "runId">;
+@@ -39,7 +40,8 @@ export async function createSessionNodeAuthorities(
+   assertActive: () => void,
+   signal: AbortSignal,
+ ): Promise<SessionNodeAuthorities> {
+-  const admittedFull = attempt.permissionMode === "full";
++  const admittedFull =
++    attempt.permissionMode === "full" && !usesLocalOwnerPermission(attempt.admittedRunContext);
+   const resolveContext = getGatewayContextResolver(attempt.admittedRunContext);
+   const context = resolveContext?.();
+   const target = attempt.sessionTarget;
+diff --git a/src/agents/owner-permission-default.ts b/src/agents/owner-permission-default.ts
+index f9d9aeea95edc3cd19aa7bb137b325b69a1ae17f..d9ac57127864c4cc6b316a605137b49d9fa7648f 100644
+--- a/src/agents/owner-permission-default.ts
++++ b/src/agents/owner-permission-default.ts
+@@ -7,7 +7,10 @@ import type { SessionEntry } from "../config/sessions/types.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { readGatewayLocalUserIngressFacts } from "../gateway/local-user-ingress.js";
+ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+-import { assertAdmittedRunOperatorAuthority } from "./admitted-run-context.js";
++import {
++  type AdmittedRunContext,
++  assertAdmittedRunOperatorAuthority,
++} from "./admitted-run-context.js";
+ import { isSharedGatewayOwnerRunAuthority } from "./harness/host-private-capabilities.js";
+ 
+ type PermissionMode = NonNullable<SessionEntry["permissionMode"]>;
+@@ -41,6 +44,7 @@ const permissions = resolveGlobalSingleton(
+   Symbol.for("openclaw.replyOwnerPermission.issuer"),
+   () => ({
+     issued: new WeakSet<object>(),
++    localOnly: new WeakSet<AdmittedRunContext>(),
+   }),
+ );
+ 
+@@ -173,3 +177,12 @@ export function readReplyOwnerPermission(input: Input): OwnerPermission | undefi
+ export function replyOwnerPermissionQueueMode(input: Input): PermissionMode | undefined {
+   return capturedReplyOwnerPermission(input)?.mode;
+ }
++
++/** The authenticated input preference covers local work; native node placement has its own grant. */
++export function restrictOwnerPermissionToLocalRun(context: AdmittedRunContext): void {
++  permissions.localOnly.add(context);
++}
++
++export function usesLocalOwnerPermission(context: AdmittedRunContext | undefined): boolean {
++  return context !== undefined && permissions.localOnly.has(context);
++}
+diff --git a/src/auto-reply/reply/agent-runner-admission.ts b/src/auto-reply/reply/agent-runner-admission.ts
+index 9cd1bb56813c09c4efb2c6426f0e11d4cca83a7a..e15578871c01238fbcfcd07ce2068834c1b39333 100644
+--- a/src/auto-reply/reply/agent-runner-admission.ts
++++ b/src/auto-reply/reply/agent-runner-admission.ts
+@@ -1,6 +1,9 @@
+ import type { AdmittedRunContext } from "../../agents/admitted-run-context.js";
+ import { createDeferredEmbeddedRunLifecycleManager } from "../../agents/embedded-agent-runner/run/deferred-lifecycle-owner.js";
+-import { readReplyOwnerPermission } from "../../agents/owner-permission-default.js";
++import {
++  readReplyOwnerPermission,
++  restrictOwnerPermissionToLocalRun,
++} from "../../agents/owner-permission-default.js";
+ import { readChannelContextGatewayContextResolver } from "../../channels/message-access/admission-evidence.js";
+ import { selectLiveRuntimeConfig } from "../../config/runtime-snapshot.js";
+ import { composeSessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
+@@ -53,6 +56,9 @@ export function prepareReplyTurnExecution(params: AgentTurnParams, runId: string
+   const onAdmitted = (context: AdmittedRunContext) => {
+     bindGatewayContextResolver(context, gatewayContextResolver);
+     admittedRunContext.current = context;
++    if (ownerPermission?.mode === "full") {
++      restrictOwnerPermissionToLocalRun(context);
++    }
+     params.followupRun.run.skillLibraryAuthoring?.bind(context);
+   };
+   const cronAdmission =
+diff --git a/src/auto-reply/reply/agent-runner-node-authority.test.ts b/src/auto-reply/reply/agent-runner-node-authority.test.ts
+index 4f205946b158fb68536621614a92dfa86769a98f..1c7056328bfdbf10b6deed6d2638323d49355a5d 100644
+--- a/src/auto-reply/reply/agent-runner-node-authority.test.ts
++++ b/src/auto-reply/reply/agent-runner-node-authority.test.ts
+@@ -1,10 +1,15 @@
+ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { RunEmbeddedAgentParams } from "../../agents/embedded-agent-runner/run/params.js";
++import {
++  bindReplyOwnerPermission,
++  resolveReplyPermissionMode,
++} from "../../agents/owner-permission-default.js";
+ import type {
+   GatewayRequestContext,
+   GatewayRequestHandlerOptions,
+ } from "../../gateway/server-methods/types.js";
+ import type { WorkerTunnelHandle } from "../../gateway/worker-environments/tunnel.js";
++import { bindCommandOwnerAuthority } from "../command-owner-authority.js";
+ import {
+   createFollowupRun,
+   createMinimalRunAgentTurnParams,
+@@ -44,6 +49,7 @@ describe("webchat admission to plugin node duplex authority", () => {
+     ...(
+       [
+         "full",
++        "owner-local-default",
+         "shared",
+         "workspace",
+         "raw",
+@@ -109,7 +115,9 @@ describe("webchat admission to plugin node duplex authority", () => {
+         sessionTarget,
+         unusedEnvironments,
+       } = fixture;
+-      await upsertSessionEntryCore(sessionTarget, { permissionMode: "full" });
++      await upsertSessionEntryCore(sessionTarget, {
++        permissionMode: mode === "owner-local-default" ? undefined : "full",
++      });
+       await seedActivePlacement("remote-exec");
+       const workspace = {
+         workspaceDir: "/worker/workspace",
+@@ -280,6 +288,7 @@ describe("webchat admission to plugin node duplex authority", () => {
+               }
+               revoke = async () => {
+                 switch (mode) {
++                  case "owner-local-default":
+                   case "full":
+                   case "shared":
+                   case "workspace":
+@@ -390,6 +399,24 @@ describe("webchat admission to plugin node duplex authority", () => {
+         permissionMode: mode === "workspace" ? "workspace" : "full",
+       });
+ 
++      if (mode === "owner-local-default") {
++        const config = { agents: { defaults: { ownerPermissionMode: "full" as const } } };
++        followupRun.run.config = config;
++        followupRun.run.permissionMode = undefined;
++        followupRun.run.senderIsOwner = true;
++        followupRun.run.senderId = "fixture-member";
++        followupRun.currentInboundEventKind = "user_request";
++        bindCommandOwnerAuthority(followupRun.run, {
++          channelPrincipal: {
++            channelId: "discord",
++            accountId: "default",
++            senderId: "fixture-member",
++          },
++          isCurrent: () => true,
++        });
++        bindReplyOwnerPermission(followupRun, () => config);
++        expect(resolveReplyPermissionMode(followupRun.run)).toBe("full");
++      }
+       const reply = await runWithGatewayRequestEnvelope(
+         "sessions.send",
+         null,
+@@ -422,6 +449,7 @@ describe("webchat admission to plugin node duplex authority", () => {
+           params: { placement: workspace, authorization: "session-full" },
+         });
+       } else if (
++        mode === "owner-local-default" ||
+         mode === "workspace" ||
+         mode === "raw" ||
+         mode === "unrelated-command" ||

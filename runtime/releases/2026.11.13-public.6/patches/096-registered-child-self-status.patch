@@ -1,0 +1,234 @@
+diff --git a/src/agents/agent-tools.policy.ts b/src/agents/agent-tools.policy.ts
+index 4dbbc7096a846344ea9a4b6770a49af868e456f4..a20facf19cf0018485d57598a4f3c63f82ed8abb 100644
+--- a/src/agents/agent-tools.policy.ts
++++ b/src/agents/agent-tools.policy.ts
+@@ -63,8 +63,7 @@ const SUBAGENT_TOOL_DENY_ALWAYS = [
+   "gateway",
+   "agents_list",
+   "openclaw",
+-  // Status/scheduling - main agent coordinates
+-  "session_status",
++  // The requester coordinates progress and scheduling. Own status follows normal visibility.
+   "progress_card",
+   AUTOMATIONS_TOOL_NAME,
+   // Direct user/session sends - subagents communicate through announce chain
+diff --git a/src/agents/agent-tools.subagent-session-status.test.ts b/src/agents/agent-tools.subagent-session-status.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fecab304108397111ab4bd6e6617bcd3c8b965fc
+--- /dev/null
++++ b/src/agents/agent-tools.subagent-session-status.test.ts
+@@ -0,0 +1,202 @@
++// Registered child status keeps normal session visibility and tool-policy boundaries.
++import path from "node:path";
++import { expectDefined, isRecord } from "@openclaw/normalization-core";
++import { describe, expect, it, vi } from "vitest";
++import "./test-helpers/fast-bash-tools.js";
++import "./test-helpers/fast-coding-tools.js";
++import "./test-helpers/fast-openclaw-tools.js";
++import { replaceSessionEntry } from "../config/sessions/session-accessor.js";
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
++import { createOpenClawCodingToolsAsync } from "./agent-tools.js";
++import { createOpenClawTools } from "./openclaw-tools.js";
++import { createStubTool } from "./test-helpers/agent-tool-stubs.js";
++import {
++  createToolSearchCatalogRef,
++  createToolSearchTools,
++  registerHeadlessToolSearchCatalog,
++  TOOL_CALL_RAW_TOOL_NAME,
++  TOOL_SEARCH_RAW_TOOL_NAME,
++} from "./tool-search.js";
++import { createSessionStatusTool } from "./tools/session-status-tool.js";
++
++const buildStatusText = vi.hoisted(() => vi.fn(async () => "Synthetic child runtime status"));
++vi.mock("../status/status-text.js", () => ({ buildStatusText }));
++vi.mock("./prepared-model-catalog.js", () => ({
++  loadPublishedPreparedModelCatalog: async () => [],
++}));
++
++async function withRegisteredChildStatus(
++  options: { maxSpawnDepth?: number; deny?: string[]; visibility?: "self" | "agent" },
++  run: (fixture: {
++    childKey: string;
++    parentKey: string;
++    tools: Awaited<ReturnType<typeof createOpenClawCodingToolsAsync>>;
++    controls: ReturnType<typeof createToolSearchTools>;
++    catalogRef: ReturnType<typeof createToolSearchCatalogRef>;
++  }) => Promise<void>,
++) {
++  await withOpenClawTestState({ prefix: "registered-child-status-" }, async (state) => {
++    const childKey = "agent:main:subagent:status-child";
++    const parentKey = "agent:main:main";
++    const store = path.join(state.agentDir("main"), "openclaw-agent.sqlite");
++    const config: OpenClawConfig = {
++      session: { store },
++      agents: {
++        defaults: {
++          workspace: state.workspaceDir,
++          model: { primary: "openai/gpt-5.4" },
++          subagents: { maxSpawnDepth: options.maxSpawnDepth ?? 2 },
++        },
++      },
++      tools: {
++        sessions: { visibility: options.visibility ?? "self" },
++        subagents: { tools: { deny: options.deny } },
++        toolSearch: { enabled: true, mode: "tools" },
++      },
++    };
++    await replaceSessionEntry(
++      { agentId: "main", sessionKey: childKey, storePath: store },
++      { sessionId: "status-child", updatedAt: 20, spawnDepth: 1, spawnedBy: parentKey },
++    );
++    await replaceSessionEntry(
++      { agentId: "main", sessionKey: parentKey, storePath: store },
++      { sessionId: "status-parent", updatedAt: 10 },
++    );
++    // Only sibling materialization is stubbed; policy, catalog and status execution stay native.
++    vi.mocked(createOpenClawTools).mockImplementationOnce((nativeOptions) => [
++      createSessionStatusTool({
++        agentSessionKey: nativeOptions?.agentSessionKey,
++        runSessionKey: nativeOptions?.runSessionKey,
++        config: nativeOptions?.config,
++        sandboxed: nativeOptions?.sandboxed,
++      }),
++      ...["gateway", "agents_list", "message", "sessions_send"].map(createStubTool),
++    ]);
++    buildStatusText.mockClear();
++    const tools = await createOpenClawCodingToolsAsync({
++      config,
++      sessionKey: childKey,
++      runSessionKey: childKey,
++      workspaceDir: state.workspaceDir,
++      agentDir: state.agentDir("main"),
++      wrapBeforeToolCallHook: false,
++    });
++    const catalogRef = createToolSearchCatalogRef();
++    registerHeadlessToolSearchCatalog({ catalogRef, tools });
++    const controls = createToolSearchTools({ catalogRef, config });
++    await run({ childKey, parentKey, tools, controls, catalogRef });
++  });
++}
++
++describe("registered subagent session_status", () => {
++  it.each([1, 2])("discovers and executes own status at spawn cap %i", async (maxSpawnDepth) => {
++    await withRegisteredChildStatus({ maxSpawnDepth }, async ({ childKey, tools, controls }) => {
++      const search = expectDefined(
++        controls.find((tool) => tool.name === TOOL_SEARCH_RAW_TOOL_NAME),
++        "native tool_search",
++      );
++      const found = await search.execute("find-child-status", {
++        query: "session_status",
++        limit: 1,
++      });
++      expect(found.details).toMatchObject([
++        { id: "openclaw:core:session_status", name: "session_status" },
++      ]);
++      const candidate: unknown = Array.isArray(found.details) ? found.details[0] : undefined;
++      if (!isRecord(candidate) || typeof candidate.id !== "string") {
++        throw new Error("Expected discovered child status ID");
++      }
++      const call = expectDefined(
++        controls.find((tool) => tool.name === TOOL_CALL_RAW_TOOL_NAME),
++        "native tool_call",
++      );
++      const result = await call.execute("inspect-child-status", {
++        id: candidate.id,
++        args: { sessionKey: "current" },
++      });
++      expect(result.details).toMatchObject({
++        tool: { id: candidate.id, name: "session_status" },
++        result: {
++          details: { ok: true, sessionKey: childKey, agentId: "main", changedModel: false },
++        },
++      });
++      expect(buildStatusText).toHaveBeenCalledOnce();
++      expect(buildStatusText).toHaveBeenCalledWith(
++        expect.objectContaining({
++          sessionKey: childKey,
++          sessionEntry: expect.objectContaining({ sessionId: "status-child" }),
++        }),
++      );
++      const names = tools.map((tool) => tool.name);
++      // Status does not grant a child an unbound outbound message source.
++      expect(names).not.toContain("message");
++      for (const denied of ["gateway", "agents_list", "sessions_send"]) {
++        expect(names).not.toContain(denied);
++      }
++    });
++  });
++
++  it("retains an explicit child status deny", async () => {
++    await withRegisteredChildStatus(
++      { deny: ["session_status"] },
++      async ({ tools, controls, catalogRef }) => {
++        expect(tools.map((tool) => tool.name)).not.toContain("session_status");
++        const catalog = expectDefined(catalogRef.current, "native child status catalog");
++        expect(catalog.entries.map((entry) => entry.name)).not.toContain("session_status");
++        expect(catalog.entries.map((entry) => entry.id)).not.toContain(
++          "openclaw:core:session_status",
++        );
++        const search = expectDefined(
++          controls.find((tool) => tool.name === TOOL_SEARCH_RAW_TOOL_NAME),
++          "native tool_search",
++        );
++        const found = await search.execute("find-denied-status", {
++          query: "session_status",
++          limit: 1,
++        });
++        expect(found.details).toEqual(expect.any(Array));
++        expect(found.details).not.toContainEqual(
++          expect.objectContaining({ name: "session_status" }),
++        );
++        expect(found.details).not.toContainEqual(
++          expect.objectContaining({ id: "openclaw:core:session_status" }),
++        );
++        const call = expectDefined(
++          controls.find((tool) => tool.name === TOOL_CALL_RAW_TOOL_NAME),
++          "native tool_call",
++        );
++        await expect(
++          call.execute("call-denied-status", {
++            id: "openclaw:core:session_status",
++            args: { sessionKey: "current" },
++          }),
++        ).rejects.toThrow("Unknown tool id: openclaw:core:session_status");
++        expect(buildStatusText).not.toHaveBeenCalled();
++      },
++    );
++  });
++
++  it.each(["self", "agent"] as const)(
++    "preserves %s visibility for a parent target",
++    async (visibility) => {
++      await withRegisteredChildStatus({ visibility }, async ({ parentKey, tools }) => {
++        const status = expectDefined(
++          tools.find((tool) => tool.name === "session_status"),
++          "registered status",
++        );
++        const operation = status.execute("inspect-parent-status", { sessionKey: parentKey });
++        if (visibility === "self") {
++          await expect(operation).rejects.toThrow("restricted to the current session");
++          expect(buildStatusText).not.toHaveBeenCalled();
++        } else {
++          expect((await operation).details).toMatchObject({
++            ok: true,
++            sessionKey: parentKey,
++            changedModel: false,
++          });
++        }
++      });
++    },
++  );
++});
+diff --git a/test/vitest/vitest.database-worker-core-paths.mjs b/test/vitest/vitest.database-worker-core-paths.mjs
+index 0c8327dc035d2ba58fc500d3010436bd3970c3d1..6b083c45e9b38968fa049cb9922d87e538fd6a08 100644
+--- a/test/vitest/vitest.database-worker-core-paths.mjs
++++ b/test/vitest/vitest.database-worker-core-paths.mjs
+@@ -544,6 +544,7 @@ export const databaseWorkerCoreTestFiles = [
+   "src/config/sessions/disk-budget.physical-usage.test.ts",
+   "src/config/sessions/session-logical-entry-read.worker.test.ts",
+   "src/agents/agent-bundle-mcp-requester-connect.read.test.ts",
++  "src/agents/agent-tools.subagent-session-status.test.ts",
+   "src/agents/agent-tools.before-tool-call.embedded-mode.test.ts",
+   "src/agents/embedded-agent-runner/run/attempt.skills-policy.test.ts",
+   "src/agents/embedded-agent-runner/run/attempt.abort-race.test.ts",

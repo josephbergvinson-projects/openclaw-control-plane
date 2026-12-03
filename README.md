@@ -41,7 +41,7 @@ boundaries, and the [calendar example](docs/07-worked-example.md) follows one ta
 
 ## What you can reproduce
 
-- **OpenClaw 2026.11.13** has three later source and Apple Silicon references. Edition 3 reconstructs the selected release. Edition 4 includes the subsequent release-branch changes. Edition 5 adds named product gallery extraction. [Selected release](runtime/releases/2026.11.13-public.3/README.md) · [Later release branch](runtime/releases/2026.11.13-public.4/README.md) · [Gallery extraction](runtime/releases/2026.11.13-public.5/README.md)
+- **OpenClaw 2026.11.13** has four later source and Apple Silicon references. Editions 3 and 4 record the selected release and subsequent release-branch changes. Edition 5 adds gallery extraction. Edition 6 retains required file references after compaction. [Selected release](runtime/releases/2026.11.13-public.3/README.md) · [Later release branch](runtime/releases/2026.11.13-public.4/README.md) · [Gallery extraction](runtime/releases/2026.11.13-public.5/README.md) · [Compaction](runtime/releases/2026.11.13-public.6/README.md)
 - **OpenClaw 2026.11.12** has an ordered source series, a Darwin ARM64 distribution
   with managed Codex 0.172 and matching Mac companion source. [Build this version](runtime/releases/2026.11.12-public.2/README.md)
 - **R96** reconstructs the maintained OpenClaw 2026.10.4 gateway with its supported
