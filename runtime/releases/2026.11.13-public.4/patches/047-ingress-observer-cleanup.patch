@@ -1,0 +1,223 @@
+diff --git a/src/channels/message/ingress-drain.ts b/src/channels/message/ingress-drain.ts
+index ebbb70768cec6f6c24b9cf6e966905059cb725d4..e29a729318c672a4c2b248e24f7c6897c6c09ff0 100644
+--- a/src/channels/message/ingress-drain.ts
++++ b/src/channels/message/ingress-drain.ts
+@@ -399,7 +399,11 @@ export function createChannelIngressDrainOwner<
+       },
+       onDeferredHeartbeat: () => {
+         // A cleared watchdog marks adoption finalization or retired ownership.
+-        if ((state.phase === "dispatching" || state.phase === "deferred") && state.stallTimer) {
++        if (
++          state.stallTimer &&
++          !state.abortController.signal.aborted &&
++          isPreAdoptionState(state)
++        ) {
+           armStallWatchdog(state);
+         }
+       },
+diff --git a/src/channels/message/ingress-monitor.restart-drain.test.ts b/src/channels/message/ingress-monitor.restart-drain.test.ts
+index 1497fd5fe14c4ca1ad333fb77a740cdd22ac57ef..13b65848a2bae1fad0a9d57072871c2ad07ccec9 100644
+--- a/src/channels/message/ingress-monitor.restart-drain.test.ts
++++ b/src/channels/message/ingress-monitor.restart-drain.test.ts
+@@ -8,6 +8,7 @@ import {
+ } from "../../infra/runtime-worker-url.js";
+ import { runDetachedWebhookWork } from "../../plugin-sdk/webhook-request-guards.js";
+ import { PluginInstance } from "../../plugins/plugin-instance.js";
++import { GATEWAY_WORK_ADMISSION_STATE } from "../../process/gateway-work-admission-state.js";
+ import {
+   beginGatewayRestartSignalAdmission,
+   getActiveGatewayRootWorkCount,
+@@ -377,9 +378,11 @@ it.each(["pause", "stop"] as const)(
+         expect(signal).not.toBeNull();
+         monitor.requestDrain();
+         const idle = monitor.waitForIdle();
++        expect(GATEWAY_WORK_ADMISSION_STATE.suspendOpenWaiters.size).toBe(1);
+ 
+         await monitor[action]();
+         await expect(idle).resolves.toBeUndefined();
++        expect(GATEWAY_WORK_ADMISSION_STATE.suspendOpenWaiters.size).toBe(0);
+       } finally {
+         signal?.rollback();
+         await monitor.stop();
+diff --git a/src/channels/message/ingress-monitor.ts b/src/channels/message/ingress-monitor.ts
+index b1003878c3e08411b953cbc55080dfbfbe24496b..a2e6e051849656c789a9825e2667333d8edd6d97 100644
+--- a/src/channels/message/ingress-monitor.ts
++++ b/src/channels/message/ingress-monitor.ts
+@@ -4,10 +4,10 @@ import {
+   GatewayDrainingError,
+   getGatewayRestartDrainSignal,
+   getGatewaySuspendAdmissionPhase,
+-  isGatewayRestartDraining,
++  isGatewayWorkAdmissionClosed,
+   onGatewaySuspendAdmissionChange,
+   tryBeginGatewayIndependentRootWorkAdmission,
+-  waitForGatewayRestartFenceSettlement,
++  waitForGatewayWorkAdmissionFenceSettlement,
+ } from "../../process/gateway-work-admission.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
+ import {
+@@ -76,8 +76,8 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+   let pumping: Promise<void> | undefined;
+   let drainIdleWake: Promise<void> | undefined;
+   let drainIdleWakeRequested = false;
+-  let restartFenceWake: Promise<void> | undefined;
+-  let releaseRestartFenceWake = () => {};
++  let admissionFenceWake: Promise<void> | undefined;
++  let admissionFenceController: AbortController | undefined;
+   let suspensionDrainPending = false;
+   let unsubscribeSuspension: (() => void) | undefined;
+   let pollTimer: ReturnType<typeof setInterval> | undefined;
+@@ -415,7 +415,7 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+               activeDeliveries.size + activeInspections.size - deferredStartCapacity >= startLimit,
+           });
+         });
+-        if (isGatewayRestartDraining() || getGatewayRestartDrainSignal().aborted) {
++        if (isGatewayWorkAdmissionClosed() || getGatewayRestartDrainSignal().aborted) {
+           // A fence can close during the snapshot; retain the existing rollback wake.
+           requestDrain();
+           break;
+@@ -449,25 +449,23 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+     }
+   };
+ 
+-  const scheduleRestartFenceWake = (): void => {
+-    if (restartFenceWake) {
++  const scheduleAdmissionFenceWake = (): void => {
++    if (admissionFenceWake) {
+       return;
+     }
+-    const localWake = createDeferredCore();
+-    releaseRestartFenceWake = localWake.resolve;
+-    restartFenceWake = Promise.race([
+-      waitForGatewayRestartFenceSettlement(),
+-      localWake.promise,
+-    ]).then(() => {
+-      restartFenceWake = undefined;
+-      releaseRestartFenceWake = () => {};
+-      requestDrain();
+-    });
++    admissionFenceController = new AbortController();
++    admissionFenceWake = waitForGatewayWorkAdmissionFenceSettlement(admissionFenceController.signal)
++      .catch(reportError)
++      .then(() => {
++        admissionFenceWake = undefined;
++        admissionFenceController = undefined;
++        requestDrain();
++      });
+   };
+   drainAbortSignal.addEventListener(
+     "abort",
+     () => {
+-      releaseRestartFenceWake();
++      admissionFenceController?.abort();
+       clearSuspensionSubscription();
+     },
+     { once: true },
+@@ -477,21 +475,21 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+     if (!running || isAborted() || isPluginQuiesced() || getGatewayRestartDrainSignal().aborted) {
+       // A stale request here makes waitForIdle busy-spin on resolved awaits.
+       requested = false;
+-      releaseRestartFenceWake();
+-      publishActivity();
+-      return;
+-    }
+-    if (isGatewayRestartDraining()) {
+-      // Keep the request pending until rollback reopens admission or drain commits.
+-      requested = true;
+-      scheduleRestartFenceWake();
++      admissionFenceController?.abort();
+       publishActivity();
+       return;
+     }
+     if (getGatewaySuspendAdmissionPhase() !== "accepting") {
+-      // Keep durable rows queued without reporting active ingress while suspension drains.
++      // The suspension subscription owns the wake and keeps parked work idle.
+       suspensionDrainPending = true;
+       requested = false;
++      admissionFenceController?.abort();
++      publishActivity();
++      return;
++    }
++    if (isGatewayWorkAdmissionClosed()) {
++      requested = true;
++      scheduleAdmissionFenceWake();
+       publishActivity();
+       return;
+     }
+@@ -530,7 +528,7 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+   const pause = async (): Promise<void> => {
+     running = false;
+     requested = false;
+-    releaseRestartFenceWake();
++    admissionFenceController?.abort();
+     clearTimers();
+     publishActivity();
+     await waitForPumpIdle();
+@@ -551,9 +549,8 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+     !running ||
+     isPluginQuiesced() ||
+     isAborted() ||
+-    isGatewayRestartDraining() ||
+-    getGatewayRestartDrainSignal().aborted ||
+-    getGatewaySuspendAdmissionPhase() !== "accepting";
++    isGatewayWorkAdmissionClosed() ||
++    getGatewayRestartDrainSignal().aborted;
+   const admitRawBatch = createChannelIngressAdmission<TRaw, TBody, TStoredPayload, TMetadata>({
+     payload: options.payload,
+     prepareAdmission: options.prepareAdmission,
+@@ -630,7 +627,7 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+       running = false;
+       requested = false;
+       clearSuspensionSubscription();
+-      releaseRestartFenceWake();
++      admissionFenceController?.abort();
+       clearTimers();
+       publishActivity();
+       // Every transport callback accepted before stop keeps its durable-append guarantee.
+@@ -705,6 +702,7 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+           if (requested || pumping) {
+             suspensionDrainPending = true;
+             requested = false;
++            admissionFenceController?.abort();
+             publishActivity();
+           }
+           return;
+@@ -742,7 +740,7 @@ export function createChannelIngressMonitor<TRaw, TBody, TStoredPayload, TMetada
+         await drain?.waitForIdle();
+         // A settled claim may still own a wake for the next queued event.
+         await drainIdleWake;
+-        await restartFenceWake;
++        await admissionFenceWake;
+         if (
+           !drainIdleWake &&
+           !pumping &&
+diff --git a/src/process/gateway-work-admission.ts b/src/process/gateway-work-admission.ts
+index c7fb40f0a8fa5371afa84ded182b5617c2639306..bb3a18833a0903f9238c5e6a12bf66633a84d1b5 100644
+--- a/src/process/gateway-work-admission.ts
++++ b/src/process/gateway-work-admission.ts
+@@ -311,6 +311,25 @@ export function isGatewayRestartDraining(): boolean {
+   );
+ }
+ 
++/** A waiting ingress monitor can release its registration when it stops or suspends. */
++export async function waitForGatewayWorkAdmissionFenceSettlement(
++  signal: AbortSignal,
++): Promise<void> {
++  while (
++    !signal.aborted &&
++    GATEWAY_WORK_ADMISSION_STATE.restartDrainReason === undefined &&
++    isGatewayWorkAdmissionClosed()
++  ) {
++    try {
++      await waitForGatewayWorkAdmissionChange(signal);
++    } catch (error) {
++      if (!signal.aborted) {
++        throw error;
++      }
++    }
++  }
++}
++
+ /** Resolves when one-way drain commits or the reversible signal fence clears. */
+ export async function waitForGatewayRestartFenceSettlement(): Promise<void> {
+   if (!GATEWAY_WORK_ADMISSION_STATE.restartSignalPending) {

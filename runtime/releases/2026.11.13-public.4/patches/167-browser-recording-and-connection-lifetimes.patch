@@ -1,0 +1,570 @@
+diff --git a/extensions/browser/src/browser/session-tab-process-state.ts b/extensions/browser/src/browser/session-tab-process-state.ts
+index c6fcf5689842b0b0a8afd1fb9bc0b15da0fddcd9..41f9f96e70a49239c10f0f6dbdb12c8b29d2571b 100644
+--- a/extensions/browser/src/browser/session-tab-process-state.ts
++++ b/extensions/browser/src/browser/session-tab-process-state.ts
+@@ -27,20 +27,6 @@ export function volatileSessionTabTargetKey(
+   return `${identity.targetId}\u0000${browserSessionTabRouteKey(identity.route)}\u0000${identity.profile ?? ""}`;
+ }
+ 
+-export function sameVolatileSessionTab(
+-  left: VolatileSessionTab,
+-  right: VolatileSessionTab,
+-): boolean {
+-  return (
+-    volatileSessionTabTargetKey(left) === volatileSessionTabTargetKey(right) &&
+-    left.sessionKey === right.sessionKey &&
+-    left.trackedAt === right.trackedAt &&
+-    left.runId === right.runId &&
+-    left.keepOpen === right.keepOpen &&
+-    left.lastUsedAt === right.lastUsedAt
+-  );
+-}
+-
+ const volatileStateSymbol = Symbol.for("openclaw.browser.session-tabs.volatile");
+ const volatileCleanupStateSymbol = Symbol.for("openclaw.browser.session-tabs.volatile-cleanup");
+ const activeDurableStateSymbol = Symbol.for("openclaw.browser.session-tabs.active-durable-keys");
+diff --git a/extensions/browser/src/browser/session-tab-registry.test.ts b/extensions/browser/src/browser/session-tab-registry.test.ts
+index 5a28db86d29c83a535656544fce51f9047a6d8d3..5bd982dcb018eff4fc4f88f3a4ac2f69112e796f 100644
+--- a/extensions/browser/src/browser/session-tab-registry.test.ts
++++ b/extensions/browser/src/browser/session-tab-registry.test.ts
+@@ -134,6 +134,16 @@ describe("session tab registry", () => {
+     await expectClosed(1, { completedRunId: "successor" });
+   });
+ 
++  it("cancels a pending sweep after same-tick activity on the same registration", async () => {
++    const tab = await track("same-clock", { runId: "current", now: 1_000 });
++    const gate = closeGate();
++    const closing = close({ completedRunId: "current", prepareCurrent: gate.prepareCurrent });
++    await whileClosing(gate, () => touchSessionBrowserTab({ ...tab, now: 1_000 }));
++    await expect(closing).resolves.toBe(0);
++    expect(closeClient).not.toHaveBeenCalled();
++    await expectClosed(1, { completedRunId: "current" });
++  });
++
+   it("retains node tracking when an opaque handle becomes stale", async () => {
+     const closeTarget = vi
+       .fn<() => Promise<{ status: "closed" }>>()
+diff --git a/extensions/browser/src/browser/session-tab-registry.ts b/extensions/browser/src/browser/session-tab-registry.ts
+index a49073d37d6e16a8735c7661425ed5cf21df4566..df5643aabd2dc741dd4086456e87d987fd676fed 100644
+--- a/extensions/browser/src/browser/session-tab-registry.ts
++++ b/extensions/browser/src/browser/session-tab-registry.ts
+@@ -21,7 +21,6 @@ import {
+   activeDurableStorageKeys,
+   deleteVolatileRegistrations,
+   readColdNativeActivity,
+-  sameVolatileSessionTab,
+   type VolatileSessionTab as VolatileTab,
+   volatileRegistrationsForTarget,
+   volatileSessionTabTargetKey,
+@@ -29,6 +28,7 @@ import {
+   volatileTabsBySession,
+ } from "./session-tab-process-state.js";
+ import {
++  browserTabCleanupOwner,
+   readBrowserDashboardStopIntents,
+   withBrowserSessionTabOperation,
+   type BrowserSessionTabRecord,
+@@ -174,7 +174,8 @@ async function performVolatileCleanup(
+     if (current?.registration !== candidate.registration) {
+       return undefined;
+     }
+-    if (cleanupKind === "sweep" && !sameVolatileSessionTab(current, candidate)) {
++    // A touch replaces this snapshot even when two observations share a clock tick.
++    if (cleanupKind === "sweep" && current !== candidate) {
+       cancelledByActivity = true;
+       return undefined;
+     }
+@@ -356,15 +357,12 @@ export async function closeTrackedBrowserTabsForSessions(
+     for (const sessionKey of sessionKeys) {
+       volatileTabs.push(...(volatile.get(sessionKey) ?? []));
+     }
++    const completingTask = params.completedRunId;
+     const tabs = [
+       ...durable.filter((tab) => sessionKeys.has(tab.sessionKey)),
+       ...volatileTabs,
+     ].filter(
+-      (tab) =>
+-        params.completedRunId === undefined ||
+-        (tab.runId === params.completedRunId &&
+-          !tab.keepOpen &&
+-          (tab.kind !== "durable" || (!tab.dashboard && tab.cleanupKind !== "lifecycle"))),
++      (tab) => completingTask === undefined || browserTabCleanupOwner(tab) === completingTask,
+     );
+     return (
+       dashboardClosed +
+diff --git a/extensions/browser/src/browser/session-tab-store.ts b/extensions/browser/src/browser/session-tab-store.ts
+index bdc3f3580ff6ce28bdf88189bea05eaee6540358..cca8e97d31ee7f249b095f5e81a606aa75976020 100644
+--- a/extensions/browser/src/browser/session-tab-store.ts
++++ b/extensions/browser/src/browser/session-tab-store.ts
+@@ -228,7 +228,7 @@ export async function ensureBrowserSessionTabStoreReady(
+       if (!record || browserSessionTabStorageKey(record) !== entry.key) {
+         continue;
+       }
+-      indexTabRun(keysByRun, entry.key, undefined, record.runId);
++      indexTabRun(keysByRun, entry.key, undefined, browserTabCleanupOwner(record));
+       rememberDurableTabAliases(
+         {
+           sessionKey: record.sessionKey,
+@@ -253,6 +253,18 @@ export async function ensureBrowserSessionTabStoreReady(
+   assertBrowserSessionTabAuthority({ runtime });
+ }
+ 
++/** Only ordinary, task-scoped tabs belong to the completing run's cleanup. */
++export function browserTabCleanupOwner(tab?: {
++  runId?: string;
++  keepOpen?: boolean;
++  dashboard?: BrowserSessionTabRecord["dashboard"];
++  cleanupKind?: BrowserSessionTabRecord["cleanupKind"];
++}): string | undefined {
++  return tab && !tab.keepOpen && !tab.dashboard && tab.cleanupKind !== "lifecycle"
++    ? tab.runId
++    : undefined;
++}
++
+ function indexTabRun(
+   index: Map<string, Set<string>>,
+   key: string,
+@@ -499,33 +511,26 @@ export function parseBrowserSessionTabRecord(value: unknown): BrowserSessionTabR
+     : undefined;
+ }
+ 
++// Stored records can also carry routing metadata added by in-memory callers.
++// Compare every schema-owned scalar, including fields added in future versions.
++const tabRecordScalarFields = Object.keys(browserSessionTabRecordSchema.shape).filter(
++  (field) => field !== "profileAliases" && field !== "dashboard",
++);
++
+ export function sameBrowserSessionTabRecord(
+   left: BrowserSessionTabRecord,
+   right: BrowserSessionTabRecord,
+ ): boolean {
+   return (
+-    left.version === right.version &&
+-    left.sessionKey === right.sessionKey &&
+-    left.nativeTargetId === right.nativeTargetId &&
+-    left.profile === right.profile &&
++    tabRecordScalarFields.every((field) => left[field] === right[field]) &&
+     (left.profileAliases?.length ?? 0) === (right.profileAliases?.length ?? 0) &&
+     (left.profileAliases ?? []).every((alias, index) => alias === right.profileAliases?.[index]) &&
+-    left.profileFingerprint === right.profileFingerprint &&
+-    left.browserInstanceFingerprint === right.browserInstanceFingerprint &&
+-    left.interactionTargetKind === right.interactionTargetKind &&
+-    left.trackedAt === right.trackedAt &&
+-    left.lastUsedAt === right.lastUsedAt &&
+-    left.runId === right.runId &&
+-    left.keepOpen === right.keepOpen &&
+     left.dashboard?.name === right.dashboard?.name &&
+     left.dashboard?.sessionKey === right.dashboard?.sessionKey &&
+     left.dashboard?.instanceId === right.dashboard?.instanceId &&
+     left.dashboard?.agentId === right.dashboard?.agentId &&
+     left.dashboard?.url === right.dashboard?.url &&
+-    left.dashboard?.state === right.dashboard?.state &&
+-    left.cleanupRequestedAt === right.cleanupRequestedAt &&
+-    left.cleanupAttemptToken === right.cleanupAttemptToken &&
+-    left.cleanupKind === right.cleanupKind
++    left.dashboard?.state === right.dashboard?.state
+   );
+ }
+ 
+@@ -691,7 +696,12 @@ async function mutateBrowserSessionTabInOperation(
+           return result;
+         }
+         if (authority.runtime?.sessionTabKeysByRun) {
+-          indexTabRun(authority.runtime.sessionTabKeysByRun, key, previous?.runId, next?.runId);
++          indexTabRun(
++            authority.runtime.sessionTabKeysByRun,
++            key,
++            browserTabCleanupOwner(previous),
++            browserTabCleanupOwner(next),
++          );
+         }
+         if (next) {
+           authority.onCommitted?.(next);
+diff --git a/extensions/codex/src/app-server/inference-context.ts b/extensions/codex/src/app-server/inference-context.ts
+index 24c5340ffb17786dff915b6e409c78bbdf0bcd52..f12a9b665014c488cf12f54e2ef0beeb268b39e2 100644
+--- a/extensions/codex/src/app-server/inference-context.ts
++++ b/extensions/codex/src/app-server/inference-context.ts
+@@ -399,7 +399,9 @@ export function createCodexInferenceContext(assertClientCurrent: () => void) {
+             fact.model !== body.model ||
+             fact.provider !== source.provider
+           ) {
+-            throw new Error("Native extraction model or provider changed before inference");
++            throw new Error(
++              "Native extraction request does not match its admitted model and provider",
++            );
+           }
+           if (!containsOriginalInput(body.input, source.input)) {
+             throw new Error(
+diff --git a/extensions/cua-computer/src/driver-result.ts b/extensions/cua-computer/src/driver-result.ts
+index 58e6c779903c4bcc8028a267270fc0220193f4ef..78aa9e3403699a09480ed94d41e958a3adcc7ff9 100644
+--- a/extensions/cua-computer/src/driver-result.ts
++++ b/extensions/cua-computer/src/driver-result.ts
+@@ -201,18 +201,18 @@ export async function callWindowTool(
+   args: Record<string, unknown>,
+   signal?: AbortSignal,
+ ): Promise<CuaToolResult> {
+-  const callGeneration = driver.generation;
+-  const stateWasCurrent = state.generation === callGeneration;
++  const dispatchDriver = driver.generation;
++  const stateWasCurrent = state.generation === dispatchDriver;
+   const result = await driver.callTool(name, args, signal);
++  const settledDriver = driver.generation;
++  adoptGeneration(state, settledDriver);
+   if (
+     stateWasCurrent &&
+-    driver.generation !== callGeneration &&
+-    (!isCuaGlobalDiscovery(name, args) || result.sessionGeneration !== driver.generation)
++    dispatchDriver !== settledDriver &&
++    (!isCuaGlobalDiscovery(name, args) || result.sessionGeneration !== settledDriver)
+   ) {
+-    adoptGeneration(state, driver.generation);
+     throw new Error("COMPUTER_STALE_OBSERVATION: computer driver generation changed during action");
+   }
+-  adoptGeneration(state, driver.generation);
+   // The SDK also puts successful diagnostic codes in errorCode.
+   const refusalCode =
+     (result.isError ? result.errorCode : undefined) ?? structuredRefusalCode(result);
+diff --git a/extensions/cua-computer/src/mcp-driver-client.ts b/extensions/cua-computer/src/mcp-driver-client.ts
+index 66f5d28d422aa483c03aad7443582399e3d1d08c..ca14257c8a97eb79341cd328fbfda6ae06e3556e 100644
+--- a/extensions/cua-computer/src/mcp-driver-client.ts
++++ b/extensions/cua-computer/src/mcp-driver-client.ts
+@@ -375,10 +375,10 @@ class McpCuaDriverSession implements CuaDriverSession {
+   ): Promise<CuaToolResult> {
+     await this.ensureStarted(signal);
+     const start = this.startPromise;
+-    const generation = this.generation;
++    const generation = this.generationValue;
+     const globalDiscovery = isCuaGlobalDiscovery(name, args);
+     const stampResult = (result: CuaToolResult, observedGeneration: string) => {
+-      if (globalDiscovery && observedGeneration !== this.generation) {
++      if (globalDiscovery && observedGeneration !== this.generationValue) {
+         throw new Error(
+           "COMPUTER_STALE_OBSERVATION: computer generation changed during observation",
+         );
+@@ -400,7 +400,7 @@ class McpCuaDriverSession implements CuaDriverSession {
+       );
+     }
+     const replacement = this.startPromise;
+-    const replacementGeneration = this.generation;
++    const replacementGeneration = this.generationValue;
+     const repeated = await this.tool(name, args, signal);
+     if (this.endedBeforeDispatch(name, repeated) && this.startPromise === replacement) {
+       this.startPromise = undefined;
+diff --git a/extensions/discord/src/draft-stream.test.ts b/extensions/discord/src/draft-stream.test.ts
+index 3cfbdf93d19c4b0430e51a41e6705f558907d33d..1fe6ce5acbea7a15980824602634e4a833bb9c1e 100644
+--- a/extensions/discord/src/draft-stream.test.ts
++++ b/extensions/discord/src/draft-stream.test.ts
+@@ -50,6 +50,31 @@ describe("createDiscordDraftStream", () => {
+     expect(rest.delete).not.toHaveBeenCalled();
+   });
+ 
++  it("edits the acknowledgment after a retracted edit fails in flight", async () => {
++    const { rest, stream } = createHarness({ preservePublished: true });
++    await flushText(stream, "Acknowledged");
++    const entered = createDeferred<void>();
++    const edit = createDeferred<void>();
++    rest.patch.mockImplementationOnce(async () => {
++      entered.resolve();
++      await edit.promise;
++      return undefined;
++    });
++    const publishing = flushText(stream, "Outdated update");
++    await entered.promise;
++    const retracting = stream.deleteCurrentMessage();
++    edit.reject(new Error("Update failed"));
++    await Promise.all([publishing, retracting]);
++    await flushText(stream, "Current update");
++    expect(stream.isStopped()).toBe(false);
++    expect(stream.lastDeliveredText()).toBe("Current update");
++    expect(rest.post).toHaveBeenCalledTimes(1);
++    expect(rest.patch).toHaveBeenLastCalledWith(
++      Routes.channelMessage("c1", "1001"),
++      previewBody("Current update"),
++    );
++  });
++
+   it("keeps a late progress create separate from the following turn", async () => {
+     const { rest, stream } = createHarness({ preservePublished: true });
+     const old = createDeferred<{ id: string }>();
+diff --git a/extensions/discord/src/draft-stream.ts b/extensions/discord/src/draft-stream.ts
+index b5bb8b261743869b901365f4f55f9bb191c1be30..45c8140fde6cea0075428b5f8d7b6fd7a8cb3790 100644
+--- a/extensions/discord/src/draft-stream.ts
++++ b/extensions/discord/src/draft-stream.ts
+@@ -45,7 +45,6 @@ export function createDiscordDraftStream(params: {
+     text,
+     complete,
+   }: DiscordDraftUpdate): Promise<boolean> => {
+-    const generation = lifecycle.generation;
+     const receipt = textReceipt;
+     const targetChannelId = channelId;
+     const trimmed = text.trimEnd();
+@@ -114,7 +113,7 @@ export function createDiscordDraftStream(params: {
+         },
+       );
+     } catch (err) {
+-      if (generation !== lifecycle.generation) {
++      if (receipt !== textReceipt) {
+         return true;
+       }
+       streamState.stopped = true;
+diff --git a/extensions/discord/src/monitor/outage.ts b/extensions/discord/src/monitor/outage.ts
+index 41a828eb90953b7fefcdb7dfc04e510c7af9741b..6136d2747fa06e074b50d05d5e30320edcbbc00a 100644
+--- a/extensions/discord/src/monitor/outage.ts
++++ b/extensions/discord/src/monitor/outage.ts
+@@ -88,12 +88,11 @@ export function createDiscordOutageRecovery(params: {
+       start = last.key + "!";
+     }
+   }
+-  let online = false;
++  let connection: AbortController | undefined;
+   let closed = false;
+   let claimedMarker = false;
+   let disconnectedAt: number | undefined;
+   let latestSource: string | undefined;
+-  let generation = 0;
+   let liveDuringRead: Set<string> | undefined;
+   let operations = Promise.resolve();
+   let scan: Promise<void> | undefined;
+@@ -166,16 +165,15 @@ export function createDiscordOutageRecovery(params: {
+   }
+ 
+   function disconnected(at: number) {
+-    if (!online || closed) {
++    if (!connection || closed) {
+       return;
+     }
+-    ++generation;
+-    recoverySignal?.abort();
++    connection.abort();
++    connection = undefined;
+     if (recoverySignal) {
+       warn("The connection changed during its history check; the earlier interval needs review.");
+     }
+     recoverySignal = undefined;
+-    online = false;
+     liveDuringRead = undefined;
+     disconnectedAt = at;
+     const next = { instance, since: at };
+@@ -190,14 +188,14 @@ export function createDiscordOutageRecovery(params: {
+   params.signal?.addEventListener("abort", abort, { once: true });
+ 
+   function connected(resumed: boolean) {
+-    if (closed || online || params.signal?.aborted) {
++    if (closed || connection || params.signal?.aborted) {
+       return undefined;
+     }
+-    online = true;
++    const controller = new AbortController();
++    connection = controller;
+     const first = !claimedMarker;
+     const now = Date.now();
+-    const revision = ++generation;
+-    const active = () => revision === generation && online && !closed && !params.signal?.aborted;
++    const active = () => !controller.signal.aborted && !closed && !params.signal?.aborted;
+     const liveChanges = new Set<string>();
+     liveDuringRead = liveChanges;
+     const marker = schedule(async () => {
+@@ -240,7 +238,6 @@ export function createDiscordOutageRecovery(params: {
+       }
+       // Once this attempt owns the old checkpoint, a crash cannot automatically run the
+       // same historical instructions again. A later unclean start is reported for review.
+-      const controller = new AbortController();
+       recoverySignal = controller;
+       scan = Promise.resolve(scan)
+         .then(() => import("./outage-history.js"))
+diff --git a/extensions/discord/src/voice/follow-recording.ts b/extensions/discord/src/voice/follow-recording.ts
+index bda41d212b4a6d3b5ac63007a837587ee036ff6b..22480048d6d2a9eb3656b1501ff52581302be0c0 100644
+--- a/extensions/discord/src/voice/follow-recording.ts
++++ b/extensions/discord/src/voice/follow-recording.ts
+@@ -202,8 +202,7 @@ export function createDiscordFollowRecording(params: {
+           source.providerId !== "discord-voice" ||
+           source.accountId !== params.accountId ||
+           source.guildId !== owned.target.guildId ||
+-          source.channelId !== owned.target.channelId ||
+-          (summary && summary.sessionId !== capture.session.sessionId)
++          source.channelId !== owned.target.channelId
+         ) {
+           throw new Error("Discord follow recording summary does not match its capture.");
+         }
+diff --git a/extensions/discord/src/voice/voice-following.ts b/extensions/discord/src/voice/voice-following.ts
+index 57f724af762852978348f36009ac26d975fa75a6..0a49ad7be20b8cd0e74c180fc3d86574193d0bc1 100644
+--- a/extensions/discord/src/voice/voice-following.ts
++++ b/extensions/discord/src/voice/voice-following.ts
+@@ -417,14 +417,14 @@ export class DiscordVoiceFollowing {
+       }
+       const userId = expectDefined(userIds[userIndex], "voice reconciliation user");
+       const followKey = `${guildId}:${userId}`;
+-      const generation = this.followEventGenerations.get(followKey);
++      const observedFollowEvent = this.followEventGenerations.get(followKey);
+       const voiceState = await this.readReconcileVoiceState(guildId, userId, reason);
+       if (this.scheduler.signal.aborted) {
+         return;
+       }
+       if (
+         voiceState !== "transient-error" &&
+-        this.followEventGenerations.get(followKey) === generation
++        this.followEventGenerations.get(followKey) === observedFollowEvent
+       ) {
+         await this.handleFollowedUserVoiceStateUpdate({
+           guildId,
+diff --git a/src/agents/auth-profiles/usage-reduction.ts b/src/agents/auth-profiles/usage-reduction.ts
+index cbd6fde25ba0ddeb80434c9314247b4721970256..897d1191e6cf62bea3ed5487e0a082830d061974 100644
+--- a/src/agents/auth-profiles/usage-reduction.ts
++++ b/src/agents/auth-profiles/usage-reduction.ts
+@@ -104,17 +104,17 @@ function applyWhamCooldownResult(params: {
+ 
+ export function matchesWhamBlockGeneration(
+   stats: ProfileUsageStats | undefined,
+-  generation: ProfileUsageStats | undefined,
++  observedStats: ProfileUsageStats | undefined,
+ ): boolean {
+   return (
+-    stats?.blockedUntil === generation?.blockedUntil &&
+-    stats?.blockedReason === generation?.blockedReason &&
+-    stats?.blockedSource === generation?.blockedSource &&
+-    stats?.blockedModel === generation?.blockedModel &&
+-    stats?.blockedScope === generation?.blockedScope &&
+-    stats?.lastProbeAt === generation?.lastProbeAt &&
+-    stats?.lastFailureAt === generation?.lastFailureAt &&
+-    stats?.lastRateLimitAt === generation?.lastRateLimitAt
++    stats?.blockedUntil === observedStats?.blockedUntil &&
++    stats?.blockedReason === observedStats?.blockedReason &&
++    stats?.blockedSource === observedStats?.blockedSource &&
++    stats?.blockedModel === observedStats?.blockedModel &&
++    stats?.blockedScope === observedStats?.blockedScope &&
++    stats?.lastProbeAt === observedStats?.lastProbeAt &&
++    stats?.lastFailureAt === observedStats?.lastFailureAt &&
++    stats?.lastRateLimitAt === observedStats?.lastRateLimitAt
+   );
+ }
+ 
+diff --git a/src/infra/update-candidate-native-projection.ts b/src/infra/update-candidate-native-projection.ts
+index 3a776b6e9569dcf0ef58c9ec9fbb4e80bad0d920..0f174e81acec62630226b647cc8023f01888cbdd 100644
+--- a/src/infra/update-candidate-native-projection.ts
++++ b/src/infra/update-candidate-native-projection.ts
+@@ -343,7 +343,9 @@ export async function copyNativeCodexProjection(
+           before.mtimeMs !== entry.mtimeMs ||
+           before.ctimeMs !== entry.ctimeMs
+         ) {
+-          throw new Error("Native projection source changed before copying");
++          throw new Error(
++            "Native projection file no longer matches its captured identity or metadata",
++          );
+         }
+         const writer = await fs.open(
+           target,
+diff --git a/src/memory/memory-artifact-provenance.ts b/src/memory/memory-artifact-provenance.ts
+index 55634fcfc0e9d71ee2cb8633e86c315645026483..ae591faf2c37da56ae1bda668b204f096b4ef64d 100644
+--- a/src/memory/memory-artifact-provenance.ts
++++ b/src/memory/memory-artifact-provenance.ts
+@@ -503,7 +503,9 @@ export async function prepareCuratedEditorReplacement(params: {
+     params.assertCurrent();
+     const bytes = await readCurrentBytes(params.workspaceDir, address.relativePath);
+     if (sha256Hex(bytes) !== newHash) {
+-      throw new Error("The saved profile changed before the Gateway verified it.");
++      throw new Error(
++        "The saved profile bytes do not match the content submitted for verification.",
++      );
+     }
+     const updated = await changeRecord(store, address.storeKey, (current) => {
+       params.assertCurrent();
+diff --git a/src/transcripts/configured-capture.ts b/src/transcripts/configured-capture.ts
+index 10f7d0230bdba644dfc555e42e4bf27267320fa2..78b362aba8063fef7eb708cff6a4a0910c57337c 100644
+--- a/src/transcripts/configured-capture.ts
++++ b/src/transcripts/configured-capture.ts
+@@ -6,7 +6,7 @@ import { activeSessions } from "./capture-startup.js";
+ import { startTranscripts, type TranscriptsRuntimeContext } from "./capture.js";
+ import type { TranscriptSessionDescriptor, TranscriptSourceLocator } from "./provider-types.js";
+ import { transcriptSessionSelector } from "./store.js";
+-import type { TranscriptsSummary } from "./summary.js";
++import { assertSummaryBelongsToRecording, type TranscriptsSummary } from "./summary.js";
+ 
+ /** A native lifecycle can finish only the exact capture it admitted. */
+ export type ConfiguredTranscriptCapture = {
+@@ -116,11 +116,16 @@ export async function startConfiguredTranscriptCapture(
+         }
+         notifyStopped();
+         return stopped.status === "stopped" ? stopped.summary : undefined;
+-      })().catch((error: unknown) => {
+-        // A failed stop or canonical summary write retains the native retry owner.
+-        finishing = undefined;
+-        throw error;
+-      });
++      })()
++        .then((summary) => {
++          assertSummaryBelongsToRecording(result.session, summary);
++          return summary;
++        })
++        .catch((error: unknown) => {
++          // A failed stop or canonical summary write retains the native retry owner.
++          finishing = undefined;
++          throw error;
++        });
+       return finishing.finally(() => {
+         if (listener) {
+           stoppedListeners.delete(listener);
+diff --git a/src/transcripts/store.test.ts b/src/transcripts/store.test.ts
+index ac286e628413cc99dab6f9e44e639d53111860a8..e05850ebe6deee1c275bd74135f2060318b7b786 100644
+--- a/src/transcripts/store.test.ts
++++ b/src/transcripts/store.test.ts
+@@ -777,6 +777,15 @@ it("refuses artifact publication when ownership changes during staging", async (
+   }
+ });
+ 
++it("rejects notes from a different recording before replacing durable notes", async () => {
++  const target = await admit(session("owned-recording"));
++  await writeNotes(target, "Original notes");
++  const previous = await store.readSummary(target);
++  const foreign = summarizeTranscripts({ session: session("another-recording"), utterances: [] });
++  await expect(store.writeSummary(foreign, target)).rejects.toThrow("does not match its recording");
++  await expect(store.readSummary(target)).resolves.toEqual(previous);
++});
++
+ it("exports canonical durable notes, recovers concurrent manifests, and preserves externally edited artifacts", async () => {
+   const exportRoot = path.join(suiteStateDir, "transcripts");
+   fs.mkdirSync(exportRoot, { recursive: true });
+diff --git a/src/transcripts/store.ts b/src/transcripts/store.ts
+index c57f294b6aef31a295cf9ba26c401d120ced7f29..0899c8db28364bc8a66e57c06986357834cc8cab 100644
+--- a/src/transcripts/store.ts
++++ b/src/transcripts/store.ts
+@@ -56,7 +56,7 @@ import type { TranscriptReadRequests } from "./store-worker-contract.js";
+ import type { TranscriptAppendScheduler } from "./store-worker.types.js";
+ import type { TranscriptWriteOperations } from "./store-write.worker-contract.js";
+ import type { TranscriptsSummary } from "./summary.js";
+-import { renderTranscriptsMarkdown } from "./summary.js";
++import { assertSummaryBelongsToRecording, renderTranscriptsMarkdown } from "./summary.js";
+ 
+ export type * from "./store-types.js";
+ export { safeTranscriptPathSegment, transcriptSessionExportKey, transcriptSessionSelector };
+@@ -527,6 +527,7 @@ export class TranscriptsStore {
+       assertCurrent?: () => void;
+     },
+   ): Promise<string> {
++    assertSummaryBelongsToRecording(session, summary);
+     const operation = createTranscriptStoreOperation(
+       this.databaseOptions,
+       condition?.assertCurrent,
+diff --git a/src/transcripts/summary.ts b/src/transcripts/summary.ts
+index 52efd2ed99460596600e280a2a76e3ef2204b344..dd5ca0925ce12bc880cf9db7bc70f3a757c7baff 100644
+--- a/src/transcripts/summary.ts
++++ b/src/transcripts/summary.ts
+@@ -24,6 +24,19 @@ export type TranscriptsSummary = SchemaContract<
+   transcript: string[];
+ };
+ 
++/** A notes payload names one recording even when it arrives through a shared provider. */
++export function assertSummaryBelongsToRecording(
++  { sessionId: recordingId }: Pick<TranscriptSessionDescriptor, "sessionId">,
++  summary: TranscriptsSummary | undefined,
++): void {
++  if (summary) {
++    const notesRecordingId = summary.sessionId;
++    if (notesRecordingId !== recordingId) {
++      throw new Error("Transcript summary does not match its recording.");
++    }
++  }
++}
++
+ const ACTION_PATTERNS =
+   /\b(todo|action|follow up|follow-up|assign|owner|next step|ship|fix|send|schedule)\b/i;
+ const DECISION_PATTERNS = /\b(decided|decision|we will|we'll|agreed|approved|go with|ship it)\b/i;

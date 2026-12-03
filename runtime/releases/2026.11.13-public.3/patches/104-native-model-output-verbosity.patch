@@ -1,0 +1,387 @@
+diff --git a/extensions/codex/src/app-server/client-thread-owner.ts b/extensions/codex/src/app-server/client-thread-owner.ts
+index 0d9266c9b94b725b0c181765ddf65cfc5b12f188..cfe523a39a9258098d0017a922cde5a30c7feeec 100644
+--- a/extensions/codex/src/app-server/client-thread-owner.ts
++++ b/extensions/codex/src/app-server/client-thread-owner.ts
+@@ -40,6 +40,7 @@ export function isThreadBackgroundOnly(
+  * share one refreshable section recording what was last delivered to the thread.
+  */
+ export type CodexEphemeralThreadPolicy = {
++  modelVerbosity?: string;
+   autoCompactTokenLimit?: number;
+   autoCompactTokenLimitScope?: string;
+   /** OpenClaw's rendered base, in the base or developer carrier. */
+@@ -228,6 +229,7 @@ export function createCodexEphemeralThreadPolicy(
+     "baseInstructions" | "developerInstructions" | "refreshableInstructions"
+   > & {
+     config?: {
++      model_verbosity?: unknown;
+       model_auto_compact_token_limit?: unknown;
+       model_auto_compact_token_limit_scope?: unknown;
+     };
+@@ -241,6 +243,9 @@ export function createCodexEphemeralThreadPolicy(
+     nativeConfig?.model_auto_compact_token_limit_scope ??
+     "total";
+   return {
++    ...(typeof config?.model_verbosity === "string"
++      ? { modelVerbosity: config.model_verbosity }
++      : {}),
+     ...(typeof limit === "number" ? { autoCompactTokenLimit: limit } : {}),
+     ...(typeof scope === "string" ? { autoCompactTokenLimitScope: scope } : {}),
+     baseInstructions,
+diff --git a/extensions/codex/src/app-server/thread-configuration-options.ts b/extensions/codex/src/app-server/thread-configuration-options.ts
+index 78efab8b136c66d926144e22b29834e6a85fbbb2..c602da170f9ce5028aaf0e271f9a7ffb7f4e27f3 100644
+--- a/extensions/codex/src/app-server/thread-configuration-options.ts
++++ b/extensions/codex/src/app-server/thread-configuration-options.ts
+@@ -16,6 +16,7 @@ export type CodexThreadConfigurationOptions = {
+   nativeConfig?: CodexConfigReadResponse;
+   /** Supervision preserves native mode selection and catalogue-owned instructions. */
+   preserveNativeCollaboration?: boolean;
++  preserveNativeModel?: boolean;
+   appServer: CodexAppServerRuntimeOptions;
+   developerInstructions?: string;
+   /** Observe assembled native instructions without rebuilding configuration decisions. */
+diff --git a/extensions/codex/src/app-server/thread-lifecycle-warm.ts b/extensions/codex/src/app-server/thread-lifecycle-warm.ts
+index 890967396aa7bff454f4a4ed0cfc9eeb3c829b25..137f3bb5f5166cc2336cb20f7a0f58bcfc13e65f 100644
+--- a/extensions/codex/src/app-server/thread-lifecycle-warm.ts
++++ b/extensions/codex/src/app-server/thread-lifecycle-warm.ts
+@@ -592,6 +592,7 @@ export async function tryReuseCodexLiveThread(
+     if (
+       incognito &&
+       (!ephemeralPolicy ||
++        ephemeralPolicy.modelVerbosity !== resumeParams.config?.model_verbosity ||
+         ephemeralPolicy.developerInstructions !==
+           buildCodexThreadGenericInstructions(params.params, {
+             ...params,
+diff --git a/extensions/codex/src/app-server/thread-lifecycle.native-config.test.ts b/extensions/codex/src/app-server/thread-lifecycle.native-config.test.ts
+index 637e732667b692dc3c210900615fb5523817d86c..1e14d4d78a00e5dc14b3f701e089fd34be1b1104 100644
+--- a/extensions/codex/src/app-server/thread-lifecycle.native-config.test.ts
++++ b/extensions/codex/src/app-server/thread-lifecycle.native-config.test.ts
+@@ -25,6 +25,7 @@ import {
+   createAgentLifecycleHarness,
+   bindProductionHarnessHostCapabilitiesForTest,
+   createParams,
++  createCodexRuntimePlanFixture,
+   setupRunAttemptTestHooks,
+   tempDir,
+   threadStartResult,
+@@ -339,6 +340,53 @@ describe("Codex native configuration lifecycle", () => {
+     },
+   );
+ 
++  it.each([false, true])(
++    "keeps the native thread's verbosity until its scoped setting changes (incognito=%s)",
++    async (incognito) => {
++      params.sessionKey = incognito
++        ? "agent:main:dashboard:incognito-verbosity"
++        : "agent:main:session-1";
++      registerCodexTestSessionIdentity(sessionFile, "session-1", params.sessionKey);
++      const plan = createCodexRuntimePlanFixture();
++      params.runtimePlan = {
++        ...plan,
++        resolvedRef: { provider: "openai", modelId: params.modelId },
++      };
++      params.runtimePlan.transport.modelTextVerbosity = "medium";
++      const native = threadStartResult("verbosity-thread", { cwd: workspaceDir });
++      const seen: Array<[string, unknown]> = [];
++      const fixture = await createAgentLifecycleHarness({
++        respond: async (method, request) => {
++          if (method === "thread/start" || method === "thread/resume") {
++            seen.push([
++              method,
++              isJsonObject(request) && isJsonObject(request.config)
++                ? request.config.model_verbosity
++                : undefined,
++            ]);
++            return native;
++          }
++          return readNativeConfig(method);
++        },
++      });
++      const run = () => startOrResumeThread(lifecycleParams(fixture.client));
++      await retainLiveThread(fixture.client, await run());
++      await retainLiveThread(fixture.client, await run());
++      expect(seen).toEqual([["thread/start", "medium"]]);
++      params.runtimePlan.transport.modelTextVerbosity = "low";
++      if (incognito) {
++        await expect(run()).rejects.toBeInstanceOf(CodexIncognitoPolicyChangeError);
++        expect(seen).toHaveLength(1);
++      } else {
++        expect((await run()).threadId).toBe(native.thread.id);
++        expect(seen).toEqual([
++          ["thread/start", "medium"],
++          ["thread/resume", "low"],
++        ]);
++      }
++    },
++  );
++
+   // A replacement replaces the base too, as on the default engine. A live thread keeps its ID and
+   // history: it is unloaded, then cold-resumed with the explicit base, which beats its saved one.
+   it.each([
+diff --git a/extensions/codex/src/app-server/thread-requests.ts b/extensions/codex/src/app-server/thread-requests.ts
+index c74c5634b1836fd352f95d2e4e494abb10caf8e3..c92f35c301cf9adae864c007c483a2702c3645e9 100644
+--- a/extensions/codex/src/app-server/thread-requests.ts
++++ b/extensions/codex/src/app-server/thread-requests.ts
+@@ -125,7 +125,18 @@ export function buildCodexThreadConfiguration(
+   params: CodexThreadConfigurationContext,
+   options: CodexThreadConfigurationOptions,
+ ) {
+-  const runtimeConfig = buildCodexRuntimeThreadConfigForRun(params, options.config, {
++  const plan = params.runtimePlan;
++  const modelVerbosity =
++    !options.preserveNativeModel &&
++    !options.preserveNativeCollaboration &&
++    plan?.resolvedRef?.modelId === params.modelId &&
++    (!options.model || options.model === params.modelId)
++      ? plan?.transport?.modelTextVerbosity
++      : undefined;
++  const configForModel = modelVerbosity
++    ? { ...options.config, model_verbosity: modelVerbosity }
++    : options.config;
++  const runtimeConfig = buildCodexRuntimeThreadConfigForRun(params, configForModel, {
+     ...options,
+     directOnlyToolNamespaces: resolveDirectOnlyToolNamespaces(options.dynamicTools),
+   });
+@@ -221,7 +232,6 @@ export async function buildThreadResumeParams(
+   options: CodexThreadConfigurationOptions & {
+     threadId: string;
+     authProfileId?: string;
+-    preserveNativeModel?: boolean;
+   },
+ ): Promise<CodexThreadResumeParams & { developerInstructions: string }> {
+   const modelSelection = options.preserveNativeModel
+diff --git a/src/agents/model-extra-params.test.ts b/src/agents/model-extra-params.test.ts
+index ee89c9e443c825b78f5a64381dbf2be41d745cde..a6e9e9452648198f289d6e55b3f6438412c49841 100644
+--- a/src/agents/model-extra-params.test.ts
++++ b/src/agents/model-extra-params.test.ts
+@@ -5,6 +5,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import {
+   hasAuthoredProviderRequestParams,
+   resolveConfiguredCyberAccessProgram,
++  resolveModelScopedTextVerbosity,
+ } from "./model-extra-params.js";
+ 
+ const modelKey = "openai/fixture-model";
+@@ -73,6 +74,34 @@ describe("native context management tuning", () => {
+   });
+ });
+ 
++it("admits only a recognized OpenAI model-scoped verbosity to native routing", () => {
++  for (const source of sources) {
++    const modelScoped = source === "model" || source === "agent-model";
++    for (const key of ["text_verbosity", "textVerbosity"]) {
++      for (const value of ["low", "medium", "high", null, "loud", 1]) {
++        const cfg = configuration(source, { [key]: value });
++        const input = {
++          config: cfg,
++          provider: "openai",
++          modelId: "fixture-model",
++          agentId: "fixture",
++        };
++        const valid = modelScoped && (value === "low" || value === "medium" || value === "high");
++        expect(hasAuthoredProviderRequestParams(input)).toBe(!valid);
++        expect(resolveModelScopedTextVerbosity(input)).toBe(valid ? value : undefined);
++      }
++    }
++  }
++  const model = { params: { textVerbosity: "medium" } };
++  const cfg = { agents: { defaults: { models: { "other/fixture-model": model } } } };
++  const other = { config: cfg, provider: "other", modelId: "fixture-model" };
++  expect(hasAuthoredProviderRequestParams(other)).toBe(true);
++  expect(resolveModelScopedTextVerbosity(other)).toBeUndefined();
++  expect(
++    classify(configuration("agent-model", { text_verbosity: "medium", temperature: 0.5 })),
++  ).toBe(true);
++});
++
+ it("resolves inherited access configuration without merging objects or inventing defaults", () => {
+   const defaultModel: AgentModelEntryConfig = {};
+   const agentModel: AgentModelEntryConfig = {};
+diff --git a/src/agents/model-extra-params.ts b/src/agents/model-extra-params.ts
+index 01369216f2c3c699b394e30f66a0b984611ecd94..9de4121e38ef2977cd2ae25fd84654cff92ae579 100644
+--- a/src/agents/model-extra-params.ts
++++ b/src/agents/model-extra-params.ts
+@@ -7,6 +7,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { isBlockedObjectKey } from "../infra/prototype-keys.js";
+ import { modelKey } from "../shared/model-key.js";
+ import { resolveAgentEntry } from "./agent-scope-config.js";
++import { normalizeOpenAITextVerbosity } from "./openai-text-verbosity.js";
+ 
+ const FAST_MODE_CUTOFF_MODEL_PARAM_KEYS = new Set([
+   "fastAutoOnSeconds",
+@@ -17,7 +18,10 @@ const FAST_MODE_CUTOFF_MODEL_PARAM_KEYS = new Set([
+ 
+ // Native harnesses receive recognized values as typed run controls. Other value
+ // shapes with the same keys remain authored provider request parameters.
+-export function isAgentRuntimeModelParam(key: string, value: unknown): boolean {
++export function isAgentRuntimeModelParam(key: string, value: unknown, provider?: string): boolean {
++  if (provider === "openai" && (key === "text_verbosity" || key === "textVerbosity")) {
++    return normalizeOpenAITextVerbosity(value) !== undefined;
++  }
+   if (key === "thinking") {
+     return (
+       value === false ||
+@@ -65,6 +69,19 @@ export function resolveModelExtraParamSources(params: {
+   return { defaultParams, modelParams, agentModelParams, agentParams: agent?.params };
+ }
+ 
++/** Only a setting on this model belongs to its native thread. The native default owns an unset value. */
++export function resolveModelScopedTextVerbosity(
++  params: Parameters<typeof resolveModelExtraParamSources>[0],
++) {
++  if (params.provider !== "openai") {
++    return undefined;
++  }
++  const { modelParams, agentModelParams } = resolveModelExtraParamSources(params);
++  return normalizeOpenAITextVerbosity(
++    resolveAliasedParamValue([modelParams, agentModelParams], ["text_verbosity", "textVerbosity"]),
++  );
++}
++
+ /** Returns whether embedded OpenClaw would apply authored provider request parameters. */
+ export function hasAuthoredProviderRequestParams(
+   params: Parameters<typeof resolveModelExtraParamSources>[0],
+@@ -88,7 +105,8 @@ export function hasAuthoredProviderRequestParams(
+   }
+   return [sources.modelParams, sources.agentModelParams].some((modelParams) =>
+     Object.entries(modelParams ?? {}).some(
+-      ([key, value]) => !usesHostCompaction(key, value) && !isAgentRuntimeModelParam(key, value),
++      ([key, value]) =>
++        !usesHostCompaction(key, value) && !isAgentRuntimeModelParam(key, value, params.provider),
+     ),
+   );
+ }
+diff --git a/src/agents/openai-text-verbosity.ts b/src/agents/openai-text-verbosity.ts
+index 2967cdda58f411c54857663506349f5505b842d2..6186f0897eb044d9b3900cfcc38efd23f353f224 100644
+--- a/src/agents/openai-text-verbosity.ts
++++ b/src/agents/openai-text-verbosity.ts
+@@ -9,7 +9,7 @@ import { log } from "./embedded-agent-runner/logger.js";
+ /** @deprecated OpenAI provider-owned stream helper; do not use from third-party plugins. */
+ export type OpenAITextVerbosity = "low" | "medium" | "high";
+ 
+-function normalizeOpenAITextVerbosity(value: unknown): OpenAITextVerbosity | undefined {
++export function normalizeOpenAITextVerbosity(value: unknown): OpenAITextVerbosity | undefined {
+   const normalized = normalizeOptionalLowercaseString(value);
+   if (normalized === "low" || normalized === "medium" || normalized === "high") {
+     return normalized;
+diff --git a/src/agents/runtime-plan/build.test.ts b/src/agents/runtime-plan/build.test.ts
+index c51900915f509fcfdf6b4e59647feea074ce6f63..09bd6c2efc1ae3074a426d737a848bbfc7c632cf 100644
+--- a/src/agents/runtime-plan/build.test.ts
++++ b/src/agents/runtime-plan/build.test.ts
+@@ -68,6 +68,24 @@ function preparedHandle(
+ describe("AgentRuntimePlan", () => {
+   afterEach(() => resetConfigRuntimeState());
+ 
++  it("keeps native verbosity on the selected agent and model, including worker model choices", () => {
++    const config = {
++      agents: {
++        defaults: { models: { "openai/gpt-6-astra": { params: { textVerbosity: "low" } } } },
++        entries: {
++          main: { models: { "openai/gpt-6.2-astra": { params: { text_verbosity: "medium" } } } },
++        },
++      },
++    };
++    const forModel = (agentId: string, modelId: string) =>
++      buildPlan({ config, agentId, modelId }).transport;
++    expect(forModel("main", "gpt-6.2-astra").modelTextVerbosity).toBe("medium");
++    expect(forModel("main", "gpt-6-astra").modelTextVerbosity).toBe("low");
++    expect(forModel("team-a", "gpt-6.2-astra").modelTextVerbosity).toBeUndefined();
++    expect(forModel("team-b", "gpt-6.2-astra").modelTextVerbosity).toBeUndefined();
++    expect(forModel("main", "gpt-5.4").modelTextVerbosity).toBeUndefined();
++  });
++
+   it("defers default transport extra params until they are read", () => {
+     const prepareProviderExtraParamsMock = vi.fn(() => undefined);
+     const providerRuntimeHandle = preparedHandle({
+diff --git a/src/agents/runtime-plan/build.ts b/src/agents/runtime-plan/build.ts
+index 562250731daf466e9702ab7bcea9234587c6a5f9..c2aa3b1d210cf69c3579fd330039f097feb1eb16 100644
+--- a/src/agents/runtime-plan/build.ts
++++ b/src/agents/runtime-plan/build.ts
+@@ -20,6 +20,7 @@ import {
+   normalizeProviderToolSchemas,
+ } from "../embedded-agent-runner/tool-schema-runtime.js";
+ import { resolveModelCyberAccessProgramDefault } from "../model-catalog-access-programs.js";
++import { resolveModelScopedTextVerbosity } from "../model-extra-params.js";
+ import type { AgentTool } from "../runtime/index.js";
+ import { resolveTranscriptPolicy } from "../transcript-policy.js";
+ import { buildAgentRuntimeAuthPlan } from "./auth.js";
+@@ -275,6 +276,12 @@ export function buildAgentRuntimePlan(params: BuildAgentRuntimePlanParams): Agen
+     }),
+     outcome: { classifyRunResult: classifyEmbeddedAgentRunResultForModelFallback },
+     transport: {
++      modelTextVerbosity: resolveModelScopedTextVerbosity({
++        config,
++        provider: params.provider,
++        modelId: params.modelId,
++        agentId: params.agentId,
++      }),
+       get extraParams() {
+         return (memoizedTransportExtraParams ??= resolveTransportExtraParams());
+       },
+diff --git a/src/agents/runtime-plan/types.ts b/src/agents/runtime-plan/types.ts
+index ced8a51671df7e00a0e98d1b7799993d7467e68d..7d557c77aff441fbdffb1ccd65bb6dbd7d216045 100644
+--- a/src/agents/runtime-plan/types.ts
++++ b/src/agents/runtime-plan/types.ts
+@@ -225,6 +225,7 @@ export type AgentRuntimePlan = {
+     }) => ModelFallbackResultClassification;
+   };
+   transport: {
++    modelTextVerbosity?: import("../openai-text-verbosity.js").OpenAITextVerbosity;
+     extraParams: Record<string, unknown>;
+     resolveExtraParams(params?: {
+       extraParamsOverride?: Record<string, unknown>;
+diff --git a/src/commands/doctor/shared/codex-route-warnings.ts b/src/commands/doctor/shared/codex-route-warnings.ts
+index 34cafd8700efe37482fe74f76853de82159c784b..53a2831e20f137ead3e58650954d57022f7a98e1 100644
+--- a/src/commands/doctor/shared/codex-route-warnings.ts
++++ b/src/commands/doctor/shared/codex-route-warnings.ts
+@@ -239,7 +239,7 @@ function collectCodexModelParamHits(
+     ];
+     for (const source of paramSources) {
+       for (const [key, paramValue] of Object.entries(source.params ?? {})) {
+-        if (source.modelScoped && isAgentRuntimeModelParam(key, paramValue)) {
++        if (source.modelScoped && isAgentRuntimeModelParam(key, paramValue, parsed.provider)) {
+           continue;
+         }
+         const path = `${source.path}.${key}`;
+diff --git a/test/codex-source-preserving-memory.native.integration.test.ts b/test/codex-source-preserving-memory.native.integration.test.ts
+index 5afa841fdb895ff3f3a6102af54a07f6b0e7849b..6d4fbf0c2dd7b4bed1d7acddeaba5f9bec330e3a 100644
+--- a/test/codex-source-preserving-memory.native.integration.test.ts
++++ b/test/codex-source-preserving-memory.native.integration.test.ts
+@@ -771,7 +771,8 @@ async function runComposition(kind: "configured-budget" | "local-writer", contex
+               visibility: "list",
+               supported_in_api: true,
+               priority: 1,
+-              support_verbosity: false,
++              support_verbosity: true,
++              default_verbosity: "low",
+               truncation_policy: { mode: "bytes", limit: 10000 },
+               experimental_supported_tools: [],
+               context_window: 40_000,
+@@ -827,7 +828,14 @@ async function runComposition(kind: "configured-budget" | "local-writer", contex
+       };
+       const cfg: OpenClawConfig = {
+         agents: {
+-          entries: { main: { workspace: state.workspaceDir } },
++          entries: {
++            main: {
++              workspace: state.workspaceDir,
++              ...(kind === "local-writer"
++                ? { models: { [`openai/${model}`]: { params: { text_verbosity: "medium" } } } }
++                : {}),
++            },
++          },
+           defaults: {
+             workspace: state.workspaceDir,
+             model: { primary: `openai/${model}`, fallbacks: [] },
+@@ -1139,6 +1147,11 @@ async function runComposition(kind: "configured-budget" | "local-writer", contex
+             (request) => request.fact.estimatedRequestTokens <= request.fact.usableContextWindow,
+           );
+           expect(admittedNative).toHaveLength(3);
++          expect(local!.requests.map((body) => record(body.text) && body.text.verbosity)).toEqual([
++            "medium",
++            "medium",
++            "medium",
++          ]);
+           expect(new Set(admittedNative.map((request) => request.threadId)).size).toBe(2);
+           expect(admittedNative[0]!.threadId).toBe(admittedNative[1]!.threadId);
+           expect(admittedNative[2]!.threadId).not.toBe(admittedNative[0]!.threadId);

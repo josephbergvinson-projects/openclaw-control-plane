@@ -1,0 +1,197 @@
+diff --git a/src/infra/outbound/deliver-queue.ts b/src/infra/outbound/deliver-queue.ts
+index 99c3f4bdc1d02a7a8741417d497d292fa859d765..5fe2bcfc2dc87d8c879142c4f0e4422f9cad727f 100644
+--- a/src/infra/outbound/deliver-queue.ts
++++ b/src/infra/outbound/deliver-queue.ts
+@@ -63,6 +63,7 @@ import {
+   emitOutboundAuditTerminals,
+   uniformOutboundAuditTerminals,
+ } from "./outbound-audit.js";
++import { assertPendingFinalAdmissionDestination } from "./pending-final-dispatch.js";
+ import { preparedOutboundPayloads } from "./prepared-batch.js";
+ import type { OutboundPayloadPlan } from "./reply-payload-parts.js";
+ import { normalizeOutboundReplyFacts } from "./reply-policy.js";
+@@ -161,6 +162,7 @@ async function runOutboundDeliveryWithIntent(
+   const { replyToId, replyToMode, ...currentParams } = input;
+   const reply = normalizeOutboundReplyFacts({ reply: input.reply, replyToId, replyToMode });
+   const params = { ...currentParams, ...(reply ? { reply } : {}) };
++  await assertPendingFinalAdmissionDestination(params);
+   const stableIntentId = params.deliveryIntentId?.trim();
+   if (stableIntentId) {
+     params.deliveryIntentId = stableIntentId;
+diff --git a/src/infra/outbound/delivery-completion.integration.test.ts b/src/infra/outbound/delivery-completion.integration.test.ts
+index 3d15c518631130a57874af5b57a2521f22a414fa..95bb0ea45495e42042f63f9a92b75c775fadea12 100644
+--- a/src/infra/outbound/delivery-completion.integration.test.ts
++++ b/src/infra/outbound/delivery-completion.integration.test.ts
+@@ -107,6 +107,37 @@ describe("pending-final durable delivery completion", () => {
+     },
+   );
+ 
++  it("rejects a changed final destination without consuming its original intent", async () => {
++    const { scope, entry } = await prepareWriter("source-destination");
++    const payloads = [{ text: "source-bound answer" }];
++    const original = { ...destination, accountId: "original", threadId: "original-thread" };
++    await markFinal(scope, entry, payloads, original);
++    const completion = resolvePendingFinalDeliveryCompletion(payloads);
++    assert(completion);
++    const sendMatrix = vi.fn(async () => ({ messageId: "original-final" }));
++    const request = {
++      cfg: {},
++      ...original,
++      payloads,
++      deps: { matrix: sendMatrix },
++      queuePolicy: "required" as const,
++      deliveryIntentId: completion.deliveryId,
++      deliveryCompletion: completion,
++    };
++    for (const override of [{ to: "elsewhere" }, { accountId: "other" }, { threadId: "other" }]) {
++      await expect(deliverOutboundPayloads({ ...request, ...override })).rejects.toThrow(
++        /destination/i,
++      );
++      expect(sendMatrix).not.toHaveBeenCalled();
++      expect(await loadPendingDeliveries(tmpDir())).toEqual([]);
++      expect(loadSessionEntry(scope)?.pendingFinalDelivery?.deliveries?.[0].state).toBe("prepared");
++    }
++    await expect(deliverOutboundPayloads(request)).resolves.toMatchObject([
++      { messageId: "original-final" },
++    ]);
++    expect(sendMatrix).toHaveBeenCalledOnce();
++  });
++
+   it("retains the writer in queued custody after a channel transforms a direct final", async () => {
+     const { scope, entry, authority } = await prepareWriter("rendered-final");
+     const payload = setReplyPayloadMetadata(
+diff --git a/src/infra/outbound/pending-final-dispatch.ts b/src/infra/outbound/pending-final-dispatch.ts
+index 4385c4d563dd99d8e6551f8ec2271e34810e2e03..37861a9ee42283d1e1c1a1bd8083886ac9ac9ab5 100644
+--- a/src/infra/outbound/pending-final-dispatch.ts
++++ b/src/infra/outbound/pending-final-dispatch.ts
+@@ -3,12 +3,16 @@ import {
+   getPendingFinalDelivery,
+   pendingDeliveryNoticeIntentId,
+ } from "../../config/sessions/pending-final-delivery.js";
++import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
+ import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
+ import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
+ import { deliveryContextKey } from "../../utils/delivery-context.shared.js";
+ import type { DeliveryContext } from "../../utils/delivery-context.types.js";
+ import { resolveDeliveryQueueStateEnv } from "../delivery-queue-sqlite.js";
+-import { resolveOutboundChannelPlugin } from "./channel-resolution.js";
++import {
++  resolveOutboundChannelPlugin,
++  resolveOutboundChannelPluginAsync,
++} from "./channel-resolution.js";
+ import type { InternalDeliverOutboundPayloadsParams } from "./deliver-contracts.js";
+ import { PlatformMessageNotDispatchedError } from "./deliver-types.js";
+ import type { DurableDeliveryCompletion } from "./delivery-queue-types.js";
+@@ -28,6 +32,76 @@ export function recordPendingFinalDispatchClaim(dispatch: Dispatch, completion:
+   claims.set(dispatch, completion);
+ }
+ 
++function routeKey(route: DeliveryContext, defaultAccountId?: string) {
++  return deliveryContextKey({ ...route, accountId: route.accountId ?? defaultAccountId });
++}
++
++function destinationChangedError() {
++  return new PlatformMessageNotDispatchedError(
++    "Final reply no longer owns this delivery or destination",
++    { cause: undefined, retryable: false },
++  );
++}
++
++/** Refusing another route after queue admission would settle the legitimate source reply as suppressed. */
++export async function assertPendingFinalAdmissionDestination(
++  params: InternalDeliverOutboundPayloadsParams,
++) {
++  const completion = params.deliveryCompletion;
++  if (completion?.kind !== "pending-final" || params.skipQueue) {
++    return;
++  }
++  await withSessionEntryReadOnlyInWorker(
++    {
++      agentId: completion.agentId,
++      storePath: completion.storePath,
++      sessionKey: completion.sessionKey,
++      env: resolveDeliveryQueueStateEnv(
++        params.deliveryQueueStateDir,
++        params.deliveryQueueStateContext,
++      ),
++      readConsistency: "latest",
++      hydrateSkillPromptRefs: false,
++      projection: "list",
++    },
++    () => {},
++    async (read) => {
++      if (!read.ok) {
++        throw read.error;
++      }
++      const source =
++        read.value?.sessionId === completion.sessionId
++          ? getPendingFinalDelivery(read.value.pendingFinalDelivery, completion.intentId)?.context
++          : undefined;
++      // Completed intents can still reconcile from their durable receipt after the session marker is cleared.
++      if (!source) {
++        return;
++      }
++      let defaultAccountId: string | undefined;
++      if (Boolean(params.accountId) !== Boolean(source.accountId)) {
++        const plugin = await resolveOutboundChannelPluginAsync({
++          cfg: params.cfg,
++          channel: params.channel,
++          agentId: params.session?.agentId,
++          allowBootstrap: true,
++        });
++        if (plugin) {
++          defaultAccountId = resolveChannelDefaultAccountId({ plugin, cfg: params.cfg });
++        }
++      }
++      const destination = {
++        channel: params.channel,
++        to: params.to,
++        accountId: params.accountId,
++        threadId: params.threadId ?? undefined,
++      };
++      if (routeKey(source, defaultAccountId) !== routeKey(destination, defaultAccountId)) {
++        throw destinationChangedError();
++      }
++    },
++  );
++}
++
+ export async function preparePendingFinalDispatch(
+   completion: Completion,
+   destination?: DeliveryContext,
+@@ -40,20 +114,17 @@ export async function preparePendingFinalDispatch(
+     storePath: completion.storePath,
+     env,
+   };
+-  const expectedRoute = deliveryContextKey(destination);
++  const expectedRoute = destination && routeKey(destination, defaultAccountId);
+   const readPart = (entry: SessionEntry | undefined) => {
+     if (entry?.sessionId !== completion.sessionId) {
+       return undefined;
+     }
+     const record = getPendingFinalDelivery(entry.pendingFinalDelivery, completion.intentId);
+     const part = record?.deliveries?.find((item) => item.id === completion.deliveryId);
+-    const sourceRoute = record?.context && {
+-      ...record.context,
+-      accountId: record.context.accountId ?? defaultAccountId,
+-    };
++    const sourceRoute = record?.context && routeKey(record.context, defaultAccountId);
+     if (
+       !part ||
+-      (expectedRoute && sourceRoute && deliveryContextKey(sourceRoute) !== expectedRoute) ||
++      (expectedRoute && sourceRoute && sourceRoute !== expectedRoute) ||
+       (record?.outbox === "interrupted" && !part.admitted)
+     ) {
+       return undefined;
+@@ -81,10 +152,7 @@ export async function preparePendingFinalDispatch(
+       ) {
+         return;
+       }
+-      throw new PlatformMessageNotDispatchedError(
+-        "Final reply no longer owns this delivery or destination",
+-        { cause: undefined, retryable: false },
+-      );
++      throw destinationChangedError();
+     },
+   });
+   return await retainDeliveryEntry(

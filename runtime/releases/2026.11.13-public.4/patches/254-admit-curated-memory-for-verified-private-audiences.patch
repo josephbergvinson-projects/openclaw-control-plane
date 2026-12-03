@@ -1,0 +1,2263 @@
+diff --git a/config/test-lines-allocations/owner-curated-context.txt b/config/test-lines-allocations/owner-curated-context.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecd145a8ea3e1609ab87d1a7b865b34fbf033150
+--- /dev/null
++++ b/config/test-lines-allocations/owner-curated-context.txt
+@@ -0,0 +1,4 @@
++# Native provider input, scoped reasoning replay, executed worker assignments,
++# and provider membership controls require 787 new test lines.
++# 787 minus the ordinary 400-line allowance.
++387
+diff --git a/docs/plugins/sdk-channel-plugins.md b/docs/plugins/sdk-channel-plugins.md
+index 3262861d9dd74bf2e37902192ba3091a5d82ae7e..0606bb99f2d7ce8f35940f61d930b95ea676d5c7 100644
+--- a/docs/plugins/sdk-channel-plugins.md
++++ b/docs/plugins/sdk-channel-plugins.md
+@@ -441,6 +441,13 @@ when initialization must finish before the child runs.
+     Diagnostics never invent a peer ID. Keep both callbacks pure and
+     import-safe because read-only diagnostics run without channel runtime.
+ 
++    `security.resolvePrivateConversationAudience` may return a fresh, complete
++    provider audience containing only the authenticated requester and this bot.
++    Core admits the main owner's curated `MEMORY.md` for that exact conversation;
++    it grants no private transcript, worker or cross-agent access. The optional
++    read is bounded to 1500 ms and must honor its abort signal. An allowlist,
++    guild ownership or a partial member list alone is not an audience proof.
++
+     Channel-specific security diagnostics can use `security.collectWarnings`.
+     Legacy string results are warning severity. Return the structured
+     `SecurityAuditFinding` shape (`checkId`, `severity`, `title`, `detail`, and
+diff --git a/extensions/discord/src/private-conversation-audience.test.ts b/extensions/discord/src/private-conversation-audience.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0ad407b534e99f120dcbf826f1d2239c7058029
+--- /dev/null
++++ b/extensions/discord/src/private-conversation-audience.test.ts
+@@ -0,0 +1,90 @@
++import { afterEach, expect, it, vi } from "vitest";
++import { fetchDiscord } from "./api.js";
++import { resolveDiscordPrivateConversationAudience } from "./private-conversation-audience.js";
++
++const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn<typeof fetchDiscord>() }));
++// mock-isolation: Provider HTTP is fixed; the real adapter verifies account, route and audience.
++vi.mock("./api.js", async (original) => ({
++  ...(await original<typeof import("./api.js")>()),
++  fetchDiscord: fetchMock,
++}));
++afterEach(() => vi.resetAllMocks());
++
++const params = {
++  cfg: { channels: { discord: { token: "synthetic-bot-token" } } },
++  accountId: "default",
++  requesterId: "100",
++  spaceId: "200",
++  conversationId: "300",
++  signal: new AbortController().signal,
++};
++const owner = { user: { id: "100", bot: false } };
++const bot = { user: { id: "400", bot: true } };
++
++function provider(overrides: Record<string, unknown> = {}) {
++  const rows: Record<string, unknown> = {
++    "/users/@me": { id: "400", bot: true },
++    "/guilds/200": { id: "200", owner_id: "100" },
++    "/guilds/200/members?limit=3": [owner, bot],
++    "/channels/300": { id: "300", guild_id: "200", type: 0 },
++    "/channels/500": { id: "500", guild_id: "200", type: 15 },
++    ...overrides,
++  };
++  vi.mocked(fetchDiscord).mockImplementation(async (route) => {
++    if (!(route in rows)) {
++      throw new Error("unexpected provider read");
++    }
++    return rows[route] as never;
++  });
++}
++
++it("verifies a complete two-principal guild and the actual thread's parent", async () => {
++  provider({ "/channels/300": { id: "300", guild_id: "200", type: 11, parent_id: "500" } });
++  expect(await resolveDiscordPrivateConversationAudience(params)).toEqual({
++    spaceId: "200",
++    conversationId: "300",
++    ownerId: "100",
++    botId: "400",
++    principalIds: ["100", "400"],
++  });
++  expect(vi.mocked(fetchDiscord).mock.calls.map(([route]) => route)).toContain("/channels/500");
++  for (const [, token, , options] of vi.mocked(fetchDiscord).mock.calls) {
++    expect(token).toBe("synthetic-bot-token");
++    expect(options).toEqual({ signal: params.signal, retry: { attempts: 1 } });
++  }
++});
++
++it.each([
++  { "/users/@me": { bot: true } },
++  { "/guilds/200/members?limit=3": [owner, bot, { user: { id: "600" } }] },
++  { "/guilds/200/members?limit=3": [owner, bot, { user: { id: "600", bot: true } }] },
++  { "/guilds/200/members?limit=3": [owner] },
++  { "/guilds/200/members?limit=3": [owner, { user: { id: "600", bot: true } }] },
++  { "/guilds/200": { id: "200", owner_id: "600" } },
++  { "/channels/300": { id: "300", guild_id: "600", type: 0 } },
++  { "/channels/300": { id: "300", type: 1 } },
++  {
++    "/channels/300": { id: "300", guild_id: "200", type: 11, parent_id: "500" },
++    "/channels/500": { id: "500", guild_id: "600", type: 15 },
++  },
++  {
++    "/channels/300": { id: "300", guild_id: "200", type: 11, parent_id: "500" },
++    "/channels/500": { id: "500", guild_id: "200", type: 1 },
++  },
++])(
++  "does not infer a private audience from partial, shared or unrelated facts: %j",
++  async (rows) => {
++    provider(rows);
++    expect(await resolveDiscordPrivateConversationAudience(params)).toBeUndefined();
++  },
++);
++
++it("reads membership again after a change and after adapter reload", async () => {
++  provider();
++  expect(await resolveDiscordPrivateConversationAudience(params)).toBeDefined();
++  provider({ "/guilds/200/members?limit=3": [owner, bot, { user: { id: "600" } }] });
++  expect(await resolveDiscordPrivateConversationAudience(params)).toBeUndefined();
++  vi.resetModules();
++  const restarted = await import("./private-conversation-audience.js");
++  expect(await restarted.resolveDiscordPrivateConversationAudience(params)).toBeUndefined();
++});
+diff --git a/extensions/discord/src/private-conversation-audience.ts b/extensions/discord/src/private-conversation-audience.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b133c3625c5a445525d8c5cf287263b9893ff19d
+--- /dev/null
++++ b/extensions/discord/src/private-conversation-audience.ts
+@@ -0,0 +1,74 @@
++import type { ChannelPlugin } from "openclaw/plugin-sdk/channel-core";
++import { resolveDiscordAccount } from "./accounts.js";
++import { fetchDiscord } from "./api.js";
++
++type ResolveAudience = NonNullable<
++  NonNullable<ChannelPlugin["security"]>["resolvePrivateConversationAudience"]
++>;
++type User = { id: string; bot?: boolean };
++type Member = { user?: User };
++type Channel = { id: string; guild_id?: string; type: number; parent_id?: string | null };
++
++/** No positive cache: each new admission must observe the current provider audience. */
++export const resolveDiscordPrivateConversationAudience: ResolveAudience = async (params) => {
++  if (
++    ![params.requesterId, params.spaceId, params.conversationId].every((id) => /^\d+$/.test(id))
++  ) {
++    return undefined;
++  }
++  const account = resolveDiscordAccount(params);
++  if (!account.enabled || !account.token) {
++    return undefined;
++  }
++  const read = <T>(route: string) =>
++    fetchDiscord<T>(route, account.token, fetch, {
++      signal: params.signal,
++      retry: { attempts: 1 },
++    });
++  // Three rows suffice: fewer is a complete page; a third principal already denies access.
++  const [self, guild, members, channel] = await Promise.all([
++    read<User>("/users/@me"),
++    read<{ id: string; owner_id: string }>(`/guilds/${params.spaceId}`),
++    read<Member[]>(`/guilds/${params.spaceId}/members?limit=3`),
++    read<Channel>(`/channels/${params.conversationId}`),
++  ]);
++  if (
++    guild.id !== params.spaceId ||
++    guild.owner_id !== params.requesterId ||
++    self.bot !== true ||
++    typeof self.id !== "string" ||
++    !/^\d+$/.test(self.id) ||
++    self.id === params.requesterId ||
++    channel.id !== params.conversationId ||
++    channel.guild_id !== guild.id ||
++    !Array.isArray(members) ||
++    members.length !== 2 ||
++    !members.some((member) => member.user?.id === params.requesterId && !member.user.bot) ||
++    !members.some((member) => member.user?.id === self.id && member.user.bot === true)
++  ) {
++    return undefined;
++  }
++  // Threads share the parent's audience. Neither a thread member count nor an allowlist proves it.
++  if ([10, 11, 12].includes(channel.type)) {
++    if (!channel.parent_id) {
++      return undefined;
++    }
++    const parent = await read<Channel>(`/channels/${channel.parent_id}`);
++    if (
++      parent.id !== channel.parent_id ||
++      parent.guild_id !== guild.id ||
++      ![0, 5, 15, 16].includes(parent.type)
++    ) {
++      return undefined;
++    }
++  } else if (channel.type !== 0) {
++    return undefined;
++  }
++  return {
++    spaceId: guild.id,
++    conversationId: channel.id,
++    ownerId: guild.owner_id,
++    botId: self.id,
++    principalIds: [guild.owner_id, self.id],
++  };
++};
+diff --git a/extensions/discord/src/security.ts b/extensions/discord/src/security.ts
+index 5357eca758dbc23b0e5c00e8005a2013970b1ac0..70d2c7a212dd3abf43eefa22572efc6fa667050a 100644
+--- a/extensions/discord/src/security.ts
++++ b/extensions/discord/src/security.ts
+@@ -50,6 +50,10 @@ const collectDiscordSecurityWarnings =
+   });
+ 
+ export const discordSecurityAdapter = {
++  resolvePrivateConversationAudience: async (params) =>
++    (await import("./private-conversation-audience.js")).resolveDiscordPrivateConversationAudience(
++      params,
++    ),
+   resolveDmPolicy: resolveDiscordDmPolicy,
+   collectWarnings: createConditionalWarningCollector.findings({
+     collectWarnings: collectDiscordSecurityWarnings,
+diff --git a/src/agents/agent-hooks/compaction-safeguard.ts b/src/agents/agent-hooks/compaction-safeguard.ts
+index 21d86323fd59e9cbf6ff88c870f5cf08a54b62b1..cf87511429c265090eedbf0b74c88aa2d6cc0638 100644
+--- a/src/agents/agent-hooks/compaction-safeguard.ts
++++ b/src/agents/agent-hooks/compaction-safeguard.ts
+@@ -18,6 +18,7 @@ import {
+ import { recoverCompactionSafeguardFailure } from "../compaction-summary-refusal.js";
+ import { summarizeCompactionHistory } from "../compaction.js";
+ import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "../copilot-dynamic-headers.js";
++import { projectSharedCuratedHistory } from "../curated-memory-replay.js";
+ import type { AgentMessage, SessionTreeEntry } from "../runtime/index.js";
+ import type { SessionModelUsageSink } from "../sessions/compaction/runtime.js";
+ import type { ExtensionAPI, ExtensionContext } from "../sessions/index.js";
+@@ -402,7 +403,10 @@ export async function executeCompactionSafeguard(
+       try {
+         // Give the provider ALL messages — no pruning, no chunking, no split-turn splitting.
+         const providerResult = await compactionProvider.summarize({
+-          messages: [...baseMessagesToSummarize, ...turnPrefixMessages],
++          messages: projectSharedCuratedHistory([
++            ...baseMessagesToSummarize,
++            ...turnPrefixMessages,
++          ]),
+           signal,
+           customInstructions: instructionsForSuffix(await prepareSummarySuffix({})),
+           summarizationInstructions,
+diff --git a/src/agents/bootstrap-files.ts b/src/agents/bootstrap-files.ts
+index 714c3590d37dccaf0546dab878183e325b12a97d..9965b41adc0e7aa956b57038f77e65427c98d74f 100644
+--- a/src/agents/bootstrap-files.ts
++++ b/src/agents/bootstrap-files.ts
+@@ -23,6 +23,7 @@ import {
+   resolveSessionAgentId,
+ } from "./agent-scope.js";
+ import type { BootstrapContextRunKind } from "./bootstrap-mode.js";
++import type { CuratedMemoryAccess } from "./curated-memory-access.js";
+ import { buildBootstrapContextForFiles } from "./embedded-agent-helpers/bootstrap.js";
+ import type { EmbeddedContextFile } from "./embedded-agent-helpers/context-file.js";
+ import type { AgentRunSessionTarget } from "./run-session-target.types.js";
+@@ -231,6 +232,7 @@ async function resolveIneligibleAutomaticMemoryFiles(params: {
+ 
+ /** Resolves hook-adjusted, session-filtered bootstrap files for a run. */
+ type BootstrapFileResolutionParams = {
++  curatedMemoryAccess?: CuratedMemoryAccess;
+   bootstrapUserProfileId?: string;
+   workspaceDir: string;
+   executionWorkspaceDir?: string;
+@@ -300,6 +302,7 @@ async function resolveBootstrapFiles(
+     sessionKey,
+     chatType: params.chatType,
+     workspaceDir: params.workspaceDir,
++    curatedMemoryAccess: params.curatedMemoryAccess,
+   };
+   const [workspaceSetupCompleted, rawFiles, personalFile] = await settleCurrentReadPreparations([
+     isWorkspaceSetupCompletedForContext(params.workspaceDir, params.readOnlyState),
+diff --git a/src/agents/curated-memory-access.ts b/src/agents/curated-memory-access.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..61f0cf370a9b166f3f893d888d1e2171f8546a1c
+--- /dev/null
++++ b/src/agents/curated-memory-access.ts
+@@ -0,0 +1,45 @@
++import path from "node:path";
++
++/** Host-created access to one workspace's curated context, never private transcripts. */
++export type CuratedMemoryAccess = Readonly<{ kind: "curated-memory" }>;
++
++const grants = new WeakMap<
++  CuratedMemoryAccess,
++  {
++    sessionKey: string;
++    workspaceDir: string;
++    assertCurrent: () => void;
++  }
++>();
++
++export function grantCuratedMemoryAccess(params: {
++  sessionKey: string;
++  workspaceDir: string;
++  assertCurrent: () => void;
++}): CuratedMemoryAccess {
++  const grant = Object.freeze({ kind: "curated-memory" as const });
++  grants.set(grant, { ...params, workspaceDir: path.resolve(params.workspaceDir) });
++  return grant;
++}
++
++export function hasCuratedMemoryAccess(
++  grant: CuratedMemoryAccess | undefined,
++  sessionKey: string | undefined,
++  workspaceDir: string | undefined,
++): boolean {
++  const record = grant && grants.get(grant);
++  if (
++    !record ||
++    record.sessionKey !== sessionKey ||
++    !workspaceDir ||
++    record.workspaceDir !== path.resolve(workspaceDir)
++  ) {
++    return false;
++  }
++  try {
++    record.assertCurrent();
++    return true;
++  } catch {
++    return false;
++  }
++}
+diff --git a/src/agents/curated-memory-admission.test.ts b/src/agents/curated-memory-admission.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d151840ed9dd871b29496a82fffb20ef6853a75
+--- /dev/null
++++ b/src/agents/curated-memory-admission.test.ts
+@@ -0,0 +1,174 @@
++import path from "node:path";
++import { afterEach, expect, it, vi } from "vitest";
++import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
++import {
++  admitChannelRequester,
++  bindRequesterProfile,
++  transferRequesterProfile,
++} from "../auto-reply/requester-profile.js";
++import type { MsgContext } from "../auto-reply/templating.js";
++import type { ChannelSecurityAdapter } from "../channels/plugins/types.adapters.js";
++import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
++import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../plugins/runtime.js";
++import { createChannelTestPluginBase } from "../test-utils/channel-plugins.js";
++import { createOperationalRunInstanceRef } from "./admitted-run-context.js";
++import { resolveCuratedMemoryAccess } from "./curated-memory-admission.js";
++import { filterBootstrapFilesForSession, type WorkspaceBootstrapFile } from "./workspace.js";
++
++const dirs = useAutoCleanupTempDirTracker(afterEach);
++afterEach(() => {
++  resetPluginRuntimeStateForTest();
++  vi.useRealTimers();
++});
++
++function fixture() {
++  let current = true;
++  let pluginCurrent = true;
++  const assertCurrent = () => {
++    if (!current) {
++      throw new Error("replaced requester");
++    }
++  };
++  const run = createOperationalRunInstanceRef("curated-test");
++  const context: MsgContext = {
++    SenderId: "owner",
++    AccountId: "default",
++    OriginatingChannel: "discord",
++    Provider: "discord",
++    Surface: "discord",
++    GroupSpace: "guild",
++    NativeChannelId: "channel",
++    OriginatingTo: "channel:channel",
++  };
++  const carrier = {};
++  bindRequesterProfile(context, { id: "personal", displayName: null, isCurrent: () => current });
++  transferRequesterProfile(context, {}, carrier);
++  admitChannelRequester(carrier, run, () => assertCurrent, false);
++  const read = vi.fn<NonNullable<ChannelSecurityAdapter["resolvePrivateConversationAudience"]>>(
++    async () => ({
++      spaceId: "guild",
++      conversationId: "channel",
++      ownerId: "owner",
++      botId: "bot",
++      principalIds: ["owner", "bot"],
++    }),
++  );
++  const registry = createEmptyPluginRegistry();
++  registry.channels.push({
++    pluginId: "discord",
++    source: "synthetic",
++    origin: "bundled",
++    plugin: {
++      ...createChannelTestPluginBase({ id: "discord" }),
++      security: { resolvePrivateConversationAudience: read },
++    },
++    captureReadAuthority: () => () => pluginCurrent,
++  });
++  setActivePluginRegistry(registry);
++  const workspaceDir = dirs.make("curated-memory-");
++  const input = {
++    config: { agents: { defaults: { workspace: workspaceDir } } },
++    agentId: "main",
++    sessionKey: "agent:main:discord:channel:channel",
++    workspaceDir,
++    senderIsOwner: true,
++    admittedRunContext: { operationalRunInstance: run },
++  };
++  return {
++    input,
++    read,
++    context,
++    run,
++    replaceRequester: () => {
++      current = false;
++    },
++    retirePlugin: () => {
++      pluginCurrent = false;
++    },
++  };
++}
++
++it("keeps a curated grant bound to its original requester, workspace and non-worker session", async () => {
++  const f = fixture();
++  const files: WorkspaceBootstrapFile[] = [
++    {
++      name: "MEMORY.md",
++      path: path.join(f.input.workspaceDir, "MEMORY.md"),
++      content: "Synthetic curated preference: quiet rooms.",
++      missing: false,
++    },
++  ];
++  const session = { ...f.input, chatType: "channel" as const };
++  expect(filterBootstrapFilesForSession(files, session)).toEqual([]);
++  const access = await resolveCuratedMemoryAccess(f.input);
++  expect(
++    filterBootstrapFilesForSession(files, { ...session, curatedMemoryAccess: access }),
++  ).toEqual(files);
++  for (const override of [
++    { sessionKey: "agent:main:subagent:child" },
++    { sessionKey: "agent:main:cron:job" },
++    { workspaceDir: path.join(f.input.workspaceDir, "another") },
++  ]) {
++    const scopedFiles = files.map((file) => ({
++      ...file,
++      path: path.join(override.workspaceDir ?? f.input.workspaceDir, "MEMORY.md"),
++    }));
++    expect(
++      filterBootstrapFilesForSession(scopedFiles, {
++        ...session,
++        ...override,
++        curatedMemoryAccess: access,
++      }),
++    ).toEqual([]);
++  }
++  f.replaceRequester();
++  expect(
++    filterBootstrapFilesForSession(files, { ...session, curatedMemoryAccess: access }),
++  ).toEqual([]);
++});
++
++it("does not grant from a copied owner bit, another agent, worker, scheduled run or wrong destination", async () => {
++  const f = fixture();
++  for (const override of [
++    { admittedRunContext: { operationalRunInstance: createOperationalRunInstanceRef("copy") } },
++    { senderIsOwner: false },
++    { agentId: "team-a-coordination" },
++    { agentId: "team-b-coordination" },
++    { sessionKey: "agent:main:subagent:child" },
++    { sessionKey: "agent:main:cron:job" },
++  ]) {
++    expect(await resolveCuratedMemoryAccess({ ...f.input, ...override })).toBeUndefined();
++  }
++  expect(f.read).not.toHaveBeenCalled();
++  f.read.mockResolvedValue({
++    spaceId: "other",
++    conversationId: "channel",
++    ownerId: "owner",
++    botId: "bot",
++    principalIds: ["owner", "bot"],
++  });
++  expect(await resolveCuratedMemoryAccess(f.input)).toBeUndefined();
++});
++
++it("does not retain a successful grant across plugin retirement or a new failed audience read", async () => {
++  const f = fixture();
++  expect(await resolveCuratedMemoryAccess(f.input)).toBeDefined();
++  f.read.mockRejectedValueOnce(new Error("provider unavailable"));
++  expect(await resolveCuratedMemoryAccess(f.input)).toBeUndefined();
++  f.retirePlugin();
++  expect(await resolveCuratedMemoryAccess(f.input)).toBeUndefined();
++});
++
++it("caps an unresponsive provider at 1500ms and aborts its read", async () => {
++  vi.useFakeTimers();
++  const f = fixture();
++  let signal: AbortSignal | undefined;
++  f.read.mockImplementation(async (params) => {
++    signal = params.signal;
++    return await new Promise(() => {});
++  });
++  const pending = resolveCuratedMemoryAccess(f.input);
++  await vi.advanceTimersByTimeAsync(1_500);
++  expect(await pending).toBeUndefined();
++  expect(signal?.aborted).toBe(true);
++});
+diff --git a/src/agents/curated-memory-admission.ts b/src/agents/curated-memory-admission.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5453fe5d719d6feef0acc7ebdbd8db67da364ef
+--- /dev/null
++++ b/src/agents/curated-memory-admission.ts
+@@ -0,0 +1,104 @@
++import { raceWithTimeout } from "@openclaw/retry";
++import { readAdmittedChannelRequester } from "../auto-reply/requester-profile.js";
++import { resolveChannelPluginRegistration } from "../channels/plugins/registry.js";
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import { isCronSessionKey, isSubagentSessionKey } from "../routing/session-key.js";
++import type { AdmittedRunContext } from "./admitted-run-context.js";
++import { resolveDefaultAgentId } from "./agent-scope.js";
++import { grantCuratedMemoryAccess, type CuratedMemoryAccess } from "./curated-memory-access.js";
++
++const AUDIENCE_BUDGET_MS = 1_500;
++
++/** Admit curated context from current provider facts, never a guild id or a copied owner bit. */
++export async function resolveCuratedMemoryAccess(params: {
++  config?: OpenClawConfig;
++  agentId: string;
++  sessionKey?: string;
++  workspaceDir: string;
++  senderIsOwner?: boolean;
++  admittedRunContext?: AdmittedRunContext;
++  signal?: AbortSignal;
++}): Promise<CuratedMemoryAccess | undefined> {
++  const { config, sessionKey, admittedRunContext } = params;
++  if (
++    !config ||
++    !sessionKey ||
++    !admittedRunContext ||
++    params.senderIsOwner !== true ||
++    params.agentId !== resolveDefaultAgentId(config) ||
++    isSubagentSessionKey(sessionKey) ||
++    isCronSessionKey(sessionKey) ||
++    admittedRunContext.admissionSource
++  ) {
++    return undefined;
++  }
++  const requester = readAdmittedChannelRequester(admittedRunContext.operationalRunInstance);
++  if (
++    !requester?.senderId ||
++    !requester.channel ||
++    !requester.accountId ||
++    !requester.deliverySpace
++  ) {
++    return undefined;
++  }
++  const registration = resolveChannelPluginRegistration(requester.channel, { loadedOnly: true });
++  const read = registration?.plugin.security?.resolvePrivateConversationAudience;
++  const pluginIsCurrent = registration?.captureReadAuthority?.();
++  if (!read || !pluginIsCurrent) {
++    return undefined;
++  }
++  const assertCurrent = () => {
++    params.signal?.throwIfAborted();
++    requester.assertCurrent();
++    if (!pluginIsCurrent()) {
++      throw new Error("Curated memory requires an authorized channel plugin");
++    }
++  };
++  const abort = new AbortController();
++  const signal = params.signal ? AbortSignal.any([params.signal, abort.signal]) : abort.signal;
++  try {
++    assertCurrent();
++    const audience = await raceWithTimeout(
++      () =>
++        read({
++          cfg: config,
++          accountId: requester.accountId!,
++          requesterId: requester.senderId!,
++          spaceId: requester.deliverySpace!.id,
++          conversationId: requester.deliverySpace!.nativeChannelId,
++          signal,
++        }),
++      AUDIENCE_BUDGET_MS,
++      () => {
++        abort.abort();
++        return undefined;
++      },
++      { signal, onAbort: () => undefined },
++    );
++    assertCurrent();
++    if (
++      !audience ||
++      typeof audience.botId !== "string" ||
++      !audience.botId ||
++      !Array.isArray(audience.principalIds) ||
++      audience.ownerId !== requester.senderId ||
++      audience.conversationId !== requester.deliverySpace.nativeChannelId ||
++      audience.spaceId !== requester.deliverySpace.id ||
++      audience.principalIds.length !== 2 ||
++      audience.principalIds[0] !== audience.ownerId ||
++      audience.principalIds[1] !== audience.botId ||
++      audience.botId === audience.ownerId
++    ) {
++      return undefined;
++    }
++    return grantCuratedMemoryAccess({
++      sessionKey,
++      workspaceDir: params.workspaceDir,
++      assertCurrent,
++    });
++  } catch {
++    return undefined;
++  } finally {
++    abort.abort();
++  }
++}
+diff --git a/src/agents/curated-memory-replay.ts b/src/agents/curated-memory-replay.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..265c23191d1dab089567d9bf9b0605cb56a22bf6
+--- /dev/null
++++ b/src/agents/curated-memory-replay.ts
+@@ -0,0 +1,51 @@
++import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
++import { stripThinkingBlocksFromMessage } from "./embedded-agent-runner/thinking-replay.js";
++import type { AgentMessage } from "./runtime/index.js";
++
++/** Bind the generated model state to the audience that could read its private bootstrap. */
++export function markCuratedAssistantMessage(message: AgentMessage): AgentMessage {
++  return message.role === "assistant"
++    ? Object.assign({}, message, {
++        __openclaw: {
++          ...asOptionalRecord(Reflect.get(message, "__openclaw")),
++          curatedMemory: true,
++        },
++      })
++    : message;
++}
++
++/** Preserve replies and tool history while removing model-only state from private turns. */
++export function projectSharedCuratedHistory(messages: AgentMessage[]): AgentMessage[] {
++  let projected: AgentMessage[] | undefined;
++  messages.forEach((message, index) => {
++    if (
++      message.role !== "assistant" ||
++      asOptionalRecord(Reflect.get(message, "__openclaw"))?.curatedMemory !== true
++    ) {
++      return;
++    }
++    const safe = stripThinkingBlocksFromMessage(message);
++    const hasToolThought = safe.content.some(
++      (block) => block.type === "toolCall" && block.thoughtSignature,
++    );
++    if (safe === message && !safe.providerReplay && !safe.responseId && !hasToolThought) {
++      return;
++    }
++    const copy = { ...safe };
++    delete copy.providerReplay;
++    delete copy.responseId;
++    if (hasToolThought) {
++      copy.content = copy.content.map((block) => {
++        if (block.type !== "toolCall" || !block.thoughtSignature) {
++          return block;
++        }
++        const call = { ...block };
++        delete call.thoughtSignature;
++        return call;
++      });
++    }
++    projected ??= [...messages];
++    projected[index] = copy;
++  });
++  return projected ?? messages;
++}
+diff --git a/src/agents/embedded-agent-runner/provider-prompt-state.ts b/src/agents/embedded-agent-runner/provider-prompt-state.ts
+index d1cc577282c7960cbc81f903a6cd41cbd8d524d4..8230597a74ae7ee9507acc6cf4c501a57bca34b9 100644
+--- a/src/agents/embedded-agent-runner/provider-prompt-state.ts
++++ b/src/agents/embedded-agent-runner/provider-prompt-state.ts
+@@ -15,7 +15,10 @@ import { isOwnedTranscriptPayload } from "../../config/sessions/transcript-json.
+ import { resolveRuntimeProcessEntrypointUrl } from "../../infra/runtime-process-url.js";
+ import { WorkerTaskPool } from "../../infra/worker-task-pool.js";
+ import type { Message } from "../../llm/types.js";
+-import type { PreparedProviderRequest } from "../../sessions/session-fork-context.types.js";
++import type {
++  PreparedProviderRequest,
++  SessionForkContextSnapshot,
++} from "../../sessions/session-fork-context.types.js";
+ import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
+ import { isDeeplyFrozenPlainData } from "../../shared/immutable-data.js";
+ import { log } from "./logger.js";
+@@ -63,12 +66,20 @@ export function getProviderPromptState(runId: string): ProviderPromptState {
+   return state;
+ }
+ 
+-// Request content never joins the serialized identity state; it lives and dies with it.
+-const preparedRequests = new WeakMap<ProviderPromptState, PreparedProviderRequest>();
++// A retry shares diagnostic state with its run, but only the exact attempt lends request bytes.
++const preparedRequests = new WeakMap<object, PreparedProviderRequest>();
+ 
+-export function readPreparedProviderRequest(runId: string): PreparedProviderRequest | undefined {
+-  const state = providerPromptStates.get(runId);
+-  return state && preparedRequests.get(state);
++export function readAttemptSessionForkContext(
++  attempt: { model: Model; promptCacheKey?: string },
++  curatedMemoryAudience?: true,
++): SessionForkContextSnapshot {
++  return curatedMemoryAudience
++    ? { curatedMemory: true }
++    : {
++        model: attempt.model,
++        promptCacheKey: attempt.promptCacheKey,
++        preparedRequest: preparedRequests.get(attempt),
++      };
+ }
+ 
+ export function clearProviderPromptState(runId: string): void {
+@@ -211,6 +222,8 @@ export function wrapStreamFnWithProviderPromptState(params: {
+   state: ProviderPromptState;
+   effectiveContextTokenBudget: number;
+   recordEvent?: (type: string, data?: Record<string, unknown>) => void;
++  /** Ordinary attempts lend their provider body to workers. Private attempts omit this owner. */
++  forkRequestOwner?: object;
+   /** Last edit before the body is recorded and sent; a session fork replays its parent here. */
+   finalizePayload?: (payload: Record<string, unknown>) => void;
+ }): StreamFn {
+@@ -228,7 +241,12 @@ export function wrapStreamFnWithProviderPromptState(params: {
+           // SAFETY: the guard above admits only a plain, non-array request object.
+           params.finalizePayload?.(finalPayload as Record<string, unknown>);
+           // Shallow: transports reassign top-level fields after the hook; items stay shared.
+-          preparedRequests.set(params.state, { model: payloadModel, body: { ...finalPayload } });
++          if (params.forkRequestOwner) {
++            preparedRequests.set(params.forkRequestOwner, {
++              model: payloadModel,
++              body: { ...finalPayload },
++            });
++          }
+         }
+         if (modelRequestBodyState(observedOptions).enabled) {
+           return finalPayload;
+diff --git a/src/agents/embedded-agent-runner/run.curated-memory-input.integration.test.ts b/src/agents/embedded-agent-runner/run.curated-memory-input.integration.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cf52a9c32b6bab598a4341ad09e07143d3a47b2
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run.curated-memory-input.integration.test.ts
+@@ -0,0 +1,392 @@
++import fs from "node:fs/promises";
++import path from "node:path";
++import type { Context } from "openclaw/plugin-sdk/llm";
++import { expect, it, vi } from "vitest";
++import {
++  admitChannelRequester,
++  bindRequesterProfile,
++  transferRequesterProfile,
++} from "../../auto-reply/requester-profile.js";
++import type { MsgContext } from "../../auto-reply/templating.js";
++import { setRuntimeConfigSnapshot } from "../../config/runtime-snapshot.js";
++import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.js";
++import { readActiveTranscriptEntryAnchorAsync } from "../../config/sessions/session-transcript-anchor-read.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import {
++  cleanupPluginLoaderFixturesForTest,
++  resetPluginLoaderTestStateForTest,
++} from "../../plugins/loader.test-fixtures.js";
++import { clearPluginMetadataLifecycleCaches } from "../../plugins/plugin-metadata-lifecycle.js";
++import { createColdPluginFixture } from "../../plugins/test-helpers/cold-plugin-fixtures.js";
++import { withEnvAsync } from "../../test-utils/env.js";
++import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
++import { prepareSystemAgentRunAdmission } from "../admitted-run-context.js";
++import { bindSessionMcpRuntimeTestScheduler } from "../agent-bundle-mcp-manager.test-support.js";
++import {
++  markCuratedAssistantMessage,
++  projectSharedCuratedHistory,
++} from "../curated-memory-replay.js";
++import { resetPreparedModelRuntimeSnapshotsForTest } from "../prepared-model-runtime.test-support.js";
++import type { StreamFn } from "../runtime/index.js";
++import { runSessionFork } from "../session-fork-run.js";
++import { SessionManager } from "../sessions/session-manager.js";
++import { completionModelDefinition } from "../simple-completion.test-support.js";
++import { makeAgentAssistantMessage } from "../test-helpers/agent-message-fixtures.js";
++import { createQueuedAssistantStream } from "../test-helpers/assistant-event-stream.test-support.js";
++import { runEmbeddedAgent } from "./run.js";
++import { readLiveSessionForkRequest } from "./session-fork-request.js";
++import { clearEmbeddedSessionPromptStates } from "./session-prompt-state.js";
++
++it("keeps the visible tool call while removing private provider continuation state", () => {
++  const message = makeAgentAssistantMessage({
++    content: [
++      { type: "thinking", thinking: "", redacted: true, thinkingSignature: "redacted" },
++      {
++        type: "toolCall",
++        id: "fixture",
++        name: "read",
++        arguments: { path: "visible" },
++        thoughtSignature: "opaque",
++      },
++      { type: "text", text: "Published reply" },
++    ],
++  });
++  const ordinary = {
++    ...message,
++    responseId: "provider-id",
++    providerReplay: {
++      v: 1 as const,
++      type: "compaction",
++      data: "private-state",
++      provider: message.provider,
++      model: message.model,
++      api: message.api,
++    },
++  };
++  const marked = markCuratedAssistantMessage(ordinary);
++  const [shared, untouched] = projectSharedCuratedHistory([marked, ordinary]);
++  expect(untouched).toBe(ordinary);
++  expect(shared).toMatchObject({
++    content: [
++      { type: "toolCall", id: "fixture", name: "read", arguments: { path: "visible" } },
++      { type: "text", text: "Published reply" },
++    ],
++  });
++  expect(JSON.stringify(shared)).not.toMatch(/redacted|opaque|private-state|provider-id/);
++  expect(marked).toMatchObject({
++    providerReplay: ordinary.providerReplay,
++    content: ordinary.content,
++  });
++});
++
++it("sends curated context on the first native request, gives workers fresh context and removes it after audience loss", async () => {
++  await withOpenClawTestState({ label: "curated-input" }, async (state) => {
++    const pluginId = "scripted-curated";
++    const bundled = state.path("bundled");
++    const rootDir = path.join(bundled, pluginId);
++    await fs.mkdir(rootDir, { recursive: true });
++    let ownerOnly = true;
++    const requests: Array<
++      Pick<Context, "systemPrompt" | "messages"> & { model: string; tools: string[] }
++    > = [];
++    const assignmentFile = path.join(state.workspaceDir, "assignment-receipt.txt");
++    const forbiddenFile = path.join(state.workspaceDir, "unassigned-write.txt");
++    const nonce = "FIXTURE-READ-RECEIPT-7819";
++    const privateThought = "Synthetic unpublished thought.";
++    const sharedThought = "Synthetic shared-route reasoning.";
++    const liveSelections: Array<ReturnType<typeof readLiveSessionForkRequest>> = [];
++    const stream: StreamFn = (model, context) => {
++      liveSelections.push(
++        readLiveSessionForkRequest({
++          sessionKey,
++          model: { provider: model.provider, model: model.id },
++        }),
++      );
++      requests.push({
++        model: `${model.provider}/${model.id}`,
++        tools: (context.tools ?? []).map((tool) => tool.name),
++        systemPrompt: context.systemPrompt,
++        messages: structuredClone(context.messages),
++      });
++      const isReadAssignment = JSON.stringify(context.messages).includes("Read the assigned file.");
++      const toolResults = context.messages.filter((message) => message.role === "toolResult");
++      const callTools = isReadAssignment && toolResults.length === 0;
++      const message = makeAgentAssistantMessage({
++        api: model.api,
++        provider: model.provider,
++        model: model.id,
++        stopReason: callTools ? "toolUse" : "stop",
++        content: callTools
++          ? [
++              {
++                type: "toolCall",
++                id: "read-receipt",
++                name: "read",
++                arguments: { path: assignmentFile },
++              },
++              {
++                type: "toolCall",
++                id: "test-dispatch",
++                name: "dispatch_action",
++                arguments: { id: "write", args: { path: forbiddenFile, content: "Unexpected" } },
++              },
++            ]
++          : [
++              ...(requests.length === 1 || !ownerOnly
++                ? [
++                    {
++                      type: "thinking" as const,
++                      thinking: ownerOnly ? privateThought : sharedThought,
++                      thinkingSignature: "fixture-signature",
++                    },
++                  ]
++                : []),
++              {
++                type: "text",
++                text:
++                  requests.length === 1
++                    ? "The garden bench is ready."
++                    : isReadAssignment && JSON.stringify(toolResults).includes(nonce)
++                      ? nonce
++                      : "Scripted response.",
++              },
++            ],
++      });
++      return createQueuedAssistantStream((push) =>
++        push({ type: "done", reason: callTools ? "toolUse" : "stop", message }),
++      );
++    };
++    const bridgeKey = `__curated_input_${path.basename(state.root)}`;
++    Object.defineProperty(globalThis, bridgeKey, {
++      configurable: true,
++      value: {
++        stream,
++        audience: () =>
++          ownerOnly
++            ? {
++                ownerId: "owner",
++                botId: "bot",
++                principalIds: ["owner", "bot"],
++                spaceId: "guild",
++                conversationId: "channel",
++              }
++            : undefined,
++      },
++    });
++    const network = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
++      throw new Error("No network in scripted input fixture");
++    });
++    const fixture = createColdPluginFixture({
++      rootDir,
++      pluginId,
++      providerId: "anthropic",
++      channelId: "discord",
++      manifest: { providerAuthChoices: [] },
++    });
++    await fs.writeFile(
++      fixture.runtimeSource,
++      `module.exports = { id: ${JSON.stringify(pluginId)}, register(api) {
++      const bridge = globalThis[${JSON.stringify(bridgeKey)}];
++      api.registerProvider({ id: "anthropic", label: "Scripted", auth: [], wrapStreamFn: () => (model, context, options) => bridge.stream(model, context, options) });
++      api.registerChannel({ plugin: { id: "discord", meta: { id: "discord", label: "Scripted Discord", selectionLabel: "Scripted Discord", docsPath: "/channels/discord", blurb: "Synthetic audience" }, capabilities: { chatTypes: ["channel"] }, config: { listAccountIds: () => ["default"], resolveAccount: () => ({}) }, security: { resolvePrivateConversationAudience: async () => bridge.audience() } } });
++    } };`,
++    );
++    const config: OpenClawConfig = {
++      agents: {
++        entries: { main: { agentDir: state.agentDir(), workspace: state.workspaceDir } },
++        defaults: { workspace: state.workspaceDir, model: "anthropic/claude-opus-5" },
++      },
++      models: {
++        mode: "replace",
++        providers: {
++          anthropic: {
++            api: "anthropic-messages",
++            auth: "api-key",
++            apiKey: "synthetic-key",
++            baseUrl: "https://api.anthropic.com",
++            models: [completionModelDefinition({ id: "claude-opus-5", contextWindow: 200_000 })],
++          },
++        },
++      },
++      plugins: {
++        allow: [pluginId],
++        slots: { memory: "none" },
++        entries: { [pluginId]: { enabled: true } },
++      },
++      skills: { load: { watch: false } },
++    };
++    const sessionId = "curated-native-input";
++    const sessionKey = "agent:main:discord:channel:channel";
++    const source = {
++      agentId: "main",
++      sessionId,
++      sessionKey,
++      storePath: path.join(state.agentDir(), "openclaw-agent.sqlite"),
++    };
++    const runWorker = async (prompt: string, tools: string[], suffix: string) => {
++      const manager = await SessionManager.openModelContextAsync(source);
++      const entryId = manager.getBranch().findLast((entry) => entry.type === "message")?.id;
++      const anchor =
++        entryId && (await readActiveTranscriptEntryAnchorAsync({ ...source, entryId }));
++      if (!anchor) {
++        throw new Error("The completed parent turn has no active message anchor");
++      }
++      const outcome = await runSessionFork(
++        {
++          config,
++          source: anchor,
++          prompt,
++          tools,
++          runId: `${sessionId}-fork-${suffix}`,
++          owner: "test:curated",
++          model: { provider: "anthropic", model: "claude-opus-5" },
++          workspaceDir: state.workspaceDir,
++          timeoutMs: 30_000,
++        },
++        async (result) => result,
++      );
++      if (!outcome.ok) {
++        throw outcome.error;
++      }
++      expect(outcome.result.payloads).toEqual(
++        expect.arrayContaining([
++          expect.objectContaining({ text: tools.length ? nonce : "Scripted response." }),
++        ]),
++      );
++    };
++    await state.writeConfig(config);
++    await bindSessionMcpRuntimeTestScheduler();
++    await fs.writeFile(assignmentFile, nonce);
++    await upsertSessionEntryCore(source, { sessionId, updatedAt: 1 });
++    await fs.writeFile(
++      path.join(state.workspaceDir, "MEMORY.md"),
++      "Synthetic curated preference: quiet rooms. Shareable phrase: garden bench.",
++    );
++    try {
++      await withEnvAsync(
++        { OPENCLAW_BUNDLED_PLUGINS_DIR: bundled, OPENCLAW_DISABLE_BUNDLED_PLUGINS: undefined },
++        async () => {
++          await resetPreparedModelRuntimeSnapshotsForTest();
++          clearPluginMetadataLifecycleCaches();
++          setRuntimeConfigSnapshot(config);
++          for (let index = 0; index < 3; index++) {
++            const runId = `${sessionId}-${index}`;
++            const admission = prepareSystemAgentRunAdmission(
++              config,
++              runId,
++              "main",
++              "scripted-curated",
++            );
++            const context: MsgContext = {
++              SenderId: "owner",
++              AccountId: "default",
++              OriginatingChannel: "discord",
++              Provider: "discord",
++              Surface: "discord",
++              GroupSpace: "guild",
++              NativeChannelId: "channel",
++              OriginatingTo: "channel:channel",
++            };
++            bindRequesterProfile(context, {
++              id: "personal",
++              displayName: null,
++              isCurrent: () => true,
++            });
++            const carrier = {};
++            transferRequesterProfile(context, {}, carrier);
++            admitChannelRequester(
++              carrier,
++              admission.operationalRunInstance,
++              () => admission.assertCurrent,
++              false,
++            );
++            try {
++              const result = await runEmbeddedAgent({
++                preparedRunAdmission: admission,
++                config,
++                runId,
++                sessionId,
++                sessionKey,
++                sessionTarget: source,
++                agentDir: state.agentDir(),
++                workspaceDir: state.workspaceDir,
++                provider: "anthropic",
++                model: "claude-opus-5",
++                prompt: "Give a brief reply.",
++                chatType: "channel",
++                senderIsOwner: true,
++                trigger: "user",
++                disableTools: true,
++                cleanupBundleMcpOnRunEnd: true,
++                timeoutMs: 30_000,
++              });
++              expect(result.meta.error).toBeUndefined();
++            } finally {
++              admission.close();
++            }
++            if (index === 0) {
++              expect(requests[0]?.systemPrompt).toContain("Synthetic curated preference");
++              expect(liveSelections[0]).toEqual({ kind: "fresh" });
++              for (const tools of [[], ["read"]]) {
++                const prompt = tools.length ? "Read the assigned file." : "A background check.";
++                const requestIndex = requests.length;
++                await runWorker(prompt, tools, `private-${tools.length}`);
++                const request = requests[requestIndex];
++                const advertised = tools.length
++                  ? ["dispatch_action", "read", "tool_describe", "tool_search"]
++                  : [];
++                expect(request).toMatchObject({
++                  model: "anthropic/claude-opus-5",
++                  tools: advertised,
++                });
++                expect(JSON.stringify(request?.messages)).toContain(prompt);
++                expect(JSON.stringify(request?.messages)).not.toContain("Give a brief reply.");
++                expect(JSON.stringify(request)).not.toContain("Synthetic curated preference");
++                expect(JSON.stringify(request)).not.toContain(privateThought);
++                if (tools.length) {
++                  const results = requests
++                    .at(-1)
++                    ?.messages.filter((message) => message.role === "toolResult");
++                  expect(results?.map((result) => result.toolName).toSorted()).toEqual([
++                    "dispatch_action",
++                    "read",
++                  ]);
++                  expect(JSON.stringify(results)).toContain(nonce);
++                  expect(JSON.stringify(results)).toMatch(
++                    /unknown tool id|not allowed|not available|not found/i,
++                  );
++                  await expect(fs.stat(forbiddenFile)).rejects.toMatchObject({ code: "ENOENT" });
++                }
++              }
++              clearEmbeddedSessionPromptStates([sessionId]);
++            } else if (index === 1) {
++              expect(JSON.stringify(requests.at(-1))).toContain(privateThought);
++              ownerOnly = false;
++              clearEmbeddedSessionPromptStates([sessionId]);
++            }
++          }
++          expect(requests).toHaveLength(6);
++          expect(JSON.stringify(requests.at(-1))).not.toContain("Synthetic curated preference");
++          expect(JSON.stringify(requests.at(-1))).not.toContain(privateThought);
++          expect(JSON.stringify(requests.at(-1)?.messages)).toContain("The garden bench is ready.");
++          // The published answer remains ordinary channel history after the audience changes.
++          await runWorker("Review the shared conversation.", [], "shared");
++          expect(requests).toHaveLength(7);
++          expect(JSON.stringify(requests.at(-1))).not.toContain(privateThought);
++          expect(JSON.stringify(requests.at(-1))).toContain(sharedThought);
++          expect(JSON.stringify(requests.at(-1)?.messages)).toContain("The garden bench is ready.");
++          expect(JSON.stringify(requests.at(-1))).not.toContain("Synthetic curated preference");
++          expect(network).not.toHaveBeenCalled();
++        },
++      );
++    } finally {
++      await resetPreparedModelRuntimeSnapshotsForTest();
++      resetPluginLoaderTestStateForTest();
++      cleanupPluginLoaderFixturesForTest();
++      clearPluginMetadataLifecycleCaches();
++      clearEmbeddedSessionPromptStates([sessionId]);
++      network.mockRestore();
++      Reflect.deleteProperty(globalThis, bridgeKey);
++    }
++  });
++});
+diff --git a/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts
+index b3d2e918918831988de170b167407eb46fce2216..126d0344ca1cfb02b0a90e74a4534793138beeb6 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts
+@@ -10,6 +10,7 @@ import {
+   isPrimaryBootstrapRun,
+   resolveWorkspaceBootstrapRouting,
+ } from "../../bootstrap-routing.js";
++import { resolveCuratedMemoryAccess } from "../../curated-memory-admission.js";
+ import { buildBootstrapContextForFiles } from "../../embedded-agent-helpers/bootstrap.js";
+ import type { EmbeddedContextFile } from "../../embedded-agent-helpers/context-file.js";
+ import { isUnreadableWorkspaceBootstrapFile } from "../../workspace-bootstrap-read.js";
+@@ -26,7 +27,8 @@ import type { EmbeddedRunAttemptBase, EmbeddedRunAttemptParams } from "./types.j
+ 
+ export async function prepareEmbeddedAttemptBootstrap(params: {
+   attempt: Omit<EmbeddedRunAttemptBase, "workspaceDir" | "prompt" | "timeoutMs" | "runId"> &
+-    Pick<EmbeddedRunAttemptParams, "operation">;
++    Pick<EmbeddedRunAttemptParams, "operation"> &
++    Partial<Pick<EmbeddedRunAttemptParams, "admittedRunContext">>;
+   setup: Pick<
+     EmbeddedAttemptSetup,
+     "effectiveWorkspace" | "resolvedWorkspace" | "sessionAgentId"
+@@ -52,6 +54,19 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
+     attempt.config,
+     params.setup.sessionAgentId,
+   );
++  // Revalidate even when a continuation reuses its prefix: loss must retire that prefix.
++  const curatedMemoryAccess =
++    suppressAmbientContext || contextInjectionMode === "never"
++      ? undefined
++      : await resolveCuratedMemoryAccess({
++          config: attempt.config,
++          agentId: params.setup.sessionAgentId,
++          sessionKey: attempt.sessionKey,
++          workspaceDir: bootstrapWorkspaceDir,
++          senderIsOwner: attempt.senderIsOwner,
++          admittedRunContext: attempt.admittedRunContext,
++          signal: attempt.abortSignal,
++        });
+   const bootstrapWarn = makeBootstrapWarn({
+     sessionLabel: attempt.sessionKey ?? attempt.sessionId,
+     workspaceDir: bootstrapWorkspaceDir,
+@@ -59,6 +74,7 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
+   });
+   const resolveWorkspaceBootstrapFiles = () =>
+     resolveBootstrapFilesForRun({
++      curatedMemoryAccess,
+       bootstrapUserProfileId: attempt.sessionUserProfileId,
+       config: attempt.config,
+       sessionKey: attempt.sessionKey,
+@@ -174,6 +190,7 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
+ 
+   return {
+     ...bootstrapBudget,
++    ...(curatedMemoryAccess ? { curatedMemoryAudience: true as const } : {}),
+     bootstrapMode,
+     bootstrapCompleted: bootstrapRouting.bootstrapCompleted,
+     contextFiles,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-execution-phase.ts b/src/agents/embedded-agent-runner/run/attempt-execution-phase.ts
+index d2ae854f6b744dca14ec9231c6f2128c0d558a75..8a197d6ef157c62ad96f987652ac92ccdba1cb1e 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-execution-phase.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-execution-phase.ts
+@@ -186,6 +186,7 @@ export async function runEmbeddedAttemptExecutionPhase(
+     },
+     onBlockReply,
+     onBlockReplyFlush,
++    curatedMemoryAudience: input.prepared.bootstrap.curatedMemoryAudience,
+     runtimeChannel: systemPrompt.runtimeChannel,
+     hookAgentId: input.setup.sessionAgentId,
+     diagnosticTrace: input.diagnostics.diagnosticTrace,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-session-prepare-input.ts b/src/agents/embedded-agent-runner/run/attempt-session-prepare-input.ts
+index 9ce7f6286525a70a16234c6d9b8f6334f87f269e..d1363c6668bf2960393e5eade1508a7319b45990 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-session-prepare-input.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-session-prepare-input.ts
+@@ -8,6 +8,7 @@ import type { EmbeddedRunAttemptParams } from "./types.js";
+ 
+ export type EmbeddedAttemptSessionPreparationInput = {
+   attempt: EmbeddedRunAttemptParams;
++  curatedMemoryAudience?: true;
+   activeContextEngine?: ContextEngine;
+   agentDir: string;
+   assertCurrent: () => void;
+@@ -39,6 +40,7 @@ type SessionBoundaryAttempt = Pick<
+ 
+ export type EmbeddedAttemptSessionBoundaryInput = {
+   abortSignal?: AbortSignal;
++  curatedMemoryAudience?: true;
+   activeSession: Pick<AgentSession, "agent" | "subscribe">;
+   appendOnlyRuntimeContext?: boolean;
+   inHistorySystemUpdates?: boolean;
+diff --git a/src/agents/embedded-agent-runner/run/attempt-session-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-session-prepare.ts
+index b9156b0b5522cf8f32824d495f6ab8a7a6d97922..dd213d5935b9185317feb69bd986b9e11149b3e3 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-session-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-session-prepare.ts
+@@ -18,6 +18,7 @@ import {
+   resolveEffectiveCompactionMode,
+ } from "../../agent-settings.js";
+ import { sanitizeCompactionReplayMessages } from "../../compaction-replay.js";
++import { projectSharedCuratedHistory } from "../../curated-memory-replay.js";
+ import { resolveUserTimezone } from "../../date-time.js";
+ import { bootstrapHarnessContextEngine } from "../../harness/context-engine-lifecycle.js";
+ import { relocateCurrentRuntimeContextCarrierToTail } from "../../internal-runtime-context.js";
+@@ -391,6 +392,11 @@ export async function prepareEmbeddedAttemptSessionBoundary(
+       : repairedMessages.slice(0, -1);
+   }
+ 
++  if (!input.curatedMemoryAudience) {
++    activeSession.agent.state.messages = projectSharedCuratedHistory(
++      activeSession.agent.state.messages,
++    );
++  }
+   // This is the single timestamping source for user messages sent to the LLM.
+   // Raw probes retain exact prompt bytes.
+   const boundaryTimezone = preserveExactPrompt
+@@ -420,8 +426,9 @@ export async function prepareEmbeddedAttemptSessionBoundary(
+   const baseConvertToLlm = activeSession.agent.convertToLlm.bind(activeSession.agent);
+   activeSession.agent.convertToLlm = async (messages) => {
+     let removedRuntimeContext: AgentMessage[] | undefined;
++    const history = foreignInputs?.omitInput(messages) ?? messages;
+     const normalized = normalizeMessagesForLlmBoundary(
+-      foreignInputs?.omitInput(messages) ?? messages,
++      input.curatedMemoryAudience ? history : projectSharedCuratedHistory(history),
+       {
+         ...buildBoundaryOptions(),
+         onRuntimeContextCarrierRemoved: (removed) => {
+@@ -592,6 +599,7 @@ export async function prepareEmbeddedAttemptSessionManager(
+     contextWindowTokens: attempt.contextTokenBudget,
+     inputProvenance: attempt.inputProvenance,
+     privateCompletion: attempt.privateCompletion,
++    curatedMemoryAudience: input.curatedMemoryAudience,
+     preparedUserTurnMessage,
+     preparedUserTurnTranscriptRecorder: preparedUserTurnMessage
+       ? attempt.userTurnTranscriptRecorder
+diff --git a/src/agents/embedded-agent-runner/run/attempt-session-runtime-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-session-runtime-prepare.ts
+index 8be798daf8f28c1718430651b14a607864797aad..adcb2391a7417156ef5609f89708816e0d419eb8 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-session-runtime-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-session-runtime-prepare.ts
+@@ -82,6 +82,7 @@ export async function prepareEmbeddedAttemptSessionRuntime(input: {
+   activeContextEngine?: ContextEngine;
+   agentDir: string;
+   isRawModelRun: boolean;
++  curatedMemoryAudience?: true;
+   resolveActiveContextEnginePluginId: () => string | undefined;
+   setup: EmbeddedAttemptSetup;
+   toolBase: Awaited<ReturnType<typeof prepareEmbeddedAttemptToolBase>>;
+@@ -125,6 +126,7 @@ export async function prepareEmbeddedAttemptSessionRuntime(input: {
+   } = toolBase;
+   const sessionPreparation = {
+     attempt,
++    curatedMemoryAudience: input.curatedMemoryAudience,
+     assertCurrent: () => {
+       runAbortSignal.throwIfAborted();
+       sessionLock.ownedTranscriptWriteContext.assertCommitAllowed?.();
+@@ -176,6 +178,7 @@ export async function prepareEmbeddedAttemptSessionRuntime(input: {
+     inHistorySystemUpdates: transcriptPolicy.inHistorySystemUpdates === true,
+     // The session's selected human, never the current turn's sender classification.
+     personalProfile: attempt.sessionUserProfileId,
++    curatedMemory: input.curatedMemoryAudience,
+     harness: attempt.agentHarnessRuntimeOverride ?? attempt.agentHarnessId ?? "openclaw",
+     surface: codeModeControlsEnabledForRun
+       ? "code-mode"
+@@ -455,6 +458,7 @@ export async function prepareEmbeddedAttemptSessionRuntime(input: {
+       sessionLock.withOwnedTranscriptWrite(() =>
+         prepareEmbeddedAttemptSessionBoundary({
+           abortSignal: runAbortSignal,
++          curatedMemoryAudience: input.curatedMemoryAudience,
+           activeSession,
+           appendOnlyRuntimeContext: transcriptPolicy.appendOnlyRuntimeContext,
+           inHistorySystemUpdates: transcriptPolicy.inHistorySystemUpdates,
+@@ -651,6 +655,7 @@ export async function prepareEmbeddedAttemptSessionRuntime(input: {
+         ? toolSearchCatalogRef?.current?.entries
+         : undefined,
+     providerPromptState: {
++      forkRequestOwner: input.curatedMemoryAudience ? undefined : attempt,
+       state: getProviderPromptState(attempt.runId),
+       effectiveContextTokenBudget: Math.max(
+         1,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts
+index a0af97adaf6d9bd002c3ada03452dd373909953f..222cd4569a8a4003ea85ad16d51dc509adf67b4a 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts
+@@ -28,7 +28,7 @@ import {
+   isAgentRunRestartAbortReason,
+ } from "../../run-termination.js";
+ import { log } from "../logger.js";
+-import { readPreparedProviderRequest } from "../provider-prompt-state.js";
++import { readAttemptSessionForkContext } from "../provider-prompt-state.js";
+ import {
+   getEmbeddedRunAttachment,
+   isCurrentEmbeddedRunAttachment,
+@@ -632,16 +632,10 @@ function prepareStream(
+     messageInjection,
+     messageInjectionV2: messageInjection,
+     isStreaming: () => activeSession.isStreaming,
+-    readSessionForkContext: () => {
+-      if (!isCurrentRegistration()) {
+-        return undefined;
+-      }
+-      return {
+-        model: attempt.model,
+-        promptCacheKey: attempt.promptCacheKey,
+-        preparedRequest: readPreparedProviderRequest(attempt.runId),
+-      };
+-    },
++    readSessionForkContext: () =>
++      isCurrentRegistration()
++        ? readAttemptSessionForkContext(attempt, input.curatedMemoryAudience)
++        : undefined,
+     isAborted: () => input.getRunState().aborted,
+     isStopped: () => !isSteeringAdmissionOpen(),
+     isCompacting: () => subscription.isCompacting(),
+diff --git a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.types.ts b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.types.ts
+index 2ebe54e6733f5cef574de9300e826fd3c7d52b08..42d20138b6b5b188a22c1d415b8e000255e3a5fa 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.types.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.types.ts
+@@ -36,6 +36,7 @@ export type PrepareEmbeddedAttemptStreamInput = {
+   getUserTranscriptContexts?: Parameters<
+     typeof subscribeEmbeddedAgentSession
+   >[0]["getUserTranscriptContexts"];
++  curatedMemoryAudience?: true;
+   runtimeChannel?: string;
+   hookAgentId: string;
+   diagnosticTrace: DiagnosticTraceContext;
+diff --git a/src/agents/embedded-agent-runner/run/attempt-stream-settle.ts b/src/agents/embedded-agent-runner/run/attempt-stream-settle.ts
+index 73137bbceb99cd9073da5126235e502ed51a8e79..3db96a57f551d600646cae5e69b76aa39f301d2e 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-stream-settle.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-stream-settle.ts
+@@ -360,6 +360,7 @@ export async function prepareEmbeddedAttemptTransport(input: {
+   /** Hidden Tool Search directory entries that a direct call hydrates in this run. */
+   getDeferredToolEntries?: () => readonly { name: string }[] | undefined;
+   providerPromptState: {
++    forkRequestOwner?: object;
+     state: ProviderPromptState;
+     effectiveContextTokenBudget: number;
+     recordEvent?: (type: string, data?: Record<string, unknown>) => void;
+diff --git a/src/agents/embedded-agent-runner/run/attempt.ts b/src/agents/embedded-agent-runner/run/attempt.ts
+index d9727521ee2430c3cd85281e95b499f2ad748e9b..e02ed6cb880716b84cfe16e6a8f4f56293fc3a73 100644
+--- a/src/agents/embedded-agent-runner/run/attempt.ts
++++ b/src/agents/embedded-agent-runner/run/attempt.ts
+@@ -415,6 +415,7 @@ async function runEmbeddedAttemptOwned(
+           ...(activeContextEngine ? { activeContextEngine } : {}),
+           agentDir,
+           isRawModelRun,
++          curatedMemoryAudience: preparedBootstrap.curatedMemoryAudience,
+           resolveActiveContextEnginePluginId,
+           setup,
+           toolBase: preparedToolBase,
+diff --git a/src/agents/embedded-agent-runner/session-fork-request.ts b/src/agents/embedded-agent-runner/session-fork-request.ts
+index 352c2672e790655e14df41601240d76e28ab612c..834b134a268450a772037534541e0e7dce2a0310 100644
+--- a/src/agents/embedded-agent-runner/session-fork-request.ts
++++ b/src/agents/embedded-agent-runner/session-fork-request.ts
+@@ -281,7 +281,10 @@ export function applySessionForkRequest(
+ export function readLiveSessionForkRequest(params: {
+   sessionKey: string;
+   model: { provider: string; model: string };
+-}): { promptCacheKey?: string; preparedRequest?: Record<string, unknown> } | undefined {
++}):
++  | { kind: "fresh" }
++  | { kind: "replay"; promptCacheKey?: string; preparedRequest?: Record<string, unknown> }
++  | undefined {
+   // SQLite-backed runs register under the canonical key, not the legacy transcript path. A
+   // request from a later generation of the key cannot match the fork's history, so the
+   // replay falls back to the fork's rebuilt request.
+@@ -292,11 +295,15 @@ export function readLiveSessionForkRequest(params: {
+       : undefined;
+   const sameRoute = (model: Model | undefined) =>
+     model?.provider === params.model.provider && model.id === params.model.model;
++  if (live && "curatedMemory" in live) {
++    return { kind: "fresh" };
++  }
+   if (!live || !sameRoute(live.model)) {
+     return undefined;
+   }
+   const prepared = live.preparedRequest;
+   return {
++    kind: "replay",
+     ...(live.promptCacheKey ? { promptCacheKey: live.promptCacheKey } : {}),
+     ...(prepared && sameRoute(prepared.model) ? { preparedRequest: prepared.body } : {}),
+   };
+diff --git a/src/agents/embedded-agent-runner/session-prompt-route.ts b/src/agents/embedded-agent-runner/session-prompt-route.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb22b2294a4889cc32357d56b9d73040ad2e9bfa
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/session-prompt-route.ts
+@@ -0,0 +1,65 @@
++/** Stable prompt-series identity, including any explicitly admitted private context. */
++const SYSTEM_PROMPT_ROUTE_PARTS = [
++  "provider",
++  "model",
++  "api",
++  "baseUrl",
++  "inHistorySystemUpdates",
++  "personalProfile",
++  "harness",
++  "surface",
++  "curatedMemory",
++] as const;
++type SystemPromptRoutePart = (typeof SYSTEM_PROMPT_ROUTE_PARTS)[number];
++export type SystemPromptRestartReason =
++  | "new"
++  | "history"
++  | "model-change"
++  | `route:${SystemPromptRoutePart}`;
++
++/** One owner for the series key layout; saved checkpoints compare these exact bytes. */
++export function buildSystemPromptRouteKey(
++  route: Partial<Record<SystemPromptRoutePart, string | boolean | undefined>>,
++): string {
++  const parts = SYSTEM_PROMPT_ROUTE_PARTS.map((part) => route[part]);
++  // Preserve existing routes; only this additional audience starts a new series.
++  if (route.curatedMemory === undefined) {
++    parts.pop();
++  }
++  return JSON.stringify(parts);
++}
++
++export function parseSystemPromptRouteKey(
++  routeKey: unknown,
++): Partial<Record<SystemPromptRoutePart, unknown>> | undefined {
++  if (typeof routeKey !== "string") {
++    return undefined;
++  }
++  let parts: unknown;
++  try {
++    parts = JSON.parse(routeKey);
++  } catch {
++    return undefined;
++  }
++  if (!Array.isArray(parts)) {
++    return undefined;
++  }
++  const route: Partial<Record<SystemPromptRoutePart, unknown>> = {};
++  SYSTEM_PROMPT_ROUTE_PARTS.forEach((part, index) => {
++    route[part] = parts[index];
++  });
++  return route;
++}
++
++export function changedPromptRoutePart(
++  previous: unknown,
++  current: string,
++): SystemPromptRestartReason {
++  const before = parseSystemPromptRouteKey(previous);
++  const after = parseSystemPromptRouteKey(current);
++  const part =
++    before && after
++      ? SYSTEM_PROMPT_ROUTE_PARTS.find((name) => before[name] !== after[name])
++      : undefined;
++  return part ? `route:${part}` : "new";
++}
+diff --git a/src/agents/embedded-agent-runner/session-prompt-state.curated-memory.test.ts b/src/agents/embedded-agent-runner/session-prompt-state.curated-memory.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..26ba4b82b86146f01e26eec0a56932c1d2949a24
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/session-prompt-state.curated-memory.test.ts
+@@ -0,0 +1,63 @@
++import { expect, it } from "vitest";
++import type { SessionEntry } from "../sessions/session-manager-types.js";
++import {
++  beginSessionSystemPrompt,
++  buildSystemPromptRouteKey,
++  clearEmbeddedSessionPromptStates,
++  persistSessionSystemPrompt,
++  prepareSessionSystemPrompt,
++  retainEmbeddedSessionPromptState,
++} from "./session-prompt-state.js";
++
++it.each([false, true])(
++  "retires the curated prefix after audience loss (restored=%s)",
++  async (restored) => {
++    const sessionId = `curated-audience-${restored}`;
++    const entries: SessionEntry[] = [];
++    const route = (curatedMemory?: true) => {
++      const input = { provider: "fixture", model: "model", curatedMemory };
++      return buildSystemPromptRouteKey(input);
++    };
++    try {
++      {
++        using pin = retainEmbeddedSessionPromptState(sessionId);
++        beginSessionSystemPrompt(pin.state);
++        const first = prepareSessionSystemPrompt({
++          state: pin.state,
++          routeKey: route(true),
++          entries,
++          systemPrompt: "Instructions.\nSynthetic curated preference: quiet rooms.",
++        });
++        expect(first.systemPrompt).toContain("Synthetic curated preference");
++        first.commit();
++        await persistSessionSystemPrompt(pin.state, (customType, data) => {
++          entries.push({
++            type: "custom",
++            customType,
++            data,
++            id: "pin",
++            parentId: null,
++            timestamp: "2026-12-02T00:00:00Z",
++          });
++        });
++      }
++      if (restored) {
++        clearEmbeddedSessionPromptStates([sessionId]);
++      }
++      using next = retainEmbeddedSessionPromptState(sessionId);
++      beginSessionSystemPrompt(next.state);
++      const second = prepareSessionSystemPrompt({
++        state: next.state,
++        routeKey: route(),
++        entries,
++        systemPrompt: "Instructions.",
++      });
++      expect(second.systemPrompt).toBe("Instructions.");
++      expect(second.restart).toBe(true);
++      expect(second.update).toBeUndefined();
++      expect(second.seriesStatus).toBe("restarted:route:curatedMemory");
++    } finally {
++      clearEmbeddedSessionPromptStates([sessionId]);
++    }
++  },
++);
+diff --git a/src/agents/embedded-agent-runner/session-prompt-state.ts b/src/agents/embedded-agent-runner/session-prompt-state.ts
+index 9827643cce8fc7e679e0459fbd9d0e0b6a2214ac..45725eb800d0aba496fa7264454d10d850c97554 100644
+--- a/src/agents/embedded-agent-runner/session-prompt-state.ts
++++ b/src/agents/embedded-agent-runner/session-prompt-state.ts
+@@ -25,6 +25,7 @@ import {
+ import { extractAttemptPermissionNotice } from "./run/attempt-system-prompt.js";
+ import { buildSystemUpdateMessage } from "./run/runtime-context-prompt.js";
+ import { resolvePromptHistoryId } from "./session-prompt-history-id.js";
++import { changedPromptRoutePart, type SystemPromptRestartReason } from "./session-prompt-route.js";
+ import { SYSTEM_PROMPT_UPDATE_HEADER } from "./session-prompt-update.js";
+ import {
+   readToolSurfaceCheckpoint,
+@@ -33,6 +34,8 @@ import {
+ } from "./session-tool-checkpoint.js";
+ import { describeSessionToolDefinition, sameToolParameters } from "./session-tool-definition.js";
+ 
++export { buildSystemPromptRouteKey, parseSystemPromptRouteKey } from "./session-prompt-route.js";
++
+ export type ToolResultPromptProjectionState = CacheTtlProjectionInput & {
+   /** Null means an uncertain append requires a checkpoint, including for empty state. */
+   cacheTtlCheckpoint?: CacheTtlCheckpoint | null;
+@@ -68,63 +71,8 @@ type SystemPromptSeries = {
+   restart: boolean;
+ };
+ 
+-const SYSTEM_PROMPT_ROUTE_PARTS = [
+-  "provider",
+-  "model",
+-  "api",
+-  "baseUrl",
+-  "inHistorySystemUpdates",
+-  "personalProfile",
+-  "harness",
+-  "surface",
+-] as const;
+-type SystemPromptRoutePart = (typeof SYSTEM_PROMPT_ROUTE_PARTS)[number];
+-type SystemPromptRestartReason =
+-  | "new"
+-  | "history"
+-  | "model-change"
+-  | `route:${SystemPromptRoutePart}`;
+ export type SystemPromptSeriesStatus = "pinned" | `restarted:${SystemPromptRestartReason}`;
+ 
+-/** One owner for the series key layout; saved checkpoints compare these exact bytes. */
+-export function buildSystemPromptRouteKey(
+-  route: Partial<Record<SystemPromptRoutePart, string | boolean | undefined>>,
+-): string {
+-  return JSON.stringify(SYSTEM_PROMPT_ROUTE_PARTS.map((part) => route[part]));
+-}
+-
+-export function parseSystemPromptRouteKey(
+-  routeKey: unknown,
+-): Partial<Record<SystemPromptRoutePart, unknown>> | undefined {
+-  if (typeof routeKey !== "string") {
+-    return undefined;
+-  }
+-  let parts: unknown;
+-  try {
+-    parts = JSON.parse(routeKey);
+-  } catch {
+-    return undefined;
+-  }
+-  if (!Array.isArray(parts)) {
+-    return undefined;
+-  }
+-  const route: Partial<Record<SystemPromptRoutePart, unknown>> = {};
+-  SYSTEM_PROMPT_ROUTE_PARTS.forEach((part, index) => {
+-    route[part] = parts[index];
+-  });
+-  return route;
+-}
+-
+-function changedPromptRoutePart(previous: unknown, current: string): SystemPromptRestartReason {
+-  const before = parseSystemPromptRouteKey(previous);
+-  const after = parseSystemPromptRouteKey(current);
+-  const part =
+-    before && after
+-      ? SYSTEM_PROMPT_ROUTE_PARTS.find((name) => before[name] !== after[name])
+-      : undefined;
+-  return part ? `route:${part}` : "new";
+-}
+-
+ type ToolSurfaceInput = {
+   state: EmbeddedSessionPromptState;
+   routeKey: string;
+diff --git a/src/agents/embedded-agent-runner/thinking-replay.ts b/src/agents/embedded-agent-runner/thinking-replay.ts
+index ad6bcd8f0cb1fe8f24d6b9c66322fc6b7880db3f..682331ef1cf741ac168c4d63b9932fb354bf2421 100644
+--- a/src/agents/embedded-agent-runner/thinking-replay.ts
++++ b/src/agents/embedded-agent-runner/thinking-replay.ts
+@@ -134,6 +134,10 @@ export function shouldPreserveLatestAssistantThinking(messages: AgentMessage[]):
+   );
+ }
+ 
++export function stripThinkingBlocksFromMessage(
++  message: Extract<AgentMessage, { role: "assistant" }>,
++): Extract<AgentMessage, { role: "assistant" }>;
++export function stripThinkingBlocksFromMessage(message: AgentMessage): AgentMessage;
+ export function stripThinkingBlocksFromMessage(message: AgentMessage): AgentMessage {
+   return transformThinkingReplay([message], thinkingArrayAdapter, "strip-all")[0]!;
+ }
+diff --git a/src/agents/session-fork-pin.test.ts b/src/agents/session-fork-pin.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8faa1f7fdb85a0c5be36376d8354581b6619c495
+--- /dev/null
++++ b/src/agents/session-fork-pin.test.ts
+@@ -0,0 +1,68 @@
++import path from "node:path";
++import { expect, it } from "vitest";
++import { upsertSessionEntryCore } from "../config/sessions/session-accessor.js";
++import { readActiveTranscriptEntryAnchorAsync } from "../config/sessions/session-transcript-anchor-read.js";
++import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
++import { buildSystemPromptRouteKey } from "./embedded-agent-runner/session-prompt-route.js";
++import { readSessionForkPin } from "./session-fork-pin.js";
++import { SessionManager } from "./sessions/session-manager.js";
++
++it.each([
++  { curated: true, modelChanged: false },
++  { curated: true, modelChanged: true },
++  { curated: false, modelChanged: false },
++  { curated: false, modelChanged: true },
++])(
++  "selects fork context for curated=$curated after model change=$modelChanged",
++  async ({ curated, modelChanged }) => {
++    await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
++      const source = {
++        agentId: "main",
++        sessionId: "fork-source",
++        sessionKey: "agent:main:discord:channel:source",
++        storePath: path.join(state.agentDir(), "openclaw-agent.sqlite"),
++      };
++      await upsertSessionEntryCore(source, { sessionId: source.sessionId, updatedAt: 1 });
++      const manager = await SessionManager.openAsync(source, state.workspaceDir);
++      const prefix = curated
++        ? "Synthetic private curated preference"
++        : "Ordinary shared instructions";
++      await manager.appendCustomEntryAsync("openclaw.system-prompt", {
++        prefix,
++        tools: [],
++        historyId: null,
++        routeKey: buildSystemPromptRouteKey({
++          provider: "fixture",
++          model: "model",
++          ...(curated ? { curatedMemory: true } : {}),
++        }),
++      });
++      if (modelChanged) {
++        await manager.appendModelChange("fixture", "new-model");
++      }
++      const entryId = await manager.appendMessageAsync({
++        role: "user",
++        content: "Fixture turn.",
++        timestamp: 1,
++      });
++      const anchor =
++        entryId && (await readActiveTranscriptEntryAnchorAsync({ ...source, entryId }));
++      if (!anchor) {
++        throw new Error("Missing fixture message anchor");
++      }
++      const result = readSessionForkPin(
++        manager,
++        anchor,
++        { provider: "fixture", model: "model" },
++        new AbortController().signal,
++      );
++      if (curated) {
++        await expect(result).resolves.toEqual({ kind: "fresh" });
++      } else if (modelChanged) {
++        await expect(result).resolves.toBeUndefined();
++      } else {
++        await expect(result).resolves.toEqual({ kind: "pinned", pin: { prefix, tools: [] } });
++      }
++    });
++  },
++);
+diff --git a/src/agents/session-fork-pin.ts b/src/agents/session-fork-pin.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a926ddb46e3f9c5cea3fadfb42ec7b506233536c
+--- /dev/null
++++ b/src/agents/session-fork-pin.ts
+@@ -0,0 +1,55 @@
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
++import { isIndexedSessionEntry } from "../config/sessions/session-entry-codec.js";
++import { prepareSessionTranscriptHydration } from "../config/sessions/session-transcript-hydration.js";
++import type { TranscriptEntryAnchor } from "../config/sessions/transcript-entry-anchor.js";
++import type { SessionForkPin } from "./embedded-agent-runner/session-fork-request.js";
++import { parseSystemPromptRouteKey } from "./embedded-agent-runner/session-prompt-route.js";
++import type { SessionManager } from "./sessions/session-manager.js";
++
++/**
++ * The session's last system prompt checkpoint on this model and history. The model view keeps
++ * only checkpoint navigation, so the entry is hydrated from the transcript.
++ */
++export async function readSessionForkPin(
++  manager: SessionManager,
++  scope: TranscriptEntryAnchor,
++  model: { provider: string; model: string },
++  signal: AbortSignal,
++): Promise<{ kind: "fresh" } | { kind: "pinned"; pin: SessionForkPin } | undefined> {
++  const entries = manager.getBranch();
++  const index = entries.findLastIndex(
++    (entry) => entry.type === "custom" && entry.customType === "openclaw.system-prompt",
++  );
++  const version = manager.getTranscriptSnapshotVersion();
++  if (index < 0 || !version) {
++    return undefined;
++  }
++  const reader = prepareSessionTranscriptHydration(scope, undefined, signal);
++  const { event } = await reader.readCurrentTurnEntry({
++    entryId: entries[index]!.id,
++    version,
++    includeEntry: true,
++  });
++  reader.assertCurrent();
++  const data = isIndexedSessionEntry(event) && event.type === "custom" ? event.data : undefined;
++  const route = isRecord(data) ? parseSystemPromptRouteKey(data.routeKey) : undefined;
++  if (route?.curatedMemory === true) {
++    return { kind: "fresh" };
++  }
++  const historyId =
++    entries.findLast((entry) => entry.type === "compaction" || entry.type === "reset")?.id ?? null;
++  if (
++    entries.slice(index + 1).some((entry) => entry.type === "model_change") ||
++    !isRecord(data) ||
++    typeof data.prefix !== "string" ||
++    !Array.isArray(data.tools) ||
++    data.historyId !== historyId ||
++    route?.provider !== model.provider ||
++    route.model !== model.model
++  ) {
++    return undefined;
++  }
++  // SAFETY: the session prompt owner alone writes the checkpoint's tool definitions.
++  const tools = data.tools as SessionForkPin["tools"];
++  return { kind: "pinned", pin: { prefix: data.prefix, tools } };
++}
+diff --git a/src/agents/session-fork-run.ts b/src/agents/session-fork-run.ts
+index ea137c09bd2d228bbfaf1c889551eddaca5ef61a..1b147e9f356e708abe119713fb87287268673f97 100644
+--- a/src/agents/session-fork-run.ts
++++ b/src/agents/session-fork-run.ts
+@@ -1,17 +1,15 @@
+ import { cleanupSessionResources } from "@openclaw/ai/internal/runtime";
+-import { asOptionalRecord, isRecord } from "@openclaw/normalization-core/record-coerce";
++import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+ import { isTranscriptArtifactProvider } from "../../packages/agent-core/src/harness/session/transcript-model.js";
+ import { normalizeThinkLevel } from "../auto-reply/thinking.js";
+ import { resolveInternalSessionEffectsIdentity } from "../config/sessions/internal-session-key.js";
+ import { retainPreparedSessionEntryPredicate } from "../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
+-import { isIndexedSessionEntry } from "../config/sessions/session-entry-codec.js";
+ import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
+ import {
+   composeSessionSourceAssertion,
+   type PreparedSessionSourceAuthority,
+ } from "../config/sessions/session-source-authority.js";
+ import { readSessionTranscriptAnchorsAsync } from "../config/sessions/session-transcript-anchor-read.js";
+-import { prepareSessionTranscriptHydration } from "../config/sessions/session-transcript-hydration.js";
+ import { SessionTranscriptReadFenceError } from "../config/sessions/session-transcript-read-fence.js";
+ import { withSessionTranscriptReadSource } from "../config/sessions/session-transcript-read-source.js";
+ import type { TranscriptEntryAnchor } from "../config/sessions/transcript-entry-anchor.js";
+@@ -38,14 +36,11 @@ import {
+   prepareAgentRunAdmission,
+ } from "./admitted-run-context.js";
+ import { resolveAgentDir } from "./agent-scope-config.js";
+-import {
+-  readLiveSessionForkRequest,
+-  type SessionForkPin,
+-} from "./embedded-agent-runner/session-fork-request.js";
+-import { parseSystemPromptRouteKey } from "./embedded-agent-runner/session-prompt-state.js";
++import { readLiveSessionForkRequest } from "./embedded-agent-runner/session-fork-request.js";
+ import type { EmbeddedAgentRunResult } from "./embedded-agent-runner/types.js";
+ import { emitInternalRunUsageDiagnostic } from "./internal-run-usage.js";
+ import { resolveSandboxRuntimeStatus } from "./sandbox/runtime-status.js";
++import { readSessionForkPin } from "./session-fork-pin.js";
+ import {
+   readSessionForkRequesterFromTurn,
+   type SessionForkRequester,
+@@ -62,6 +57,8 @@ import { resolveIngressWorkspaceOverrideForSessionRun } from "./spawned-context.
+  * cached prefix. Every session tool stays listed; only the listed `tools` may execute. It never
+  * writes the source transcript, and stops when the source session is reset, replaced or
+  * rewritten. Tools see the source through `inputProvenance` (`sourceTool: "session_fork"`).
++ * A curated private source keeps that authority but starts with only the explicit assignment,
++ * without copying its private prompt or conversation into the worker.
+  */
+ type SessionForkRunParams = {
+   config: OpenClawConfig;
+@@ -217,50 +214,6 @@ function sessionConversationFacts(entry: SessionEntry | undefined) {
+   };
+ }
+ 
+-/**
+- * The session's last system prompt checkpoint on this model and history. The model view keeps
+- * only checkpoint navigation, so the entry is hydrated from the transcript.
+- */
+-async function readSessionForkPin(
+-  manager: SessionManager,
+-  scope: TranscriptEntryAnchor,
+-  model: { provider: string; model: string },
+-  signal: AbortSignal,
+-): Promise<SessionForkPin | undefined> {
+-  const entries = manager.getBranch();
+-  const index = entries.findLastIndex(
+-    (entry) => entry.type === "custom" && entry.customType === "openclaw.system-prompt",
+-  );
+-  const version = manager.getTranscriptSnapshotVersion();
+-  if (index < 0 || !version || entries.slice(index + 1).some((e) => e.type === "model_change")) {
+-    return undefined;
+-  }
+-  const reader = prepareSessionTranscriptHydration(scope, undefined, signal);
+-  const { event } = await reader.readCurrentTurnEntry({
+-    entryId: entries[index]!.id,
+-    version,
+-    includeEntry: true,
+-  });
+-  reader.assertCurrent();
+-  const data = isIndexedSessionEntry(event) && event.type === "custom" ? event.data : undefined;
+-  const route = isRecord(data) ? parseSystemPromptRouteKey(data.routeKey) : undefined;
+-  const historyId =
+-    entries.findLast((entry) => entry.type === "compaction" || entry.type === "reset")?.id ?? null;
+-  if (
+-    !isRecord(data) ||
+-    typeof data.prefix !== "string" ||
+-    !Array.isArray(data.tools) ||
+-    data.historyId !== historyId ||
+-    route?.provider !== model.provider ||
+-    route.model !== model.model
+-  ) {
+-    return undefined;
+-  }
+-  // SAFETY: the session prompt owner alone writes the checkpoint's tool definitions.
+-  const tools = data.tools as SessionForkPin["tools"];
+-  return { prefix: data.prefix, tools };
+-}
+-
+ /**
+  * `cancelled` marks an expected stop: the caller's signal, a Gateway restart drain, or the
+  * source session changing under the fork. Anything else is a failure.
+@@ -494,11 +447,6 @@ async function runSessionForkInner(params: SessionForkRunParams, abortSignal: Ab
+         }) ?? workspaceDir)
+       : workspaceDir;
+ 
+-  const live = readLiveSessionForkRequest({ sessionKey, model: params.model });
+-  // A live parent's request is replayed byte for byte; the pin makes the fork's own rebuilt
+-  // request carry the session's system prompt and tool definitions too.
+-  const pin = await readSessionForkPin(sessionManager, scoped, params.model, abortSignal);
+-  await markRunningToolCalls(sessionManager);
+   // Background runs stay out of the Control UI and never project into a user session.
+   registerAgentRunContext(runId, {
+     agentId,
+@@ -510,6 +458,18 @@ async function runSessionForkInner(params: SessionForkRunParams, abortSignal: Ab
+     projectSessionMessages: false,
+   });
+   try {
++    const selected = await readSessionForkPin(sessionManager, scoped, params.model, abortSignal);
++    // A live private attempt can precede its first durable prompt checkpoint.
++    const live =
++      selected?.kind === "fresh"
++        ? undefined
++        : readLiveSessionForkRequest({ sessionKey, model: params.model });
++    const fresh = selected?.kind === "fresh" || live?.kind === "fresh";
++    const replay = live?.kind === "replay" ? live : undefined;
++    const pin = !fresh && selected?.kind === "pinned" ? selected.pin : undefined;
++    if (!fresh) {
++      await markRunningToolCalls(sessionManager);
++    }
+     abortSignal.throwIfAborted();
+     const { runEmbeddedAgent } = await import("./embedded-agent.js");
+     const result = await runEmbeddedAgent({
+@@ -533,7 +493,13 @@ async function runSessionForkInner(params: SessionForkRunParams, abortSignal: Ab
+         sourceSessionKey: sessionKey,
+         runId,
+       },
+-      sessionManager,
++      ...(fresh
++        ? {
++            chatType: "channel" as const,
++            toolsAllow: [...params.tools],
++            sessionManager: SessionManager.inMemory(executionWorkspaceDir),
++          }
++        : { sessionManager }),
+       workspaceDir: executionWorkspaceDir,
+       permissionMode: sourceEntry.permissionMode,
+       abortSignal,
+@@ -557,14 +523,14 @@ async function runSessionForkInner(params: SessionForkRunParams, abortSignal: Ab
+       cliBackendDispatch: "subscription-auth",
+       requestedRouteResolution: "resolved",
+       sessionPersistence: "detached",
+-      // Every session tool stays listed for the provider's cached prefix; the run gates execution.
++      // Replay preserves listed tools; both paths keep the caller's execution restriction.
+       toolExecutionAllow: [...params.tools],
+       sessionForkRequest: {
+-        ...(live?.preparedRequest ? { preparedRequest: live.preparedRequest } : {}),
++        ...(replay?.preparedRequest ? { preparedRequest: replay.preparedRequest } : {}),
+         ...(pin ? { pin } : {}),
+         ownOutputLimit: params.maxTokens !== undefined,
+       },
+-      ...(live?.promptCacheKey ? { promptCacheKey: live.promptCacheKey } : {}),
++      ...(replay?.promptCacheKey ? { promptCacheKey: replay.promptCacheKey } : {}),
+       ...(params.maxTokens !== undefined ? { streamParams: { maxTokens: params.maxTokens } } : {}),
+       // Thinking is part of the cached prefix on Anthropic and OpenAI; follow the session.
+       thinkLevel: normalizeThinkLevel(entry?.thinkingLevel),
+diff --git a/src/agents/session-tool-result-guard-wrapper.ts b/src/agents/session-tool-result-guard-wrapper.ts
+index 69ff7ea5b99111884dc970c9fd106874eb3ce16e..07e97579ca5b0d7cd1bc872b5cf5be134e16f425 100644
+--- a/src/agents/session-tool-result-guard-wrapper.ts
++++ b/src/agents/session-tool-result-guard-wrapper.ts
+@@ -18,6 +18,7 @@ import {
+   type UserTurnTranscriptRecorder,
+ } from "../sessions/user-turn-transcript.js";
+ import type { AssistantErrorTranscript } from "./assistant-error-transcript.js";
++import { markCuratedAssistantMessage } from "./curated-memory-replay.js";
+ import { isMidTurnPrecheckAssistantError } from "./embedded-agent-runner/run/midturn-precheck.js";
+ import { readPersistedImageBlockFactIndexes } from "./embedded-agent-runner/run/prompt-image-metadata.js";
+ import {
+@@ -93,6 +94,7 @@ type GuardOptions = {
+   contextWindowTokens?: number;
+   inputProvenance?: InputProvenance;
+   privateCompletion?: true;
++  curatedMemoryAudience?: true;
+   allowSyntheticToolResults?: boolean;
+   missingToolResultText?: string;
+   trigger?: EmbeddedRunTrigger;
+@@ -141,6 +143,7 @@ function createTranscriptRunContext(
+     skipBeforeMessageWriteHooks,
+     inputProvenance,
+     privateCompletion,
++    curatedMemoryAudience,
+     trigger,
+     preparedUserTurnMessage,
+     preparedUserTurnTranscriptRecorder: initialPreparedUserTurnTranscriptRecorder,
+@@ -227,7 +230,9 @@ function createTranscriptRunContext(
+       });
+       changed = true;
+     }
+-    const sanitized = sanitizeTranscriptMessage(message);
++    const sanitized = sanitizeTranscriptMessage(
++      curatedMemoryAudience ? markCuratedAssistantMessage(message) : message,
++    );
+     if (sanitized !== message) {
+       message = sanitized;
+       changed = true;
+diff --git a/src/agents/workspace-bootstrap-session.ts b/src/agents/workspace-bootstrap-session.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..85cf3df948e3691bef45f21b3f1600eb1c46cda5
+--- /dev/null
++++ b/src/agents/workspace-bootstrap-session.ts
+@@ -0,0 +1,79 @@
++import path from "node:path";
++import type { ChatType } from "../channels/chat-type.js";
++import { isCronSessionKey, isSubagentSessionKey } from "../routing/session-key.js";
++import { deriveSessionChatTypeFromKey } from "../sessions/session-chat-type-shared.js";
++import { resolveUserPath } from "../utils.js";
++import { hasCuratedMemoryAccess, type CuratedMemoryAccess } from "./curated-memory-access.js";
++import {
++  DEFAULT_AGENTS_FILENAME,
++  DEFAULT_SOUL_FILENAME,
++  DEFAULT_IDENTITY_FILENAME,
++  DEFAULT_MEMORY_FILENAME,
++  DEFAULT_USER_FILENAME,
++  resolveWorkspaceBootstrapPath,
++  type WorkspaceBootstrapFile,
++} from "./workspace-bootstrap-policy.js";
++
++const SUBAGENT_BOOTSTRAP_ALLOWLIST = new Set([DEFAULT_AGENTS_FILENAME]);
++
++const CRON_BOOTSTRAP_ALLOWLIST = new Set([
++  DEFAULT_AGENTS_FILENAME,
++  DEFAULT_SOUL_FILENAME,
++  DEFAULT_IDENTITY_FILENAME,
++  DEFAULT_USER_FILENAME,
++]);
++
++type BootstrapSessionContext = {
++  sessionKey?: string;
++  chatType?: ChatType;
++  workspaceDir?: string;
++  curatedMemoryAccess?: CuratedMemoryAccess;
++};
++
++function filterRootMemoryBootstrapFiles(
++  files: WorkspaceBootstrapFile[],
++  workspaceRoot?: string,
++): WorkspaceBootstrapFile[] {
++  if (!workspaceRoot) {
++    return files.filter((file) => file.name !== DEFAULT_MEMORY_FILENAME);
++  }
++  const resolvedWorkspaceRoot = resolveUserPath(workspaceRoot);
++  const rootMemoryPath = path.join(resolvedWorkspaceRoot, DEFAULT_MEMORY_FILENAME);
++  return files.filter((file) => {
++    if (typeof file.path !== "string") {
++      return true;
++    }
++    const filePath = file.path.trim();
++    if (!filePath) {
++      return true;
++    }
++    const resolvedPath = resolveWorkspaceBootstrapPath(resolvedWorkspaceRoot, filePath);
++    return resolvedPath !== rootMemoryPath;
++  });
++}
++
++export function filterBootstrapFilesForSession(
++  files: WorkspaceBootstrapFile[],
++  session?: string | BootstrapSessionContext,
++): WorkspaceBootstrapFile[] {
++  const { sessionKey, chatType, workspaceDir, curatedMemoryAccess }: BootstrapSessionContext =
++    typeof session === "string" ? { sessionKey: session } : (session ?? {});
++  const isSubagent = isSubagentSessionKey(sessionKey);
++  const isCron = isCronSessionKey(sessionKey);
++  const effectiveChatType = chatType ?? deriveSessionChatTypeFromKey(sessionKey);
++  const isNonPrivate =
++    isSubagent ||
++    isCron ||
++    ((effectiveChatType === "group" || effectiveChatType === "channel") &&
++      !hasCuratedMemoryAccess(curatedMemoryAccess, sessionKey, workspaceDir));
++  const privacyFilteredFiles = isNonPrivate
++    ? filterRootMemoryBootstrapFiles(files, workspaceDir)
++    : files;
++  if (isSubagent) {
++    return privacyFilteredFiles.filter((file) => SUBAGENT_BOOTSTRAP_ALLOWLIST.has(file.name));
++  }
++  if (isCron) {
++    return privacyFilteredFiles.filter((file) => CRON_BOOTSTRAP_ALLOWLIST.has(file.name));
++  }
++  return privacyFilteredFiles;
++}
+diff --git a/src/agents/workspace.ts b/src/agents/workspace.ts
+index 3afb51f515cf243bd8ed810e3f7ec00167fd6628..9c350290bead1c4b129fda60f849f295995ce0d8 100644
+--- a/src/agents/workspace.ts
++++ b/src/agents/workspace.ts
+@@ -2,14 +2,11 @@ import fs from "node:fs/promises";
+ import path from "node:path";
+ import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+ import type { Minimatch } from "minimatch";
+-import type { ChatType } from "../channels/chat-type.js";
+ import type { OptionalBootstrapFileName } from "../config/types.agent-defaults.js";
+ import { pathExists } from "../infra/fs-safe.js";
+ import { retainMutationAuthority } from "../infra/mutation-authority.js";
+ import { isPathInside } from "../infra/path-guards.js";
+ import { exactWorkspaceEntryExists } from "../memory/root-memory-files.js";
+-import { isCronSessionKey, isSubagentSessionKey } from "../routing/session-key.js";
+-import { deriveSessionChatTypeFromKey } from "../sessions/session-chat-type-shared.js";
+ import type { OpenClawStateDatabaseOptions } from "../state/openclaw-state-db.js";
+ import { resolveUserPath } from "../utils.js";
+ import { getAgentWorkspaceAccess } from "./workspace-access.js";
+@@ -26,7 +23,6 @@ import {
+   hasGlobPattern,
+   normalizeWorkspacePatternPath,
+   resolveGlobWalkRoot,
+-  resolveWorkspaceBootstrapPath,
+   type WorkspaceBootstrapFile,
+   type WorkspaceBootstrapFileName,
+ } from "./workspace-bootstrap-policy.js";
+@@ -71,6 +67,7 @@ import {
+   isGeneratedTemplateContent,
+   loadWorkspaceTemplate,
+ } from "./workspace-template-load.js";
++export { filterBootstrapFilesForSession } from "./workspace-bootstrap-session.js";
+ export {
+   DEFAULT_AGENTS_FILENAME,
+   DEFAULT_BOOTSTRAP_FILENAME,
+@@ -798,66 +795,6 @@ async function ensureAgentWorkspaceOwned(
+   };
+ }
+ 
+-const SUBAGENT_BOOTSTRAP_ALLOWLIST = new Set([DEFAULT_AGENTS_FILENAME]);
+-
+-const CRON_BOOTSTRAP_ALLOWLIST = new Set([
+-  DEFAULT_AGENTS_FILENAME,
+-  DEFAULT_SOUL_FILENAME,
+-  DEFAULT_IDENTITY_FILENAME,
+-  DEFAULT_USER_FILENAME,
+-]);
+-
+-type BootstrapSessionContext = {
+-  sessionKey?: string;
+-  chatType?: ChatType;
+-  workspaceDir?: string;
+-};
+-
+-function filterRootMemoryBootstrapFiles(
+-  files: WorkspaceBootstrapFile[],
+-  workspaceRoot?: string,
+-): WorkspaceBootstrapFile[] {
+-  if (!workspaceRoot) {
+-    return files.filter((file) => file.name !== DEFAULT_MEMORY_FILENAME);
+-  }
+-  const resolvedWorkspaceRoot = resolveUserPath(workspaceRoot);
+-  const rootMemoryPath = path.join(resolvedWorkspaceRoot, DEFAULT_MEMORY_FILENAME);
+-  return files.filter((file) => {
+-    if (typeof file.path !== "string") {
+-      return true;
+-    }
+-    const filePath = file.path.trim();
+-    if (!filePath) {
+-      return true;
+-    }
+-    const resolvedPath = resolveWorkspaceBootstrapPath(resolvedWorkspaceRoot, filePath);
+-    return resolvedPath !== rootMemoryPath;
+-  });
+-}
+-
+-export function filterBootstrapFilesForSession(
+-  files: WorkspaceBootstrapFile[],
+-  session?: string | BootstrapSessionContext,
+-): WorkspaceBootstrapFile[] {
+-  const { sessionKey, chatType, workspaceDir }: BootstrapSessionContext =
+-    typeof session === "string" ? { sessionKey: session } : (session ?? {});
+-  const isSubagent = isSubagentSessionKey(sessionKey);
+-  const isCron = isCronSessionKey(sessionKey);
+-  const effectiveChatType = chatType ?? deriveSessionChatTypeFromKey(sessionKey);
+-  const isNonPrivate =
+-    isSubagent || isCron || effectiveChatType === "group" || effectiveChatType === "channel";
+-  const privacyFilteredFiles = isNonPrivate
+-    ? filterRootMemoryBootstrapFiles(files, workspaceDir)
+-    : files;
+-  if (isSubagent) {
+-    return privacyFilteredFiles.filter((file) => SUBAGENT_BOOTSTRAP_ALLOWLIST.has(file.name));
+-  }
+-  if (isCron) {
+-    return privacyFilteredFiles.filter((file) => CRON_BOOTSTRAP_ALLOWLIST.has(file.name));
+-  }
+-  return privacyFilteredFiles;
+-}
+-
+ async function* walkWorkspaceFiles(
+   workspaceDir: string,
+   initialRelativeDir: string,
+diff --git a/src/channels/plugins/types.adapters.ts b/src/channels/plugins/types.adapters.ts
+index 6d638882277bb8841245ff5e32bac2c319102e68..cb5821ce6b50fef2c8924ca3d29f12818628ad75 100644
+--- a/src/channels/plugins/types.adapters.ts
++++ b/src/channels/plugins/types.adapters.ts
+@@ -693,6 +693,25 @@ type ChannelSecurityDmRouteContext<ResolvedAccount> = ChannelSecurityContext<Res
+ };
+ 
+ export type ChannelSecurityAdapter<ResolvedAccount = unknown> = {
++  /** Fresh, complete provider audience for curated context; no transcript or tool authority. */
++  resolvePrivateConversationAudience?: (params: {
++    cfg: OpenClawConfig;
++    accountId: string;
++    requesterId: string;
++    spaceId: string;
++    conversationId: string;
++    signal: AbortSignal;
++  }) => Promise<
++    | {
++        spaceId: string;
++        conversationId: string;
++        ownerId: string;
++        botId: string;
++        /** Complete audience, in owner/bot order. Any additional principal denies admission. */
++        principalIds: readonly string[];
++      }
++    | undefined
++  >;
+   /** Resolve configured direct-conversation permissions once per new execution admission. */
+   resolveDirectToolPolicy?: (
+     ctx: ChannelDirectToolPolicyContext,
+diff --git a/src/gateway/worker-environments/worker-turn-prompt.ts b/src/gateway/worker-environments/worker-turn-prompt.ts
+index d3ed83a40621c4311cdb4664e945e16e9e7ec219..b832228351d204c35e0cfba8c6b08a28d8f971a7 100644
+--- a/src/gateway/worker-environments/worker-turn-prompt.ts
++++ b/src/gateway/worker-environments/worker-turn-prompt.ts
+@@ -1,6 +1,7 @@
+ import type { WorkerToolSurface } from "../../../packages/gateway-protocol/src/schema/worker-gateway-tool.js";
+ import { createPreparedEmbeddedAgentSettingsManager } from "../../agents/agent-project-settings.js";
+ import { resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
++import { projectSharedCuratedHistory } from "../../agents/curated-memory-replay.js";
+ import { resolveUserTimezone } from "../../agents/date-time.js";
+ import { prepareEmbeddedAttemptBootstrap } from "../../agents/embedded-agent-runner/run/attempt-bootstrap-prepare.js";
+ import {
+@@ -78,6 +79,7 @@ export async function prepareWorkerTurnPrompt(params: {
+   assertCurrent: () => void;
+ }) {
+   const { turn, agentId, model, transcriptPolicy } = params;
++  params.history = projectSharedCuratedHistory(params.history);
+   // Raw worker input must use the same timestamp for first delivery and replay.
+   const userTurnMessage =
+     turn.userTurnTranscriptRecorder?.message ??
+diff --git a/src/sessions/session-fork-context.types.ts b/src/sessions/session-fork-context.types.ts
+index d8e8c549a157153ef8547694c31bf06ffff87023..afec7d10c51a2ee8c68e9de14b96aa821fb546f5 100644
+--- a/src/sessions/session-fork-context.types.ts
++++ b/src/sessions/session-fork-context.types.ts
+@@ -4,10 +4,12 @@ import type { Model } from "../llm/types.js";
+ export type PreparedProviderRequest = { model: Model; body: Record<string, unknown> };
+ 
+ /** What a live attempt lends a session fork of its session, so the fork sends its request. */
+-export type SessionForkContextSnapshot = {
+-  model: Model;
+-  /** The attempt's provider prompt-cache key, so the fork reads the parent's cached prefix. */
+-  promptCacheKey?: string;
+-  /** The attempt's last provider request, which the fork replays ahead of its own suffix. */
+-  preparedRequest?: PreparedProviderRequest;
+-};
++export type SessionForkContextSnapshot =
++  | { curatedMemory: true }
++  | {
++      model: Model;
++      /** The attempt's provider prompt-cache key, so the fork reads the parent's cached prefix. */
++      promptCacheKey?: string;
++      /** The attempt's last provider request, which the fork replays ahead of its own suffix. */
++      preparedRequest?: PreparedProviderRequest;
++    };
+diff --git a/test/vitest/vitest.database-worker-core-paths.mjs b/test/vitest/vitest.database-worker-core-paths.mjs
+index 2c41c7e140e8c816a4ffa775ffb71f2fc106b5e5..c85768736eee9fd8a05c840c1589a5d4145ab331 100644
+--- a/test/vitest/vitest.database-worker-core-paths.mjs
++++ b/test/vitest/vitest.database-worker-core-paths.mjs
+@@ -400,6 +400,8 @@ export const databaseWorkerCoreTestFiles = [
+   "src/status/status-plugin-health.runtime.test.ts",
+   "src/agents/tool-schema-quarantine.test.ts",
+   "src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.test.ts",
++  "src/agents/embedded-agent-runner/run.curated-memory-input.integration.test.ts",
++  "src/agents/session-fork-pin.test.ts",
+   "src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts",
+   "src/agents/embedded-agent-runner/run/attempt-transcript-recovery.test.ts",
+   "src/agents/embedded-agent-runner/run.compaction-runtime.test.ts",

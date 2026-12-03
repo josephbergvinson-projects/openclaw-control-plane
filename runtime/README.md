@@ -16,10 +16,13 @@ Earlier changes are summarized in the [history index](../docs/history/README.md)
 | Gateway base | Managed Apple Silicon CLI | Package |
 | --- | --- | --- |
 | OpenClaw 2026.11.12 | Codex 0.172 | [Ordered source series, Darwin overlay and matching companion](releases/2026.11.12-public.2/README.md) |
-| OpenClaw 2026.11.13 | Codex 0.172 | [Candidate gateway source, Darwin distribution and companion](releases/2026.11.13-public.2/README.md) |
+| OpenClaw 2026.11.13, selected release | Codex 0.172 | [Source 310659f8 and Darwin/companion 681b6000](releases/2026.11.13-public.3/README.md) |
+| OpenClaw 2026.11.13, later release branch | Codex 0.172 | [Source 25dd273e and Darwin/companion e848f196](releases/2026.11.13-public.4/README.md) |
 | OpenClaw 2026.10.4, R96 | Codex 0.160 | [R96 reference manifest](manifest.json) |
 
-The November links select public edition 2, which uses a generic operator account in the browser sign-in test. Historical builds can still select the original packets for [2026.11.12](releases/2026.11.12/README.md) and [2026.11.13](releases/2026.11.13/README.md).
+The earlier November 13 reference reconstructs source `f6ecb7b2` and Darwin/companion `8239cfb2`. [November 13 edition 2](releases/2026.11.13-public.2/README.md)
+
+The original archived packets are available for both [November 12](releases/2026.11.12/README.md) and [November 13](releases/2026.11.13/README.md).
 
 ## Reviewing source changes
 
