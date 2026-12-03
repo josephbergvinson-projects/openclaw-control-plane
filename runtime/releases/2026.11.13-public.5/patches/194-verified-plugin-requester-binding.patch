@@ -1,0 +1,733 @@
+diff --git a/docs/plugins/tool-plugins.md b/docs/plugins/tool-plugins.md
+index 1ca17511a5dbd563b1259edd1978326a95f7575a..6cf97b29a27c879f08b8403267df4247615893ec 100644
+--- a/docs/plugins/tool-plugins.md
++++ b/docs/plugins/tool-plugins.md
+@@ -350,6 +350,15 @@ act as the current caller, such as `api.runtime.gateway.request`.
+ Metadata-only catalog construction does not grant invocation authority. A retained
+ versioned tool without an admitted invocation fails when its guard is called.
+ 
++A v2 factory may also declare `verifiedRequester: true`. During its tool's
++`execute`, call `context.withVerifiedRequester(expectedProfileId, read)` with
++the subject from the integration's own trusted mapping. The host checks the
++original verified channel link and the current run before and after `read`.
++The callback receives a synchronous `assertCurrent` for its final read or
++delivery boundary. Adapters must handle hosts that omit the method and require
++their own audience and provider permissions. A delegated or restored run
++without the original live link cannot use it. Keep profile IDs out of tool schemas.
++
+ Client-input tools may also receive `assertInputCommitAllowed`. Carry this
+ host-bound, synchronous policy callback to the storage owner's final admission
+ guard when persisting client-supplied bytes. Calling it checks the current upload
+diff --git a/src/auto-reply/reply/channel-run-admission.ts b/src/auto-reply/reply/channel-run-admission.ts
+index f435995017c095bc2dc3238dceb00c80c598c084..4a367641051ad98c5bad1e5b6cb5d2819d063599 100644
+--- a/src/auto-reply/reply/channel-run-admission.ts
++++ b/src/auto-reply/reply/channel-run-admission.ts
+@@ -23,7 +23,7 @@ import {
+   readGatewayLocalUserIngressFacts,
+   type GatewayLocalUserIngress,
+ } from "../../gateway/local-user-ingress.js";
+-import { admitUnlinkedChannelRequester } from "../requester-profile.js";
++import { admitChannelRequester } from "../requester-profile.js";
+ 
+ /** Adapt reply ingress to admission; authenticated Gateway attach has no plugin-channel decision. */
+ function consumeChannelRunAdmission(
+@@ -163,19 +163,13 @@ export function prepareChannelRunAdmission(params: {
+                 throw new ChannelRunAuthorizationError(error);
+               }
+             }
+-            if (
+-              params.sourceContext &&
+-              params.ingressKind === "channel" &&
+-              !params.operatorAuthority
+-            ) {
+-              const assertRunCurrent = resolveAdmittedRunActiveAssertion(context);
+-              if (assertRunCurrent) {
+-                admitUnlinkedChannelRequester(
+-                  params.sourceContext,
+-                  context.operationalRunInstance,
+-                  assertRunCurrent,
+-                );
+-              }
++            if (params.sourceContext && params.ingressKind === "channel") {
++              admitChannelRequester(
++                params.sourceContext,
++                context.operationalRunInstance,
++                () => resolveAdmittedRunActiveAssertion(context),
++                Boolean(params.operatorAuthority),
++              );
+             }
+             params.onAdmitted?.(context);
+           },
+diff --git a/src/auto-reply/requester-profile.ts b/src/auto-reply/requester-profile.ts
+index 2682baf5a07521932e32ddf5ef11bf37f52d85f5..7cb62e66335a7fc2e2b341c7915de54e91904c7e 100644
+--- a/src/auto-reply/requester-profile.ts
++++ b/src/auto-reply/requester-profile.ts
+@@ -5,7 +5,14 @@ import type {
+ import type { MsgContext } from "./templating.js";
+ 
+ const REQUESTER_PROFILE = Symbol("openclaw.requesterProfile");
+-const unlinkedChannelRuns = new WeakMap<OperationalRunInstanceRef, () => void>();
++type AdmittedChannelRequester = {
++  profileId?: string;
++  senderId?: string;
++  channel?: string;
++  accountId?: string;
++  assertCurrent: () => void;
++};
++const channelRuns = new WeakMap<OperationalRunInstanceRef, AdmittedChannelRequester>();
+ 
+ export type PreparedRequesterProfile = Readonly<{
+   id: string;
+@@ -18,9 +25,9 @@ function requesterBinding(context: MsgContext) {
+   return [
+     context.SenderId,
+     context.AccountId,
++    context.OriginatingChannel,
+     context.Provider,
+     context.Surface,
+-    context.OriginatingChannel,
+   ] as const;
+ }
+ 
+@@ -51,12 +58,11 @@ class RequesterProfile {
+       : undefined;
+   }
+ 
+-  static transferUnlinked(context: MsgContext, carrier: object): void {
++  static transferDirect(context: MsgContext, carrier: object): void {
+     const value: unknown = Reflect.get(context, REQUESTER_PROFILE);
+     const identity = RequesterProfile.read(value, context);
+     if (
+       !identity ||
+-      !("originallyUnlinked" in identity) ||
+       context.SenderIsBot === true ||
+       context.InternalTurnSource !== undefined ||
+       (context.InputProvenance && context.InputProvenance.kind !== "external_user")
+@@ -66,10 +72,11 @@ class RequesterProfile {
+     Object.assign(carrier, { [REQUESTER_PROFILE]: value });
+   }
+ 
+-  static admitUnlinked(
++  static admit(
+     carrier: object,
+     run: OperationalRunInstanceRef,
+-    assertRunCurrent: () => void,
++    captureRunCurrent: () => (() => void) | undefined,
++    hasOperatorAuthority: boolean,
+   ) {
+     const value: unknown = Reflect.get(carrier, REQUESTER_PROFILE);
+     if (value === null || typeof value !== "object" || !(#profile in value)) {
+@@ -77,18 +84,29 @@ class RequesterProfile {
+     }
+     const identity = value.#profile;
+     if (
+-      !("originallyUnlinked" in identity) ||
++      ("originallyUnlinked" in identity && hasOperatorAuthority) ||
+       !identity.isCurrent() ||
+       (value.#run && value.#run !== run)
+     ) {
+       return;
+     }
++    const assertRunCurrent = captureRunCurrent();
++    if (!assertRunCurrent) {
++      return;
++    }
+     value.#run = run;
+-    unlinkedChannelRuns.set(run, () => {
+-      assertRunCurrent();
+-      if (!identity.isCurrent()) {
+-        throw new Error("Original channel requester is no longer current.");
+-      }
++    const [senderId, accountId, channel] = value.#binding;
++    channelRuns.set(run, {
++      profileId: "id" in identity ? identity.id : undefined,
++      senderId,
++      accountId,
++      channel,
++      assertCurrent() {
++        assertRunCurrent();
++        if (!identity.isCurrent()) {
++          throw new Error("Original channel requester is no longer current.");
++        }
++      },
+     });
+   }
+ }
+@@ -107,13 +125,13 @@ export function getRequesterProfile(context: MsgContext): PreparedRequesterProfi
+ export function transferRequesterProfile(
+   context: MsgContext,
+   carrier: object,
+-  unlinkedRun?: object,
++  directRun?: object,
+ ): void {
+   if (getRequesterProfile(context)) {
+     Object.assign(carrier, { [REQUESTER_PROFILE]: Reflect.get(context, REQUESTER_PROFILE) });
+   }
+-  if (unlinkedRun) {
+-    RequesterProfile.transferUnlinked(context, unlinkedRun);
++  if (directRun) {
++    RequesterProfile.transferDirect(context, directRun);
+   }
+ }
+ 
+@@ -131,17 +149,25 @@ export function bindUnlinkedChannelRequester(context: MsgContext, isCurrent: ()
+   });
+ }
+ 
+-/** The finding belongs to one admitted run, never its children or later system turns. */
+-export function admitUnlinkedChannelRequester(
++/** Bind the original direct human ingress to its exact run. Children and system wakes have separate admissions. */
++export function admitChannelRequester(
+   carrier: object,
+   run: OperationalRunInstanceRef,
+-  assertRunCurrent: () => void,
++  captureRunCurrent: () => (() => void) | undefined,
++  hasOperatorAuthority: boolean,
+ ): void {
+-  RequesterProfile.admitUnlinked(carrier, run, assertRunCurrent);
++  RequesterProfile.admit(carrier, run, captureRunCurrent, hasOperatorAuthority);
+ }
+ 
+ export function readAdmittedUnlinkedChannelRequester(
+   run: OperationalRunInstanceRef | undefined,
+ ): (() => void) | undefined {
+-  return run ? unlinkedChannelRuns.get(run) : undefined;
++  const requester = run && channelRuns.get(run);
++  return requester?.profileId === undefined ? requester?.assertCurrent : undefined;
++}
++
++/** Host-only channel link. No serialized origin, selected profile or service identity can supply it. */
++export function readAdmittedChannelRequester(run: OperationalRunInstanceRef) {
++  const requester = channelRuns.get(run);
++  return requester?.profileId ? requester : undefined;
+ }
+diff --git a/src/channels/message-access/x-requester.test.ts b/src/channels/message-access/x-requester.test.ts
+index 593b5c6a97ff1ab0b75ff8cb4b9b18ce847fb98a..54b33ef0217aa811fcd1d57f0efab1b3afb26f50 100644
+--- a/src/channels/message-access/x-requester.test.ts
++++ b/src/channels/message-access/x-requester.test.ts
+@@ -1,12 +1,18 @@
+ import { expect, it } from "vitest";
+ import { resolveGitCoauthorAttribution } from "../../agents/git-coauthor-attribution.js";
++import { withGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
++import { prepareChannelRunAdmission } from "../../auto-reply/reply/channel-run-admission.js";
+ import { buildInboundUserContextPrefix } from "../../auto-reply/reply/inbound-meta.js";
+ import { initSessionState } from "../../auto-reply/reply/test/session.test-support.js";
+-import { getRequesterProfile } from "../../auto-reply/requester-profile.js";
++import {
++  getRequesterProfile,
++  transferRequesterProfile,
++} from "../../auto-reply/requester-profile.js";
+ import { readSessionEntriesFromStoreInWorker } from "../../config/sessions/session-entry-read-runtime.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { createPluginRuntimeMock } from "../../plugin-sdk/test-helpers/plugin-runtime-mock.js";
+ import type { PluginRuntime } from "../../plugins/runtime/types.js";
++import { makeVerifiedRequesterTool } from "../../plugins/tool-verified-requester.test-support.js";
+ import { waitForSessionParticipantRecording } from "../../sessions/session-participant-recording.js";
+ import { linkUserChannelIdentity } from "../../state/user-channel-identities.js";
+ import { setDisplayName, syncGitHubIdentity } from "../../state/user-profile-writes.worker.js";
+@@ -134,6 +140,47 @@ it("resolves X API senders through account-scoped profile links, never asserted
+             }
+           : undefined,
+       );
++      const directRun = {};
++      transferRequesterProfile(context, {}, directRun);
++      const admission = prepareChannelRunAdmission({
++        cfg,
++        sourceContext: directRun,
++        runId: sessionKey,
++        agentId: "main",
++        ingressKind: "channel",
++        boundary: "test.native-personal-reader",
++      });
++      try {
++        const run = await admission.admit("embedded");
++        await withGatewayToolCallerIdentity(
++          {
++            agentId: "main",
++            sessionKey,
++            operationalRunInstance: run.operationalRunInstance,
++            receiptAuthority: () => true,
++            requesterOrigin: { sessionKey, messageProvider: "x", accountId, senderId },
++          },
++          async () => {
++            let reads = 0;
++            const { tool } = makeVerifiedRequesterTool(profile.id, async (assertCurrent) => {
++              assertCurrent();
++              reads++;
++              return "public-fixture";
++            });
++            const result = tool.execute("example", {});
++            if (linked) {
++              await expect(result).resolves.toMatchObject({
++                content: [{ text: "public-fixture" }],
++              });
++            } else {
++              await expect(result).rejects.toThrow("Verified requester unavailable");
++            }
++            expect(reads).toBe(linked ? 1 : 0);
++          },
++        );
++      } finally {
++        admission.close();
++      }
+       const prefix = buildInboundUserContextPrefix(context);
+       if (linked) {
+         expect(JSON.parse(prefix.match(/```json\n([\s\S]*?)\n```/)![1]!)).toMatchObject({
+diff --git a/src/plugins/registry-registrars.ts b/src/plugins/registry-registrars.ts
+index 69a3464f0f58b5efcd80ddd3290cd81fabd2fb88..b629dffdf11d93f731517e1de6e9f1ade569a54d 100644
+--- a/src/plugins/registry-registrars.ts
++++ b/src/plugins/registry-registrars.ts
+@@ -529,6 +529,9 @@ export function createPluginRegistrars(state: PluginRegistryState) {
+       ...createRegistration(record, {
+         factory: inspectedFactory,
+         ...(versioned ? { contextVersion: 2 as const } : {}),
++        ...(versioned && tool.verifiedRequester === true
++          ? { verifiedRequester: true as const }
++          : {}),
+         names: normalized,
+         optional,
+         workspaceAccess:
+diff --git a/src/plugins/registry-types.ts b/src/plugins/registry-types.ts
+index 86146bb20dda309e99dfb75a72049be28a6c3bee..fe3328dc7fd01adf0692720fd754ddcd0aa73a74 100644
+--- a/src/plugins/registry-types.ts
++++ b/src/plugins/registry-types.ts
+@@ -75,6 +75,7 @@ export type PluginToolRegistration = PluginRegistrationOwner & {
+   factory: import("./types.js").OpenClawPluginToolFactory;
+   /** Explicitly registered required-authority context, never inferred from plugin identity. */
+   contextVersion?: 2;
++  verifiedRequester?: true;
+   names: string[];
+   declaredNames?: ReadonlySet<string>;
+   optional: boolean;
+diff --git a/src/plugins/tool-factory-context.ts b/src/plugins/tool-factory-context.ts
+index 94fe6222110d59659267e71713c864259034fbc9..1f161c5745cef77a6f0ac437cc3723f34f9abaaf 100644
+--- a/src/plugins/tool-factory-context.ts
++++ b/src/plugins/tool-factory-context.ts
+@@ -6,6 +6,7 @@ import { getPluginInstance } from "./plugin-instance-scope.js";
+ import { capturePluginLifecycleAuthority } from "./registry-lifecycle.js";
+ import type { PluginRegistry, PluginToolRegistration } from "./registry-types.js";
+ import type { OpenClawPluginToolContext } from "./tool-types.js";
++import { createVerifiedRequesterCheck } from "./tool-verified-requester.js";
+ 
+ /** Host-only identity binding; registration opt-in never creates this authority. */
+ export type PluginToolOwnerContinuation = {
+@@ -64,6 +65,9 @@ export function createPluginToolFactoryContext(params: {
+           record && getPluginInstance(record)?.lifecycle.signal,
+         )
+       : {}),
++    ...(entry.verifiedRequester
++      ? { withVerifiedRequester: createVerifiedRequesterCheck(context, assertInvocationCurrent) }
++      : {}),
+     ...(continuation
+       ? {
+           requesterSenderId: continuation.senderId,
+diff --git a/src/plugins/tool-factory-runtime.ts b/src/plugins/tool-factory-runtime.ts
+index e2738c10ff89294aeb6d04f6f31d28b49a25cef6..26a9d7da4595e348da4782d845d185a6d0b859bb 100644
+--- a/src/plugins/tool-factory-runtime.ts
++++ b/src/plugins/tool-factory-runtime.ts
+@@ -14,6 +14,7 @@ import { capturePluginLifecycleAuthority } from "./registry-lifecycle.js";
+ import type { PluginRegistry, PluginToolRegistration } from "./registry-types.js";
+ import { withPluginRuntimePluginScope } from "./runtime/gateway-request-scope.js";
+ import { copyPluginToolMeta } from "./tool-metadata.js";
++import { withVerifiedRequesterInvocation } from "./tool-verified-requester.js";
+ import type { OpenClawPluginToolContext } from "./types.js";
+ 
+ type PluginToolFactoryTiming = {
+@@ -93,7 +94,11 @@ export function bindPluginToolCallbacks(
+   };
+   const callbacks = {
+     execute: (...args: Parameters<AnyAgentTool["execute"]>) =>
+-      runWithPluginToolInvocationSource(() => executeBound(...args)),
++      runWithPluginToolInvocationSource(() =>
++        entry.verifiedRequester && assertInvocationCurrent
++          ? withVerifiedRequesterInvocation(assertInvocationCurrent, () => executeBound(...args))
++          : executeBound(...args),
++      ),
+     ...(prepare
+       ? { prepareArguments: (args: unknown) => invoke(() => prepare.call(tool, args)) }
+       : {}),
+diff --git a/src/plugins/tool-types.ts b/src/plugins/tool-types.ts
+index 92ffd8e402e0c6baabdf744c43c27bffa594ea53..6e943035b7430116fdbfb556828d160fa2b97a76 100644
+--- a/src/plugins/tool-types.ts
++++ b/src/plugins/tool-types.ts
+@@ -173,6 +173,11 @@ type OpenClawPluginToolContextBase = {
+ export type OpenClawPluginToolContext<Version extends 1 | 2 = 1> = Version extends 2
+   ? OpenClawPluginToolContextBase & {
+       assertInvocationCurrent: () => void;
++      /** Available only to opted-in factories. Invoke during execute with the adapter's own mapped subject. */
++      withVerifiedRequester?: <T>(
++        expectedProfileId: string,
++        read: (assertCurrent: () => void) => Promise<T>,
++      ) => Promise<T>;
+       /** Optional on older hosts and on turns without admitted requester/session authority. */
+       runtimeContext?: { models?: PluginRequesterModels };
+     }
+@@ -182,6 +187,8 @@ export type OpenClawPluginToolContext<Version extends 1 | 2 = 1> = Version exten
+ export type OpenClawPluginToolFactory<Version extends 1 | 2 = 1> = Version extends 2
+   ? {
+       contextVersion: 2;
++      /** Request a live match against the original person behind the current tool invocation. */
++      verifiedRequester?: true;
+       create: (ctx: OpenClawPluginToolContext<2>) => ReturnType<OpenClawPluginToolFactory>;
+     }
+   : (ctx: OpenClawPluginToolContext) => AnyAgentTool | AnyAgentTool[] | null | undefined;
+diff --git a/src/plugins/tool-verified-requester.test-support.ts b/src/plugins/tool-verified-requester.test-support.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d7fcbe92db58a6598ac82fec7eaef8e6d047a35
+--- /dev/null
++++ b/src/plugins/tool-verified-requester.test-support.ts
+@@ -0,0 +1,72 @@
++import assert from "node:assert/strict";
++import { resolveOpenClawPluginToolInputs } from "../agents/openclaw-tools.plugin-context.js";
++import {
++  captureGatewayToolCallerAssertion,
++  getGatewayToolCallerIdentity,
++} from "../agents/tools/gateway-caller-context.js";
++import { createPluginRuntimeMock } from "../plugin-sdk/test-helpers/plugin-runtime-mock.js";
++import { createTestPluginRegistry } from "./registry-runtime.test-helpers.js";
++import { createPluginRecord } from "./status.test-helpers.js";
++import { createPluginToolFactoryContext } from "./tool-factory-context.js";
++import {
++  bindPluginToolCallbacks,
++  createPluginToolFactoryResolver,
++} from "./tool-factory-runtime.js";
++import type { OpenClawPluginToolContext } from "./tool-types.js";
++
++export function makeVerifiedRequesterTool(
++  expectedProfileId: string,
++  read: (assertCurrent: () => void) => Promise<string>,
++  optIn = true,
++) {
++  const b = createTestPluginRegistry(createPluginRuntimeMock());
++  const record = createPluginRecord({
++    id: "example-reader",
++    contracts: { tools: ["read_example"] },
++  });
++  b.registry.plugins.push(record);
++  let check: OpenClawPluginToolContext<2>["withVerifiedRequester"];
++  b.createApi(record, { config: {}, registrationMode: "full" }).registerTool(
++    {
++      contextVersion: 2,
++      ...(optIn ? { verifiedRequester: true } : {}),
++      create(ctx) {
++        check = ctx.withVerifiedRequester;
++        return {
++          name: "read_example",
++          label: "Example",
++          description: "Read the fixture",
++          parameters: { type: "object", properties: {} },
++          async execute() {
++            assert(check);
++            const value = await check(expectedProfileId, read);
++            return { content: [{ type: "text" as const, text: value }], details: {} };
++          },
++        };
++      },
++    },
++    { name: "read_example", optional: true },
++  );
++  const caller = getGatewayToolCallerIdentity();
++  assert(caller);
++  const [entry] = b.registry.tools;
++  assert(entry);
++  const ctx = createPluginToolFactoryContext({
++    entry,
++    registry: b.registry,
++    assertInvocationCurrent: captureGatewayToolCallerAssertion(),
++    context: resolveOpenClawPluginToolInputs({
++      options: {
++        runSessionKey: caller.sessionKey,
++        agentChannel: caller.requesterOrigin?.messageProvider ?? undefined,
++        agentAccountId: caller.requesterOrigin?.accountId ?? undefined,
++        requesterSenderId: caller.requesterOrigin?.senderId ?? undefined,
++      },
++    }).context,
++  });
++  const resolver = createPluginToolFactoryResolver((error) => assert.fail(error));
++  const { resolved: raw } = resolver.resolve(entry, ctx, ["read_example"]);
++  assert(raw && !Array.isArray(raw));
++  const tool = bindPluginToolCallbacks(entry, b.registry, raw, ctx.assertInvocationCurrent);
++  return { check, tool };
++}
+diff --git a/src/plugins/tool-verified-requester.test.ts b/src/plugins/tool-verified-requester.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f423b2ee1e539d59b376687fde668ec9658104a
+--- /dev/null
++++ b/src/plugins/tool-verified-requester.test.ts
+@@ -0,0 +1,161 @@
++import assert from "node:assert/strict";
++import { expect, it, vi } from "vitest";
++import { GATEWAY_OWNER_PROFILE_ID } from "../../packages/gateway-protocol/src/schema/user-profile-constants.js";
++import { createDeferred } from "../../test/helpers/promise.js";
++import {
++  createAdmittedRunOperatorAuthority,
++  createOperationalRunInstanceRef,
++} from "../agents/admitted-run-context.js";
++import { withGatewayToolCallerIdentity } from "../agents/tools/gateway-caller-context.js";
++import type { GatewayToolCallerIdentity } from "../agents/tools/gateway-caller-identity.types.js";
++import {
++  admitChannelRequester,
++  bindRequesterProfile,
++  transferRequesterProfile,
++} from "../auto-reply/requester-profile.js";
++import type { MsgContext } from "../auto-reply/templating.js";
++import { createReplyTurnParticipants } from "../sessions/session-controller.tool-authority.js";
++import { makeVerifiedRequesterTool } from "./tool-verified-requester.test-support.js";
++
++const subject = "fixture-sensitive-subject";
++const origin = {
++  sessionKey: "agent:main:discord:direct:fixture",
++  messageProvider: "discord",
++  accountId: "fixture",
++  senderId: "fixture-sender",
++};
++function directTurn(
++  params: { profileId?: string; isCurrent?: () => boolean; context?: Partial<MsgContext> } = {},
++) {
++  const context: MsgContext = {
++    SenderId: origin.senderId,
++    AccountId: origin.accountId,
++    Provider: origin.messageProvider,
++    OriginatingChannel: origin.messageProvider,
++    ...params.context,
++  };
++  bindRequesterProfile(context, {
++    id: params.profileId ?? subject,
++    displayName: null,
++    isCurrent: params.isCurrent ?? (() => true),
++  });
++  const source = {};
++  transferRequesterProfile(context, {}, source);
++  const run = createOperationalRunInstanceRef("fixture-run");
++  admitChannelRequester(source, run, () => () => {}, false);
++  return {
++    agentId: "main",
++    sessionKey: origin.sessionKey,
++    requesterOrigin: origin,
++    operationalRunInstance: run,
++    receiptAuthority: () => true,
++  } satisfies GatewayToolCallerIdentity;
++}
++
++it("keeps the selected subject out of ordinary factory context, tool arguments and errors", async () => {
++  await withGatewayToolCallerIdentity(directTurn(), async () => {
++    const read = vi.fn(async () => "fixture");
++    expect(makeVerifiedRequesterTool(subject, read, false).check).toBeUndefined();
++    const { check, tool } = makeVerifiedRequesterTool("fixture-other-subject", read);
++    assert(check);
++    expect(JSON.stringify(tool.parameters)).not.toContain("subject");
++    await expect(check(subject, read)).rejects.toThrow(
++      /^Verified requester unavailable for this tool invocation\.$/,
++    );
++    await expect(tool.execute("wrong-subject", {})).rejects.toThrow(
++      /^Verified requester unavailable for this tool invocation\.$/,
++    );
++    expect(read).not.toHaveBeenCalled();
++  });
++});
++
++it.each(["wrong account", "wrong sender", "worker", "different creator", "shared owner"] as const)(
++  "refuses %s before calling the provider",
++  async (kind) => {
++    const turn = directTurn({
++      profileId: kind === "shared owner" ? GATEWAY_OWNER_PROFILE_ID : subject,
++      context: kind === "worker" ? { SenderIsBot: true } : undefined,
++    });
++    const request = {
++      ...origin,
++      ...(kind === "wrong account" ? { accountId: "other" } : {}),
++      ...(kind === "wrong sender" ? { senderId: "other" } : {}),
++      ...(kind === "different creator" ? { delegatedCreatorProfileId: "another-person" } : {}),
++    };
++    await withGatewayToolCallerIdentity({ ...turn, requesterOrigin: request }, async () => {
++      const read = vi.fn(async () => "fixture");
++      const { tool } = makeVerifiedRequesterTool(
++        kind === "shared owner" ? GATEWAY_OWNER_PROFILE_ID : subject,
++        read,
++      );
++      await expect(tool.execute("wrong-source", {})).rejects.toThrow(
++        "Verified requester unavailable",
++      );
++      expect(read).not.toHaveBeenCalled();
++    });
++  },
++);
++
++it("discards a pending result when the original link is revoked and closes retained checks", async () => {
++  let current = true;
++  await withGatewayToolCallerIdentity(directTurn({ isCurrent: () => current }), async () => {
++    const started = createDeferred();
++    const resume = createDeferred();
++    let retained: (() => void) | undefined;
++    const { tool } = makeVerifiedRequesterTool(subject, async (assertCurrent) => {
++      retained = assertCurrent;
++      assertCurrent();
++      started.resolve();
++      await resume.promise;
++      return "discard this synthetic value";
++    });
++    const result = tool.execute("awaiting", {});
++    await Promise.race([started.promise, result]);
++    current = false;
++    resume.resolve();
++    await expect(result).rejects.toThrow(
++      /^Verified requester unavailable for this tool invocation\.$/,
++    );
++    current = true;
++    expect(retained).toThrow("Verified requester unavailable");
++  });
++});
++
++it("discards a response if a second personal participant steers during the read", async () => {
++  const person = (profileId: string) =>
++    createAdmittedRunOperatorAuthority({
++      profileId,
++      scopes: [],
++      gatewayAccessGrant: null,
++      assertCurrent() {},
++    });
++  const original = person(subject);
++  const participants = createReplyTurnParticipants({ operatorAuthority: original });
++  try {
++    await withGatewayToolCallerIdentity(
++      { ...directTurn(), operatorAuthority: original, personalToolParticipants: participants },
++      async () => {
++        const { tool } = makeVerifiedRequesterTool(subject, async () => {
++          participants.accept({ operatorAuthority: person("another-private-subject") });
++          return "discard the response";
++        });
++        await expect(tool.execute("steered", {})).rejects.toThrow(
++          /^Verified requester unavailable for this tool invocation\.$/,
++        );
++      },
++    );
++  } finally {
++    participants.close();
++  }
++});
++
++it("keeps tools on the original admitted run when the same private session is reused", async () => {
++  const read = vi.fn(async () => "fixture");
++  const { tool } = await withGatewayToolCallerIdentity(directTurn(), () =>
++    makeVerifiedRequesterTool(subject, read),
++  );
++  await withGatewayToolCallerIdentity(directTurn(), async () => {
++    await expect(tool.execute("borrowed", {})).rejects.toThrow("Verified requester unavailable");
++  });
++  expect(read).not.toHaveBeenCalled();
++});
+diff --git a/src/plugins/tool-verified-requester.ts b/src/plugins/tool-verified-requester.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7406ee42bfae4c5aff414eb3036e5aad4587274e
+--- /dev/null
++++ b/src/plugins/tool-verified-requester.ts
+@@ -0,0 +1,109 @@
++import { AsyncLocalStorage } from "node:async_hooks";
++import { GATEWAY_OWNER_PROFILE_ID } from "../../packages/gateway-protocol/src/schema/user-profile-constants.js";
++import {
++  captureGatewayToolCallerAssertion,
++  getGatewayToolCallerIdentity,
++  resolveGatewayPersonalToolParticipant,
++} from "../agents/tools/gateway-caller-context.js";
++import { readAdmittedChannelRequester } from "../auto-reply/requester-profile.js";
++import { normalizeAccountId } from "../routing/account-id.js";
++import type { OpenClawPluginToolContext } from "./tool-types.js";
++
++type Invocation = { owner: () => void; active: boolean };
++const invocations = new AsyncLocalStorage<Invocation>();
++
++/** Only execute enters this scope. A detached promise cannot extend the invocation. */
++export async function withVerifiedRequesterInvocation<T>(
++  owner: () => void,
++  execute: () => Promise<T>,
++) {
++  const invocation = { owner, active: true };
++  try {
++    return await invocations.run(invocation, execute);
++  } finally {
++    invocation.active = false;
++  }
++}
++
++function unavailable(): never {
++  throw new Error("Verified requester unavailable for this tool invocation.");
++}
++
++export function createVerifiedRequesterCheck(
++  context: OpenClawPluginToolContext,
++  owner: () => void,
++): NonNullable<OpenClawPluginToolContext<2>["withVerifiedRequester"]> {
++  const assemblyRun = getGatewayToolCallerIdentity()?.operationalRunInstance;
++  const { sessionKey, agentId, messageChannel, agentAccountId, requesterSenderId } = context;
++  return async (expectedProfileId, read) => {
++    const invocation = invocations.getStore();
++    const caller = getGatewayToolCallerIdentity();
++    if (
++      !invocation?.active ||
++      invocation.owner !== owner ||
++      !assemblyRun ||
++      caller?.operationalRunInstance !== assemblyRun ||
++      caller.agentId !== agentId ||
++      caller.sessionKey !== sessionKey ||
++      caller.personalToolUser !== undefined ||
++      !expectedProfileId ||
++      expectedProfileId === GATEWAY_OWNER_PROFILE_ID
++    ) {
++      return unavailable();
++    }
++    const link = readAdmittedChannelRequester(assemblyRun);
++    const origin = caller.requesterOrigin;
++    if (
++      !link ||
++      link.profileId !== expectedProfileId ||
++      !link.channel ||
++      !link.senderId ||
++      !origin ||
++      origin.sessionKey !== sessionKey ||
++      origin.messageProvider !== link.channel ||
++      normalizeAccountId(origin.accountId) !== normalizeAccountId(link.accountId) ||
++      origin.senderId !== link.senderId ||
++      (origin.operatorProfileId !== undefined && origin.operatorProfileId !== expectedProfileId) ||
++      (origin.delegatedCreatorProfileId !== undefined &&
++        origin.delegatedCreatorProfileId !== expectedProfileId) ||
++      (caller.operatorAuthority && caller.operatorAuthority.profileId !== expectedProfileId) ||
++      (messageChannel !== undefined && messageChannel !== link.channel) ||
++      (agentAccountId !== undefined &&
++        normalizeAccountId(agentAccountId) !== normalizeAccountId(link.accountId)) ||
++      (requesterSenderId !== undefined && requesterSenderId !== link.senderId)
++    ) {
++      return unavailable();
++    }
++    const assertCaller = captureGatewayToolCallerAssertion();
++    let reading = true;
++    const assertCurrent = () => {
++      if (!reading || !invocation.active || invocations.getStore() !== invocation) {
++        return unavailable();
++      }
++      try {
++        owner();
++        link.assertCurrent();
++        if (getGatewayToolCallerIdentity() !== caller || !assertCaller) {
++          return unavailable();
++        }
++        assertCaller();
++        const person = resolveGatewayPersonalToolParticipant(undefined, {
++          requireSingleParticipant: true,
++        });
++        if (person && person.profileId !== expectedProfileId) {
++          return unavailable();
++        }
++      } catch {
++        return unavailable();
++      }
++    };
++    try {
++      assertCurrent();
++      const result = await read(assertCurrent);
++      assertCurrent();
++      return result;
++    } finally {
++      reading = false;
++    }
++  };
++}

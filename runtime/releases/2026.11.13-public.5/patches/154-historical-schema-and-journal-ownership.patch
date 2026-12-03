@@ -1,0 +1,242 @@
+diff --git a/docs/reference/database-schemas/agent-schema-history.md b/docs/reference/database-schemas/agent-schema-history.md
+index adff10be5eb3062c02c3bbb3333e2e5b1af15edf..54dbbe37035f90254a6d29c4612f0ff79512a985 100644
+--- a/docs/reference/database-schemas/agent-schema-history.md
++++ b/docs/reference/database-schemas/agent-schema-history.md
+@@ -405,6 +405,18 @@ writer validates its serialized row before persisting it and writes the final
+ validity value directly. Ordinary writes leave no pending validation marker and
+ need no post-write row reread or validity update.
+ 
++A released fork used the same version 25 header for pending-final delivery while
++retaining the version 24 session writer triggers. Doctor identifies that branch
++from the physical catalog. The partial index selects `session_key` on
++`session_nodes` where a valid serialized entry contains an object at
++`$.pendingFinalDelivery`. The older trajectory retention index covers
++`session_id`, `run_id`, `created_at`, and `octet_length(event_json)`.
++The fingerprints in `openclaw-agent-canonical-validation-migration.ts` are
++SHA-256 hashes of these two index definitions from the released agent schema
++after `normalizeSchemaSql`. Doctor also checks the full historical writer
++contract before changing it. A changed predicate under the released name fails
++admission. The ordinary writer migration and paired rollback apply to this branch.
++
+ Placement retirement and Doctor identity probes consume the recorded validity,
+ session key, and current session ID without decoding entry payloads or participant
+ projections. Invalid or ambiguous identities remain indeterminate; offline repairs
+diff --git a/src/infra/state-migrations.media-persistence.bounded.test.ts b/src/infra/state-migrations.media-persistence.bounded.test.ts
+index 43392276964abc42bb52109b9ab6810660ee5daa..291831187f187988a8d23fb7ab87b02e493cf537 100644
+--- a/src/infra/state-migrations.media-persistence.bounded.test.ts
++++ b/src/infra/state-migrations.media-persistence.bounded.test.ts
+@@ -159,9 +159,11 @@ function readState(file: string) {
+ }
+ 
+ it.each([
+-  { version: 24, damaged: false },
+-  { version: 25, damaged: false },
+-  { version: 25, damaged: true },
++  { version: 24, damaged: undefined },
++  { version: 25, damaged: undefined },
++  { version: 25, damaged: "trigger" },
++  { version: 24, damaged: "retention-index" },
++  { version: 25, damaged: "pending-final-index" },
+ ])(
+   "migrates the retained v$version writer schema and pending replies (damaged=$damaged)",
+   async ({ version, damaged }) => {
+@@ -211,9 +213,15 @@ it.each([
+       database.prepare("UPDATE session_nodes SET entry_json=?").run(entry);
+       // The historical ordinary writer validated its completed entry after the raw-write trigger.
+       database.exec("UPDATE session_nodes SET entry_valid=1");
+-      if (damaged) {
++      if (damaged === "trigger") {
+         database.exec(`DROP TRIGGER session_nodes_canonical_pending_after_delete;
+         CREATE TRIGGER session_nodes_canonical_pending_after_delete AFTER DELETE ON session_nodes BEGIN SELECT 1; END;`);
++      } else if (damaged === "retention-index") {
++        database.exec(`DROP INDEX idx_agent_trajectory_runtime_retention;
++        CREATE INDEX idx_agent_trajectory_runtime_retention ON trajectory_runtime_events(session_id, run_id, created_at);`);
++      } else if (damaged === "pending-final-index") {
++        database.exec(`DROP INDEX idx_agent_session_nodes_pending_final;
++        CREATE INDEX idx_agent_session_nodes_pending_final ON session_nodes(session_key) WHERE json_valid(entry_json);`);
+       }
+     }
+     const before = () => {
+diff --git a/src/infra/update-candidate-agent-deletion.ts b/src/infra/update-candidate-agent-deletion.ts
+index 6759b73672513d38036bc1b571dbb1b7f68f48dd..31cacb4ba3ad11ecafa7c9b51c45b707445b4e6a 100644
+--- a/src/infra/update-candidate-agent-deletion.ts
++++ b/src/infra/update-candidate-agent-deletion.ts
+@@ -1,13 +1,10 @@
+ import path from "node:path";
+-import type { DatabaseSync } from "node:sqlite";
+-import type { Updateable } from "kysely";
++import type { Selectable, Updateable } from "kysely";
+ import {
+   parseAgentDeletionDatabasePaths,
+   parseCleanupPaths,
+ } from "../state/agent-deletion-journal-paths.js";
+-import { tableExists } from "../state/openclaw-state-db-schema-helpers.js";
+ import type { DB } from "../state/openclaw-state-db.generated.js";
+-import { executeSqliteQuerySync, getNodeSqliteKysely } from "./kysely-sync.js";
+ import { resolveUpdateCandidateStatePath } from "./update-candidate-paths.js";
+ 
+ function readUsablePathField<T>(value: unknown, parse: (input: string) => T): T | undefined {
+@@ -26,19 +23,11 @@ function readUsablePathField<T>(value: unknown, parse: (input: string) => T): T
+ /** Rebase journal locators in the captured shared database. A physical deletion claim
+  * still identifies the source inode. Never mint authority for its independent copy.
+  */
+-export function projectCandidateAgentDeletionJournal(
+-  db: DatabaseSync,
++export function* projectCandidateAgentDeletionPaths(
++  rows: readonly Selectable<DB["agent_deletion_journal"]>[],
+   sourceRoot: string,
+   targetRoot: string,
+ ) {
+-  if (!tableExists(db, "agent_deletion_journal")) {
+-    return;
+-  }
+-  const queries = getNodeSqliteKysely<Pick<DB, "agent_deletion_journal">>(db);
+-  const rows = executeSqliteQuerySync(
+-    db,
+-    queries.selectFrom("agent_deletion_journal").selectAll(),
+-  ).rows;
+   const directory = (name: string) => resolveUpdateCandidateStatePath(sourceRoot, targetRoot, name);
+   const file = (name: string) => path.join(directory(path.dirname(name)), path.basename(name));
+   for (const row of rows) {
+@@ -69,13 +58,7 @@ export function projectCandidateAgentDeletionJournal(
+       );
+     }
+     if (Object.keys(updates).length) {
+-      executeSqliteQuerySync(
+-        db,
+-        queries
+-          .updateTable("agent_deletion_journal")
+-          .set(updates)
+-          .where("agent_id", "=", row.agent_id),
+-      );
++      yield { agentId: row.agent_id, updates };
+     }
+   }
+ }
+diff --git a/src/infra/update-candidate-state.ts b/src/infra/update-candidate-state.ts
+index bc81e33c9aa368f30a81000f45d72c0ffa1993d1..6b5319cc2747c17985ad03a0902af2d30684208b 100644
+--- a/src/infra/update-candidate-state.ts
++++ b/src/infra/update-candidate-state.ts
+@@ -21,7 +21,7 @@ import { resolvePrivateSqliteSnapshotStagingRoot } from "./sqlite-private-direct
+ import { tryInspectSqliteReadOnlyInProcess } from "./sqlite-readonly-inspection.js";
+ import { retainSnapshotWork } from "./sqlite-readonly-location-cleanup.js";
+ import { createSqliteSnapshotStagingDirectory } from "./sqlite-snapshot-staging.js";
+-import { projectCandidateAgentDeletionJournal } from "./update-candidate-agent-deletion.js";
++import { projectCandidateAgentDeletionPaths } from "./update-candidate-agent-deletion.js";
+ import {
+   NativeCodexProjectionSchema,
+   copyNativeCodexProjection,
+@@ -81,7 +81,10 @@ export const UpdateCandidateStateSnapshotSchema = z.object({
+   pluginCodeLinks: UpdateCandidatePluginCodeLinkReceiptSchema.optional(),
+ });
+ const leaseTables = ["agent_database_leases", "state_leases"] as const;
+-type CandidateStateDatabase = Pick<DB, "agent_databases" | (typeof leaseTables)[number]>;
++type CandidateStateDatabase = Pick<
++  DB,
++  "agent_databases" | "agent_deletion_journal" | (typeof leaseTables)[number]
++>;
+ 
+ export const UpdateCandidateSnapshotInventorySchema = z.object({
+   databases: z
+@@ -639,7 +642,25 @@ export async function snapshotUpdateCandidateState(
+         }
+         const queries = getNodeSqliteKysely<CandidateStateDatabase>(db);
+         execApprovals.rebaseReceipt(db);
+-        projectCandidateAgentDeletionJournal(db, sourceRoot, input.targetStateDir);
++        if (tableExists(db, "agent_deletion_journal")) {
++          const rows = executeSqliteQuerySync(
++            db,
++            queries.selectFrom("agent_deletion_journal").selectAll(),
++          ).rows;
++          for (const { agentId, updates } of projectCandidateAgentDeletionPaths(
++            rows,
++            sourceRoot,
++            input.targetStateDir,
++          )) {
++            executeSqliteQuerySync(
++              db,
++              queries
++                .updateTable("agent_deletion_journal")
++                .set(updates)
++                .where("agent_id", "=", agentId),
++            );
++          }
++        }
+         // Source process leases cannot own the independently opened rehearsal copy.
+         for (const table of leaseTables) {
+           if (tableExists(db, table)) {
+diff --git a/src/state/openclaw-agent-canonical-validation-migration.ts b/src/state/openclaw-agent-canonical-validation-migration.ts
+index 3179c8e2df1ff088a509a1dac9042b080a697959..cdac355ef0fbf7ad1bd74002c3047498221b002c 100644
+--- a/src/state/openclaw-agent-canonical-validation-migration.ts
++++ b/src/state/openclaw-agent-canonical-validation-migration.ts
+@@ -1,4 +1,7 @@
+ import type { DatabaseSync } from "node:sqlite";
++import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
++import { captureSqliteSchemaFacts } from "../infra/sqlite-schema-admission.js";
++import { getAdmittedSqliteSchemaFacts } from "../infra/sqlite-schema-facts.js";
+ import { normalizeSchemaSql } from "../infra/sqlite-schema-sql.js";
+ import {
+   LEGACY_CANONICAL_VALIDATION_TRIGGER_NAMES,
+@@ -8,40 +11,37 @@ import { ensureColumn } from "./openclaw-state-db-schema-helpers.js";
+ 
+ export { LEGACY_CANONICAL_VALIDATION_TRIGGER_NAMES } from "./openclaw-agent-schema-history.js";
+ 
+-// The deployed pending-final release used the same version as the canonical-writer
+-// cutover. Both retained the original entry JSON. Its named index distinguishes
+-// that released schema from an ordinary v25 store with unexpected triggers.
+-const pendingFinalIndex = normalizeSchemaSql(`CREATE INDEX idx_agent_session_nodes_pending_final
+-  ON session_nodes(session_key)
+-  WHERE CASE WHEN json_valid(entry_json) THEN json_type(entry_json, '$.pendingFinalDelivery') END = 'object'`);
++// These fingerprints identify the released agent schema, including its partial-index predicate.
++// Their source is openclaw-agent-schema.sql at e6d9f79e227f. Fresh installations never create them.
++const pendingFinalIndexSha256 = "2a5d089d70214d3292942417fe17d17af1aeae989ff778c034292fe3a212908d";
++const retainedTrajectoryIndexSha256 =
++  "3c8b2b094fb4857a99a4d91d99e0bcf0871e920bc3f1bb26fd85924f3397f823";
+ 
+-// Historical retention used a separate index alongside its run-ordered lookup.
+-const retainedTrajectoryIndex =
+-  normalizeSchemaSql(`CREATE INDEX idx_agent_trajectory_runtime_retention
+-  ON trajectory_runtime_events(session_id, run_id, created_at, octet_length(event_json))`);
++function matchesReleasedIndex(sql: string | null | undefined, fingerprint: string): boolean {
++  const normalized = normalizeSchemaSql(sql ?? null);
++  return normalized !== null && sha256Hex(normalized) === fingerprint;
++}
+ 
+ export function hasRetainedTrajectoryIndex(database: DatabaseSync): boolean {
+-  const row = database
+-    .prepare(
+-      "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name='idx_agent_trajectory_runtime_retention'",
+-    )
+-    .get();
+-  return typeof row?.sql === "string" && normalizeSchemaSql(row.sql) === retainedTrajectoryIndex;
++  const facts = getAdmittedSqliteSchemaFacts(database) ?? captureSqliteSchemaFacts(database);
++  return matchesReleasedIndex(
++    facts.indexDefinitions.get("idx_agent_trajectory_runtime_retention")?.sql,
++    retainedTrajectoryIndexSha256,
++  );
+ }
+ 
+ export function hasPendingFinalSchema25(database: DatabaseSync, version: number): boolean {
+   if (version !== 25) {
+     return false;
+   }
+-  const index = database
+-    .prepare(`
+-    SELECT sql FROM main.sqlite_schema
+-    WHERE type = 'index' AND name = 'idx_agent_session_nodes_pending_final'
+-      AND EXISTS (SELECT 1 FROM main.sqlite_schema
+-        WHERE type = 'trigger' AND name = 'session_nodes_canonical_pending_after_insert')
+-  `)
+-    .get();
+-  return typeof index?.sql === "string" && normalizeSchemaSql(index.sql) === pendingFinalIndex;
++  const facts = getAdmittedSqliteSchemaFacts(database) ?? captureSqliteSchemaFacts(database);
++  return (
++    facts.triggers.has("session_nodes_canonical_pending_after_insert") &&
++    matchesReleasedIndex(
++      facts.indexDefinitions.get("idx_agent_session_nodes_pending_final")?.sql,
++      pendingFinalIndexSha256,
++    )
++  );
+ }
+ 
+ /** Legacy shape repair precedes the historical schema assertion during offline migration. */

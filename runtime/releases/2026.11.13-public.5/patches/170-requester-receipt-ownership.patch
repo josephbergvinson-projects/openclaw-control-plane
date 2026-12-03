@@ -1,0 +1,1441 @@
+diff --git a/src/agents/admitted-run-context.ts b/src/agents/admitted-run-context.ts
+index d8c5e021194b156714674e6c70608dba95136672..ac92305fa320af5deb8fa6bf75c76892e8935006 100644
+--- a/src/agents/admitted-run-context.ts
++++ b/src/agents/admitted-run-context.ts
+@@ -529,8 +529,8 @@ export function prepareAgentRunAdmission(params: {
+   assertSourceCurrent?: () => void;
+   operatorAuthority?: AdmittedRunOperatorAuthority;
+ }): PreparedAgentRunAdmission {
+-  const operationalRunInstance = params.operationalRunInstance;
+-  if (operationalRunInstance.runId !== params.facts.runId) {
++  const operationalRunInstance = selectOperationalRunInstance(params, params.facts.runId);
++  if (!operationalRunInstance) {
+     throw new Error("operational run instance disagrees with prepared admission");
+   }
+   const sourceAssertion = params.assertSourceCurrent;
+@@ -672,6 +672,15 @@ export function prepareAgentRunAdmission(params: {
+   return prepared;
+ }
+ 
++/** Select the supplied physical instance of this execution. Its input ID alone grants no authority. */
++export function selectOperationalRunInstance(
++  run: { operationalRunInstance?: OperationalRunInstanceRef } | undefined,
++  executionId: string | undefined,
++): OperationalRunInstanceRef | undefined {
++  const instance = run?.operationalRunInstance;
++  return instance && instance.runId === executionId ? instance : undefined;
++}
++
+ /** Resolves a host-only continuation or validates an already-admitted internal caller. */
+ export async function resolvePreparedRunAdmission(params: {
+   runId: string;
+@@ -686,7 +695,7 @@ export async function resolvePreparedRunAdmission(params: {
+   const admitted = params.preparedRunAdmission
+     ? await params.preparedRunAdmission.admit(params.runtimeKind, params.runtimeInstanceId)
+     : params.admittedRunContext;
+-  if (!admitted || admitted.operationalRunInstance.runId !== params.runId) {
++  if (!admitted || !selectOperationalRunInstance(admitted, params.runId)) {
+     throw new Error("prepared execution context is unavailable or disagrees with the run");
+   }
+   const lease = delegatedAuthorityLeases.get(admitted);
+@@ -707,7 +716,7 @@ function admitPreparedAgentRun(params: {
+   operationalRunInstance: OperationalRunInstanceRef;
+   runtimeInstanceId?: string;
+ }): AdmittedRunContext {
+-  if (params.operationalRunInstance.runId !== params.facts.runId) {
++  if (!selectOperationalRunInstance(params, params.facts.runId)) {
+     throw new Error("operational run instance disagrees with prepared admission");
+   }
+   const operationalRunInstance = params.operationalRunInstance;
+diff --git a/src/agents/command/session-helpers.ts b/src/agents/command/session-helpers.ts
+index c3dd39c0149a7ba915eaeaceb4a5130c57a182bc..8ae9b6abb2323808d6967701e2d96859950198e5 100644
+--- a/src/agents/command/session-helpers.ts
++++ b/src/agents/command/session-helpers.ts
+@@ -2,10 +2,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
+ import type { AnyChannelPlugin as ChannelPlugin } from "../../channels/plugins/types.plugin.js";
+ import type { ChannelOutboundTargetMode } from "../../channels/plugins/types.public.js";
+ import type { PendingFinalDeliveryRecord } from "../../config/sessions/pending-final-delivery-types.js";
+-import {
+-  getPendingFinalDelivery,
+-  removeObservedPendingFinal,
+-} from "../../config/sessions/pending-final-delivery.js";
++import { clearObservedSessionFinalDelivery } from "../../config/sessions/pending-final-delivery.js";
+ import { patchSessionEntryCore } from "../../config/sessions/session-accessor.js";
+ import {
+   sessionEntryCommitGuardOptions,
+@@ -120,29 +117,13 @@ export async function clearPendingFinalDelivery(params: {
+ }) {
+   const updated = await patchSessionEntryCore(
+     params.scope,
+-    (_entry, { existingEntry }) => {
+-      if (
+-        !existingEntry ||
+-        existingEntry.sessionId !== params.expected.sessionId ||
+-        existingEntry.lifecycleRevision !== params.expected.lifecycleRevision
+-      ) {
+-        return null;
+-      }
+-      const state = existingEntry.pendingFinalDelivery;
+-      const owned = params.record.intentId
+-        ? getPendingFinalDelivery(state, params.record.intentId)
+-        : state;
+-      if (
+-        !owned ||
+-        (params.legacy && (owned.kind !== "transport-only" || owned.deliveries?.length))
+-      ) {
+-        return null;
+-      }
+-      const pendingFinalDelivery = removeObservedPendingFinal(state, params.record);
+-      return pendingFinalDelivery === state
+-        ? null
+-        : { pendingFinalDelivery, updatedAt: Date.now() };
+-    },
++    (_entry, { existingEntry }) =>
++      clearObservedSessionFinalDelivery(
++        existingEntry,
++        params.expected,
++        params.record,
++        params.legacy,
++      ),
+     sessionEntryCommitGuardOptions(params.assertCurrent),
+   );
+   return updated ?? undefined;
+diff --git a/src/agents/openclaw-tools.requester-yield.ts b/src/agents/openclaw-tools.requester-yield.ts
+index ca4b4a1a5935f9da36a3099832931e0dfeb955b2..65cdced4239c5e9ad05652242d22638525a13e6b 100644
+--- a/src/agents/openclaw-tools.requester-yield.ts
++++ b/src/agents/openclaw-tools.requester-yield.ts
+@@ -4,7 +4,10 @@ import {
+   hasCompletionMessageSessionSpawn,
+   mergeAcceptedSessionSpawnsForRun,
+ } from "./accepted-session-spawn.js";
+-import type { OperationalRunInstanceRef } from "./admitted-run-context.js";
++import {
++  selectOperationalRunInstance,
++  type OperationalRunInstanceRef,
++} from "./admitted-run-context.js";
+ import { listFinishedSessions, listRunningSessions } from "./bash-process-registry.js";
+ import { resolveProcessToolScopeKey } from "./bash-process-scope.js";
+ import { awaitExecsForYield, listYieldAwaitableExecs } from "./bash-tools.exec-notify.js";
+@@ -62,11 +65,10 @@ export function createRequesterYieldCallback(params: {
+               sessionKey: params.requesterSessionKey,
+             })
+           : [];
+-      const instance = params.operationalRunInstance;
++      const instance = selectOperationalRunInstance(params, params.requesterTurnRunId);
+       const ownsChildren =
+         resumesInPlace &&
+         instance &&
+-        instance.runId === params.requesterTurnRunId &&
+         hasCompletionMessageSessionSpawn(mergeAcceptedSessionSpawnsForRun(instance));
+       if (execs.length === 0 && !ownsChildren) {
+         return { schedulerOwned: true };
+diff --git a/src/agents/owner-permission-default.ts b/src/agents/owner-permission-default.ts
+index afaf1d6ac30859f2fe296abd8886a0a093ac8ab0..8cb2c6ab6b9a2f7f8ff2aa12e382539b050873a1 100644
+--- a/src/agents/owner-permission-default.ts
++++ b/src/agents/owner-permission-default.ts
+@@ -1,3 +1,4 @@
++import { isDeepStrictEqual } from "node:util";
+ import {
+   captureCommandOwnerAssertion,
+   getCommandOwnerAuthority,
+@@ -34,21 +35,27 @@ type Input = Partial<
+ >;
+ type OwnerPermission = Readonly<{
+   mode: PermissionMode;
+-  agentId: string;
+-  senderId?: string;
+-  sessionId: string;
+-  sessionKey?: string;
+   assertCurrent: () => void;
+ }>;
+ const ownerPermission = Symbol.for("openclaw.replyOwnerPermission");
+ const permissions = resolveGlobalSingleton(
+-  Symbol.for("openclaw.replyOwnerPermission.issuer"),
++  Symbol.for("openclaw.replyOwnerPermission.inputIssuer"),
+   () => ({
+-    issued: new WeakSet<object>(),
++    issued: new WeakMap<object, ReturnType<typeof ownerInputAddress>>(),
+     localOnly: new WeakSet<AdmittedRunContext>(),
+   }),
+ );
+ 
++/** Only the issuing process can bind a grant to the authenticated sender and physical input. */
++function ownerInputAddress(input: Input, sessionId = input.sessionId) {
++  return {
++    agentId: input.agentId,
++    senderId: input.senderId,
++    sessionKey: input.sessionKey,
++    sessionId,
++  };
++}
++
+ function isOwnerRequest(input: Input): boolean {
+   return (
+     input.senderIsOwner === true &&
+@@ -120,10 +127,6 @@ export function bindReplyOwnerPermission(
+   }
+   const grant: OwnerPermission = Object.freeze({
+     mode,
+-    agentId: run.agentId,
+-    senderId: run.senderId,
+-    sessionId: run.sessionId,
+-    sessionKey: run.sessionKey,
+     assertCurrent: () => {
+       operatorAuthority?.assertCurrent();
+       assertChannelOwner?.();
+@@ -132,7 +135,7 @@ export function bindReplyOwnerPermission(
+       }
+     },
+   });
+-  permissions.issued.add(grant);
++  permissions.issued.set(grant, ownerInputAddress(run));
+   Object.assign(run, { [ownerPermission]: grant });
+ }
+ 
+@@ -140,13 +143,9 @@ function capturedReplyOwnerPermission(input: Input): OwnerPermission | undefined
+   const grant: OwnerPermission | undefined = Reflect.get(input, ownerPermission);
+   if (
+     !grant ||
+-    !permissions.issued.has(grant) ||
++    !isDeepStrictEqual(permissions.issued.get(grant), ownerInputAddress(input)) ||
+     input.permissionMode ||
+-    !isOwnerRequest(input) ||
+-    input.agentId !== grant.agentId ||
+-    input.senderId !== grant.senderId ||
+-    input.sessionId !== grant.sessionId ||
+-    input.sessionKey !== grant.sessionKey
++    !isOwnerRequest(input)
+   ) {
+     return undefined;
+   }
+@@ -162,11 +161,18 @@ export function projectReplyPermissionEntry(
+   input: Input,
+   entry: SessionEntry | undefined,
+ ): SessionEntry | undefined {
+-  if (!entry || entry.sessionId !== input.sessionId || entry.permissionMode || entry.spawnedBy) {
++  if (!entry || entry.permissionMode || entry.spawnedBy) {
++    return entry;
++  }
++  const grant = capturedReplyOwnerPermission(input);
++  if (
++    !grant ||
++    !isDeepStrictEqual(permissions.issued.get(grant), ownerInputAddress(input, entry.sessionId))
++  ) {
+     return entry;
+   }
+-  const mode = readReplyOwnerPermission(input)?.mode;
+-  return mode ? { ...entry, permissionMode: mode } : entry;
++  grant.assertCurrent();
++  return { ...entry, permissionMode: grant.mode };
+ }
+ 
+ /** Untrusted inputs and the separate maintenance lifecycle cannot inherit this input's source. */
+diff --git a/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts b/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
+index 85440d5a636280b14a587a24a6d413ca4ffa0457..226e92636e168d72687169855c2b052059e9d557 100644
+--- a/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
++++ b/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
+@@ -122,3 +122,16 @@ it("a durable row alone does not restore private tools into a senderless turn",
+     }),
+   ).toStrictEqual({});
+ });
++
++it("cannot move an issued credential by changing both the durable projection and requested destination", () => {
++  const row = retain("mcp-source-transfer");
++  row.completionRequesterSessionId = "replacement-parent";
++  expect(
++    captureSubagentRequesterMcpScope({
++      records: [row],
++      requesterSessionKey: row.requesterSessionKey,
++      requesterSessionId: row.completionRequesterSessionId,
++      assertCurrent: () => {},
++    }),
++  ).toEqual({});
++});
+diff --git a/src/agents/subagents/announce/subagent-requester-mcp-scope.ts b/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
+index 7548be24789e0d324031f26a174882d29f117e3b..8109574604a9b3474f7a5fe0fd7408a4b8b2381b 100644
+--- a/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
++++ b/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
+@@ -2,7 +2,7 @@ import {
+   assertMcpRequesterScopeMatches,
+   type McpRequesterScopeContext,
+ } from "../../mcp-requester-scope.js";
+-import { getCurrentSubagentRunOwner, subagentRuns } from "../registry/subagent-registry-memory.js";
++import { subagentRuns } from "../registry/subagent-registry-memory.js";
+ import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
+ 
+ /** Completed work remains deliverable when the original requester can no longer use personal tools. */
+@@ -20,22 +20,17 @@ export function captureSubagentRequesterMcpScope(params: {
+   const scope = records[0]!.requesterMcpScope!;
+   const assertCurrent = () => {
+     params.assertCurrent();
+-    for (const [i, owner] of owners.entries()) {
+-      const row = getCurrentSubagentRunOwner(subagentRuns, records[i]!);
+-      if (
+-        !row ||
+-        row.requesterSessionKey !== params.requesterSessionKey ||
+-        row.completionRequesterSessionId !== requesterSessionId
+-      ) {
+-        throw new Error("MCP requester completion owner changed");
+-      }
++    for (const owner of owners) {
+       owner.assertCurrent();
+       assertMcpRequesterScopeMatches(owner.scope, scope, "completion-record");
+     }
+   };
+   try {
+     for (const row of records) {
+-      const owner = subagentRuns.captureCompletionMcpOwner(row);
++      const owner = subagentRuns.captureCompletionMcpOwner(row, {
++        sessionKey: params.requesterSessionKey,
++        sessionId: requesterSessionId,
++      });
+       if (!owner) {
+         return {};
+       }
+diff --git a/src/agents/subagents/registry/subagent-completion-mcp-owner.ts b/src/agents/subagents/registry/subagent-completion-mcp-owner.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e02acbfd8503e5638c23890b27237dd7374a07b
+--- /dev/null
++++ b/src/agents/subagents/registry/subagent-completion-mcp-owner.ts
+@@ -0,0 +1,39 @@
++import { isDeepStrictEqual } from "node:util";
++import {
++  captureChannelMcpRequesterScope,
++  assertMcpRequesterScopeMatches,
++} from "../../mcp-requester-scope.js";
++import type { SubagentCompletionCustody } from "./subagent-registry-memory.types.js";
++import type { SubagentRunRecord } from "./subagent-registry.types.js";
++
++/** The source that admitted the child selects its transcript at issuance and again at dispatch. */
++export function captureRetainedRequesterMcpScope(
++  custody: SubagentCompletionCustody | undefined,
++  requester: { sessionKey: string; sessionId: string },
++  readCurrent: () => SubagentRunRecord | undefined,
++) {
++  const scope = captureChannelMcpRequesterScope(custody?.authority.requesterOrigin);
++  if (!custody || !scope || !isDeepStrictEqual(custody.requesterTranscript, requester)) {
++    return undefined;
++  }
++  const assertCurrent = () => {
++    custody.authority.signal.throwIfAborted();
++    custody.authority.assertCurrent();
++    const current = readCurrent();
++    if (
++      !current ||
++      !isDeepStrictEqual(
++        {
++          sessionKey: current.requesterSessionKey,
++          sessionId: current.completionRequesterSessionId,
++        },
++        custody.requesterTranscript,
++      )
++    ) {
++      throw new Error("MCP requester completion owner changed");
++    }
++    assertMcpRequesterScopeMatches(current.requesterMcpScope, scope, "completion-record");
++  };
++  assertCurrent();
++  return { scope, assertCurrent };
++}
+diff --git a/src/agents/subagents/registry/subagent-progress-draft.ts b/src/agents/subagents/registry/subagent-progress-draft.ts
+index 8aabbd203d26924272a6be97fac783f3d44174e6..90a74db2680f67bc952ca287dd6b6012dfe2cf0b 100644
+--- a/src/agents/subagents/registry/subagent-progress-draft.ts
++++ b/src/agents/subagents/registry/subagent-progress-draft.ts
+@@ -1,11 +1,10 @@
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import type { ProgressContinuationDraft } from "../../../channels/progress-continuation.js";
+ import {
+-  captureAgentRunLifecycleGeneration,
++  captureAgentRunCheckpointSource,
+   onAgentEventForRun,
+   type AgentEventPayload,
+ } from "../../../infra/agent-events.js";
+-import { getAgentRunContext } from "../../../infra/agent-run-registry.js";
+ import {
+   deliveryContextKey,
+   type DeliveryContext,
+@@ -242,7 +241,7 @@ export async function withSubagentProgressDraft<T>(
+   }
+   const wake: ProgressWake = { live };
+   liveByWake.set(wakeRunId, wake);
+-  const generation = captureAgentRunLifecycleGeneration(wakeRunId);
++  const ownsCheckpoint = requester && captureAgentRunCheckpointSource(wakeRunId, requester);
+   const route = deliveryContextKey(requester?.origin);
+   const canPublish =
+     requester !== undefined &&
+@@ -264,20 +263,7 @@ export async function withSubagentProgressDraft<T>(
+     if (tool) {
+       live.draft.push(tool);
+     }
+-    const owner = getAgentRunContext(wakeRunId);
+-    if (
+-      !requester ||
+-      !live.draft.checkpoint ||
+-      owner?.agentId !== requester.agentId ||
+-      owner.sessionKey !== requester.sessionKey ||
+-      owner.sessionId !== requester.sessionId ||
+-      owner.lifecycleGeneration !== generation ||
+-      (event.agentId !== undefined && event.agentId !== owner.agentId) ||
+-      (event.sessionKey !== undefined && event.sessionKey !== owner.sessionKey) ||
+-      (event.sessionId !== undefined && event.sessionId !== owner.sessionId) ||
+-      event.lifecycleGeneration !== generation ||
+-      !isCurrent()
+-    ) {
++    if (!live.draft.checkpoint || !ownsCheckpoint?.(event) || !isCurrent()) {
+       return;
+     }
+     const checkpoint = commentary.projectCheckpoint(event);
+diff --git a/src/agents/subagents/registry/subagent-registry-memory.ts b/src/agents/subagents/registry/subagent-registry-memory.ts
+index 861e781ac44bcca38fc5dfdbd576caa92b48b52e..83b4ebb138a775041b112f47ff493186d4b913e5 100644
+--- a/src/agents/subagents/registry/subagent-registry-memory.ts
++++ b/src/agents/subagents/registry/subagent-registry-memory.ts
+@@ -9,10 +9,6 @@ import {
+ } from "../../../plugins/runtime/gateway-request-scope.js";
+ import { createDeferredCore } from "../../../shared/deferred.js";
+ import { retireAcceptedSessionSpawnCompletionForRun } from "../../accepted-session-spawn.js";
+-import {
+-  captureChannelMcpRequesterScope,
+-  assertMcpRequesterScopeMatches,
+-} from "../../mcp-requester-scope.js";
+ import type { OperationalRunInstanceRef } from "../../operational-run-instance.js";
+ import { transferFollowupCohort } from "../completion/session-followup-cohort.js";
+ import {
+@@ -26,6 +22,7 @@ import {
+   runWithSubagentCompletionBatchAuthority,
+   selectCompletionAuthorityBatch,
+ } from "./subagent-completion-batch-authority.js";
++import { captureRetainedRequesterMcpScope } from "./subagent-completion-mcp-owner.js";
+ import { projectSubagentRunForSessionList } from "./subagent-delivery-state.js";
+ import { SubagentRunIndex } from "./subagent-registry-memory-index.js";
+ import type { SubagentCompletionCustody } from "./subagent-registry-memory.types.js";
+@@ -289,6 +286,10 @@ class SubagentRunMap extends Map<string, SubagentRunRecord> {
+     const custody: SubagentCompletionCustody = {
+       authority: source,
+       entry,
++      requesterTranscript: {
++        sessionKey: entry.requesterSessionKey,
++        sessionId: entry.completionRequesterSessionId,
++      },
+       requesterRunInstance,
+       requesterCompletion,
+       stop: () => source.signal.removeEventListener("abort", revoked),
+@@ -302,27 +303,19 @@ class SubagentRunMap extends Map<string, SubagentRunRecord> {
+   }
+ 
+   /** Capture the exact credential owner independently of the weaker result-delivery baseline. */
+-  captureCompletionMcpOwner(row: SubagentRunRecord) {
++  captureCompletionMcpOwner(
++    row: SubagentRunRecord,
++    requester: { sessionKey: string; sessionId: string },
++  ) {
+     const key = getSubagentRunRuntimeKey(this.currentValue(row));
+     const custody = this.completionAuthorities.get(key);
+-    const scope = captureChannelMcpRequesterScope(custody?.authority.requesterOrigin);
+-    if (!custody || !scope) {
+-      return undefined;
+-    }
+-    const assertCurrent = () => {
+-      custody.authority.signal.throwIfAborted();
+-      custody.authority.assertCurrent();
++    return captureRetainedRequesterMcpScope(custody, requester, () => {
+       const current = getCurrentSubagentRunOwner(this, row);
+-      if (
+-        !current ||
+-        this.completionAuthorities.get(getSubagentRunRuntimeKey(current)) !== custody
+-      ) {
+-        throw new Error("MCP requester completion owner changed");
+-      }
+-      assertMcpRequesterScopeMatches(current.requesterMcpScope, scope, "completion-record");
+-    };
+-    assertCurrent();
+-    return { scope, assertCurrent };
++      return current &&
++        this.completionAuthorities.get(getSubagentRunRuntimeKey(current)) === custody
++        ? current
++        : undefined;
++    });
+   }
+ 
+   /** Steering adopts an existing execution without replacing its completion source. */
+diff --git a/src/agents/subagents/registry/subagent-registry-memory.types.ts b/src/agents/subagents/registry/subagent-registry-memory.types.ts
+index b318c374e1e166839a9cf21dea3c26fa6d329f5f..b57fd41d82f3ab82ba411b87879cb6b6d0a72422 100644
+--- a/src/agents/subagents/registry/subagent-registry-memory.types.ts
++++ b/src/agents/subagents/registry/subagent-registry-memory.types.ts
+@@ -6,6 +6,8 @@ import type { SubagentRunRecord } from "./subagent-registry.types.js";
+ export type SubagentCompletionCustody = {
+   authority: NonNullable<Awaited<ReturnType<typeof captureOperatorToolGatewayContinuationContext>>>;
+   entry: SubagentRunRecord;
++  /** Immutable target retained by the source which admitted this child. */
++  requesterTranscript: Readonly<{ sessionKey: string; sessionId?: string }>;
+   requesterRunInstance?: OperationalRunInstanceRef;
+   requesterCompletion?: Readonly<{ runId: string; ended?: true }>;
+   stop: () => void;
+diff --git a/src/agents/subagents/requester-final-attachment.ts b/src/agents/subagents/requester-final-attachment.ts
+index 0d6f3994ec0136bf22e1630667b5597ab75bcfde..73573749130c859253a1d4f6fad703128b27d9e1 100644
+--- a/src/agents/subagents/requester-final-attachment.ts
++++ b/src/agents/subagents/requester-final-attachment.ts
+@@ -33,13 +33,17 @@ type RequesterFinalAttachment = {
+   batch?: RequesterFinalAttachmentBatch & { pendingRunIds: Set<string> };
+ };
+ 
++type AttachmentIndex = Map<string, Set<RequesterFinalAttachment>>;
++
+ type RequesterFinalAttachmentState = {
+-  byOwner: Map<string, Set<RequesterFinalAttachment>>;
++  byOwner: AttachmentIndex;
++  byTranscript: AttachmentIndex;
++  byTurn: AttachmentIndex;
+ };
+ 
+ const state = resolveGlobalSingleton<RequesterFinalAttachmentState>(
+   REQUESTER_FINAL_ATTACHMENT_KEY,
+-  () => ({ byOwner: new Map() }),
++  () => ({ byOwner: new Map(), byTranscript: new Map(), byTurn: new Map() }),
+   clearAttachments,
+ );
+ 
+@@ -58,6 +62,8 @@ function settleAttachment(attachment: RequesterFinalAttachment): void {
+ function clearAttachments(value: RequesterFinalAttachmentState): void {
+   const attachments = Array.from(value.byOwner.values()).flatMap((owners) => Array.from(owners));
+   value.byOwner.clear();
++  value.byTranscript.clear();
++  value.byTurn.clear();
+   for (const attachment of attachments) {
+     settleAttachment(attachment);
+   }
+@@ -71,15 +77,40 @@ function sameRunIds(left: readonly string[], right: readonly string[]): boolean
+   return left.length === right.length && left.every((runId, index) => runId === right[index]);
+ }
+ 
+-function removeAttachment(key: string, attachment: RequesterFinalAttachment): void {
+-  const attachments = state.byOwner.get(key);
+-  if (!attachments?.delete(attachment)) {
+-    return;
++function indexAttachment(
++  index: AttachmentIndex,
++  key: string,
++  attachment: RequesterFinalAttachment,
++) {
++  const group = index.get(key);
++  if (group) {
++    group.add(attachment);
++  } else {
++    index.set(key, new Set([attachment]));
++  }
++}
++
++function unindexAttachment(
++  index: AttachmentIndex,
++  key: string,
++  attachment: RequesterFinalAttachment,
++) {
++  const group = index.get(key);
++  if (!group?.delete(attachment)) {
++    return false;
++  }
++  if (group.size === 0) {
++    index.delete(key);
+   }
+-  if (attachments.size === 0) {
+-    state.byOwner.delete(key);
++  return true;
++}
++
++function removeAttachment(key: string, attachment: RequesterFinalAttachment): void {
++  if (unindexAttachment(state.byOwner, key, attachment)) {
++    unindexAttachment(state.byTurn, attachment.requesterTurnRunId, attachment);
++    unindexAttachment(state.byTranscript, attachment.requesterSessionId, attachment);
++    settleAttachment(attachment);
+   }
+-  settleAttachment(attachment);
+ }
+ 
+ function getOwnerAttachments(key: string): Set<RequesterFinalAttachment> | undefined {
+@@ -105,13 +136,18 @@ function getCurrentAttachment(
+ ): RequesterFinalAttachment | undefined {
+   const key = ownerKey(params.requesterAgentId, params.requesterSessionKey);
+   const runIds = params.batchRunIds?.toSorted();
+-  const matches = Array.from(getOwnerAttachments(key) ?? []).filter((attachment) => {
++  const owners = getOwnerAttachments(key);
++  const candidates =
++    params.requesterTurnRunId === undefined ? owners : state.byTurn.get(params.requesterTurnRunId);
++  const transcript =
++    params.requesterSessionId === undefined
++      ? owners
++      : state.byTranscript.get(params.requesterSessionId);
++  const matches = Array.from(candidates ?? []).filter((attachment) => {
+     const batch = attachment.batch;
+     return (
+-      (params.requesterTurnRunId === undefined ||
+-        attachment.requesterTurnRunId === params.requesterTurnRunId) &&
+-      (params.requesterSessionId === undefined ||
+-        attachment.requesterSessionId === params.requesterSessionId) &&
++      owners?.has(attachment) &&
++      transcript?.has(attachment) &&
+       (params.rearmGeneration === undefined || batch?.rearmGeneration === params.rearmGeneration) &&
+       (runIds === undefined ||
+         (batch &&
+@@ -151,16 +187,15 @@ export function registerRequesterFinalAttachment(
+     onSettled: params.onSettled,
+     primary: params.primary,
+   };
+-  const attachments = getOwnerAttachments(key) ?? new Set<RequesterFinalAttachment>();
+-  const previous = Array.from(attachments);
+-  attachments.add(attachment);
+-  state.byOwner.set(key, attachments);
++  const owners = getOwnerAttachments(key);
++  const previous = Array.from(state.byTurn.get(params.requesterTurnRunId) ?? []).filter((item) =>
++    owners?.has(item),
++  );
++  indexAttachment(state.byOwner, key, attachment);
++  indexAttachment(state.byTurn, params.requesterTurnRunId, attachment);
++  indexAttachment(state.byTranscript, params.requesterSessionId, attachment);
+   for (const existing of previous) {
+-    // A foreground turn cannot absorb another turn's durable yielded cohort.
+-    // Replace only duplicate ownership of this exact turn, including before yield.
+-    if (existing.requesterTurnRunId === params.requesterTurnRunId) {
+-      removeAttachment(key, existing);
+-    }
++    removeAttachment(key, existing);
+   }
+   // A quiet yielded owner may never be read again. Retire its exact attachment
+   // at the deadline so callers release their provider/call lifetime handles.
+@@ -212,7 +247,9 @@ export function transferRequesterFinalAttachment(
+     return false;
+   }
+   // Keep this batch until its successor either finishes or durably promotes the next one.
++  unindexAttachment(state.byTurn, attachment.requesterTurnRunId, attachment);
+   attachment.requesterTurnRunId = requesterTurnRunId;
++  indexAttachment(state.byTurn, requesterTurnRunId, attachment);
+   return true;
+ }
+ 
+@@ -283,7 +320,7 @@ export function prepareRequesterFinalAttachmentDelivery(
+     }
+     if (
+       getCurrentAttachment(params, true) !== attachment ||
+-      attachment.requesterTurnRunId !== turn ||
++      !state.byTurn.get(turn)?.has(attachment) ||
+       attachment.batch !== batch
+     ) {
+       return "missing";
+diff --git a/src/auto-reply/reply/queue/discord-attachment-review.ts b/src/auto-reply/reply/queue/discord-attachment-review.ts
+index 20e9bdf080a8e921db1bd2f97abf52d2c1e62634..5dda99366e9ec3da09650df4570e40651c550870 100644
+--- a/src/auto-reply/reply/queue/discord-attachment-review.ts
++++ b/src/auto-reply/reply/queue/discord-attachment-review.ts
+@@ -39,7 +39,7 @@ export function createChannelUserTurnTranscriptRecorder(
+     return recorder;
+   }
+   const requestRegistry = getPluginRuntimeGatewayRequestScope()?.pluginRegistry;
+-  const generation = getPluginRuntimeGenerationRegistry();
++  const generationRegistry = getPluginRuntimeGenerationRegistry();
+   const approvedOnly = hasGlobalHooks("before_message_write");
+   const owner = getUserTurnTranscriptAdmissionOwner(recorder)!;
+   const pendingMessage = recorder.getPendingInputMessage;
+@@ -48,9 +48,9 @@ export function createChannelUserTurnTranscriptRecorder(
+     if (
+       pendingConsumed?.() ||
+       (requestRegistry && isPluginRegistryRetired(requestRegistry)) ||
+-      (generation && isPluginRegistryRetired(generation)) ||
++      (generationRegistry && isPluginRegistryRetired(generationRegistry)) ||
+       requestRegistry !== getPluginRuntimeGatewayRequestScope()?.pluginRegistry ||
+-      generation !== getPluginRuntimeGenerationRegistry() ||
++      generationRegistry !== getPluginRuntimeGenerationRegistry() ||
+       hasOtherAdmissionHook()
+     ) {
+       return undefined;
+@@ -74,6 +74,7 @@ function conversationKey(run: FollowupRun): string {
+     resolveFollowupReplyDeliveryKey({ ...run, originatingReplyToId: undefined }),
+     run.originatingChatId,
+     run.run.agentId,
++    run.run.sessionId,
+     run.run.runtimePolicySessionKey ?? run.run.sessionKey,
+     run.run.chatType,
+     run.run.groupId,
+@@ -145,7 +146,6 @@ export function createDiscordAttachmentReview(key: string, original: FollowupRun
+         later.messageId &&
+         isPhysicalDiscordInput(later) &&
+         BigInt(later.messageId) > BigInt(original.messageId!) &&
+-        later.run.sessionId === original.run.sessionId &&
+         (!later.originatingReplyToId ||
+           later.originatingReplyToId === original.messageId ||
+           later.originatingReplyToId === original.originatingReplyToId) &&
+diff --git a/src/channels/turn/pending-delivery-notice.ts b/src/channels/turn/pending-delivery-notice.ts
+index 2721617665fd2bbab9fa51c6592a45a623c2142b..60d9411a1af2117a3bc03859f7ed88e8ce6cc041 100644
+--- a/src/channels/turn/pending-delivery-notice.ts
++++ b/src/channels/turn/pending-delivery-notice.ts
+@@ -1,5 +1,5 @@
+ import {
+-  getPendingDeliveryNotice,
++  getSessionPendingDeliveryNotice,
+   listPendingDeliveryNotices,
+   pendingDeliveryNoticeQueueId,
+   updatePendingDeliveryNotice,
+@@ -63,6 +63,14 @@ export async function deliverPendingDeliveryNotice(
+       // Start under the reader's FIFO admission: settlement cannot invalidate owed debt first.
+       read?.assertCurrent();
+       const idempotencyKey = pendingDeliveryNoticeQueueId(notice.intentId);
++      const owner = {
++        agentId: resolvedAgentId,
++        sessionKey,
++        storePath,
++        sessionId: entry.sessionId,
++        lifecycleRevision: entry.lifecycleRevision ?? null,
++        noticeCreatedAt: notice.createdAt,
++      };
+       const delivery = runtime
+         .sendNotice({
+           channel: context.channel,
+@@ -74,17 +82,10 @@ export async function deliverPendingDeliveryNotice(
+               ? INTERRUPTED_PREPARATION_NOTICE
+               : PENDING_DELIVERY_NOTICE,
+           idempotencyKey,
+-          pendingDeliveryNoticeOwner: {
+-            agentId: resolvedAgentId,
+-            sessionKey,
+-            storePath,
+-            sessionId: entry.sessionId,
+-            lifecycleRevision: entry.lifecycleRevision ?? null,
+-            noticeCreatedAt: notice.createdAt,
+-          },
++          pendingDeliveryNoticeOwner: owner,
+         })
+         .catch(() => undefined);
+-      return { entry, notice, idempotencyKey, delivery };
++      return { entry, notice, owner, idempotencyKey, delivery };
+     },
+     { ordered: true },
+   );
+@@ -127,14 +128,8 @@ export async function deliverPendingDeliveryNotice(
+   await updateSessionEntry(
+     { agentId: resolvedAgentId, sessionKey, storePath },
+     (current) => {
+-      const debt = getPendingDeliveryNotice(current.pendingDeliveryNotice, notice.intentId);
+-      if (
+-        current.sessionId !== entry.sessionId ||
+-        current.lifecycleRevision !== entry.lifecycleRevision ||
+-        !debt ||
+-        (debt.state !== "owed" && !(delivered && debt.state === "unresolved")) ||
+-        debt.createdAt !== notice.createdAt
+-      ) {
++      const debt = getSessionPendingDeliveryNotice(current, notice.intentId, pending.owner);
++      if (!debt || (debt.state !== "owed" && !(delivered && debt.state === "unresolved"))) {
+         return null;
+       }
+       return {
+diff --git a/src/commands/doctor/shared/session-entry-shape.ts b/src/commands/doctor/shared/session-entry-shape.ts
+index 5a0e62080b3fc786ba11b694658c03d6aee2fb56..055c04013a8027bc0880760bc1e0bff6b1e46265 100644
+--- a/src/commands/doctor/shared/session-entry-shape.ts
++++ b/src/commands/doctor/shared/session-entry-shape.ts
+@@ -11,6 +11,7 @@ import {
+   appendPendingDeliveryNotice,
+   getPendingDeliveryNotice,
+   listPendingFinalDeliveries,
++  pendingFinalSourceBelongsToEntry,
+   removeObservedPendingFinal,
+   updatePendingDeliveryNotice,
+ } from "../../../config/sessions/pending-final-delivery.js";
+@@ -25,6 +26,7 @@ import {
+   LEGACY_SESSION_PROVIDER_FIELDS,
+ } from "../../../config/sessions/session-entry-state-format.js";
+ import {
++  readLegacyStoppedFinalIds,
+   normalizeCount,
+   normalizeFallbackNotice,
+   normalizeMemoryFlush,
+@@ -142,9 +144,7 @@ export function inspectLegacyRestartTombstone(
+   const retiredIntentIds = boundCollection
+     ? finals.flatMap((record) =>
+         record.intentId &&
+-        (!record.source ||
+-          (record.source.sessionId === value.sessionId &&
+-            record.source.lifecycleRevision === value.lifecycleRevision)) &&
++        pendingFinalSourceBelongsToEntry(record, value) &&
+         sourceIds(record).length > 0 &&
+         sourceIds(record).every(ownsRun)
+           ? [record.intentId]
+@@ -209,30 +209,6 @@ export function inspectLegacyRestartTombstone(
+   };
+ }
+ 
+-function legacyStoppedFinalIds(entry: Record<string, unknown>): Set<string> {
+-  const ids = new Set<string>();
+-  if (
+-    typeof entry.sessionId !== "string" ||
+-    !Array.isArray(entry.restartRecoveryTerminalDeliveryEvidence)
+-  ) {
+-    return ids;
+-  }
+-  for (const evidence of entry.restartRecoveryTerminalDeliveryEvidence) {
+-    const stop =
+-      isRecord(evidence) && isRecord(evidence.operatorStop) ? evidence.operatorStop : undefined;
+-    if (stop?.sessionId !== entry.sessionId || stop.lifecycleRevision !== entry.lifecycleRevision) {
+-      continue;
+-    }
+-    for (const record of listPendingFinalDeliveries(normalizePendingFinalDelivery(stop.final))) {
+-      const id = record.intentId ?? record.legacyNoticeId;
+-      if (id) {
+-        ids.add(id);
+-      }
+-    }
+-  }
+-  return ids;
+-}
+-
+ /** Retire file-era activity metadata without reconstructing an execution. */
+ export function migrateLegacySessionRunOutcome(
+   input: Record<string, unknown>,
+@@ -240,7 +216,7 @@ export function migrateLegacySessionRunOutcome(
+   options: { preserveTerminalRestartCustody?: boolean } = {},
+ ): Record<string, unknown> {
+   let value = input;
+-  const stopped = legacyStoppedFinalIds(input);
++  const stopped = readLegacyStoppedFinalIds(input);
+   if (stopped.size && value.pendingDeliveryNotice) {
+     const observed = normalizePendingDeliveryNotice(input.pendingDeliveryNotice);
+     let notices = observed;
+diff --git a/src/config/sessions/pending-final-delivery.ts b/src/config/sessions/pending-final-delivery.ts
+index bd981cdee7c8da0b67cd217434a4b8ba5ba343d7..f4cc13fe420e92e714070d406b33b828e782eaba 100644
+--- a/src/config/sessions/pending-final-delivery.ts
++++ b/src/config/sessions/pending-final-delivery.ts
+@@ -40,6 +40,39 @@ export function getPendingFinalDelivery(
+     ? listPendingFinalDeliveries(state).find((record) => record.intentId === intentId)
+     : undefined;
+ }
++/** Resolve a queue marker only in the transcript that admitted this intent. */
++export function getSessionPendingFinalDelivery(
++  entry: SessionEntry | undefined,
++  completion: { sessionId: string; intentId: string },
++) {
++  return entry?.sessionId === completion.sessionId
++    ? getPendingFinalDelivery(entry.pendingFinalDelivery, completion.intentId)
++    : undefined;
++}
++
++/** The read snapshot also fences unversioned file-era rows inside the atomic patch. */
++export function clearObservedSessionFinalDelivery(
++  entry: SessionEntry | undefined,
++  expected: SessionEntry,
++  record: PendingFinalDeliveryRecord,
++  legacy: boolean,
++) {
++  if (
++    !entry ||
++    entry.sessionId !== expected.sessionId ||
++    entry.lifecycleRevision !== expected.lifecycleRevision
++  ) {
++    return null;
++  }
++  const state = entry.pendingFinalDelivery;
++  const owned = record.intentId ? getPendingFinalDelivery(state, record.intentId) : state;
++  if (!owned || (legacy && (owned.kind !== "transport-only" || owned.deliveries?.length))) {
++    return null;
++  }
++  const pendingFinalDelivery = removeObservedPendingFinal(state, record);
++  return pendingFinalDelivery === state ? null : { pendingFinalDelivery, updatedAt: Date.now() };
++}
++
+ export function appendPendingFinalDelivery(
+   state: PendingFinalDeliveryState | undefined,
+   record: PendingFinalDeliveryRecord,
+@@ -109,6 +142,18 @@ export function removeObservedPendingFinal(
+     : state;
+ }
+ 
++/** Check provenance on an authored final or preserved legacy Stop receipt before retiring any debt. */
++export function pendingFinalSourceBelongsToEntry(
++  record: PendingFinalDeliveryRecord,
++  entry: { sessionId?: unknown; lifecycleRevision?: unknown },
++) {
++  return (
++    !record.source ||
++    (record.source.sessionId === entry.sessionId &&
++      record.source.lifecycleRevision === entry.lifecycleRevision)
++  );
++}
++
+ /** Revoke exactly the outstanding deliveries owned by the stopped native run or its
+  * persisted source turn. A replacement generation or unrelated queued request keeps custody. */
+ export function stopPendingFinalDeliveries(
+@@ -119,11 +164,7 @@ export function stopPendingFinalDeliveries(
+   let { pendingFinalDelivery, pendingDeliveryNotice } = entry;
+   const records = listPendingFinalDeliveries(pendingFinalDelivery);
+   for (const record of records) {
+-    if (
+-      record.source &&
+-      (record.source.sessionId !== entry.sessionId ||
+-        record.source.lifecycleRevision !== entry.lifecycleRevision)
+-    ) {
++    if (!pendingFinalSourceBelongsToEntry(record, entry)) {
+       continue;
+     }
+     const matchesRun =
+@@ -174,6 +215,23 @@ export function getPendingDeliveryNotice(
+     ? listPendingDeliveryNotices(state).find((record) => record.intentId === intentId)
+     : undefined;
+ }
++/** A notice belongs to its exact transcript revision and creation, including legacy revision-less rows. */
++export function getSessionPendingDeliveryNotice(
++  entry: SessionEntry | undefined,
++  intentId: string,
++  source: { sessionId: string; lifecycleRevision: string | null; noticeCreatedAt: number },
++) {
++  if (
++    !entry ||
++    entry.sessionId !== source.sessionId ||
++    (entry.lifecycleRevision ?? null) !== source.lifecycleRevision
++  ) {
++    return undefined;
++  }
++  const notice = getPendingDeliveryNotice(entry.pendingDeliveryNotice, intentId);
++  return notice?.createdAt === source.noticeCreatedAt ? notice : undefined;
++}
++
+ export function appendPendingDeliveryNotice(
+   state: PendingDeliveryNoticeState | undefined,
+   notice: PendingDeliveryNoticeRecord,
+diff --git a/src/config/sessions/store-entry-shape.ts b/src/config/sessions/store-entry-shape.ts
+index 7c54d8e608f04d5abb4e380bc8d1336e968ec3de..9d46042a4900ed2058fc092628512066b16b2f2e 100644
+--- a/src/config/sessions/store-entry-shape.ts
++++ b/src/config/sessions/store-entry-shape.ts
+@@ -1,5 +1,5 @@
+ import { asNonNegativeFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+-import { isRecord } from "@openclaw/normalization-core/record-coerce";
++import { isRecord, readStringField } from "@openclaw/normalization-core/record-coerce";
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+ import {
+   normalizeSessionColorValue,
+@@ -12,6 +12,7 @@ import type {
+   PendingFinalDeliveryRecord,
+   PendingFinalDeliverySource,
+ } from "./pending-final-delivery-types.js";
++import { listPendingFinalDeliveries } from "./pending-final-delivery.js";
+ import { hasLegacySessionEntryState } from "./session-entry-state-format.js";
+ import { assertSupportedSessionStoreEntry } from "./supported-session-store.js";
+ import type { PendingTranscriptRepairState, SessionEntry } from "./types.js";
+@@ -424,3 +425,26 @@ export function normalizeCount(value: unknown): number | undefined {
+   const number = asNonNegativeFiniteNumber(value);
+   return number === undefined ? undefined : Math.floor(number);
+ }
++
++/** Decode operator Stop evidence only for the physical entry undergoing file-era migration. */
++export function readLegacyStoppedFinalIds(entry: Record<string, unknown>): Set<string> {
++  const ids = new Set<string>();
++  const sessionId = readStringField(entry, "sessionId");
++  if (sessionId === undefined || !Array.isArray(entry.restartRecoveryTerminalDeliveryEvidence)) {
++    return ids;
++  }
++  for (const evidence of entry.restartRecoveryTerminalDeliveryEvidence) {
++    const stop =
++      isRecord(evidence) && isRecord(evidence.operatorStop) ? evidence.operatorStop : undefined;
++    if (stop?.sessionId !== sessionId || stop.lifecycleRevision !== entry.lifecycleRevision) {
++      continue;
++    }
++    for (const record of listPendingFinalDeliveries(normalizePendingFinalDelivery(stop.final))) {
++      const id = record.intentId ?? record.legacyNoticeId;
++      if (id) {
++        ids.add(id);
++      }
++    }
++  }
++  return ids;
++}
+diff --git a/src/cron/isolated-agent/run-child-yield.ts b/src/cron/isolated-agent/run-child-yield.ts
+index 8adee615f657f6f73679bcb323342d367d4e2557..351127e072e75b4b46c9c8718981635934265593 100644
+--- a/src/cron/isolated-agent/run-child-yield.ts
++++ b/src/cron/isolated-agent/run-child-yield.ts
+@@ -9,7 +9,7 @@ import { SubagentAnnouncePreparationConflictError } from "../../agents/subagents
+ import { SUBAGENT_ENDED_REASON_KILLED } from "../../agents/subagents/registry/subagent-lifecycle-events.js";
+ import { subscribeSubagentRunChanges } from "../../agents/subagents/registry/subagent-registry-publication.js";
+ import type { SubagentRunRecord } from "../../agents/subagents/registry/subagent-registry.types.js";
+-import { latestSubagentRun } from "../../agents/subagents/registry/subagent-run-generation.js";
++import { recordLatestSubagentRun } from "../../agents/subagents/registry/subagent-run-generation.js";
+ import { isRequesterSettleMemberReady } from "../../agents/subagents/registry/subagent-run-liveness.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
+@@ -46,17 +46,27 @@ export async function waitForCronChildFindings(params: {
+     try {
+       const rows = await listDescendantRunsForRequester(params.sessionKey);
+       params.assertCurrent();
++      // The registry can return many runs for one chat. Partition by the recorded
++      // parent occurrence once; legacy rows still need an exact accepted child receipt.
++      const byOccurrence = Map.groupBy(rows, (row) => row.requesterTurnRunId || params.runId);
++      const latestByReceipt = new Map<string, SubagentRunRecord>();
++      for (const row of byOccurrence.get(params.runId) ?? []) {
++        if (
++          row.requesterSessionKey !== params.sessionKey ||
++          resolveSubagentRequesterAgentId(params.config, row) !== params.agentId
++        ) {
++          continue;
++        }
++        for (const id of new Set([row.runId, row.taskRunId])) {
++          const receipt = id && selected.get(id);
++          if (receipt && receipt.childSessionKey === row.childSessionKey) {
++            recordLatestSubagentRun(latestByReceipt, receipt.runId, row);
++          }
++        }
++      }
+       const current: SubagentRunRecord[] = [];
+       for (const receipt of selected.values()) {
+-        const latest = latestSubagentRun(
+-          rows,
+-          (row) =>
+-            (row.runId === receipt.runId || row.taskRunId === receipt.runId) &&
+-            row.childSessionKey === receipt.childSessionKey &&
+-            row.requesterSessionKey === params.sessionKey &&
+-            (!row.requesterTurnRunId || row.requesterTurnRunId === params.runId) &&
+-            resolveSubagentRequesterAgentId(params.config, row) === params.agentId,
+-        );
++        const latest = latestByReceipt.get(receipt.runId);
+         if (!latest) {
+           throw new Error("Scheduled child no longer belongs to the original occurrence");
+         }
+@@ -84,7 +94,7 @@ export async function waitForCronChildFindings(params: {
+             params.assertCurrent();
+             if (!stillCurrent()) {
+               throw new ScheduledChildFindingsChanged(
+-                "Scheduled child findings changed before the parent resumed",
++                "Scheduled child findings lost their source during parent resumption",
+               );
+             }
+           },
+diff --git a/src/infra/agent-event-execution-activity.ts b/src/infra/agent-event-execution-activity.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..85e1eab07d080ca3de93adc42b95dde5979a67b8
+--- /dev/null
++++ b/src/infra/agent-event-execution-activity.ts
+@@ -0,0 +1,116 @@
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
++import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
++import type { AgentEventPayload } from "./agent-events.types.js";
++import type { AgentRunContext } from "./agent-run-registry.types.js";
++
++// Preserve the former activity window and the native worker identifier bound.
++const MAX_EXECUTION_ACTIVITY_ITEMS = 64;
++const MAX_EXECUTION_ACTIVITY_ID_LENGTH = 256;
++const MAX_EXECUTION_TOOL_NAME_LENGTH = 120;
++
++function activityId(value: unknown): string | undefined {
++  if (typeof value !== "string") {
++    return undefined;
++  }
++  const id = value.trim();
++  return id && id.length <= MAX_EXECUTION_ACTIVITY_ID_LENGTH ? id : undefined;
++}
++
++/** Project admitted activity into the producer's current context. */
++export function recordAgentExecutionActivity(
++  context: AgentRunContext,
++  event: Omit<AgentEventPayload, "seq" | "ts">,
++): void {
++  const { stream, data } = event;
++  if (stream === "lifecycle" && (data.phase === "end" || data.phase === "error")) {
++    context.executionActivity = undefined;
++    return;
++  }
++  const approval = stream === "execution" && isRecord(data.approval) ? data.approval : undefined;
++  const approvalId = activityId(
++    approval?.id ?? (stream === "lifecycle" ? data.approvalId : undefined),
++  );
++  const approvalState =
++    approval?.state ??
++    (data.phase === "waiting-approval"
++      ? "pending"
++      : data.phase === "approval-resolved"
++        ? "resolved"
++        : undefined);
++  if (approvalId && (approvalState === "pending" || approvalState === "resolved")) {
++    const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
++    if (approvalState === "pending" && !activity.pendingApprovalIds.includes(approvalId)) {
++      if (activity.pendingApprovalIds.length < MAX_EXECUTION_ACTIVITY_ITEMS) {
++        activity.pendingApprovalIds.push(approvalId);
++      } else {
++        // Unrepresented approvals cannot be mistaken for a fully resumed run.
++        activity.approvalOverflow = true;
++      }
++    } else if (approvalState === "resolved") {
++      activity.pendingApprovalIds = activity.pendingApprovalIds.filter((id) => id !== approvalId);
++    }
++    return;
++  }
++  if (
++    stream === "execution" &&
++    (data.state === "running" || data.state === "waiting" || data.state === "unknown")
++  ) {
++    const sourceId = activityId(data.sourceId);
++    const previous = context.executionActivity?.execution;
++    if (data.invalidate === true && (!sourceId || previous?.sourceId !== sourceId)) {
++      return;
++    }
++    const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
++    const id = activityId(data.executionId);
++    if (
++      data.state === "unknown" ||
++      (sourceId && previous?.sourceId !== sourceId) ||
++      (id && previous?.id !== id)
++    ) {
++      activity.tools = [];
++    }
++    const kind = isRecord(data.wait) ? data.wait.kind : undefined;
++    const wait =
++      kind === "approval" ||
++      kind === "user_input" ||
++      kind === "agent_messages" ||
++      kind === "children"
++        ? kind
++        : "external";
++    activity.execution = {
++      state: data.state,
++      sourceId: sourceId ?? previous?.sourceId,
++      id: id ?? previous?.id,
++      ...(data.state === "waiting" ? { wait } : {}),
++    };
++    return;
++  }
++  if (stream !== "tool") {
++    return;
++  }
++  const toolCallId = activityId(data.toolCallId);
++  if (!toolCallId) {
++    return;
++  }
++  const existing = context.executionActivity;
++  if (data.phase === "result" || data.phase === "end") {
++    if (existing) {
++      existing.tools = existing.tools.filter((tool) => tool.id !== toolCallId);
++    }
++    return;
++  }
++  if (data.phase !== "start" || typeof data.name !== "string" || !data.name.trim()) {
++    return;
++  }
++  const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
++  const tool = {
++    id: toolCallId,
++    name: truncateUtf16Safe(data.name.trim(), MAX_EXECUTION_TOOL_NAME_LENGTH),
++  };
++  const index = activity.tools.findIndex((current) => current.id === toolCallId);
++  if (index >= 0) {
++    activity.tools[index] = tool;
++  } else if (activity.tools.length < MAX_EXECUTION_ACTIVITY_ITEMS) {
++    activity.tools.push(tool);
++  }
++}
+diff --git a/src/infra/agent-events.ts b/src/infra/agent-events.ts
+index 4b04c9014ad7b3af623826a9276f0933f0dfc881..afc951da3b5b395f24503f9be1f2b1fd68d32179 100644
+--- a/src/infra/agent-events.ts
++++ b/src/infra/agent-events.ts
+@@ -1,8 +1,7 @@
+ import { isDefinitiveRunLifecycle } from "@openclaw/normalization-core/agent-run-terminal-outcome";
+-import { isRecord } from "@openclaw/normalization-core/record-coerce";
+-import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+ import { notifyListeners, registerListener } from "../shared/listeners.js";
++import { recordAgentExecutionActivity } from "./agent-event-execution-activity.js";
+ import {
+   getAgentEventExecutionContext,
+   recordAgentEventRouting,
+@@ -225,17 +224,46 @@ export function rotateAgentEventLifecycleGeneration(): string {
+   return lifecycleGeneration;
+ }
+ 
+-// Preserve the former activity window and the native worker identifier bound.
+-const MAX_EXECUTION_ACTIVITY_ITEMS = 64;
+-const MAX_EXECUTION_ACTIVITY_ID_LENGTH = 256;
+-const MAX_EXECUTION_TOOL_NAME_LENGTH = 120;
++type EventAddress = Pick<AgentEventPayload, "agentId" | "sessionKey" | "sessionId">;
+ 
+-function activityId(value: unknown): string | undefined {
+-  if (typeof value !== "string") {
+-    return undefined;
+-  }
+-  const id = value.trim();
+-  return id && id.length <= MAX_EXECUTION_ACTIVITY_ID_LENGTH ? id : undefined;
++function conflictsWithEventAddress(event: EventAddress, address: EventAddress) {
++  return (
++    (event.agentId !== undefined &&
++      address.agentId !== undefined &&
++      event.agentId !== address.agentId) ||
++    (event.sessionKey !== undefined &&
++      address.sessionKey !== undefined &&
++      event.sessionKey !== address.sessionKey) ||
++    (event.sessionId !== undefined &&
++      address.sessionId !== undefined &&
++      event.sessionId !== address.sessionId)
++  );
++}
++
++/** Read the actual producer behind a run subscription; a visible event may omit its private routing. */
++export function captureAgentRunCheckpointSource(runId: string, target: Required<EventAddress>) {
++  const lifecycle = captureAgentRunLifecycleGeneration(runId);
++  const address = {
++    agentId: target.agentId,
++    sessionKey: target.sessionKey,
++    sessionId: target.sessionId,
++  };
++  return (event: AgentEventPayload) => {
++    const owner = getAgentRunContext(runId);
++    return Boolean(
++      owner?.agentId &&
++      getAgentRunContext(event.runId) === owner &&
++      owner.sessionKey &&
++      owner.sessionId &&
++      owner.lifecycleGeneration &&
++      event.lifecycleGeneration &&
++      isAgentEventLifecycleGenerationCurrent(lifecycle) &&
++      isAgentEventLifecycleGenerationCurrent(owner.lifecycleGeneration) &&
++      isAgentEventLifecycleGenerationCurrent(event.lifecycleGeneration) &&
++      !conflictsWithEventAddress(owner, address) &&
++      !conflictsWithEventAddress(event, address),
++    );
++  };
+ }
+ 
+ function recordExecutionActivity(
+@@ -243,103 +271,14 @@ function recordExecutionActivity(
+   event: Omit<AgentEventPayload, "seq" | "ts">,
+ ): void {
+   if (
+-    (event.sessionKey && context.sessionKey && event.sessionKey !== context.sessionKey) ||
+-    (event.sessionId && context.sessionId && event.sessionId !== context.sessionId)
++    conflictsWithEventAddress(
++      { sessionKey: event.sessionKey || undefined, sessionId: event.sessionId || undefined },
++      { sessionKey: context.sessionKey || undefined, sessionId: context.sessionId || undefined },
++    )
+   ) {
+     return;
+   }
+-  const { stream, data } = event;
+-  if (stream === "lifecycle" && (data.phase === "end" || data.phase === "error")) {
+-    context.executionActivity = undefined;
+-    return;
+-  }
+-  const approval = stream === "execution" && isRecord(data.approval) ? data.approval : undefined;
+-  const approvalId = activityId(
+-    approval?.id ?? (stream === "lifecycle" ? data.approvalId : undefined),
+-  );
+-  const approvalState =
+-    approval?.state ??
+-    (data.phase === "waiting-approval"
+-      ? "pending"
+-      : data.phase === "approval-resolved"
+-        ? "resolved"
+-        : undefined);
+-  if (approvalId && (approvalState === "pending" || approvalState === "resolved")) {
+-    const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
+-    if (approvalState === "pending" && !activity.pendingApprovalIds.includes(approvalId)) {
+-      if (activity.pendingApprovalIds.length < MAX_EXECUTION_ACTIVITY_ITEMS) {
+-        activity.pendingApprovalIds.push(approvalId);
+-      } else {
+-        // Unrepresented approvals cannot be mistaken for a fully resumed run.
+-        activity.approvalOverflow = true;
+-      }
+-    } else if (approvalState === "resolved") {
+-      activity.pendingApprovalIds = activity.pendingApprovalIds.filter((id) => id !== approvalId);
+-    }
+-    return;
+-  }
+-  if (
+-    stream === "execution" &&
+-    (data.state === "running" || data.state === "waiting" || data.state === "unknown")
+-  ) {
+-    const sourceId = activityId(data.sourceId);
+-    const previous = context.executionActivity?.execution;
+-    if (data.invalidate === true && (!sourceId || previous?.sourceId !== sourceId)) {
+-      return;
+-    }
+-    const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
+-    const id = activityId(data.executionId);
+-    if (
+-      data.state === "unknown" ||
+-      (sourceId && previous?.sourceId !== sourceId) ||
+-      (id && previous?.id !== id)
+-    ) {
+-      activity.tools = [];
+-    }
+-    const kind = isRecord(data.wait) ? data.wait.kind : undefined;
+-    const wait =
+-      kind === "approval" ||
+-      kind === "user_input" ||
+-      kind === "agent_messages" ||
+-      kind === "children"
+-        ? kind
+-        : "external";
+-    activity.execution = {
+-      state: data.state,
+-      sourceId: sourceId ?? previous?.sourceId,
+-      id: id ?? previous?.id,
+-      ...(data.state === "waiting" ? { wait } : {}),
+-    };
+-    return;
+-  }
+-  if (stream !== "tool") {
+-    return;
+-  }
+-  const toolCallId = activityId(data.toolCallId);
+-  if (!toolCallId) {
+-    return;
+-  }
+-  const existing = context.executionActivity;
+-  if (data.phase === "result" || data.phase === "end") {
+-    if (existing) {
+-      existing.tools = existing.tools.filter((tool) => tool.id !== toolCallId);
+-    }
+-    return;
+-  }
+-  if (data.phase !== "start" || typeof data.name !== "string" || !data.name.trim()) {
+-    return;
+-  }
+-  const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
+-  const tool = {
+-    id: toolCallId,
+-    name: truncateUtf16Safe(data.name.trim(), MAX_EXECUTION_TOOL_NAME_LENGTH),
+-  };
+-  const index = activity.tools.findIndex((current) => current.id === toolCallId);
+-  if (index >= 0) {
+-    activity.tools[index] = tool;
+-  } else if (activity.tools.length < MAX_EXECUTION_ACTIVITY_ITEMS) {
+-    activity.tools.push(tool);
+-  }
++  recordAgentExecutionActivity(context, event);
+ }
+ 
+ function resolveAgentEventRouting(
+diff --git a/src/infra/outbound/pending-final-dispatch.ts b/src/infra/outbound/pending-final-dispatch.ts
+index 37861a9ee42283d1e1c1a1bd8083886ac9ac9ab5..a8b93771fe0be3e07ff3f06ed354b198a5fd2113 100644
+--- a/src/infra/outbound/pending-final-dispatch.ts
++++ b/src/infra/outbound/pending-final-dispatch.ts
+@@ -1,6 +1,7 @@
++import { isDeepStrictEqual } from "node:util";
+ import { resolveChannelDefaultAccountId } from "../../channels/plugins/helpers.js";
+ import {
+-  getPendingFinalDelivery,
++  getSessionPendingFinalDelivery,
+   pendingDeliveryNoticeIntentId,
+ } from "../../config/sessions/pending-final-delivery.js";
+ import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
+@@ -23,13 +24,18 @@ type Completion = Extract<DurableDeliveryCompletion, { kind: "pending-final" }>;
+ type Dispatch = () => Promise<void>;
+ 
+ // The callback is never serialized. After recovery, unknown sends require receipt reconciliation.
++function dispatchOwner(completion: Completion) {
++  const { agentId, storePath, sessionKey, sessionId, intentId, deliveryId } = completion;
++  return { agentId, storePath, sessionKey, sessionId, intentId, deliveryId };
++}
++
+ const claims = resolveGlobalSingleton(
+   Symbol.for("openclaw.pendingFinalDirectDispatchClaims"),
+-  () => new WeakMap<Dispatch, Completion>(),
++  () => new WeakMap<Dispatch, ReturnType<typeof dispatchOwner>>(),
+ );
+ 
+ export function recordPendingFinalDispatchClaim(dispatch: Dispatch, completion: Completion): void {
+-  claims.set(dispatch, completion);
++  claims.set(dispatch, dispatchOwner(completion));
+ }
+ 
+ function routeKey(route: DeliveryContext, defaultAccountId?: string) {
+@@ -69,10 +75,7 @@ export async function assertPendingFinalAdmissionDestination(
+       if (!read.ok) {
+         throw read.error;
+       }
+-      const source =
+-        read.value?.sessionId === completion.sessionId
+-          ? getPendingFinalDelivery(read.value.pendingFinalDelivery, completion.intentId)?.context
+-          : undefined;
++      const source = getSessionPendingFinalDelivery(read.value, completion)?.context;
+       // Completed intents can still reconcile from their durable receipt after the session marker is cleared.
+       if (!source) {
+         return;
+@@ -116,10 +119,7 @@ export async function preparePendingFinalDispatch(
+   };
+   const expectedRoute = destination && routeKey(destination, defaultAccountId);
+   const readPart = (entry: SessionEntry | undefined) => {
+-    if (entry?.sessionId !== completion.sessionId) {
+-      return undefined;
+-    }
+-    const record = getPendingFinalDelivery(entry.pendingFinalDelivery, completion.intentId);
++    const record = getSessionPendingFinalDelivery(entry, completion);
+     const part = record?.deliveries?.find((item) => item.id === completion.deliveryId);
+     const sourceRoute = record?.context && routeKey(record.context, defaultAccountId);
+     if (
+@@ -139,16 +139,10 @@ export async function preparePendingFinalDispatch(
+       if (state === "prepared" || state === "queued") {
+         return;
+       }
+-      const claim = dispatch && claims.get(dispatch);
+       if (
+         state === "unknown" &&
+-        claim &&
+-        claim.agentId === completion.agentId &&
+-        claim.storePath === completion.storePath &&
+-        claim.sessionKey === completion.sessionKey &&
+-        claim.sessionId === completion.sessionId &&
+-        claim.intentId === completion.intentId &&
+-        claim.deliveryId === completion.deliveryId
++        dispatch &&
++        isDeepStrictEqual(claims.get(dispatch), dispatchOwner(completion))
+       ) {
+         return;
+       }
+diff --git a/src/infra/outbound/pending-notice-dispatch.ts b/src/infra/outbound/pending-notice-dispatch.ts
+index 92f81c987a9dd42f854a05ee9b94057482a72994..a0bd282751789bb811b3bf1ebb2622f0deb4491c 100644
+--- a/src/infra/outbound/pending-notice-dispatch.ts
++++ b/src/infra/outbound/pending-notice-dispatch.ts
+@@ -1,5 +1,5 @@
+ import type { PendingDeliveryNoticeOwner } from "../../config/sessions/pending-final-delivery-types.js";
+-import { getPendingDeliveryNotice } from "../../config/sessions/pending-final-delivery.js";
++import { getSessionPendingDeliveryNotice } from "../../config/sessions/pending-final-delivery.js";
+ import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
+ import { deliveryContextKey, type DeliveryContext } from "../../utils/delivery-context.shared.js";
+ import { PlatformMessageNotDispatchedError } from "./deliver-types.js";
+@@ -26,13 +26,9 @@ export async function preparePendingNoticeDispatch(params: {
+   }
+   const destination = deliveryContextKey(params.destination);
+   const matches = (entry: SessionEntry | undefined) => {
+-    const notice = getPendingDeliveryNotice(entry?.pendingDeliveryNotice, intentId);
++    const notice = getSessionPendingDeliveryNotice(entry, intentId, owner);
+     return Boolean(
+-      entry &&
+-      entry.sessionId === owner.sessionId &&
+-      (entry.lifecycleRevision ?? null) === owner.lifecycleRevision &&
+       notice?.state === "owed" &&
+-      notice.createdAt === owner.noticeCreatedAt &&
+       deliveryContextKey({
+         ...notice.context,
+         accountId: notice.context.accountId ?? params.defaultAccountId,
+diff --git a/src/infra/outbound/reviewed-attachment-receipt.ts b/src/infra/outbound/reviewed-attachment-receipt.ts
+index dd65b971aceff6f4690c3f2d4584d77cc539aadf..b8e360acd3672deab02908313115f4d1fc20a250 100644
+--- a/src/infra/outbound/reviewed-attachment-receipt.ts
++++ b/src/infra/outbound/reviewed-attachment-receipt.ts
+@@ -1,4 +1,4 @@
+-import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
++import { asNullableRecord, readStringField } from "@openclaw/normalization-core/record-coerce";
+ 
+ /** The physical request whose validated correction preceded an attachment tool send. */
+ export type ReviewedAttachmentRequest = {
+@@ -34,13 +34,14 @@ export const UNKNOWN_ATTACHMENT_RETENTION = {
+ export function readUnknownAttachmentSend(value: unknown): UnknownAttachmentSend | undefined {
+   const row = asNullableRecord(value);
+   const source = asNullableRecord(row?.source);
++  const sessionId = readStringField(source, "sessionId");
+   if (
+     row?.outcome !== "unknown" ||
+     row.channel !== "discord" ||
+     typeof row.to !== "string" ||
+     typeof row.platformSendAttemptId !== "string" ||
+     typeof source?.sessionKey !== "string" ||
+-    typeof source.sessionId !== "string" ||
++    sessionId === undefined ||
+     typeof source.sourceTurnId !== "string" ||
+     typeof source.messageId !== "string" ||
+     typeof source.toolCallId !== "string" ||
+@@ -52,7 +53,7 @@ export function readUnknownAttachmentSend(value: unknown): UnknownAttachmentSend
+     outcome: "unknown",
+     source: {
+       sessionKey: source.sessionKey,
+-      sessionId: source.sessionId,
++      sessionId,
+       sourceTurnId: source.sourceTurnId,
+       messageId: source.messageId,
+       toolCallId: source.toolCallId,

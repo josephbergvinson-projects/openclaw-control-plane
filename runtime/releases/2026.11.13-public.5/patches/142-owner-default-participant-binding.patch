@@ -1,0 +1,126 @@
+diff --git a/src/agents/owner-permission-default.test.ts b/src/agents/owner-permission-default.test.ts
+index 788aadb9dfac5b1b7fa4897909dec9ae0d7479ca..faff49a74a32eda44c5e3d51dcc394b81130244f 100644
+--- a/src/agents/owner-permission-default.test.ts
++++ b/src/agents/owner-permission-default.test.ts
+@@ -98,6 +98,22 @@ describe("authenticated owner permission on an individual input", () => {
+         role === "operator.admin" ? "full" : undefined,
+       );
+     }
++    const wrongProfile = createPreparationRun({
++      currentInboundEventKind: "user_request",
++      run: { config, senderIsOwner: true },
++      operatorAuthority: operator("operator.admin"),
++      gatewayLocalUserIngress: prepareGatewayLocalUserIngress({
++        authenticatedUserExpected: true,
++        isLocalClient: true,
++        profile: { profileId: "other-person" },
++      }),
++    });
++    bindReplyOwnerPermission(wrongProfile, () => config);
++    expect(resolveReplyPermissionMode(wrongProfile.run)).toBeUndefined();
++    const swapped = channel();
++    swapped.run.senderId = "other-person";
++    bindReplyOwnerPermission(swapped, () => config);
++    expect(resolveReplyPermissionMode(swapped.run)).toBeUndefined();
+     const raw = createPreparationRun({
+       currentInboundEventKind: "user_request",
+       run: { config, senderIsOwner: true, senderId: "person" },
+diff --git a/src/agents/owner-permission-default.ts b/src/agents/owner-permission-default.ts
+index 30527823227570ab516e126ba14c9aceaf2b2f08..f9d9aeea95edc3cd19aa7bb137b325b69a1ae17f 100644
+--- a/src/agents/owner-permission-default.ts
++++ b/src/agents/owner-permission-default.ts
+@@ -8,11 +8,13 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { readGatewayLocalUserIngressFacts } from "../gateway/local-user-ingress.js";
+ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+ import { assertAdmittedRunOperatorAuthority } from "./admitted-run-context.js";
++import { isSharedGatewayOwnerRunAuthority } from "./harness/host-private-capabilities.js";
+ 
+ type PermissionMode = NonNullable<SessionEntry["permissionMode"]>;
+ type Input = Partial<
+   Pick<
+     FollowupRun["run"],
++    | "senderId"
+     | "agentId"
+     | "sessionId"
+     | "sessionKey"
+@@ -29,6 +31,7 @@ type Input = Partial<
+ type OwnerPermission = Readonly<{
+   mode: PermissionMode;
+   agentId: string;
++  senderId?: string;
+   sessionId: string;
+   sessionKey?: string;
+   assertCurrent: () => void;
+@@ -79,7 +82,10 @@ export function bindReplyOwnerPermission(
+   if (operatorAuthority) {
+     assertAdmittedRunOperatorAuthority(operatorAuthority);
+     operatorAuthority.assertCurrent();
+-    if (!operatorAuthority.scopes.includes("operator.admin")) {
++    if (
++      !operatorAuthority.scopes.includes("operator.admin") ||
++      (mode === "full" && operatorAuthority.rolePolicy?.sandboxRequired)
++    ) {
+       return;
+     }
+   }
+@@ -90,16 +96,25 @@ export function bindReplyOwnerPermission(
+     if (
+       !operatorAuthority ||
+       gateway.ingress.kind !== "gateway-client" ||
+-      gateway.ingress.state !== "present"
++      gateway.ingress.state !== "present" ||
++      (gateway.invoker?.state === "present"
++        ? gateway.invoker.kind !== "person" ||
++          gateway.invoker.rawPrincipalRef !== operatorAuthority.profileId
++        : !isSharedGatewayOwnerRunAuthority(operatorAuthority))
+     ) {
+       return;
+     }
+-  } else if (!assertChannelOwner || !owner?.isCurrent()) {
++  } else if (
++    !assertChannelOwner ||
++    owner?.channelPrincipal?.senderId !== run.senderId ||
++    !owner?.isCurrent()
++  ) {
+     return;
+   }
+   const grant: OwnerPermission = Object.freeze({
+     mode,
+     agentId: run.agentId,
++    senderId: run.senderId,
+     sessionId: run.sessionId,
+     sessionKey: run.sessionKey,
+     assertCurrent: () => {
+@@ -122,6 +137,7 @@ function capturedReplyOwnerPermission(input: Input): OwnerPermission | undefined
+     input.permissionMode ||
+     !isOwnerRequest(input) ||
+     input.agentId !== grant.agentId ||
++    input.senderId !== grant.senderId ||
+     input.sessionId !== grant.sessionId ||
+     input.sessionKey !== grant.sessionKey
+   ) {
+diff --git a/src/auto-reply/reply/reply-agent-turn-preparation.ts b/src/auto-reply/reply/reply-agent-turn-preparation.ts
+index 58a7bbf5fa10d3fb9fc9f129c6226afad2401944..51c2489f4e4d5694f60a4484a177396fcfaf155c 100644
+--- a/src/auto-reply/reply/reply-agent-turn-preparation.ts
++++ b/src/auto-reply/reply/reply-agent-turn-preparation.ts
+@@ -1,6 +1,7 @@
+ import crypto from "node:crypto";
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+ import { renderAgentHarnessPreflightUserMessage } from "../../agents/embedded-agent-helpers/user-facing-text.js";
++import { replyOwnerPermissionQueueMode } from "../../agents/owner-permission-default.js";
+ import { normalizeChatType } from "../../channels/chat-type.js";
+ import { prepareChildSessionPublication } from "../../channels/message-access/child-session-publication.js";
+ import { selectLiveRuntimeConfig } from "../../config/runtime-snapshot.js";
+@@ -346,7 +347,11 @@ export async function prepareReplyAgentTurn<TConfigured>(
+         admissionEntry ??
+         (initialEntry?.sessionId === operation.sessionId ? initialEntry : undefined);
+       // Settings written before a queued start take precedence over an input's owner preference.
+-      if (kind === "queued_followup" && activeEntry?.permissionMode && !run.permissionMode) {
++      if (
++        kind === "queued_followup" &&
++        activeEntry?.permissionMode &&
++        replyOwnerPermissionQueueMode(run)
++      ) {
+         run.permissionMode = activeEntry.permissionMode;
+       }
+       const goalContinuation = params.queued.goalContinuation;
