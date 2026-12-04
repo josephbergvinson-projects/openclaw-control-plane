@@ -255,7 +255,7 @@ index 5f4d4a17fb89..026802882c95 100644
      signal: (pid, signal) => {
        try {
 diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
-index b6b2d6161d96..558d6c3d204b 100644
+index b6b2d6161d96..b5a21a1fe30f 100644
 --- a/test/scripts/managed-child-process.darwin.test.ts
 +++ b/test/scripts/managed-child-process.darwin.test.ts
 @@ -348,6 +348,28 @@ print(json.dumps({'bytes':n,'errno':e,**({'pid':int.from_bytes(b.raw[12:16],'lit
@@ -514,21 +514,29 @@ index b6b2d6161d96..558d6c3d204b 100644
        const admission = path.join(directory, "admission");
        const ready = path.join(directory, "ready.json");
        const script = path.join(directory, "fork.py");
-@@ -1080,18 +1127,19 @@ else:
-         mode === "uncertain normal exit"
-           ? vi.spyOn(darwinSession, "loadDarwinProcessApi").mockReturnValue({
-               ...api,
+@@ -1072,36 +1119,45 @@ else:
+       );
+       const abort = new AbortController();
+       let child: ChildProcess | undefined;
+-      let closed: Promise<unknown> | undefined;
+       let leaf: DarwinProcessIdentity | undefined;
+       const api = loadDarwinProcessApi();
+       let firstCensus = true;
+-      const loader =
+-        mode === "uncertain normal exit"
+-          ? vi.spyOn(darwinSession, "loadDarwinProcessApi").mockReturnValue({
+-              ...api,
 -              census: (deadline, sid) => {
-+              census: (deadline, sid, mode) => {
-                 if (firstCensus) {
-                   firstCensus = false;
-                   throw new Error("Transient initial census uncertainty");
-                 }
+-                if (firstCensus) {
+-                  firstCensus = false;
+-                  throw new Error("Transient initial census uncertainty");
+-                }
 -                return api.census(deadline, sid);
-+                return api.census(deadline, sid, mode);
-               },
-             })
-           : undefined;
+-              },
+-            })
+-          : undefined;
++      let leaderGone = false;
++      const leaseWhileLeafSurvives: boolean[] = [];
        const command = runManagedCommand({
          bin: "/usr/bin/python3",
          args: ["-I", "-S", "-B", script, ready],
@@ -536,7 +544,38 @@ index b6b2d6161d96..558d6c3d204b 100644
          stdio: ["pipe", "pipe", "pipe"],
          localCheckAdmission: admission,
          requireProcessTreeExit: true,
-@@ -1118,6 +1166,7 @@ else:
++        darwinProcessApi: {
++          ...api,
++          identity: (pid, deadline) => {
++            const result = api.identity(pid, deadline);
++            if (mode === "abort" && leaf && abort.signal.aborted) {
++              if (pid === leaf.sid) {
++                leaderGone = result.state === "missing";
++              } else if (leaderGone && pid === leaf.pid && result.state === "live") {
++                leaseWhileLeafSurvives.push(fs.existsSync(path.join(admission, "owner.json")));
++              }
++            }
++            return result;
++          },
++          census: (deadline, sid, observation) => {
++            if (mode === "uncertain normal exit" && firstCensus) {
++              firstCensus = false;
++              throw new Error("Transient initial census uncertainty");
++            }
++            return api.census(deadline, sid, observation);
++          },
++        },
+         signal: abort.signal,
+         abortKillGraceMs: 1000,
+         cleanupDrainTimeoutMs: 2000,
+         timeoutMs: 8000,
+         onReady: (owned) => {
+           child = owned;
+-          closed = once(owned, "close");
+         },
+       }).catch((error: unknown) => error);
+       try {
+@@ -1118,38 +1174,53 @@ else:
          }
          leaf = observed.identity;
          expect(leaf.sid).toBe(child?.pid);
@@ -544,7 +583,19 @@ index b6b2d6161d96..558d6c3d204b 100644
          expect(leaf.pgid).toBe(leaf.pid);
          expect(leaf.pgid).not.toBe(child?.pid);
          if (mode === "abort") {
-@@ -1136,16 +1185,34 @@ else:
++          await expectRetainedAdmission(admission, owner);
+           abort.abort();
+-          await closed;
+-          expect(api.identity(leaf.pid).state).toBe("live");
+-          expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
+-          await expect(
+-            runManagedCommand({
+-              bin: process.execPath,
+-              args: ["-e", "throw new Error('competitor must not start')"],
+-              localCheckAdmission: admission,
+-            }),
+-          ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
+         } else {
            child?.stdin?.end("exit\n");
          }
          const outcome = await command;
@@ -553,6 +604,12 @@ index b6b2d6161d96..558d6c3d204b 100644
 -            ? { code: "ABORT_ERR" }
 -            : { code: "EPROCESSGROUP_CLEANUP_FAILED", processTreeState: "terminated" },
 -        );
++        if (mode === "abort") {
++          // The observer can retire the leaf before JavaScript handles the
++          // leader's close event. Check the actual intervening live observations.
++          expect(leaseWhileLeafSurvives).toContain(true);
++          expect(leaseWhileLeafSurvives).not.toContain(false);
++        }
 +        const retained =
 +          mode === "uncertain normal exit" &&
 +          outcome instanceof Error &&
@@ -585,3 +642,7 @@ index b6b2d6161d96..558d6c3d204b 100644
        } finally {
          abort.abort();
          await command;
+-        loader?.mockRestore();
+         if (leaf) {
+           await retireOwnedFixture(leaf);
+         }
