@@ -1,0 +1,60 @@
+name: Verify Darwin custody at a bounded observation deadline
+on:
+  push:
+    branches: [diagnostic/darwin-held-budget-contract]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - name: Reconstruct the source and its companion from the published packet
+        run: |
+          set -euo pipefail
+          npm install -g pnpm@12.15.0
+          src="$RUNNER_TEMP/openclaw"
+          git clone --depth 1 -b v2026.11.13 https://github.com/openclaw/openclaw.git "$src"
+          python3 scripts/reconstruct_runtime.py "$src" --package-dir runtime/releases/2026.11.13-public.13 --apply --native-distribution --native-companion
+          git -C "$src" -c user.name='Release verification' -c user.email='reference-verification@users.noreply.github.com' -c core.hooksPath=/dev/null commit -qm 'Reconstruct published source'
+          (cd "$src" && pnpm install --frozen-lockfile)
+      - name: Exercise the same bounded native timeout with both test fixtures
+        working-directory: ${{ runner.temp }}/openclaw
+        shell: bash
+        run: |
+          set -euo pipefail
+          for fixture in original corrected; do
+            git restore scripts/lib/managed-darwin-session.mts test/scripts/managed-child-process.darwin.test.ts
+            if [[ "$fixture" == corrected ]]; then
+              git apply "$GITHUB_WORKSPACE/scripts/diagnostics/darwin-budget-contract.patch"
+            fi
+            python3 "$GITHUB_WORKSPACE/scripts/diagnostics/hold-confirmation-read.py"
+            log="$RUNNER_TEMP/$fixture.log"
+            result=0
+            pnpm exec vitest run --maxWorkers 1 test/scripts/managed-child-process.darwin.test.ts -t 'held zombie \(first census unavailable=true' > "$log" 2>&1 || result=$?
+            cat "$log"
+            grep -F 'CONFIRMATION_NATIVE_TIMEOUT {"firstEmptyComplete":true' "$log"
+            grep -F 'HELD_REGRESSION_EFFECTS {"managedAbsent":true,"foreignParentLive":true,"foreignTerminalIntact":true,"retainedExclusive":true}' "$log"
+            grep -F 'HELD_REGRESSION_REAP {"parentAbsent":true,"childAbsent":true}' "$log"
+            if [[ "$fixture" == original ]]; then
+              [[ "$result" == 1 ]]
+              grep -F 'EPROCESSGROUP_CLEANUP_FAILED' "$log"
+            else
+              [[ "$result" == 0 ]]
+            fi
+          done
+      - name: Verify the normal native observer and both unconditional deadline cases
+        working-directory: ${{ runner.temp }}/openclaw
+        run: |
+          set -euo pipefail
+          git restore scripts/lib/managed-darwin-session.mts test/scripts/managed-child-process.darwin.test.ts
+          git apply "$GITHUB_WORKSPACE/scripts/diagnostics/darwin-budget-contract.patch"
+          test "$(git diff --name-only)" = test/scripts/managed-child-process.darwin.test.ts
+          pnpm test:serial test/scripts/managed-child-process.darwin.test.ts test/scripts/fixture-lifetime.test.ts
