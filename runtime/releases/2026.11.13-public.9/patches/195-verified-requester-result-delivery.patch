@@ -1,0 +1,103 @@
+diff --git a/src/plugins/tool-verified-requester.test-support.ts b/src/plugins/tool-verified-requester.test-support.ts
+index 0d7fcbe92db58a6598ac82fec7eaef8e6d047a35..0eaa43a732cc75e1a7f573ff3522c406a04fb32c 100644
+--- a/src/plugins/tool-verified-requester.test-support.ts
++++ b/src/plugins/tool-verified-requester.test-support.ts
+@@ -18,6 +18,7 @@ export function makeVerifiedRequesterTool(
+   expectedProfileId: string,
+   read: (assertCurrent: () => void) => Promise<string>,
+   optIn = true,
++  afterRead?: () => Promise<void>,
+ ) {
+   const b = createTestPluginRegistry(createPluginRuntimeMock());
+   const record = createPluginRecord({
+@@ -40,6 +41,7 @@ export function makeVerifiedRequesterTool(
+           async execute() {
+             assert(check);
+             const value = await check(expectedProfileId, read);
++            await afterRead?.();
+             return { content: [{ type: "text" as const, text: value }], details: {} };
+           },
+         };
+diff --git a/src/plugins/tool-verified-requester.test.ts b/src/plugins/tool-verified-requester.test.ts
+index 7f423b2ee1e539d59b376687fde668ec9658104a..fdfe1da63289e24c0b79f2f1d454d0e85bdcc551 100644
+--- a/src/plugins/tool-verified-requester.test.ts
++++ b/src/plugins/tool-verified-requester.test.ts
+@@ -121,6 +121,20 @@ it("discards a pending result when the original link is revoked and closes retai
+   });
+ });
+ 
++it("rechecks the original subject at outer tool return after a plugin finishes its verified callback", async () => {
++  let current = true;
++  await withGatewayToolCallerIdentity(directTurn({ isCurrent: () => current }), async () => {
++    const read = vi.fn(async () => "discarded after return");
++    const { tool } = makeVerifiedRequesterTool(subject, read, true, async () => {
++      current = false;
++    });
++    await expect(tool.execute("post-read", {})).rejects.toThrow(
++      /^Verified requester unavailable for this tool invocation\.$/,
++    );
++    expect(read).toHaveBeenCalledOnce();
++  });
++});
++
+ it("discards a response if a second personal participant steers during the read", async () => {
+   const person = (profileId: string) =>
+     createAdmittedRunOperatorAuthority({
+diff --git a/src/plugins/tool-verified-requester.ts b/src/plugins/tool-verified-requester.ts
+index 7406ee42bfae4c5aff414eb3036e5aad4587274e..fcaa7047feed571b5bfdf83386f0ff287d2f1d16 100644
+--- a/src/plugins/tool-verified-requester.ts
++++ b/src/plugins/tool-verified-requester.ts
+@@ -9,7 +9,7 @@ import { readAdmittedChannelRequester } from "../auto-reply/requester-profile.js
+ import { normalizeAccountId } from "../routing/account-id.js";
+ import type { OpenClawPluginToolContext } from "./tool-types.js";
+ 
+-type Invocation = { owner: () => void; active: boolean };
++type Invocation = { owner: () => void; active: boolean; checks: Array<() => void> };
+ const invocations = new AsyncLocalStorage<Invocation>();
+ 
+ /** Only execute enters this scope. A detached promise cannot extend the invocation. */
+@@ -17,9 +17,15 @@ export async function withVerifiedRequesterInvocation<T>(
+   owner: () => void,
+   execute: () => Promise<T>,
+ ) {
+-  const invocation = { owner, active: true };
++  const invocation: Invocation = { owner, active: true, checks: [] };
+   try {
+-    return await invocations.run(invocation, execute);
++    return await invocations.run(invocation, async () => {
++      const result = await execute();
++      for (const assertCurrent of invocation.checks) {
++        assertCurrent();
++      }
++      return result;
++    });
+   } finally {
+     invocation.active = false;
+   }
+@@ -76,8 +82,8 @@ export function createVerifiedRequesterCheck(
+     }
+     const assertCaller = captureGatewayToolCallerAssertion();
+     let reading = true;
+-    const assertCurrent = () => {
+-      if (!reading || !invocation.active || invocations.getStore() !== invocation) {
++    const assertSubject = () => {
++      if (!invocation.active || invocations.getStore() !== invocation) {
+         return unavailable();
+       }
+       try {
+@@ -97,8 +103,15 @@ export function createVerifiedRequesterCheck(
+         return unavailable();
+       }
+     };
++    const assertCurrent = () => {
++      if (!reading) {
++        return unavailable();
++      }
++      assertSubject();
++    };
+     try {
+       assertCurrent();
++      invocation.checks.push(assertSubject);
+       const result = await read(assertCurrent);
+       assertCurrent();
+       return result;

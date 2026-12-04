@@ -1,0 +1,235 @@
+diff --git a/src/auto-reply/reply/agent-runner-node-authority.test.ts b/src/auto-reply/reply/agent-runner-node-authority.test.ts
+index 1c7056328bfdbf10b6deed6d2638323d49355a5d..2daa666c1ec5b667d1ce49720ca028fb1ec8fd8c 100644
+--- a/src/auto-reply/reply/agent-runner-node-authority.test.ts
++++ b/src/auto-reply/reply/agent-runner-node-authority.test.ts
+@@ -16,6 +16,7 @@ import {
+   getExecuteAgentTurnForTest,
+   setupAgentRunnerExecutionTestState,
+ } from "./agent-runner-execution.test-support.js";
++import { allowFixturePlacement } from "./agent-runner-node-grant.test-support.js";
+ 
+ vi.mock("../../agents/agent-tools.js", () => ({
+   createOpenClawCodingTools: vi.fn(() => {
+@@ -50,6 +51,7 @@ describe("webchat admission to plugin node duplex authority", () => {
+       [
+         "full",
+         "owner-local-default",
++        "owner-local-bound",
+         "shared",
+         "workspace",
+         "raw",
+@@ -115,8 +117,9 @@ describe("webchat admission to plugin node duplex authority", () => {
+         sessionTarget,
+         unusedEnvironments,
+       } = fixture;
++      const ownerLocal = mode === "owner-local-default" || mode === "owner-local-bound";
+       await upsertSessionEntryCore(sessionTarget, {
+-        permissionMode: mode === "owner-local-default" ? undefined : "full",
++        permissionMode: ownerLocal ? undefined : "full",
+       });
+       await seedActivePlacement("remote-exec");
+       const workspace = {
+@@ -129,13 +132,28 @@ describe("webchat admission to plugin node duplex authority", () => {
+       const command =
+         mode === "unrelated-command" || mode === "expanded-descriptor" ? "demo.other" : "demo.read";
+       const requiredNodeCommands = mode === "missing-descriptor" ? undefined : ["demo.read"];
+-      const node = createNodeSession();
++      const pairingGeneration = "fixture-node-generation";
++      const node = createNodeSession({ pairingGeneration });
+       node.declaredCommands = ["demo.read", "demo.other"];
+       node.commands = [...node.declaredCommands];
+       const { context, invoke } = createContext({
+         nodeSession: node,
+         getRuntimeConfig: () => ({ gateway: { nodes: { commands: { allow: node.commands } } } }),
+       });
++      const existingGrant =
++        mode === "owner-local-bound"
++          ? await allowFixturePlacement({
++              context,
++              database: fixture.database,
++              environmentId: ENVIRONMENT_ID,
++              sessionId: SESSION_ID,
++              sessionKey: SESSION_KEY,
++              ownerEpoch: OWNER_EPOCH,
++              nodeId: node.nodeId,
++              pairingGeneration,
++            })
++          : undefined;
++      let grantedLaunches = 0;
+       let currentContext: GatewayRequestContext | undefined = context;
+       context.resolveGatewayContext = () => currentContext;
+       const registry = createEmptyPluginRegistry();
+@@ -167,6 +185,10 @@ describe("webchat admission to plugin node duplex authority", () => {
+         source: "fixture",
+         policy: {
+           commands: [...node.commands],
++          ...(existingGrant && {
++            classifyRisk: () => ({ level: "high" as const, family: "demo.read" }),
++            standingApproval: { kind: "placement" as const, scope: "demo.read-placement" },
++          }),
+           async handle(policy) {
+             await Promise.resolve();
+             if (phase === "policy") {
+@@ -179,6 +201,21 @@ describe("webchat admission to plugin node duplex authority", () => {
+             if (result) {
+               return result;
+             }
++            if (existingGrant) {
++              const approval = await policy.approvals?.request({
++                title: "Read the placement fixture",
++                description: "Read the disposable reference.",
++                allowedDecisions: ["allow-once", "allow-always", "deny"],
++              });
++              expect(approval).toEqual({ id: existingGrant.approvalId, decision: "allow-always" });
++              if (++grantedLaunches === 2) {
++                existingGrant.revokePlacement();
++              }
++              return await policy.invokeNode({
++                workspace,
++                params: { placement: workspace, authorization: "standing-grant" },
++              });
++            }
+             prompt();
+             return { ok: false, code: "APPROVAL_REQUIRED", message: "one-time approval required" };
+           },
+@@ -221,8 +258,18 @@ describe("webchat admission to plugin node duplex authority", () => {
+         registry,
+       );
+       context.getGatewayMethodRegistry = () => methodRegistry;
++      const sent = vi.fn();
+       invoke.mockImplementation(async (params) => {
++        if (params.authorizeDispatch && !(await params.authorizeDispatch())) {
++          return {
++            ok: false,
++            payload: null,
++            payloadJSON: null,
++            error: { code: "AUTHORIZATION_CLOSED", message: "placement authorization closed" },
++          };
++        }
+         expect(params?.isDispatchAuthorized?.()).toBe(true);
++        sent();
+         params?.onDispatchReady?.("fixture-invoke");
+         params?.onProgress?.(JSON.stringify({ v: 1, kind: "ready" }));
+         return { ok: true, payload: { launched: true } };
+@@ -289,6 +336,7 @@ describe("webchat admission to plugin node duplex authority", () => {
+               revoke = async () => {
+                 switch (mode) {
+                   case "owner-local-default":
++                  case "owner-local-bound":
+                   case "full":
+                   case "shared":
+                   case "workspace":
+@@ -374,6 +422,10 @@ describe("webchat admission to plugin node duplex authority", () => {
+                           } else {
+                             const channel = await nodes.openDuplex(input);
+                             await channel.closed;
++                            if (existingGrant) {
++                              const withdrawn = await nodes.openDuplex(input);
++                              await withdrawn.closed;
++                            }
+                           }
+                         } catch (error) {
+                           launchErrors.push((error as Error).message);
+@@ -399,7 +451,7 @@ describe("webchat admission to plugin node duplex authority", () => {
+         permissionMode: mode === "workspace" ? "workspace" : "full",
+       });
+ 
+-      if (mode === "owner-local-default") {
++      if (ownerLocal) {
+         const config = { agents: { defaults: { ownerPermissionMode: "full" as const } } };
+         followupRun.run.config = config;
+         followupRun.run.permissionMode = undefined;
+@@ -441,7 +493,12 @@ describe("webchat admission to plugin node duplex authority", () => {
+         expect(reply).toMatchObject({ kind: "success" });
+       }
+       expect(state.runEmbeddedAgentMock).toHaveBeenCalledOnce();
+-      if (mode === "full" || mode === "shared" || mode === "gateway-republished") {
++      if (existingGrant) {
++        expect(grantedLaunches).toBe(2);
++        expect(existingGrant.newPrompt).not.toHaveBeenCalled();
++        expect(launchErrors).toEqual(["placement authorization closed"]);
++        expect(sent).toHaveBeenCalledOnce();
++      } else if (mode === "full" || mode === "shared" || mode === "gateway-republished") {
+         expect(launchErrors).toEqual([]);
+         expect(prompt).not.toHaveBeenCalled();
+         expect(invoke).toHaveBeenCalledOnce();
+diff --git a/src/auto-reply/reply/agent-runner-node-grant.test-support.ts b/src/auto-reply/reply/agent-runner-node-grant.test-support.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a963a28c8aa15d4e6d9bc31631dbbd193a0bc9b5
+--- /dev/null
++++ b/src/auto-reply/reply/agent-runner-node-grant.test-support.ts
+@@ -0,0 +1,74 @@
++import { assert, expect, vi } from "vitest";
++import { ExecApprovalManager } from "../../gateway/exec-approval-manager.js";
++import { createPlacementStandingGrantRuntime } from "../../gateway/operator-approval-placement-grants.js";
++import type { GatewayRequestContext } from "../../gateway/server-methods/types.js";
++import { seedAttachedPlacementEnvironment } from "../../gateway/worker-environments/placement-test-fixtures.js";
++import { resolveCanonicalPluginApprovalRequestAllowedDecisions } from "../../infra/plugin-approval-canonical-decisions.js";
++import type { PluginApprovalRequestPayload } from "../../infra/plugin-approvals.js";
++import type { OpenClawStateDatabase } from "../../state/openclaw-state-db.js";
++import { createTestGatewayScheduler } from "../../test-utils/gateway-scheduler-clock.js";
++
++/** The same durable parent, pairing and live placement used by the gateway approval receiver. */
++export async function allowFixturePlacement(input: {
++  context: GatewayRequestContext;
++  database: OpenClawStateDatabase;
++  environmentId: string;
++  sessionId: string;
++  sessionKey: string;
++  ownerEpoch: number;
++  nodeId: string;
++  pairingGeneration: string;
++}) {
++  const { database, environmentId, sessionId, sessionKey, ownerEpoch, pairingGeneration } = input;
++  const setNode = (nodeDeviceId: string) =>
++    seedAttachedPlacementEnvironment(database, {
++      environmentId,
++      sessionId,
++      ownerEpoch,
++      providerId: "device",
++      nodeDeviceId,
++    });
++  setNode(input.nodeId);
++  const persistence = { runtimeEpoch: "fixture-gateway", databaseOptions: { path: database.path } };
++  const runtime = createPlacementStandingGrantRuntime(persistence);
++  const manager = new ExecApprovalManager<PluginApprovalRequestPayload>({
++    scheduler: createTestGatewayScheduler(),
++    approvalKind: "plugin",
++    persistence,
++    resolveAllowedDecisions: resolveCanonicalPluginApprovalRequestAllowedDecisions,
++    resolveStandingGrantMint: (request) =>
++      request.placementGrant ? { kind: "placement", ...request.placementGrant } : null,
++    retainPlacementStandingGrantAsync: (grant) => runtime.retainAsync(grant),
++  });
++  const binding = await runtime.resolveBindingAsync({
++    agentId: "main",
++    sessionKey,
++    nodeId: input.nodeId,
++    pairingGeneration,
++    pluginId: "demo",
++    command: "demo.read",
++    approvalScope: "demo.read-placement",
++  });
++  assert(binding);
++  const prior = manager.create(
++    {
++      title: "Read the fixture note on this placement",
++      description: "Read the one disposable fixture.",
++      pluginId: "demo",
++      agentId: "main",
++      sessionKey,
++      allowedDecisions: ["allow-once", "allow-always", "deny"],
++      placementGrant: binding,
++    },
++    60_000,
++  );
++  const { decision } = await manager.register(prior, 60_000);
++  expect(await manager.resolve(prior.id, "allow-always")).toBe(true);
++  expect(await decision).toBe("allow-always");
++  input.context.placementStandingGrants = runtime;
++  input.context.pluginApprovalManager = manager;
++  const newPrompt = vi.spyOn(manager, "create").mockImplementation(() => {
++    throw new Error("unexpected second approval prompt");
++  });
++  return { newPrompt, revokePlacement: () => setNode("replacement-node"), approvalId: prior.id };
++}

@@ -1,0 +1,367 @@
+diff --git a/src/cli/gateway-cli/run-loop-cleanup.ts b/src/cli/gateway-cli/run-loop-cleanup.ts
+index c35d5e36babfede391f713007cf4dd13f38793d5..0c481db225666804029e15b23301aeb8db2e2990 100644
+--- a/src/cli/gateway-cli/run-loop-cleanup.ts
++++ b/src/cli/gateway-cli/run-loop-cleanup.ts
+@@ -1,6 +1,9 @@
+ import { MessageChannel } from "node:worker_threads";
+ import { racePromiseWithAbortSignal, raceWithTimeout } from "../../../packages/retry/src/index.js";
+-import { measureGatewayCloseStep } from "../../gateway/restart-trace.js";
++import {
++  formatGatewayPendingCloseSteps,
++  measureGatewayCloseStep,
++} from "../../gateway/restart-trace.js";
+ import {
+   hasGatewayCleanupRetainedError,
+   isGatewayCleanupRetainedError,
+@@ -18,8 +21,11 @@ import { GRACEFUL_CANCEL_TIMEOUT_MS } from "../../process/supervisor/cancellatio
+ import { shutdownProcessSupervisor } from "../../process/supervisor/index.js";
+ import { settlesWithin } from "../../shared/settle-within.js";
+ import { requestSettledExitWatchdog } from "../one-shot-exit.js";
+-import type { GatewayShutdownFailure } from "./run-loop-request.js";
+-import type { ShutdownHardExitWatchdog } from "./shutdown-hard-exit.js";
++import type { GatewayRunSignalAction, GatewayShutdownFailure } from "./run-loop-request.js";
++import {
++  armShutdownHardExitWatchdog,
++  type ShutdownHardExitWatchdog,
++} from "./shutdown-hard-exit.js";
+ 
+ const SETTLED_EXIT_WATCHDOG_MS = 1_000;
+ 
+@@ -59,6 +65,8 @@ export function createGatewayRunCleanup(
+   let cleanupFailed = false;
+   let processResourcesDrained = false;
+   let resourcesRetained = false;
++  let acceptedStopWatchdog: ShutdownHardExitWatchdog | undefined;
++  const hasAcceptedStopDeadline = () => acceptedStopWatchdog !== undefined;
+   const retainedDetails = new Set<string>();
+   const canClearRequestWatchdogs = () => !resourcesRetained;
+   const retainResources = (name: string, detail: string) => {
+@@ -71,11 +79,21 @@ export function createGatewayRunCleanup(
+     retainedDetails.add(detail);
+     logger.warn(`${name}: ${detail}; resources remain`);
+   };
+-  const settleResource = async (name: string, run: () => void | Promise<void>, graceMs = 5_000) => {
++  const settleResource = async (
++    name: string,
++    run: () => void | Promise<void>,
++    graceMs = 5_000,
++    joinAfterGrace?: () => boolean,
++  ) => {
+     try {
+-      if (!(await settlesWithin(measureGatewayCloseStep(name, run), graceMs))) {
+-        retainResources(name, `cleanup exceeded ${graceMs}ms`);
+-        return false;
++      const completion = measureGatewayCloseStep(name, run);
++      if (!(await settlesWithin(completion, graceMs))) {
++        if (!joinAfterGrace?.()) {
++          retainResources(name, `cleanup exceeded ${graceMs}ms`);
++          return false;
++        }
++        logger.warn(`${name}: cleanup exceeded ${graceMs}ms; waiting for accepted stop`);
++        await completion;
+       }
+       return true;
+     } catch (error) {
+@@ -109,6 +127,9 @@ export function createGatewayRunCleanup(
+   };
+   const retireWatchdog = (watchdog: ShutdownHardExitWatchdog | null) => {
+     if (watchdog) {
++      if (acceptedStopWatchdog === watchdog) {
++        acceptedStopWatchdog = undefined;
++      }
+       retainCleanup(measureGatewayCloseStep("restart.close.watchdog", () => watchdog.cancel()));
+     }
+   };
+@@ -125,8 +146,10 @@ export function createGatewayRunCleanup(
+       () => flushGatewayLogsBeforeExit(logger, graceMs),
+       graceMs,
+     );
+-  const waitForPersistence = (completion: Promise<void> | undefined) =>
+-    settleResource("restart.close.persistence", () => completion, 3_000);
++  const waitForPersistence = (
++    completion: Promise<void> | undefined,
++    joinAfterGrace?: () => boolean,
++  ) => settleResource("restart.close.persistence", () => completion, 3_000, joinAfterGrace);
+   const drainProcessResources = async () => {
+     if (processResourcesDrained) {
+       await flushLogs();
+@@ -146,6 +169,22 @@ export function createGatewayRunCleanup(
+     processResourcesDrained = true;
+   };
+   return {
++    armRequestWatchdog(action: GatewayRunSignalAction, delayMs: number) {
++      const watchdog = armShutdownHardExitWatchdog({
++        delayMs,
++        describePending: formatGatewayPendingCloseSteps,
++        onError: (error) => {
++          logger.warn(
++            `hard-exit watchdog failed; retaining main-thread shutdown timer: ${formatErrorMessage(error)}`,
++          );
++        },
++      });
++      if (action === "stop" && ownsProcessLifecycle === true) {
++        // Only this accepted stop's actual process watchdog bounds late custody joins.
++        acceptedStopWatchdog = watchdog;
++      }
++      return watchdog;
++    },
+     settleResource,
+     canClearRequestWatchdogs,
+     classifyShutdownFailure(error: unknown, step: string): GatewayShutdownFailure | undefined {
+@@ -254,7 +293,7 @@ export function createGatewayRunCleanup(
+       lock: GatewayLockHandle | null,
+       completion: Promise<void> | undefined,
+     ) {
+-      if (!(await waitForPersistence(completion))) {
++      if (!(await waitForPersistence(completion, hasAcceptedStopDeadline))) {
+         throw new Error("Gateway state custody release did not settle; successor cannot start");
+       }
+       // The accepted stop's watchdog owns the deadline. A reporting grace must not
+@@ -270,7 +309,12 @@ export function createGatewayRunCleanup(
+       if (!completion) {
+         return false;
+       }
+-      await settleResource("restart.close.startup-stop", () => completion, 3_000);
++      await settleResource(
++        "restart.close.startup-stop",
++        () => completion,
++        3_000,
++        hasAcceptedStopDeadline,
++      );
+       return true;
+     },
+     async waitForStartup<T>(completion: Promise<T>, signal: AbortSignal): Promise<T> {
+diff --git a/src/cli/gateway-cli/run-loop-exit.ts b/src/cli/gateway-cli/run-loop-exit.ts
+index 1f174a069374690c86a9bfeca50767b25104c649..4545007c68150ead7ae053ed8aa39bfe53e13c53 100644
+--- a/src/cli/gateway-cli/run-loop-exit.ts
++++ b/src/cli/gateway-cli/run-loop-exit.ts
+@@ -1,8 +1,4 @@
+-import {
+-  captureGatewayRestartTraceHandoff,
+-  formatGatewayPendingCloseSteps,
+-} from "../../gateway/restart-trace.js";
+-import { formatErrorMessage } from "../../infra/errors.js";
++import { captureGatewayRestartTraceHandoff } from "../../gateway/restart-trace.js";
+ import type { GatewayBootLifecycleCompletion } from "../../infra/gateway-boot-lifecycle.js";
+ import {
+   GATEWAY_SIGNAL_REPEAT_WINDOW_MS,
+@@ -14,7 +10,6 @@ import { sleep } from "../../utils/sleep.js";
+ import type { createGatewayHostLifecycle } from "./host-lifecycle.js";
+ import type { createGatewayRunCleanup } from "./run-loop-cleanup.js";
+ import type { GatewayRunSignalRequest, GatewayShutdownFailure } from "./run-loop-request.js";
+-import { armShutdownHardExitWatchdog } from "./shutdown-hard-exit.js";
+ import type { GatewayUpdateSuccessor } from "./update-successor.js";
+ 
+ export async function waitForLaunchdRestartHandoff(handoffSpawned?: Promise<boolean>) {
+@@ -59,21 +54,6 @@ export function createGatewayStabilityReporter(
+   };
+ }
+ 
+-export function armGatewayShutdownHardExitWatchdog(
+-  delayMs: number,
+-  logger: Pick<SubsystemLogger, "warn">,
+-) {
+-  return armShutdownHardExitWatchdog({
+-    delayMs,
+-    describePending: formatGatewayPendingCloseSteps,
+-    onError: (error) => {
+-      logger.warn(
+-        `hard-exit watchdog failed; retaining main-thread shutdown timer: ${formatErrorMessage(error)}`,
+-      );
+-    },
+-  });
+-}
+-
+ export function createSupervisorHandoffWriter(params: {
+   runtime: Pick<typeof import("./lifecycle.runtime.js"), "writeGatewayRestartHandoff">;
+   processInstanceId: string;
+diff --git a/src/cli/gateway-cli/run-loop-shutdown-completion.test-support.ts b/src/cli/gateway-cli/run-loop-shutdown-completion.test-support.ts
+index 6d6fe73ec369e0bbdacc045dd1d47b0f62b177f4..9ed6e2e863e56f54bcb70ab48ad5890babe59cc2 100644
+--- a/src/cli/gateway-cli/run-loop-shutdown-completion.test-support.ts
++++ b/src/cli/gateway-cli/run-loop-shutdown-completion.test-support.ts
+@@ -109,6 +109,122 @@ export function registerGracefulGatewayShutdownTests(f: UpdateRespawnFixtures):
+       }
+     });
+   });
++
++  it.each([false, true])(
++    "joins cold SIGTERM persistence beyond reporting grace before releasing custody (failed=%s)",
++    async (failed) => {
++      const startupEntered = createDeferredCore();
++      const startup = createDeferredCore<ReturnType<typeof createGatewayServer>>();
++      const persistenceEntered = createDeferredCore();
++      const persistence = createDeferredCore();
++      const failure = new Error("synthetic late persistence failure");
++      const stateOwner = { release: vi.fn(async () => {}) };
++      f.acquireGatewayLock.mockResolvedValueOnce(stateOwner);
++      const completeBoot = vi.fn(() => {
++        persistenceEntered.resolve();
++        return persistence.promise;
++      });
++      const resourcesSettled = vi.fn();
++      await f.withIsolatedSignals(async ({ captureSignal }) => {
++        const { runtime, exited } = f.createRuntimeWithExitSignal();
++        const close = vi.fn(async () => {});
++        const { loopPromise } = await f.runLoopWithStart({
++          ownsProcessLifecycle: true,
++          start: async () => {
++            startupEntered.resolve();
++            return startup.promise;
++          },
++          runtime,
++          completeBoot,
++          onProcessResourcesSettled: resourcesSettled,
++        });
++        const settled = Promise.allSettled([loopPromise]);
++        try {
++          await startupEntered.promise;
++          vi.useFakeTimers();
++          captureSignal("SIGTERM")();
++          startup.resolve(createGatewayServer(close));
++          await persistenceEntered.promise;
++          await vi.advanceTimersByTimeAsync(3_001);
++          expectUncalled(stateOwner.release, runtime.exit, resourcesSettled);
++          expect(f.armShutdownHardExitWatchdog).toHaveBeenCalled();
++          await vi.advanceTimersByTimeAsync(904);
++          if (failed) {
++            persistence.reject(failure);
++          } else {
++            persistence.resolve();
++          }
++          await vi.advanceTimersByTimeAsync(0);
++          const outcomes = await settled;
++          if (failed) {
++            expect(outcomes).not.toEqual([{ status: "fulfilled", value: 0 }]);
++            expect(stateOwner.release).not.toHaveBeenCalled();
++            expect(resourcesSettled).toHaveBeenCalledExactlyOnceWith("retained");
++            expect(f.gatewayLog.error.mock.calls.flat().join("\n")).toContain(failure.message);
++          } else {
++            expect(outcomes).toEqual([{ status: "fulfilled", value: 0 }]);
++            await expect(exited).resolves.toBe(0);
++            expect(stateOwner.release).toHaveBeenCalledOnce();
++            expect(resourcesSettled).toHaveBeenCalledExactlyOnceWith("drained");
++            expect(completeBoot).toHaveBeenCalledExactlyOnceWith({
++              outcome: "clean_stop",
++              reason: "stop (SIGTERM)",
++            });
++            expect(close).toHaveBeenCalledOnce();
++            expect(f.cancelShutdownHardExitWatchdog).toHaveBeenCalled();
++          }
++        } finally {
++          startup.resolve(createGatewayServer(close));
++          persistence.resolve();
++          await vi.advanceTimersByTimeAsync(0);
++          await settled;
++          vi.useRealTimers();
++        }
++      });
++    },
++  );
++
++  it("keeps custody release bounded without an accepted process-owned stop deadline", async () => {
++    const { createGatewayRunCleanup } = await import("./run-loop-cleanup.js");
++    const { acquireGatewayLock } = await import("../../infra/gateway-lock.js");
++    const lock = await acquireGatewayLock();
++    if (!lock) {
++      throw new Error("Expected the synthetic Gateway lock");
++    }
++    const persistence = createDeferredCore();
++    const retained = vi.fn();
++    const cleanup = createGatewayRunCleanup(
++      false,
++      { stopActiveManagedProviderLocalServices: async () => {} },
++      f.gatewayLog,
++      () => false,
++      retained,
++      vi.fn(),
++    );
++    vi.useFakeTimers();
++    const release = cleanup.releaseStateCustody(lock, persistence.promise);
++    const settled = Promise.allSettled([release]);
++    try {
++      await vi.advanceTimersByTimeAsync(3_001);
++      expect(await settled).toEqual([
++        {
++          status: "rejected",
++          reason: expect.objectContaining({
++            message: "Gateway state custody release did not settle; successor cannot start",
++          }),
++        },
++      ]);
++      expect(lock.release).not.toHaveBeenCalled();
++      expect(retained).toHaveBeenCalledOnce();
++      expect(cleanup.retained).toBe(true);
++    } finally {
++      persistence.resolve();
++      await settled;
++      cleanup.releaseProcessLifetime();
++      vi.useRealTimers();
++    }
++  });
++
+   it("joins host EOF shutdown during restart close", async () => {
+     await withHostLifeline(async (input) => {
+       const closing = createLifecycleGate();
+diff --git a/src/cli/gateway-cli/run-loop.ts b/src/cli/gateway-cli/run-loop.ts
+index e14d9cb19f6f103a0d47637ed997912f8ca0d539..e94406605d5f01d59a1953f9c44ca425f371e2b5 100644
+--- a/src/cli/gateway-cli/run-loop.ts
++++ b/src/cli/gateway-cli/run-loop.ts
+@@ -612,9 +612,9 @@ export async function runGatewayLoop(params: GatewayRunLoopParams): Promise<numb
+         // The process lease already retains unfinished cleanup. A future deadline must
+         // not keep a failed-but-settled Gateway alive after that lease is released.
+         forceExitTimer.unref();
+-        hardExitWatchdog = loopExit.armGatewayShutdownHardExitWatchdog(
++        hardExitWatchdog = cleanup.armRequestWatchdog(
++          action,
+           deadlineMs + HARD_EXIT_WATCHDOG_GRACE_MS,
+-          gatewayLog,
+         );
+       }
+     };
+diff --git a/src/gateway/server-agent-database-startup.test.ts b/src/gateway/server-agent-database-startup.test.ts
+index 2c8bd6b7d18bca1db7b2df28af8bd9b0dd4d300c..4f93f71dc43e93519eaabfff4a44f8d7474af802 100644
+--- a/src/gateway/server-agent-database-startup.test.ts
++++ b/src/gateway/server-agent-database-startup.test.ts
+@@ -61,6 +61,7 @@ import { captureOpenClawAgentDatabaseExecution } from "../state/openclaw-agent-e
+ import { assertOpenClawDatabasesReady } from "../state/openclaw-database-preflight.js";
+ import { closeStateDatabaseForTest } from "../test-utils/database-cleanup.js";
+ import { acquireTestPortBlock, type TestPortClaim } from "../test-utils/port-claims.js";
++import { observeGatewayRunExecution } from "./agent-command.test-helpers.js";
+ import "./server-methods/chat-send-external-entry.js";
+ // Keep cold module evaluation outside the lifecycle and RPC behavior deadlines.
+ import { loadGatewayTestConfig } from "./test-helpers.config-runtime.js";
+@@ -386,6 +387,7 @@ it.for([
+     let suppliedBroker: Awaited<ReturnType<typeof spawnBroker.startGatewaySpawnBroker>>;
+     let unadoptedPortClaim: TestPortClaim | undefined;
+     let chatClient: Awaited<ReturnType<typeof connectWebchatClient>> | undefined;
++    let requestExecution: Awaited<ReturnType<typeof observeGatewayRunExecution>> | undefined;
+     try {
+       if (outcome === "startup-failure") {
+         const startupFailure = new Error("startup stopped before Gateway adoption");
+@@ -549,6 +551,7 @@ it.for([
+         expect(fs.readFileSync(agentPath).equals(agentBytes), agentPath).toBe(true);
+       } else if (outcome === "recover" || outcome === "superseded") {
+         if (outcome === "recover") {
++          requestExecution = await observeGatewayRunExecution();
+           chatClient = await connectWebchatClient({ port });
+           gatewayReplyMock.mockImplementationOnce(async () => {
+             dispatched.resolve();
+@@ -668,10 +671,15 @@ it.for([
+           fs.writeFileSync(pause.preparationReleasePath, "resume");
+         }
+         try {
+-          if (chatClient) {
+-            await closeGatewayTestWebSocket(chatClient);
++          try {
++            // Mock reply entry is not completion of the accepted run or its retained effects.
++            await requestExecution?.restore();
++          } finally {
++            if (chatClient) {
++              await closeGatewayTestWebSocket(chatClient);
++            }
++            await server?.close();
+           }
+-          await server?.close();
+         } finally {
+           try {
+             await suppliedBroker?.close();
