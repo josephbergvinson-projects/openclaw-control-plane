@@ -7,7 +7,7 @@ const options = { detached: true, encoding: 'utf8', timeout: 1_000, maxBuffer: 2
 const python = execFileSync('/usr/bin/python3', ['-ISB', '-c', 'import sys; print(sys.executable)'], { ...options, timeout: 10_000 }).trim();
 const source = readFileSync('scripts/lib/managed-darwin-session.mts', 'utf8');
 const getsids = /const readSessionIdsProgram = `(.+?)`;/su.exec(source)[1];
-const ruby = execFileSync('/usr/bin/ruby',['--disable-gems','-rrbconfig','-e','print RbConfig.ruby'],options).trim();
+const ruby = execFileSync('/usr/bin/ruby',['--disable-gems','-rrbconfig','-e','print RbConfig.ruby'],{...options,timeout:10_000}).trim();
 const helper = /const rubyGetSid = `(.+?)`;/su.exec(source)[1];
 const table = /const rubyProcessSessions = `(.+?)`;/su.exec(source)[1]
   .replace('${rubyGetSid}',helper).replaceAll('\\\\','\\');
