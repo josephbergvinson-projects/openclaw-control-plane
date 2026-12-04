@@ -149,3 +149,18 @@ images or future output. Review relevant media manually and inspect newly emitte
 GitHub attempt logs after the run: those platform-generated logs do not exist at
 the pre-upload boundary. Keep historical unavailable payloads and provider-held
 copies explicitly unresolved until their actual evidence changes.
+
+### Historical November rebuilds
+
+The historical rebuild workflows still verify their release packets on changes
+to those packets or the shared reconstruction inputs. Ordinary draft pull
+requests defer historical rebuilds until ready for review. A newer update
+cancels only an initial automatic run of the same pull request; deliberate
+reruns, manual runs, and main-branch runs stay independent.
+
+For the multi-edition workflows, a packet-only diff rebuilds each changed
+listed edition with its existing check, build, and native-package lanes.
+A change to shared inputs, unavailable diff history, or a manual dispatch keeps
+the complete edition matrix. Use the full manual workflow when explicitly
+requalifying unmodified historical editions. The separate Verify reference
+workflow and its aggregate gate are unchanged.
