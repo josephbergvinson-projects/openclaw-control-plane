@@ -1,0 +1,97 @@
+diff --git a/scripts/bench-gateway-concurrency.ts b/scripts/bench-gateway-concurrency.ts
+index 5876bd381e297c20b6f1e1ab6a74cc2c2623e8a7..9e4e4cecfe724cbff147a1e8893538c05f7b111b 100644
+--- a/scripts/bench-gateway-concurrency.ts
++++ b/scripts/bench-gateway-concurrency.ts
+@@ -2080,6 +2080,17 @@ async function runGatewaySample(
+     const loadCpuProfilePath = options.loadCpuProfDir
+       ? path.resolve(options.loadCpuProfDir, `gateway-load-${randomUUID()}.cpuprofile`)
+       : undefined;
++    const loadProfilePath = loadCpuProfilePath ?? heapProfilePath;
++    const loadProfileKind = loadCpuProfilePath ? "cpu" : "heap";
++    let loadProfiler: ChildProcess | undefined;
++    const stopLoadProfile = async () => {
++      if (!loadProfiler || !loadProfilePath) {
++        return;
++      }
++      const child = loadProfiler;
++      loadProfiler = undefined;
++      await controlGatewayProfile(child, loadProfileKind, "stop", loadProfilePath);
++    };
+     const protocolVersion = await readGatewayProtocolVersion(options.entry);
+     workload: try {
+       const configPath = buildConfig(
+@@ -2698,15 +2709,11 @@ async function runGatewaySample(
+       if (!live) {
+         mockCheckpoints.push(await readMockRequests(mockPort, preparedDeadlineAt));
+       }
+-      if (loadCpuProfilePath) {
+-        await controlGatewayProfile(gateway, "cpu", "start", loadCpuProfilePath, {
+-          includeWorkers: !options.durationMs,
+-        });
+-      }
+-      if (heapProfilePath) {
+-        await controlGatewayProfile(gateway, "heap", "start", heapProfilePath, {
++      if (loadProfilePath) {
++        await controlGatewayProfile(gateway, loadProfileKind, "start", loadProfilePath, {
+           includeWorkers: !options.durationMs,
+         });
++        loadProfiler = gateway;
+       }
+       const setupDurationMs = performance.now() - setupStartedAt;
+       partialRun.setupDurationMs = setupDurationMs;
+@@ -3007,9 +3014,9 @@ async function runGatewaySample(
+       partialRun.memory.after = memoryAfter;
+       timelineWindow = { from: timelineFrom, through: Date.now() };
+       timelineWindowComplete = true;
++      await stopLoadProfile();
+       let loadCpuProfile: BenchmarkRun["loadCpuProfile"];
+       if (loadCpuProfilePath) {
+-        await controlGatewayProfile(gateway, "cpu", "stop", loadCpuProfilePath);
+         loadCpuProfile = {
+           ...readGatewayCpuProfile(loadCpuProfilePath),
+           scope: "main-isolate",
+@@ -3021,7 +3028,6 @@ async function runGatewaySample(
+       partialRun.loadCpuProfile = loadCpuProfile;
+       let heapProfile: BenchmarkRun["heapProfile"];
+       if (heapProfilePath) {
+-        await controlGatewayProfile(gateway, "heap", "stop", heapProfilePath);
+         heapProfile = {
+           ...readGatewayHeapProfile(heapProfilePath),
+           scope: "main-isolate",
+@@ -3132,6 +3138,7 @@ async function runGatewaySample(
+             // Every mode joins Gateway-owned drain before bounded process-tree cleanup.
+             // This also flushes startup CPU profiles without a competing signal path.
+             if (!exitedBeforeShutdown) {
++              await captureFailure("cleanup", stopLoadProfile);
+               shutdown = await stopGatewayGracefully(gateway, GATEWAY_SERVICE_STOP_TIMEOUT_MS);
+             }
+           } finally {
+diff --git a/test/scripts/bench-gateway-concurrency-cli.test.ts b/test/scripts/bench-gateway-concurrency-cli.test.ts
+index 752b57e7f608aca8463528f14195e04f819277dc..dd65694c3cd85000c5d8ccec5bfcf23c1aa4bf59 100644
+--- a/test/scripts/bench-gateway-concurrency-cli.test.ts
++++ b/test/scripts/bench-gateway-concurrency-cli.test.ts
+@@ -60,6 +60,9 @@ childProcess.spawn = (command, args, options) => {
+   const role = args[0] === "scripts/e2e/mock-openai-server.mjs" ? "mock" : args.includes(${JSON.stringify(entry)}) ? "gateway" : null;
+   if (role && child.pid) appendFileSync(${JSON.stringify(receipts)}, JSON.stringify({ role, pid: child.pid, startTime: getFileLockProcessStartTime(child.pid), root: options.env.HOME ?? "" }) + "\\n");
+   if (role === "gateway") child.on("message", (message) => {
++    if (message.channel === "openclaw-gateway-bench-profile" && !message.error && ["cpu", "heap"].includes(message.kind)) {
++      appendFileSync(${JSON.stringify(shutdowns)}, JSON.stringify({ pid: child.pid, type: ["profile", message.kind, message.action].join(":") }) + "\\n");
++    }
+     if (message.type === "openclaw-startup-benchmark:stopping") appendFileSync(${JSON.stringify(shutdowns)}, JSON.stringify({ pid: child.pid, type: "ack", accepted: message.accepted }) + "\\n");
+   });
+   return child;
+@@ -130,6 +133,14 @@ syncBuiltinESMExports();\n`,
+       if (child.role === "gateway") {
+         expect(existsSync(child.root)).toBe(false);
+         const events = stopped.filter((event) => event.pid === child.pid);
++        if (profile === "--load-cpu-prof-dir" || profile === "--heap-prof-dir") {
++          const kind = profile === "--load-cpu-prof-dir" ? "cpu" : "heap";
++          expect(
++            events
++              .map((event) => event.type)
++              .filter((type) => type.startsWith("profile:") || type === "ack"),
++          ).toEqual([`profile:${kind}:start`, `profile:${kind}:stop`, "ack"]);
++        }
+         expect(events.filter((event) => event.type === "ack")).toEqual([
+           { pid: child.pid, type: "ack", accepted: true },
+         ]);

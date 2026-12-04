@@ -1,0 +1,3035 @@
+diff --git a/config/test-lines-allocations/verified-requester-final-settlement.txt b/config/test-lines-allocations/verified-requester-final-settlement.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bd2e132479161927a30b668c7ee941a7ec7d710
+--- /dev/null
++++ b/config/test-lines-allocations/verified-requester-final-settlement.txt
+@@ -0,0 +1,5 @@
++# 600 net lines across command evidence, durable delivery, restart and requester settlement.
++# The nested Discord fixture checks the routed callback after the inner SQLite commit,
++# including partial delivery, policy veto, receipt count and a pending sibling.
++# The ordinary allowance covers 400 lines.
++200
+diff --git a/src/agents/agent-command.admission-failure.test.ts b/src/agents/agent-command.admission-failure.test.ts
+index 08845d5352bb34b33a3120916b2376486ee305de..10da8fb0519122caec0ca74d518407ffbf37122c 100644
+--- a/src/agents/agent-command.admission-failure.test.ts
++++ b/src/agents/agent-command.admission-failure.test.ts
+@@ -1,10 +1,11 @@
++import path from "node:path";
+ import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
+ import { getReplyPayloadMetadata } from "../auto-reply/reply-payload.js";
++import type { ChannelOutboundAdapter } from "../channels/plugins/outbound.types.js";
+ import {
+   readAgentRunTerminalError,
+   readAgentRunTerminalOutcome,
+ } from "../channels/turn/agent-run-terminal-outcome.js";
+-import type { deliverOutboundPayloads } from "../infra/outbound/deliver.js";
+ import { clearActivePluginRegistry, setActivePluginRegistry } from "../plugins/runtime.js";
+ import { createOutboundTestPlugin, createTestRegistry } from "../test-utils/channel-plugins.js";
+ import {
+@@ -17,35 +18,29 @@ import {
+   requireCompactionStorePath,
+ } from "./agent-command.compaction.test-support.js";
+ import { deliverAgentCommandResult } from "./command/delivery.js";
++import { isPendingFinalDeliveryPayload } from "./embedded-agent-runner/delivery-evidence.js";
+ import { LiveSessionModelSwitchError } from "./live-model-switch-error.js";
+ import {
+   PreparedModelRuntimeInitialRunAdmissionError,
+   PreparedModelRuntimeOwnerNotPublishedError,
+ } from "./prepared-model-runtime.errors.js";
+ 
+-const sendMock = vi.hoisted(() => vi.fn<typeof deliverOutboundPayloads>());
+-// mock-isolation: Fix the external send boundary while real finalization and delivery custody run.
+-vi.mock("../infra/outbound/deliver.js", () => ({
+-  deliverOutboundPayloads: sendMock,
+-  deliverOutboundPayloadsInternal: sendMock,
+-}));
+-const platformSend = vi.fn<() => Promise<Awaited<ReturnType<typeof deliverOutboundPayloads>>>>();
++const platformSend = vi.fn<NonNullable<ChannelOutboundAdapter["sendText"]>>();
+ const channelPlugin = createOutboundTestPlugin({
+   id: "discord",
+   outbound: {
+     deliveryMode: "direct",
+-    sendText: async () => ({ channel: "discord", messageId: "notice-1" }),
++    sendText: async (context) => {
++      await context.onPlatformSendDispatch?.();
++      return platformSend(context);
++    },
+   },
+ });
+ 
+ registerAgentCommandCompactionTestHooks();
+ beforeEach(() => {
+   platformSend.mockReset();
+-  sendMock.mockReset().mockImplementation(async (params) => {
+-    await params.onPlatformSendDispatch?.();
+-    params.assertDirectAdapterHandoff?.();
+-    return await platformSend();
+-  });
++  vi.stubEnv("OPENCLAW_STATE_DIR", path.dirname(requireCompactionStorePath()));
+   setActivePluginRegistry(
+     createTestRegistry([{ pluginId: "discord", source: "test", plugin: channelPlugin }]),
+   );
+@@ -54,7 +49,10 @@ beforeEach(() => {
+       deliverAgentCommandResult({ ...params, preparedPlugin: channelPlugin }),
+   );
+ });
+-afterEach(() => clearActivePluginRegistry());
++afterEach(() => {
++  vi.unstubAllEnvs();
++  return clearActivePluginRegistry();
++});
+ 
+ const refusalText =
+   "Model runtime replacement is in progress; admitted plugin work cannot wait for the reload. Retry after the plugin reload completes.";
+@@ -122,11 +120,13 @@ it.each(["sent", "failed"] as const)(
+         expect(getReplyPayloadMetadata(payload)).toMatchObject({
+           deliverDespiteSourceReplySuppression: true,
+         });
++        // A public payload copy carries no host-issued grant.
++        expect(isPendingFinalDeliveryPayload({ ...payload })).toBe(false);
+         return await deliverAgentCommandResult({ ...params, preparedPlugin: channelPlugin });
+       },
+     );
+     if (status === "sent") {
+-      platformSend.mockResolvedValueOnce([{ channel: "discord", messageId: "notice-1" }]);
++      platformSend.mockResolvedValueOnce({ channel: "discord", messageId: "notice-1" });
+     } else {
+       platformSend.mockRejectedValueOnce(new Error("Synthetic transport failed"));
+     }
+@@ -139,13 +139,12 @@ it.each(["sent", "failed"] as const)(
+     expect(result.meta).toMatchObject({ stopReason: "error", providerStarted: false });
+     expect(state.runAgentAttemptMock).toHaveBeenCalledOnce();
+     expect(state.deliverAgentCommandResultMock).toHaveBeenCalledOnce();
+-    expect(sendMock).toHaveBeenCalledOnce();
+-    expect(sendMock.mock.calls[0]?.[0]).toMatchObject({
+-      channel: "discord",
++    expect(platformSend).toHaveBeenCalledOnce();
++    expect(platformSend.mock.calls[0]?.[0]).toMatchObject({
+       to: "channel:123",
+       accountId: "main",
+       threadId: "456",
+-      payloads: [expect.objectContaining({ text: expect.stringContaining("couldn't") })],
++      text: expect.stringContaining("couldn't"),
+     });
+     const settled = compactionTestRuntime.loadSessionEntry(target);
+     expect(settled).toMatchObject({
+@@ -154,6 +153,7 @@ it.each(["sent", "failed"] as const)(
+       contextTokensSource: "runtime",
+     });
+     if (status === "sent") {
++      expect(result.deliveryStatus?.finalPayloadDelivered).toBe(false);
+       expect(settled?.pendingFinalDelivery).toBeUndefined();
+     } else {
+       expect(settled?.pendingFinalDelivery).toBeDefined();
+@@ -168,7 +168,10 @@ it.each(["sent", "failed"] as const)(
+         data: expect.objectContaining({
+           phase: "error",
+           providerStarted: false,
+-          terminalDelivery: { status, resultCount: status === "sent" ? 1 : 0 },
++          terminalDelivery:
++            status === "sent"
++              ? { status, resultCount: 1, finalPayloadDelivered: false }
++              : { status, resultCount: 0 },
+         }),
+       }),
+     ]);
+@@ -183,7 +186,7 @@ it("delivers an admitted continuation without a failure notice", async () => {
+       text: "The child failed; no work was lost.",
+     }),
+   );
+-  platformSend.mockResolvedValueOnce([{ channel: "discord", messageId: "reply-1" }]);
++  platformSend.mockResolvedValueOnce({ channel: "discord", messageId: "reply-1" });
+ 
+   const result = await agentCommandFromGatewayIngress(
+     { ...opts, sourceReplyDeliveryMode: "automatic" },
+@@ -191,24 +194,21 @@ it("delivers an admitted continuation without a failure notice", async () => {
+   );
+ 
+   expect(readAgentRunTerminalOutcome(result)).toBe("completed");
++  expect(result.deliveryStatus?.finalPayloadDelivered).toBe(true);
+   expect(state.runAgentAttemptMock).toHaveBeenCalledOnce();
+-  expect(sendMock).toHaveBeenCalledOnce();
+-  expect(sendMock.mock.calls[0]?.[0].payloads).toEqual([
+-    expect.objectContaining({ text: "The child failed; no work was lost." }),
+-  ]);
++  expect(platformSend).toHaveBeenCalledOnce();
++  expect(platformSend.mock.calls[0]?.[0].text).toBe("The child failed; no work was lost.");
+   expect(result.payloads?.some((payload) => payload.isError)).toBe(false);
+ });
+ 
+ it("delivers one notice when a completion turn fails before provider start", async () => {
+   const { opts } = await fixture();
+   state.runAgentAttemptMock.mockRejectedValueOnce(new Error("No model available"));
+-  platformSend.mockResolvedValueOnce([{ channel: "discord", messageId: "notice-1" }]);
++  platformSend.mockResolvedValueOnce({ channel: "discord", messageId: "notice-1" });
+   const result = await agentCommandFromGatewayIngress(opts, ...GATEWAY_INGRESS_ARGS);
+   expect(readAgentRunTerminalOutcome(result)).toBe("failed");
+-  expect(sendMock).toHaveBeenCalledOnce();
+-  expect(sendMock.mock.calls[0]?.[0].payloads).toEqual([
+-    expect.objectContaining({ text: expect.stringContaining("couldn't") }),
+-  ]);
++  expect(platformSend).toHaveBeenCalledOnce();
++  expect(platformSend.mock.calls[0]?.[0].text).toContain("couldn't");
+ });
+ 
+ it.each([
+diff --git a/src/agents/agent-command.compaction-rotation.test.ts b/src/agents/agent-command.compaction-rotation.test.ts
+index 192305b1e903a4d72b88e5cd6330eb913d2beb34..8b727570990655a165dafc264beb9eddc0fc25e7 100644
+--- a/src/agents/agent-command.compaction-rotation.test.ts
++++ b/src/agents/agent-command.compaction-rotation.test.ts
+@@ -23,6 +23,7 @@ import {
+   requireCompactionStorePath as requireStorePath,
+   COMPACTION_ERROR,
+   GATEWAY_INGRESS_ARGS,
++  type CommandDeliveryParams,
+   type ProviderModelNormalizationParams,
+ } from "./agent-command.compaction.test-support.js";
+ import type { CompactionAccountingFact } from "./embedded-agent-runner/run/internal-params.js";
+@@ -87,9 +88,24 @@ function expectDiscordTransportCustody(entry: SessionEntry | undefined) {
+ }
+ 
+ type CliCompactionArgs = Parameters<typeof state.runCliTurnCompactionLifecycleMock>;
+-type CommandDeliveryParams = Parameters<
+-  typeof import("./command/delivery.js").deliverAgentCommandResult
+->[0];
++function expectDiscordFinalDispatch(
++  text: string,
++  marker: ReturnType<typeof expectDiscordTransportCustody>,
++  sessionId: string,
++  sessionKey: string,
++) {
++  const send = state.deliverAgentCommandResultMock;
++  expect(send).toHaveBeenCalledOnce();
++  expect(send).toHaveBeenCalledWith(expect.objectContaining({ payloads: [{ text }] }));
++  const delivery: CommandDeliveryParams = send.mock.calls[0]![0];
++  const payload = expectDefined(delivery.payloads?.[0], "delivered final");
++  expect(getReplyPayloadMetadata(payload)?.pendingFinalDeliveryCompletion).toMatchObject({
++    intentId: marker.intentId,
++    deliveryId: marker.deliveries?.[0]?.id,
++    sessionId,
++    sessionKey,
++  });
++}
+ async function commitCliCompaction([params, host]: CliCompactionArgs, sessionId: string) {
+   const currentTarget = {
+     agentId: params.sessionAgentId,
+@@ -583,24 +599,10 @@ describe("agentCommand compaction transcript rotation", () => {
+ 
+     const marker = expectDiscordTransportCustody(storedEntryBeforeCompaction);
+     expect(result).toMatchObject({ deliverySucceeded: true });
+-    expect(state.deliverAgentCommandResultMock).toHaveBeenCalledOnce();
+-    expect(state.deliverAgentCommandResultMock).toHaveBeenCalledWith(
+-      expect.objectContaining({ payloads: [{ text }] }),
+-    );
+-    const delivery: CommandDeliveryParams = state.deliverAgentCommandResultMock.mock.calls[0]![0];
+-    expect(
+-      getReplyPayloadMetadata(expectDefined(delivery.payloads?.[0], "delivered final"))
+-        ?.pendingFinalDeliveryCompletion,
+-    ).toMatchObject({
+-      intentId: marker.intentId,
+-      deliveryId: marker.deliveries?.[0]?.id,
+-      sessionId,
+-      sessionKey,
+-    });
++    expectDiscordFinalDispatch(text, marker, sessionId, sessionKey);
+     expect(readLifecyclePhases()).toContain("end");
+     expect(readLifecyclePhases()).not.toContain("error");
+-    const storedEntryAfterDelivery = findStoredSessionEntry(sessionKey);
+-    expect(storedEntryAfterDelivery?.pendingFinalDelivery).toBeUndefined();
++    expect(findStoredSessionEntry(sessionKey)?.pendingFinalDelivery).toBeUndefined();
+   });
+ 
+   it("excludes hidden reasoning from the pending final persisted before compaction", async () => {
+@@ -641,8 +643,7 @@ describe("agentCommand compaction transcript rotation", () => {
+       getReplyPayloadMetadata(expectDefined(delivery.payloads?.[1], "visible final"))
+         ?.pendingFinalDeliveryCompletion,
+     ).toMatchObject({ intentId: marker.intentId, deliveryId: marker.deliveries?.[0]?.id });
+-    const storedEntry = findStoredSessionEntry(sessionKey);
+-    expect(storedEntry?.pendingFinalDelivery).toBeUndefined();
++    expect(findStoredSessionEntry(sessionKey)?.pendingFinalDelivery).toBeUndefined();
+   });
+ 
+   it.each(["return", "maintenance-error", "abort"] as const)(
+@@ -695,24 +696,9 @@ describe("agentCommand compaction transcript rotation", () => {
+       expect(freshEntry?.sessionId).toBe(successorSessionId);
+       const marker = expectDiscordTransportCustody(freshEntry);
+       expect(marker).toEqual(predecessorMarker);
+-      expect(state.deliverAgentCommandResultMock).toHaveBeenCalledOnce();
+-      expect(state.deliverAgentCommandResultMock).toHaveBeenCalledWith(
+-        expect.objectContaining({ payloads: [{ text }] }),
+-      );
+-      const delivery: CommandDeliveryParams = state.deliverAgentCommandResultMock.mock.calls[0]![0];
+-      expect(
+-        getReplyPayloadMetadata(expectDefined(delivery.payloads?.[0], "delivered successor final"))
+-          ?.pendingFinalDeliveryCompletion,
+-      ).toMatchObject({
+-        intentId: marker.intentId,
+-        deliveryId: marker.deliveries?.[0]?.id,
+-        sessionId: successorSessionId,
+-        sessionKey,
+-      });
++      expectDiscordFinalDispatch(text, marker, successorSessionId, sessionKey);
+       const storedSuccessor = findStoredSessionEntry(sessionKey);
+-      expect(storedSuccessor).toMatchObject({
+-        sessionId: successorSessionId,
+-      });
++      expect(storedSuccessor?.sessionId).toBe(successorSessionId);
+       expect(storedSuccessor?.pendingFinalDelivery).toBeUndefined();
+     },
+   );
+diff --git a/src/agents/agent-command.compaction.test-support.ts b/src/agents/agent-command.compaction.test-support.ts
+index 554f2ca04c32a36d4ccb5416997a243c2d65657c..5b066fc33792b59f28b10dc4f64f338e3acba817 100644
+--- a/src/agents/agent-command.compaction.test-support.ts
++++ b/src/agents/agent-command.compaction.test-support.ts
+@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
+ import os from "node:os";
+ import path from "node:path";
+ import { afterEach, beforeAll, beforeEach, vi } from "vitest";
++import { resolvePendingFinalDeliveryCompletion } from "../auto-reply/reply/pending-final-delivery.js";
+ import type { SessionEntry } from "../config/sessions.js";
+ import { formatSqliteSessionFileMarker } from "../config/sessions/legacy-sqlite-marker.js";
+ import { SessionWorkStartInvalidatedError } from "../config/sessions/lifecycle.js";
+@@ -18,9 +19,11 @@ import {
+ import { createSessionDiffBaselineCaptureClaim } from "../config/sessions/session-diff-baseline-capture.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { rotateAgentEventLifecycleGeneration } from "../infra/agent-events.js";
++import { completeDurableDelivery } from "../infra/outbound/delivery-completion.js";
+ import { defaultRuntime } from "../runtime.js";
+ import { cleanupSessionStateForTest } from "../test-utils/session-state-cleanup.js";
+ import type { runAgentAttempt } from "./command/attempt-execution.runtime.js";
++import type { deliverAgentCommandResult } from "./command/delivery.js";
+ import { acceptCompactionSuccessor } from "./embedded-agent-runner/compaction-successor.js";
+ import { claimAgentSessionWriter } from "./embedded-agent-runner/run/session-bootstrap.js";
+ import type { EmbeddedAgentRunResult } from "./embedded-agent.js";
+@@ -30,6 +33,7 @@ import { resetPreparedModelRuntimeSnapshotsForTest } from "./prepared-model-runt
+ import { createAgentRunRestartAbortError } from "./run-termination.js";
+ import { waitForSessionMaintenance } from "./session-maintenance/coordinator.js";
+ 
++export type CommandDeliveryParams = Parameters<typeof deliverAgentCommandResult>[0];
+ type ProviderModelNormalizationParams = { provider: string; context: { modelId: string } };
+ type LoadManifestModelCatalogParams = Parameters<typeof loadManifestModelCatalog>[0];
+ type RunAgentAttempt = typeof runAgentAttempt;
+@@ -296,12 +300,22 @@ export function registerAgentCommandCompactionTestHooks(): void {
+     }
+     compactionTestState.deliveryFreshEntries = [];
+     compactionTestState.deliverAgentCommandResultMock.mockImplementation(
+-      async (params: {
+-        resolveFreshSessionEntryForDelivery?: () => Promise<SessionEntry | undefined>;
+-      }) => {
++      async (params: CommandDeliveryParams) => {
+         compactionTestState.deliveryFreshEntries.push(
+           await params.resolveFreshSessionEntryForDelivery?.(),
+         );
++        const completion = resolvePendingFinalDeliveryCompletion(params.payloads);
++        if (completion) {
++          await completeDurableDelivery(completion, {
++            channel: "discord",
++            messageId: "compaction-final",
++            target: { kind: "channel", id: "discord:dm:123" },
++          });
++          return {
++            deliverySucceeded: true,
++            deliveryStatus: { status: "sent", resultCount: 1, finalPayloadDelivered: true },
++          };
++        }
+         return { deliverySucceeded: true };
+       },
+     );
+diff --git a/src/agents/agent-command.restart-recovery.test-harness.ts b/src/agents/agent-command.restart-recovery.test-harness.ts
+index 1b8090d37ffe2bca6012331ebc3127aa07ecc4f1..cc05da0315940f961a17862350ba4ed97ae8672d 100644
+--- a/src/agents/agent-command.restart-recovery.test-harness.ts
++++ b/src/agents/agent-command.restart-recovery.test-harness.ts
+@@ -41,7 +41,7 @@ type AgentCommandRecoveryFixture = {
+     storePath?: string,
+     sessionKey?: string,
+   ) => { entry: SessionEntry; store: Record<string, SessionEntry> };
+-  makeSuccessResult: (provider: string, model: string) => unknown;
++  makeSuccessResult: typeof import("./agent-command.live-model-switch.test-helpers.js").makeSuccessResult;
+ };
+ 
+ export async function withStoredAgentCommandRecoverySession(
+@@ -72,6 +72,114 @@ export async function withStoredAgentCommandRecoverySession(
+ export function registerAgentCommandRecoveryCases(
+   getFixture: () => AgentCommandRecoveryFixture,
+ ): void {
++  it.each(["veto", "progress and veto", "progress and unidentified final"] as const)(
++    "cleans only its terminal policy-suppressed marker (%s)",
++    async (scenario) => {
++      const fixture = getFixture();
++      const { state, agentCommand, setupSingleAttemptFallback, makeSuccessResult } = fixture;
++      const old = {
++        kind: "transport-only" as const,
++        createdAt: 1,
++        intentId: "old",
++        deliveries: [{ id: "old-delivery", state: "delivered" as const }],
++      };
++      await withStoredAgentCommandRecoverySession(
++        fixture,
++        async (scope) => {
++          setupSingleAttemptFallback();
++          const progress = scenario !== "veto";
++          const ambiguous = scenario === "progress and unidentified final";
++          const payloads = [
++            ...(progress ? [{ text: "Checking", isStatusNotice: true }] : []),
++            { text: "Answer" },
++          ];
++          state.runAgentAttemptMock.mockResolvedValue({
++            ...makeSuccessResult("openai", "gpt-5.4"),
++            payloads,
++          });
++          state.deliverAgentCommandResultMock.mockImplementation(
++            async (
++              params: Parameters<
++                typeof import("./command/delivery.js").deliverAgentCommandResult
++              >[0],
++            ) => {
++              const { settleDurableDelivery } =
++                await import("../infra/outbound/delivery-completion.js");
++              const identity = expectDefined(
++                getReplyPayloadMetadata(params.payloads?.at(-1) ?? {})
++                  ?.pendingFinalDeliveryCompletion,
++                "owned final",
++              );
++              const completion = {
++                kind: "pending-final" as const,
++                ...identity,
++                finalPayloads: progress ? [false, true] : [true],
++              };
++              const sent = { channel: "discord", messageId: "progress" };
++              const settled = await settleDurableDelivery(
++                completion,
++                progress
++                  ? {
++                      result: sent,
++                      batch: {
++                        payloadCount: 2,
++                        results: [sent],
++                        payloadOutcomes: [
++                          { index: 0, status: "sent", results: [sent] },
++                          {
++                            index: 1,
++                            status: "suppressed",
++                            reason: ambiguous
++                              ? "adapter_returned_no_identity"
++                              : "cancelled_by_message_sending_hook",
++                          },
++                        ],
++                      },
++                    }
++                  : { platformSendStarted: false },
++              );
++              expect(settled.state).toBe(ambiguous ? "unknown" : "suppressed");
++              return {
++                ...params.result,
++                deliverySucceeded: true,
++                deliveryStatus: progress
++                  ? { status: "sent", resultCount: 1, finalPayloadDelivered: false }
++                  : {
++                      status: "suppressed",
++                      resultCount: 0,
++                      reason: "cancelled_by_message_sending_hook",
++                    },
++              };
++            },
++          );
++          const result = await agentCommand({
++            message: "hello",
++            channel: "discord",
++            to: "discord:dm:123",
++            accountId: "main",
++            deliver: true,
++            sessionKey: scope.sessionKey,
++          });
++          expect(result).toMatchObject({
++            deliveryStatus: { status: progress ? "sent" : "suppressed" },
++          });
++          expect(result).not.toMatchObject({ deliveryStatus: { finalPayloadDelivered: true } });
++          const settled = expectDefined(sessionAccessor.loadSessionEntry(scope), "settled session");
++          if (ambiguous) {
++            expect(settled.pendingDeliveryNotice?.state).toBe("owed");
++            expect(settled.pendingFinalDelivery?.additional?.[0]?.deliveries).toMatchObject([
++              { state: "unknown" },
++            ]);
++          } else {
++            expect(settled.pendingFinalDelivery).toEqual(old);
++            expect(settled.pendingDeliveryNotice).toBeUndefined();
++          }
++        },
++        { pendingFinalDelivery: old },
++      );
++    },
++  );
++
+   it("keeps CLI progress mirrors out of the fallback assistant transcript", async () => {
+     const fixture = getFixture();
+     const { state, agentCommand, setupSingleAttemptFallback } = fixture;
+diff --git a/src/agents/agent-run-terminal-delivery.ts b/src/agents/agent-run-terminal-delivery.ts
+index 5cd8cbbd04c6fb41bc44f7b640e7e5aa42c7d506..e3e9ec07bb927df707bcf818bf5b38243defcc03 100644
+--- a/src/agents/agent-run-terminal-delivery.ts
++++ b/src/agents/agent-run-terminal-delivery.ts
+@@ -1,6 +1,7 @@
+ export type AgentRunTerminalDeliverySnapshot = {
+   status: "sent" | "suppressed" | "partial_failed" | "failed";
+   resultCount: number;
++  finalPayloadDelivered?: boolean;
+ };
+ 
+ /** Rejects malformed lifecycle/RPC input and projects only the bounded delivery fact. */
+@@ -10,7 +11,11 @@ export function normalizeAgentRunTerminalDeliverySnapshot(
+   if (!value || typeof value !== "object" || Array.isArray(value)) {
+     return undefined;
+   }
+-  const delivery = value as { status?: unknown; resultCount?: unknown };
++  const delivery = value as {
++    status?: unknown;
++    resultCount?: unknown;
++    finalPayloadDelivered?: unknown;
++  };
+   if (
+     typeof delivery.resultCount !== "number" ||
+     !Number.isSafeInteger(delivery.resultCount) ||
+@@ -23,7 +28,18 @@ export function normalizeAgentRunTerminalDeliverySnapshot(
+     case "suppressed":
+     case "partial_failed":
+     case "failed":
+-      return { status: delivery.status, resultCount: delivery.resultCount };
++      return {
++        status: delivery.status,
++        resultCount: delivery.resultCount,
++        ...(typeof delivery.finalPayloadDelivered === "boolean"
++          ? {
++              finalPayloadDelivered:
++                delivery.finalPayloadDelivered &&
++                delivery.status === "sent" &&
++                delivery.resultCount > 0,
++            }
++          : {}),
++      };
+     default:
+       return undefined;
+   }
+diff --git a/src/agents/command/delivery-result.ts b/src/agents/command/delivery-result.ts
+index b6165704225f19862e6fa72dd4a1704f047188c2..128de0ab706ad88d98f537acea19ebe0bc641132 100644
+--- a/src/agents/command/delivery-result.ts
++++ b/src/agents/command/delivery-result.ts
+@@ -22,6 +22,8 @@ export type AgentCommandDeliveryStatus = {
+   /** Free-form lowercase_snake reason from durable delivery or preflight validation. */
+   reason?: string;
+   resultCount?: number;
++  /** An identified automatic send included a terminal answer. */
++  finalPayloadDelivered?: boolean;
+   sentBeforeError?: true;
+   payloadOutcomes?: SerializedDurableMessagePayloadOutcome[];
+ };
+diff --git a/src/agents/command/delivery.test.ts b/src/agents/command/delivery.test.ts
+index 0f91af458de306f291f1072bee73af1d7f19ffef..13c8ebe2f50ed0bedd24bf6d69cdecbacec4455c 100644
+--- a/src/agents/command/delivery.test.ts
++++ b/src/agents/command/delivery.test.ts
+@@ -1,5 +1,5 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+-import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
++import { setReplyPayloadMetadata, type ReplyPayload } from "../../auto-reply/reply-payload.js";
+ import type { createReplyMediaPathNormalizer } from "../../auto-reply/reply/reply-media-paths.js";
+ import type { OpenClawConfig } from "../../config/config.js";
+ import type { deliverOutboundPayloads } from "../../infra/outbound/deliver.js";
+@@ -479,6 +479,121 @@ describe("deliverAgentCommandResult payload normalization", () => {
+     }
+   });
+ 
++  it.each([
++    { name: "progress", payload: { text: "Checking.", isStatusNotice: true }, final: false },
++    { name: "commentary", payload: { text: "Looking it up.", isCommentary: true }, final: false },
++    { name: "answer", payload: { text: "Finished." }, final: true },
++    {
++      name: "requested status answer",
++      payload: setReplyPayloadMetadata(
++        { text: "Two jobs remain.", isStatusNotice: true },
++        { commandReply: true },
++      ),
++      final: true,
++    },
++  ])(
++    "records whether a sent $name reached the requester as a final answer",
++    async ({ payload, final }) => {
++      outboundMock.mockResolvedValue([{ channel: "slack", messageId: "m-1" }]);
++      const observed = vi.fn<NonNullable<DeliverParams["onDeliveryResult"]>>();
++      const delivered = await deliverForTest({ payloads: [payload], onDeliveryResult: observed });
++      expect(delivered.deliveryStatus).toMatchObject({
++        status: "sent",
++        resultCount: 1,
++        finalPayloadDelivered: final,
++      });
++      expect(observed.mock.lastCall?.[0].deliveryStatus?.finalPayloadDelivered).toBe(final);
++    },
++  );
++
++  it.each([0, 1])(
++    "matches the final answer against submitted transport index %s",
++    async (sentIndex) => {
++      outboundMock.mockImplementationOnce(async (params) => {
++        const results = [{ channel: "slack" as const, messageId: "m-1" }];
++        params.onPayloadDeliveryOutcome?.({ index: sentIndex, status: "sent", results });
++        params.onPayloadDeliveryOutcome?.({
++          index: 1 - sentIndex,
++          status: "suppressed",
++          reason: "cancelled_by_message_sending_hook",
++        });
++        return results;
++      });
++      const observed = vi.fn<NonNullable<DeliverParams["onDeliveryResult"]>>();
++      const delivered = await deliverForTest({
++        payloads: [
++          setReplyPayloadMetadata({}, { tts: { tagged: true, text: "Spoken locally." } }),
++          { text: "Checking.", isStatusNotice: true },
++          { text: "Finished." },
++        ],
++        onDeliveryResult: observed,
++      });
++      expect(outboundArgs().payloads.map((payload) => payload.text)).toEqual([
++        "Checking.",
++        "Finished.",
++      ]);
++      expect(observed.mock.lastCall?.[1].map((payload) => payload.text)).toEqual([
++        "Checking.",
++        "Finished.",
++      ]);
++      expect(delivered.deliveryStatus).toMatchObject({
++        status: "sent",
++        resultCount: 1,
++        finalPayloadDelivered: sentIndex === 1,
++      });
++    },
++  );
++
++  it.each(["complete", "partial", "aggregate", "wrong target", "incomplete fanout"] as const)(
++    "reports the whole identified requester answer (%s)",
++    async (name) => {
++      outboundMock.mockImplementationOnce(async (params) => {
++        const first = { channel: "slack" as const, messageId: "part-one" };
++        const last = {
++          channel: "slack" as const,
++          messageId: "part-two",
++          ...(name === "wrong target" ? { target: { kind: "room" as const, id: "C999" } } : {}),
++        };
++        if (name !== "aggregate") {
++          params.onPayloadDeliveryOutcome?.({
++            index: 0,
++            status: "suppressed",
++            reason: "cancelled_by_message_sending_hook",
++          });
++          params.onPayloadDeliveryOutcome?.({ index: 1, status: "sent", results: [first] });
++          if (name === "partial") {
++            params.onPayloadDeliveryOutcome?.({
++              index: 2,
++              status: "suppressed",
++              reason: "cancelled_by_message_sending_hook",
++            });
++          } else {
++            params.onPayloadDeliveryOutcome?.({
++              index: 2,
++              status: "sent",
++              results: [last],
++              ...(name === "incomplete fanout"
++                ? { incompleteReason: "adapter_returned_no_identity" as const }
++                : {}),
++            });
++          }
++        }
++        return name === "partial" ? [first] : [first, last];
++      });
++      const result = await deliverForTest({
++        payloads: [
++          { text: "Progress", isStatusNotice: true },
++          { text: "Part one" },
++          { text: "Part two" },
++        ],
++      });
++      expect(result.deliveryStatus).toMatchObject({
++        status: "sent",
++        finalPayloadDelivered: name === "complete",
++      });
++    },
++  );
++
+   it.each(["isCommentary", "isStatusNotice"] as const)(
+     "keeps native %s out of JSON",
+     async (flag) => {
+diff --git a/src/agents/command/delivery.ts b/src/agents/command/delivery.ts
+index 13e3b8e0bae4c472e630b2c5faa535ed7dd81190..0bd89e8c2def59725a8a451dd530c23fcc328696 100644
+--- a/src/agents/command/delivery.ts
++++ b/src/agents/command/delivery.ts
+@@ -30,6 +30,7 @@ import { createReplyPrefixContext } from "../../channels/reply-prefix.js";
+ import { formatUnknownChannelMessage } from "../../cli/error-format.js";
+ import { createOutboundSendDeps, type CliDeps } from "../../cli/outbound-send-deps.js";
+ import type { SessionEntry } from "../../config/sessions.js";
++import { getSessionPendingFinalDelivery } from "../../config/sessions/pending-final-delivery.js";
+ import type { SessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { toErrorObject } from "../../infra/errors.js";
+@@ -38,6 +39,10 @@ import {
+   resolveAgentOutboundTarget,
+ } from "../../infra/outbound/agent-delivery.js";
+ import { resolveMessageChannelSelection } from "../../infra/outbound/channel-selection.js";
++import {
++  identifiedOutboundResultMatchesContext,
++  deliveryPlacementMatchesContext,
++} from "../../infra/outbound/delivery-placement-evidence.js";
+ import { resolveAgentOutboundIdentity } from "../../infra/outbound/identity.js";
+ import {
+   createOutboundPayloadPlan,
+@@ -52,6 +57,10 @@ import { hasReplyPayloadContent } from "../../interactive/payload.js";
+ import { type RuntimeEnv, writeRuntimeJson, writeRuntimeStdout } from "../../runtime.js";
+ import { isInternalMessageChannel } from "../../utils/message-channel.js";
+ import { normalizeSentMediaUrlsForDelivery } from "../delivery-evidence-values.js";
++import {
++  hasConfirmedAutomaticFinalDelivery,
++  isPendingFinalDeliveryPayload,
++} from "../embedded-agent-runner/delivery-evidence.js";
+ import { isNestedAgentLane } from "../lanes.js";
+ import {
+   createAgentCommandDeliveryGuard,
+@@ -528,6 +537,11 @@ export async function deliverAgentCommandResult(
+   params.assertDeliveryCurrent?.();
+   const outboundPayloadPlan = createOutboundPayloadPlan(mediaNormalizedReplyPayloads);
+   const normalizedPayloads = projectOutboundPayloadPlanForJson(outboundPayloadPlan);
++  // Outcome indices refer only to submitted payloads. Keep their native final/status markers.
++  const submittedPayloads: ReplyPayload[] = [];
++  const deliveryPayloads = projectOutboundPayloadPlanForOutbound(outboundPayloadPlan, (payload) => {
++    submittedPayloads.push(payload);
++  });
+   const completeDelivery = (
+     status?: AgentCommandDeliveryStatus,
+     deliverySucceeded?: boolean,
+@@ -550,10 +564,7 @@ export async function deliverAgentCommandResult(
+       deliverySucceeded,
+       deliveryStatus: status,
+     });
+-    params.onDeliveryResult?.(
+-      deliveryResult,
+-      projectOutboundPayloadPlanForDelivery(outboundPayloadPlan),
+-    );
++    params.onDeliveryResult?.(deliveryResult, submittedPayloads);
+     return deliveryResult;
+   };
+   if (strictPreDeliveryError) {
+@@ -561,7 +572,6 @@ export async function deliverAgentCommandResult(
+     throw toErrorObject(strictPreDeliveryError, "Non-Error thrown");
+   }
+ 
+-  const deliveryPayloads = projectOutboundPayloadPlanForOutbound(outboundPayloadPlan);
+   if (deliveryPayloads.length === 0) {
+     deliveryStatus = deliveryRequested
+       ? (deliveryStatus ??
+@@ -604,7 +614,11 @@ export async function deliverAgentCommandResult(
+     if (deliveryTarget && !deliveryStatus) {
+       params.assertDeliveryCurrent?.();
+       // The outbound projection contains transport data, not private payload metadata.
+-      const completion = resolvePendingFinalDeliveryCompletion(payloads);
++      const pendingFinal = resolvePendingFinalDeliveryCompletion(payloads);
++      const completion = pendingFinal && {
++        ...pendingFinal,
++        finalPayloads: submittedPayloads.map(isPendingFinalDeliveryPayload),
++      };
+       const assertPlatformSendCurrent = createAgentCommandDeliveryGuard(params, completion);
+       const restartAbort = createRestartOnlyAbortSignal(opts.abortSignal);
+       let send: DurableSendResult;
+@@ -656,6 +670,29 @@ export async function deliverAgentCommandResult(
+         throw restartAbort.signal.reason;
+       }
+       deliveryStatus = deliveryStatusFromDurableSend(send);
++      if (send.status === "sent") {
++        const captured =
++          pendingFinal && getSessionPendingFinalDelivery(sessionEntry, pendingFinal)?.context;
++        const destination =
++          captured?.channel && captured.to
++            ? { channel: captured.channel, to: captured.to, threadId: captured.threadId }
++            : { channel: deliveryChannel, to: deliveryTarget, threadId: resolvedThreadTarget };
++        const matches = (item: (typeof send.results)[number]) =>
++          identifiedOutboundResultMatchesContext(item, destination);
++        deliveryStatus.finalPayloadDelivered =
++          hasConfirmedAutomaticFinalDelivery({ payloads: submittedPayloads, deliveryStatus }) &&
++          send.results.every(matches) &&
++          (!send.payloadOutcomes?.length ||
++            (send.payloadOutcomes.length === submittedPayloads.length &&
++              send.payloadOutcomes.every((item) =>
++                item.status === "suppressed"
++                  ? item.reason !== "adapter_returned_no_identity"
++                  : item.status === "sent" &&
++                    !item.incompleteReason &&
++                    deliveryPlacementMatchesContext(item.reportedPlacement, destination) &&
++                    item.results.every(matches),
++              )));
++      }
+       if (!bestEffortDeliver && (send.status === "failed" || send.status === "partial_failed")) {
+         completeDelivery(deliveryStatus, false);
+         throw send.error;
+diff --git a/src/agents/command/post-run.ts b/src/agents/command/post-run.ts
+index 4a2ffd508e3a830ac6c4e68728000327ea18beb6..305d896f45d16a579da63d87e24d01bd91f70fec 100644
+--- a/src/agents/command/post-run.ts
++++ b/src/agents/command/post-run.ts
+@@ -29,6 +29,7 @@ import {
+ } from "../agent-run-terminal-outcome.js";
+ import { OPENCLAW_AGENT_RUNTIME_ID } from "../agent-runtime-id.js";
+ import type { AcceptedCompactionSuccessor } from "../embedded-agent-runner/compaction-successor.js";
++import { isPendingFinalDeliveryPayload } from "../embedded-agent-runner/delivery-evidence.js";
+ import {
+   advancePendingFinalDeliveryCompletion,
+   persistPendingFinalDeliveryMarker,
+@@ -290,7 +291,9 @@ export async function finalizeEmbeddedAgentCommand(params: {
+       storePath,
+       suppressVisibleSessionEffects: params.suppressVisibleSessionEffects,
+       sessionReboundDuringRun,
+-      payloads: selectSourceDeliverablePayloads(payloads, params.opts),
++      payloads: selectSourceDeliverablePayloads(payloads, params.opts).filter(
++        isPendingFinalDeliveryPayload,
++      ),
+       deliveryContext: params.currentRunDeliveryContext,
+       runOwnedSessionId,
+     });
+@@ -516,6 +519,7 @@ export async function finalizeEmbeddedAgentCommand(params: {
+           terminal.metadata.terminalDelivery = {
+             status: deliveryStatus.status,
+             resultCount: deliveryStatus.resultCount ?? 0,
++            finalPayloadDelivered: deliveryStatus.finalPayloadDelivered,
+           };
+         }
+       },
+@@ -550,8 +554,11 @@ export async function finalizeEmbeddedAgentCommand(params: {
+         entry.pendingFinalDelivery?.kind === "transport-only" &&
+         !entry.pendingFinalDelivery.additional?.length &&
+         !entry.pendingFinalDelivery.deliveries?.length;
++      // A completed transport pass also includes hook vetoes. Its owned marker can
++      // retire only after the atomic cleanup confirms every member's persisted outcome.
++      const status = deliveryResult?.deliveryStatus?.status;
+       const clearOwnedPendingFinal =
+-        deliveryResult?.deliverySucceeded === true &&
++        (status === "sent" || status === "suppressed") &&
+         pendingFinalDeliveryMarker.pendingFinalDeliveryIntentId !== undefined;
+       const observedFinal = clearOwnedPendingFinal
+         ? getPendingFinalDelivery(
+diff --git a/src/agents/embedded-agent-runner/delivery-evidence.ts b/src/agents/embedded-agent-runner/delivery-evidence.ts
+index f08cc168831dbd4ae646f2bafe7be55089b860c8..a979be9917559e3a6d730f42934b3b42d02859a6 100644
+--- a/src/agents/embedded-agent-runner/delivery-evidence.ts
++++ b/src/agents/embedded-agent-runner/delivery-evidence.ts
+@@ -8,6 +8,7 @@ import {
+   normalizeOptionalLowercaseString as normalizeEvidenceStatus,
+ } from "@openclaw/normalization-core/string-coerce";
+ import { normalizeTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
++import { getReplyPayloadMetadata, type ReplyPayload } from "../../auto-reply/reply-payload.js";
+ import { hasAnyNonEmptyString as hasNonEmptyStringArray } from "../delivery-evidence-values.js";
+ import type { ReplyDeliveryState } from "../reply-completion.js";
+ import { hasVisibleAgentPayload } from "./message-visibility.js";
+@@ -22,6 +23,7 @@ export type AgentDeliveryEvidence = {
+   deliveryStatus?: {
+     status?: unknown;
+     resultCount?: unknown;
++    finalPayloadDelivered?: unknown;
+     errorMessage?: unknown;
+     reason?: unknown;
+     payloadOutcomes?: unknown;
+@@ -149,6 +151,84 @@ function getPayloadDeliveryOutcomes(
+   return Array.isArray(outcomes) ? outcomes : undefined;
+ }
+ 
++function hasVisibleTerminalPayload(payload: unknown, includeErrorPayloads: boolean): boolean {
++  return hasVisibleAgentPayload(
++    { payloads: [payload] },
++    {
++      requireTerminalContent: true,
++      includeErrorPayloads,
++      includeReasoningPayloads: false,
++      includeSilentReplyPayloads: false,
++    },
++  );
++}
++
++export function isVisibleTerminalDeliveryPayload(payload: unknown): boolean {
++  return hasVisibleTerminalPayload(payload, false);
++}
++
++/** A host-authorized terminal failure notice also needs transport custody and a receipt. */
++export function isPendingFinalDeliveryPayload(payload: ReplyPayload): boolean {
++  return hasVisibleTerminalPayload(
++    payload,
++    getReplyPayloadMetadata(payload)?.deliverDespiteSourceReplySuppression === true,
++  );
++}
++
++/** Establish that an identified automatic send included a terminal answer. */
++export function hasConfirmedAutomaticFinalDelivery(
++  result: AgentDeliveryEvidence,
++  isFinal: (payload: unknown) => boolean = isVisibleTerminalDeliveryPayload,
++): boolean {
++  const { deliveryStatus, payloads } = result;
++  if (
++    result.payloadsTruncated === true ||
++    deliveryStatus?.status !== "sent" ||
++    deliveryStatus.finalPayloadDelivered === false ||
++    typeof deliveryStatus.resultCount !== "number" ||
++    !Number.isSafeInteger(deliveryStatus.resultCount) ||
++    deliveryStatus.resultCount < 1 ||
++    !Array.isArray(payloads) ||
++    payloads.length === 0
++  ) {
++    return false;
++  }
++  const outcomes = getPayloadDeliveryOutcomes(result);
++  if (!outcomes?.length) {
++    // A single payload can fan out into multiple physical sends. Aggregate counts cannot
++    // establish which parts of a multipart answer were delivered.
++    return payloads.length === 1 && isFinal(payloads[0]);
++  }
++  const sent = new Set<number>();
++  const seen = new Set<number>();
++  for (const item of outcomes) {
++    const outcome = asOptionalRecord(item);
++    const index = outcome?.index;
++    if (
++      !outcome ||
++      typeof index !== "number" ||
++      !Number.isSafeInteger(index) ||
++      index < 0 ||
++      index >= payloads.length ||
++      seen.has(index)
++    ) {
++      return false;
++    }
++    seen.add(index);
++    if (
++      outcome.status === "sent" &&
++      (outcome.resultCount === undefined ||
++        (typeof outcome.resultCount === "number" &&
++          Number.isSafeInteger(outcome.resultCount) &&
++          outcome.resultCount > 0))
++    ) {
++      sent.add(index);
++    }
++  }
++  const final = payloads.map(isFinal);
++  return final.some(Boolean) && final.every((required, index) => !required || sent.has(index));
++}
++
+ /** Preserve batch send evidence and policy reasons hidden by the first suppressed payload. */
+ export function getAutomaticDeliveryEvidence(
+   result: Pick<AgentDeliveryEvidence, "deliveryStatus">,
+diff --git a/src/agents/embedded-agent-runner/message-visibility.ts b/src/agents/embedded-agent-runner/message-visibility.ts
+index 254c2864c8214e54c1484660b12a553e2098e93b..de1bc30ba1b36a0168b88b9000953661a3dd1a18 100644
+--- a/src/agents/embedded-agent-runner/message-visibility.ts
++++ b/src/agents/embedded-agent-runner/message-visibility.ts
+@@ -10,6 +10,7 @@ import {
+   type ReplyPayload,
+ } from "../../auto-reply/reply-payload.js";
+ import { resolveAssistantMessagePhase } from "../../shared/chat-message-content.js";
++import { prepareAgentRunTerminalReply } from "../agent-run-terminal-reply.js";
+ import { hasAnyNonEmptyString as hasNonEmptyStringArray } from "../delivery-evidence-values.js";
+ 
+ function collectMediaUrlsFromRecord(
+@@ -53,6 +54,7 @@ export function hasVisibleAgentPayload(
+     includeErrorPayloads?: boolean;
+     includeReasoningPayloads?: boolean;
+     requireTerminalContent?: boolean;
++    includeSilentReplyPayloads?: boolean;
+   } = {},
+ ): boolean {
+   return (
+@@ -70,7 +72,11 @@ export function hasVisibleAgentPayload(
+       ) {
+         return false;
+       }
+-      const visibleText = hasNonEmptyString(record.text);
++      const visibleText =
++        hasNonEmptyString(record.text) &&
++        (options.includeSilentReplyPayloads !== false ||
++          prepareAgentRunTerminalReply({ rawText: record.text }).terminalReply.disposition ===
++            "visible");
+       return Boolean(
+         visibleText ||
+         hasReplyPayloadSpeechContent(record) ||
+diff --git a/src/agents/subagents/announce/subagent-announce-delivery.test-support.ts b/src/agents/subagents/announce/subagent-announce-delivery.test-support.ts
+index a6d42d6a6d1f79cb36ef338f91fc974326c8f492..41266b7228fff5dd37fe494c752f6547e51febfe 100644
+--- a/src/agents/subagents/announce/subagent-announce-delivery.test-support.ts
++++ b/src/agents/subagents/announce/subagent-announce-delivery.test-support.ts
+@@ -4,6 +4,16 @@ import { expect, it, vi } from "vitest";
+ import { hasAnnounceSendEvidence } from "./subagent-announce-delivery-retry.js";
+ import { setSubagentAnnounceDeliveryDepsForTest } from "./subagent-announce-overrides.test-support.js";
+ 
++export const sentDeliveryStatus = {
++  status: "sent",
++  resultCount: 1,
++  finalPayloadDelivered: true,
++} as const;
++
++export function deliveredPayload(text: string) {
++  return { status: "ok", result: { payloads: [{ text }], deliveryStatus: sentDeliveryStatus } };
++}
++
+ export const testing = {
+   setDepsForTest: setSubagentAnnounceDeliveryDepsForTest,
+   hasAnnounceSendEvidence,
+diff --git a/src/agents/subagents/announce/subagent-announce-delivery.test.ts b/src/agents/subagents/announce/subagent-announce-delivery.test.ts
+index 177fe91e78f4ca3c81d7fcde90ba293701964826..04d2006d4e302529a68625b3a1c2d2469b01d453 100644
+--- a/src/agents/subagents/announce/subagent-announce-delivery.test.ts
++++ b/src/agents/subagents/announce/subagent-announce-delivery.test.ts
+@@ -49,6 +49,8 @@ import {
+   deliverSubagentAnnouncement,
+   loadRequesterSessionEntry,
+   registerDescendantWakeCurrencyTests,
++  sentDeliveryStatus,
++  deliveredPayload,
+ } from "./subagent-announce-delivery.test-support.js";
+ import { runDescendantWake } from "./subagent-announce-descendant-wake.js";
+ import type { SubagentAnnounceDeliveryTestDeps } from "./subagent-announce-overrides.test-support.js";
+@@ -276,7 +278,6 @@ const slackThreadOrigin = {
+   threadId: "171.222",
+ } as const;
+ 
+-const sentDeliveryStatus = { status: "sent", resultCount: 1 } as const;
+ const missingVisibleCompletion = {
+   delivered: false,
+   path: "direct",
+@@ -310,6 +311,7 @@ function createGatewayMock(response: Record<string, unknown> | Error = {}, onCal
+ 
+ function createPayloadGatewayMock(...payloads: Record<string, unknown>[]) {
+   return createGatewayMock({
++    status: "ok",
+     result: { payloads, ...(payloads.length > 0 ? { deliveryStatus: sentDeliveryStatus } : {}) },
+   });
+ }
+@@ -608,9 +610,6 @@ describe("deliverSubagentAnnouncement completion delivery", () => {
+     gatewayCalls?: number;
+     setup?: () => void;
+   };
+-  const deliveredPayload = (text: string) => ({
+-    result: { payloads: [{ text }], deliveryStatus: sentDeliveryStatus },
+-  });
+   const missingResult = { delivered: false, path: "direct", reason: "visible_reply_missing" };
+   const completionCase = (
+     name: string,
+@@ -1044,6 +1043,7 @@ describe("deliverSubagentAnnouncement completion delivery", () => {
+   it("delivers dormant child completion under restrictive gateway roles with Gateway-owned timeout policy", async () => {
+     const callGateway = createGatewayMock();
+     const { cfg, dispatchGatewayMethodInProcess } = createRoleRestrictedInProcessGatewayMock({
++      status: "ok",
+       result: {
+         deliveryStatus: sentDeliveryStatus,
+         payloads: [{ text: "requester voice completion" }],
+@@ -1408,7 +1408,7 @@ describe("deliverSubagentAnnouncement completion delivery", () => {
+ 
+   const silentGatewayResult = {
+     ...silentResult,
+-    deliveryStatus: sentDeliveryStatus,
++    deliveryStatus: { status: "sent", resultCount: 1, finalPayloadDelivered: false },
+   };
+   type NoOutputCompletionCase = [
+     name: string,
+diff --git a/src/agents/subagents/announce/subagent-announce-delivery.yielded-settle.test.ts b/src/agents/subagents/announce/subagent-announce-delivery.yielded-settle.test.ts
+index c828b12113a6dfddb5405d9ed45fee94159677a7..f2cf5b986d94239d5c268a03d49457f8044f0293 100644
+--- a/src/agents/subagents/announce/subagent-announce-delivery.yielded-settle.test.ts
++++ b/src/agents/subagents/announce/subagent-announce-delivery.yielded-settle.test.ts
+@@ -4,7 +4,10 @@ import { captureSessionTarget } from "../../../sessions/session-controller.targe
+ import { deliverSubagentAnnouncement, testing } from "./subagent-announce-delivery.test-support.js";
+ 
+ const payloads = (text = "parent answer") => [{ text }];
+-const visibleResult = { payloads: payloads(), deliveryStatus: { status: "sent", resultCount: 1 } };
++const visibleResult = {
++  payloads: payloads(),
++  deliveryStatus: { status: "sent", resultCount: 1, finalPayloadDelivered: true },
++};
+ const silentResult = { payloads: [], meta: { terminalReply: { disposition: "silent" } } };
+ const missingReply = { delivered: false, reason: "visible_reply_missing" };
+ const abortedReply = {
+@@ -20,6 +23,22 @@ const intentionalNonDelivery = {
+   terminal: true,
+ };
+ const ok = (result: unknown) => ({ status: "ok", result });
++const ambiguousReply = { delivered: false, disposition: "ambiguous" };
++function mixedBatch(sentIndex: number, finalPayloadDelivered?: boolean, duplicateText = false) {
++  return ok({
++    payloads: [{ text: duplicateText ? "Final answer" : "Progress" }, { text: "Final answer" }],
++    meta: { terminalReply: { disposition: "visible", text: "Final answer" } },
++    deliveryStatus: {
++      status: "sent",
++      resultCount: 1,
++      finalPayloadDelivered,
++      payloadOutcomes: [0, 1].map((index) => ({
++        index,
++        status: index === sentIndex ? "sent" : "suppressed",
++      })),
++    },
++  });
++}
+ const policySuppression = {
+   payloads: payloads(),
+   deliveryStatus: { status: "suppressed", reason: "message_tool_only", resultCount: 0 },
+@@ -50,6 +69,12 @@ type SettleCase = {
+ it.each`
+   name                                                      | response                                                            | expected                  | options
+   ${"delivered final"}                                      | ${ok(visibleResult)}                                                | ${visibleReply}           | ${undefined}
++  ${"acknowledged progress with a suppressed final"}        | ${mixedBatch(0, false)}                                             | ${ambiguousReply}         | ${undefined}
++  ${"acknowledged final following suppressed progress"}     | ${mixedBatch(1, true)}                                              | ${visibleReply}           | ${undefined}
++  ${"legacy acknowledged progress"}                         | ${mixedBatch(0)}                                                    | ${ambiguousReply}         | ${undefined}
++  ${"legacy acknowledged unique terminal text"}             | ${mixedBatch(1)}                                                    | ${visibleReply}           | ${undefined}
++  ${"legacy identical progress and final texts"}            | ${mixedBatch(0, undefined, true)}                                   | ${ambiguousReply}         | ${undefined}
++  ${"yielded after acknowledged notice"}                    | ${ok({ ...visibleResult, meta: { yielded: true } })}                | ${ambiguousReply}         | ${undefined}
+   ${"required public reply"}                                | ${ok(visibleResult)}                                                | ${visibleReply}           | ${publicGroup}
+   ${"required public silence"}                              | ${ok(silentResult)}                                                 | ${{ delivered: true }}    | ${publicGroup}
+   ${"normalized silent result: ok"}                         | ${ok(normalizedSilence)}                                            | ${{ delivered: true }}    | ${undefined}
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts b/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts
+index 5e351387348d15358228e4acc4770468e1ee93c7..79c94837b6d361ffea03dc01f298b9caedab98ae 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts
+@@ -31,10 +31,13 @@ import * as embeddedRuns from "../../embedded-agent-runner/runs.js";
+ import { createAgentRunRestartAbortError } from "../../run-termination.js";
+ import { taskCompletionEvents } from "../../subagent-test-fixtures.test-helpers.js";
+ import { withGatewayToolCallerIdentity } from "../../tools/gateway-caller-context.js";
+-import { deliverSubagentAnnouncement, testing } from "./subagent-announce-delivery.test-support.js";
++import {
++  deliverSubagentAnnouncement,
++  testing,
++  sentDeliveryStatus,
++} from "./subagent-announce-delivery.test-support.js";
+ import { sendSubagentAnnounceDirectly } from "./subagent-announce-direct-delivery.js";
+ 
+-const sentDeliveryStatus = { status: "sent", resultCount: 1 } as const;
+ const response = (payloads: unknown[] = [], deliveryStatus?: unknown) => ({
+   status: "ok",
+   result: { payloads, ...(deliveryStatus ? { deliveryStatus } : {}) },
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-response.ts b/src/agents/subagents/announce/subagent-announce-direct-response.ts
+index e3b0b40c7c9934ad6852f9a56128f7f4f169d640..f8be310c2d81170caa8c1eff332101e963040ee2 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-response.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-response.ts
+@@ -11,7 +11,10 @@ import {
+ import { normalizeAgentRunTerminalDeliverySnapshot } from "../../agent-run-terminal-delivery.js";
+ import { normalizeAgentRunTerminalReplySnapshot } from "../../agent-run-terminal-reply.js";
+ import {
++  type AgentDeliveryEvidence,
+   getAgentCommandDeliveryFailure,
++  hasConfirmedAutomaticFinalDelivery,
++  isVisibleTerminalDeliveryPayload,
+   getGatewayAgentResult,
+   hasCommittedOutboundDeliveryEvidence,
+   getAutomaticDeliveryEvidence,
+@@ -54,6 +57,26 @@ type DirectAnnounceResponseContext = {
+   ) => Promise<SubagentAnnounceDeliveryResult | undefined>;
+ };
+ 
++// Legacy command JSON omits the notice flag. Match the producer's terminal text to a
++// unique submitted payload. Empty JSON entries could shift the transport's indices.
++function hasLegacyCommandFinalDelivery(
++  result: AgentDeliveryEvidence,
++  terminalText: string | undefined,
++): boolean {
++  if (!terminalText || !Array.isArray(result.payloads)) {
++    return false;
++  }
++  const matching = result.payloads.filter(
++    (payload) => asOptionalRecord(payload)?.text === terminalText,
++  );
++  return (
++    matching.length === 1 &&
++    result.payloads.every((payload) => hasVisibleAgentPayload({ payloads: [payload] })) &&
++    isVisibleTerminalDeliveryPayload(matching[0]) &&
++    hasConfirmedAutomaticFinalDelivery(result, (payload) => payload === matching[0])
++  );
++}
++
+ /** Reuses prepared facts; only the existing text-delivery owner may perform a send. */
+ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceResponseContext) {
+   const {
+@@ -192,6 +215,45 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
+     const requiresAutomaticFinalReceipt =
+       shouldDeliverAgentFinal &&
+       (params.expectsCompletionMessage || params.sourceTool === "subagent_settle");
++    const terminalDelivery = normalizeAgentRunTerminalDeliverySnapshot(
++      directAnnounceResult?.deliveryStatus,
++    );
++    const acknowledgedSend =
++      terminalDelivery?.status === "sent" && terminalDelivery.resultCount > 0;
++    // The gateway can observe a restart after the producer committed its final send.
++    const finalCommittedBeforeRestart =
++      terminalDelivery?.finalPayloadDelivered === true &&
++      directAnnounceRecord?.status === "timeout" &&
++      directAnnounceRecord.stopReason === "restart" &&
++      !directAnnounceResult?.meta?.aborted &&
++      !directAnnounceResult?.meta?.error;
++    const automaticFinalDelivered =
++      acknowledgedSend &&
++      (requesterCompletedSuccessfully || finalCommittedBeforeRestart) &&
++      (directAnnounceResult?.meta?.yielded !== true ||
++        (directAnnounceResult.requesterContinuationSettled === true &&
++          terminalDelivery.finalPayloadDelivered === true)) &&
++      directAnnounceResult?.meta?.continuationPending !== true &&
++      (terminalDelivery.finalPayloadDelivered ??
++        (directAnnounceResult &&
++          hasLegacyCommandFinalDelivery(
++            directAnnounceResult,
++            terminalReply?.disposition === "visible" ? terminalReply.text : undefined,
++          )));
++    if (
++      requiresAutomaticFinalReceipt &&
++      acknowledgedSend &&
++      !automaticFinalDelivered &&
++      !hasFinalMessagingToolDelivery
++    ) {
++      // Re-dispatching the requester could repeat an effect that already landed.
++      return {
++        delivered: false,
++        path: "direct",
++        disposition: "ambiguous",
++        error: "requester final delivery could not be confirmed",
++      };
++    }
+     const directDeliveryFailure =
+       (shouldDeliverAgentFinal || requiresMessageToolDelivery) && directAnnounceResult
+         ? getAgentCommandDeliveryFailure(directAnnounceResult)
+@@ -212,9 +274,12 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
+       };
+     }
+     if (
+-      (isSubagentCompletion || params.sourceTool === "subagent_settle") &&
++      (params.sourceTool === "subagent_settle" ||
++        (isSubagentCompletion &&
++          (!params.expectsCompletionMessage || hasIntentionalSilentCompletionReply))) &&
+       requesterCompletedSuccessfully &&
+       !hasVisibleNonSilentGatewayPayload &&
++      !automaticFinalDelivered &&
+       directAnnounceResult?.meta?.yielded !== true &&
+       directAnnounceResult?.meta?.continuationPending !== true
+     ) {
+@@ -224,11 +289,6 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
+         directAnnounceResult?.meta?.finalAssistantVisibleText,
+       );
+     }
+-    const terminalDelivery = normalizeAgentRunTerminalDeliverySnapshot(
+-      directAnnounceResult?.deliveryStatus,
+-    );
+-    const automaticFinalDelivered =
+-      terminalDelivery?.status === "sent" && terminalDelivery.resultCount > 0;
+     if (
+       requiresAutomaticFinalReceipt &&
+       !hasFinalMessagingToolDelivery &&
+@@ -379,6 +439,7 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
+       params.expectsCompletionMessage &&
+       shouldDeliverAgentFinal &&
+       isSubagentCompletion &&
++      !automaticFinalDelivered &&
+       !hasVisibleNonSilentGatewayPayload &&
+       (!hasIntentionalSilentCompletionReply ||
+         textCompletionDirectDeliveryKind === "failed_notice") &&
+diff --git a/src/agents/subagents/announce/subagent-announce-media-completion.test.ts b/src/agents/subagents/announce/subagent-announce-media-completion.test.ts
+index c82ef3bdc85a0ea553fd30432f4e9e6b8e6b0ddc..3c5c02caacb84ed62ee844fa9c8dea0d224c0c85 100644
+--- a/src/agents/subagents/announce/subagent-announce-media-completion.test.ts
++++ b/src/agents/subagents/announce/subagent-announce-media-completion.test.ts
+@@ -12,7 +12,12 @@ import {
+   mockCallArg,
+   musicCompletionEvents,
+ } from "../../subagent-test-fixtures.test-helpers.js";
+-import { testing, deliverSubagentAnnouncement } from "./subagent-announce-delivery.test-support.js";
++import {
++  testing,
++  deliverSubagentAnnouncement,
++  sentDeliveryStatus,
++  deliveredPayload,
++} from "./subagent-announce-delivery.test-support.js";
+ import type { SubagentAnnounceDeliveryTestDeps } from "./subagent-announce-overrides.test-support.js";
+ 
+ const sessionDeliveryQueueMocks = vi.hoisted(() => ({
+@@ -95,6 +100,7 @@ function createGatewayMock(response: Record<string, unknown> | Error = {}, onCal
+ 
+ function createPayloadGatewayMock(...payloads: Record<string, unknown>[]) {
+   return createGatewayMock({
++    status: "ok",
+     result: { payloads, ...(payloads.length > 0 ? { deliveryStatus: sentDeliveryStatus } : {}) },
+   });
+ }
+@@ -117,10 +123,6 @@ function expectGatewayAgentParams(
+   return expectRecordFields(request.params, expected);
+ }
+ 
+-const sentDeliveryStatus = { status: "sent", resultCount: 1 } as const;
+-const deliveredPayload = (text: string) => ({
+-  result: { payloads: [{ text }], deliveryStatus: sentDeliveryStatus },
+-});
+ type AnnouncementInput = Parameters<typeof deliverSubagentAnnouncement>[0];
+ type DeliveryFixtureParams = Partial<AnnouncementInput> & {
+   callGateway: typeof runtimeCallGateway;
+diff --git a/src/agents/subagents/announce/subagent-announce-requester-settle.test-fixtures.ts b/src/agents/subagents/announce/subagent-announce-requester-settle.test-fixtures.ts
+index 8aa98e228651db9ff69884f84d7dbc49db9dcb0a..4c571420648fb113896e330a380bbad0e6139c8d 100644
+--- a/src/agents/subagents/announce/subagent-announce-requester-settle.test-fixtures.ts
++++ b/src/agents/subagents/announce/subagent-announce-requester-settle.test-fixtures.ts
+@@ -99,7 +99,14 @@ export function createRequesterSettleCases() {
+     ...[
+       {
+         name: "automatic delivery",
+-        evidence: { deliveryStatus: { status: "sent", succeeded: true, resultCount: 1 } },
++        evidence: {
++          deliveryStatus: {
++            status: "sent",
++            succeeded: true,
++            resultCount: 1,
++            finalPayloadDelivered: true,
++          },
++        },
+       },
+       { name: "final message tool", evidence: { messagingToolSentTargets: [sourceFinal] } },
+     ].map(({ name, evidence }) =>
+@@ -109,6 +116,16 @@ export function createRequesterSettleCases() {
+         visibleFinal,
+       ),
+     ),
++    settleCase(
++      "holds a settled continuation with only an unidentified automatic send",
++      {
++        payloads: [],
++        meta: { yielded: true },
++        requesterContinuationSettled: true,
++        deliveryStatus: { status: "sent", resultCount: 1 },
++      },
++      { expected: { delivered: false, disposition: "ambiguous" } },
++    ),
+     settleCase(
+       "acknowledges a core-settled next wave without recording a visible final",
+       { payloads: [], meta: { yielded: true }, requesterContinuationSettled: true },
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-routing.test.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-routing.test.ts
+index ee577c3761fa4dade9b17dbd26c0db20023e028e..bd4c7b29367e4a37a1670c1f8cdaf788344b90bc 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-routing.test.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-routing.test.ts
+@@ -108,6 +108,7 @@ describe("requester settle routing and session authority", () => {
+           status: "ok",
+           result: {
+             payloads: [{ text: "Completed." }],
++            meta: { terminalReply: { disposition: "visible", text: "Completed." } },
+             ...(external
+               ? { deliveryStatus: { status: "sent", succeeded: true, resultCount: 1 } }
+               : {}),
+diff --git a/src/agents/subagents/registry/subagent-registry.lifecycle-retry-grace.e2e.test.ts b/src/agents/subagents/registry/subagent-registry.lifecycle-retry-grace.e2e.test.ts
+index aedad581fbb340abf2a29d22130d9bddf4f341d5..b65a087b96f781bd67efb0bbfcbfbac8d19e8d63 100644
+--- a/src/agents/subagents/registry/subagent-registry.lifecycle-retry-grace.e2e.test.ts
++++ b/src/agents/subagents/registry/subagent-registry.lifecycle-retry-grace.e2e.test.ts
+@@ -73,9 +73,10 @@ const callGatewayMock = vi.fn(async (request: GatewayRequest) => {
+       throw new Error("announce delivery failed");
+     }
+     return {
++      status: "ok",
+       result: {
+         payloads: [{ text: "completion delivered" }],
+-        deliveryStatus: { status: "sent", resultCount: 1 },
++        deliveryStatus: { status: "sent", resultCount: 1, finalPayloadDelivered: true },
+       },
+     };
+   }
+diff --git a/src/agents/subagents/registry/subagent-registry.requester-wake.e2e.test.ts b/src/agents/subagents/registry/subagent-registry.requester-wake.e2e.test.ts
+index dfe3ddcf05030ccd9b2041d676ac396d32780079..830227431056f65eedb9e21a18f14d2654aea306 100644
+--- a/src/agents/subagents/registry/subagent-registry.requester-wake.e2e.test.ts
++++ b/src/agents/subagents/registry/subagent-registry.requester-wake.e2e.test.ts
+@@ -105,10 +105,11 @@ const callGatewayMock = vi.fn(async (request: GatewayRequest): Promise<GatewayRe
+     agentCallObserved.resolve();
+     agentCallObserved = createDeferred();
+     return {
++      status: "ok",
+       result: {
+         payloads: [{ text: "completion delivered" }],
+         meta: { durationMs: 1, finalAssistantVisibleText: "completion delivered" },
+-        deliveryStatus: { status: "sent", resultCount: 1 },
++        deliveryStatus: { status: "sent", resultCount: 1, finalPayloadDelivered: true },
+       },
+     };
+   }
+diff --git a/src/auto-reply/reply/dispatch-from-config.pending-final.ts b/src/auto-reply/reply/dispatch-from-config.pending-final.ts
+index 837db130f27d573f99bf2460f4b841072f2ff95c..2a40670dc2cbe6ee8d24bd6545e0b05110116b8a 100644
+--- a/src/auto-reply/reply/dispatch-from-config.pending-final.ts
++++ b/src/auto-reply/reply/dispatch-from-config.pending-final.ts
+@@ -59,6 +59,23 @@ export async function settleReplyPendingFinalDelivery(
+   return result;
+ }
+ 
++/** A nested SDK send already committed the member. The outer dispatcher only owns cleanup. */
++export async function finishDurableReplyPendingFinalDelivery(
++  payload: ReplyPayload,
++  state: "delivered" | "suppressed" | "unknown",
++): Promise<void> {
++  const metadata = getReplyPayloadMetadata(payload);
++  const completion = metadata?.pendingFinalDeliveryCompletion;
++  if (!completion || state === "unknown") {
++    return;
++  }
++  const cleanup = metadata.pendingFinalDeliveryCleanup;
++  if (cleanup) {
++    await clearPendingFinalDeliveryAfterSuccess(completion, cleanup);
++  }
++  terminalReceipts.set(completion, { state, cleared: Boolean(cleanup) });
++}
++
+ export async function suppressPendingFinalDelivery(
+   payload: ReplyPayload | undefined,
+   options: PendingFinalDeliveryOptions = {},
+diff --git a/src/auto-reply/reply/pending-final-delivery.ts b/src/auto-reply/reply/pending-final-delivery.ts
+index a38efa192d2202dcbde8a2aa0d268a3483c2b8a1..f03fff6dfa6c6cb4fb03bc03dd79bda55a951a01 100644
+--- a/src/auto-reply/reply/pending-final-delivery.ts
++++ b/src/auto-reply/reply/pending-final-delivery.ts
+@@ -1,5 +1,6 @@
+ import type { DurableDeliveryCompletion } from "../../infra/outbound/delivery-queue-types.js";
+ import { normalizeReplyPayloadsForDelivery } from "../../infra/outbound/payloads.js";
++import { pendingFinalTransportObservations } from "../../infra/outbound/pending-final-transport-observation.js";
+ import { getReplyPayloadMetadata, type ReplyPayload } from "../reply-payload.js";
+ import { normalizeReplyPayload } from "./normalize-reply.js";
+ import { sanitizePendingFinalDeliveryText } from "./pending-final-delivery-state.js";
+@@ -71,15 +72,21 @@ export function resolvePendingFinalDeliveryCompletion(
+     ?.map(getReplyPayloadMetadata)
+     .find((candidate) => candidate?.pendingFinalDeliveryCompletion);
+   const completion = metadata?.pendingFinalDeliveryCompletion;
+-  return completion
+-    ? {
+-        kind: "pending-final",
+-        ...completion,
+-        ...(metadata.sessionWriterDeliveryAuthority
+-          ? { sessionWriterDeliveryAuthority: metadata.sessionWriterDeliveryAuthority }
+-          : {}),
+-      }
+-    : undefined;
++  if (!completion) {
++    return undefined;
++  }
++  const resolved = {
++    kind: "pending-final" as const,
++    ...completion,
++    ...(metadata.sessionWriterDeliveryAuthority
++      ? { sessionWriterDeliveryAuthority: metadata.sessionWriterDeliveryAuthority }
++      : {}),
++  };
++  const observation = pendingFinalTransportObservations.get(completion);
++  if (observation) {
++    pendingFinalTransportObservations.set(resolved, observation);
++  }
++  return resolved;
+ }
+ 
+ function hasUnsupportedDurableRecoveryShape(payload: ReplyPayload): boolean {
+diff --git a/src/channels/turn/delivery-outcome.ts b/src/channels/turn/delivery-outcome.ts
+index d522b1e9b40e50ed45238e80bd96a57cde851df1..4d43d91a44cdc28444232304aaa7cea76bdcdc6e 100644
+--- a/src/channels/turn/delivery-outcome.ts
++++ b/src/channels/turn/delivery-outcome.ts
+@@ -11,6 +11,8 @@ export type ChannelDeliveryOutcome = {
+   threadId?: string;
+   replyToId?: string;
+   visibleReplySent?: boolean;
++  /** The platform observed a send but could not confirm the whole reply at the requested destination. */
++  ambiguous?: boolean;
+   /** Final provider-visible text used for this logical payload's terminal observation. */
+   content?: string;
+ };
+diff --git a/src/channels/turn/delivery-settlement.ts b/src/channels/turn/delivery-settlement.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..201991063d33214bfaef8b2bf1e05e9876323c37
+--- /dev/null
++++ b/src/channels/turn/delivery-settlement.ts
+@@ -0,0 +1,213 @@
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
++import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
++import {
++  finishDurableReplyPendingFinalDelivery,
++  settleReplyPendingFinalDelivery,
++} from "../../auto-reply/reply/dispatch-from-config.pending-final.js";
++import { isReplyDispatchDeliveryPending } from "../../auto-reply/reply/reply-dispatch-outcome.js";
++import { formatErrorMessage, toErrorObject } from "../../infra/errors.js";
++import {
++  isPlatformMessageNotDispatchedError,
++  isPlatformMessageRejectedError,
++} from "../../infra/outbound/deliver-types.js";
++import {
++  settleDurableDelivery,
++  settlePendingFinalDelivery,
++} from "../../infra/outbound/delivery-completion.js";
++import type { createMessageSentEmitter } from "../../infra/outbound/message-sent-hook.js";
++import type { PendingFinalTransportObservation } from "../../infra/outbound/pending-final-transport-observation.js";
++import { resolveMessageReceiptPrimaryId } from "../message/receipt.js";
++import { isChannelPartialDeliveryError } from "./delivery-result.js";
++import {
++  PendingFinalDeliveryNotOwnedError,
++  resolvePendingFinalCompletion,
++} from "./direct-delivery-custody.js";
++import type {
++  ChannelDeliveryInfo,
++  ChannelDeliveryOutcome,
++  ChannelDeliveryResult,
++  ChannelEventDeliveryAdapter,
++  ChannelTurnDeliveryAdapter,
++} from "./types.js";
++
++export type AnyChannelDeliveryAdapter = ChannelEventDeliveryAdapter | ChannelTurnDeliveryAdapter;
++
++export type PendingChannelDeliveryAttempt = {
++  payload: ReplyPayload;
++  info: ChannelDeliveryInfo;
++  result: ChannelDeliveryResult | void;
++  transportObservation?: PendingFinalTransportObservation;
++  releaseCustody?: () => void;
++  emitMessageSent?: ReturnType<typeof createMessageSentEmitter>["emitMessageSent"];
++};
++
++function markChannelDeliveryErrorVisible(error: unknown): unknown {
++  if (isRecord(error)) {
++    try {
++      Object.assign(error, { sentBeforeError: true, visibleReplySent: true });
++      return error;
++    } catch {
++      // Fall back to a wrapper when a platform error object is non-extensible.
++    }
++  }
++  const visibleError = new Error("visible channel reply delivery failed", { cause: error });
++  Object.assign(visibleError, { sentBeforeError: true, visibleReplySent: true });
++  return visibleError;
++}
++
++export async function runChannelDeliveryObserver(params: {
++  onDelivered: AnyChannelDeliveryAdapter["onDelivered"] | undefined;
++  payload: ReplyPayload;
++  info: Parameters<NonNullable<ChannelEventDeliveryAdapter["onDelivered"]>>[1];
++  result: Parameters<NonNullable<ChannelEventDeliveryAdapter["onDelivered"]>>[2];
++}): Promise<void> {
++  if (!params.onDelivered || isReplyDispatchDeliveryPending(params.result)) {
++    return;
++  }
++  try {
++    await params.onDelivered(params.payload, params.info, params.result);
++  } catch (error: unknown) {
++    throw params.result?.visibleReplySent === false
++      ? error
++      : markChannelDeliveryErrorVisible(error);
++  }
++}
++
++function resolveChannelDeliveryMessageId(
++  result: ChannelDeliveryOutcome | undefined,
++): string | undefined {
++  return result?.receipt
++    ? resolveMessageReceiptPrimaryId(result.receipt)
++    : result?.messageIds?.find((messageId) => messageId.trim());
++}
++
++export async function settleChannelDeliveryAttempts(
++  attempts: readonly PendingChannelDeliveryAttempt[],
++  delivery: AnyChannelDeliveryAdapter,
++): Promise<void> {
++  let preferredSettlementError: unknown;
++
++  for (const attempt of attempts) {
++    try {
++      await settleChannelDeliveryAttempt(attempt, delivery.onDelivered, (error) =>
++        delivery.onError?.(error, attempt.info),
++      );
++    } catch (error: unknown) {
++      // Any visible partial outcome must win over an earlier generic failure so callers
++      // retain provider identity and do not retry an already-visible logical payload.
++      if (
++        preferredSettlementError === undefined ||
++        (isChannelPartialDeliveryError(error) &&
++          !isChannelPartialDeliveryError(preferredSettlementError))
++      ) {
++        preferredSettlementError = error;
++      }
++    }
++  }
++
++  if (preferredSettlementError !== undefined) {
++    throw toErrorObject(preferredSettlementError, "channel delivery settlement failed");
++  }
++}
++
++// Permanent non-dispatch rejection proves no send; an untyped post-claim error stays ambiguous.
++// Retryable rejection restores prepared custody so recovery can replay instead of faking ambiguity.
++export async function settleFailedPendingFinalDelivery(
++  payload: ReplyPayload,
++  error: unknown,
++): Promise<void> {
++  const completion = resolvePendingFinalCompletion(payload);
++  if (!completion) {
++    return;
++  }
++  if (isPlatformMessageRejectedError(error)) {
++    await settleDurableDelivery(completion, { rejectionError: error.message });
++  } else if (isPlatformMessageNotDispatchedError(error)) {
++    await settlePendingFinalDelivery(completion, "prepared", ["queued", "unknown"]);
++  } else {
++    await settlePendingFinalDelivery(completion, "unknown", ["queued", "unknown"]);
++  }
++}
++
++export async function settleChannelDeliveryFailure(
++  payload: ReplyPayload,
++  error: unknown,
++  emitMessageSent: PendingChannelDeliveryAttempt["emitMessageSent"],
++  observation: PendingChannelDeliveryAttempt["transportObservation"],
++): Promise<void> {
++  if (observation?.state) {
++    await finishDurableReplyPendingFinalDelivery(payload, observation.state);
++    return;
++  }
++  await settleFailedPendingFinalDelivery(payload, error);
++  const partial = isChannelPartialDeliveryError(error) ? error.deliveryResult : undefined;
++  if (!isPlatformMessageNotDispatchedError(error)) {
++    emitMessageSent?.({
++      success: false,
++      content: partial?.content ?? payload.text ?? "",
++      error: formatErrorMessage(error),
++      messageId: resolveChannelDeliveryMessageId(partial),
++    });
++  }
++}
++
++export async function settleChannelDeliveryAttempt(
++  attempt: PendingChannelDeliveryAttempt,
++  onDelivered: AnyChannelDeliveryAdapter["onDelivered"] | undefined,
++  onFinalizationError?: (error: unknown) => Promise<void> | void,
++): Promise<void> {
++  try {
++    let finalized: ChannelDeliveryResult | undefined;
++    try {
++      finalized = attempt.result || undefined;
++      if (finalized?.finalization) {
++        finalized = { ...finalized, ...(await finalized.finalization), finalization: undefined };
++      }
++    } catch (error: unknown) {
++      if (error instanceof PendingFinalDeliveryNotOwnedError) {
++        // Deferred provider admission must also leave the earlier attempt untouched.
++        return;
++      }
++      try {
++        await onFinalizationError?.(error);
++      } catch {
++        // Error observers are best-effort and must not replace the native settlement failure.
++      }
++      await settleChannelDeliveryFailure(
++        attempt.payload,
++        error,
++        attempt.emitMessageSent,
++        attempt.transportObservation,
++      );
++      throw toErrorObject(error, "channel delivery finalization failed");
++    }
++
++    const pending = isReplyDispatchDeliveryPending(finalized);
++    if (!attempt.transportObservation?.state && !pending && finalized?.visibleReplySent !== false) {
++      attempt.emitMessageSent?.({
++        success: true,
++        content: finalized?.content ?? attempt.payload.text ?? "",
++        messageId: resolveChannelDeliveryMessageId(finalized),
++      });
++    }
++    if (attempt.transportObservation?.state) {
++      await finishDurableReplyPendingFinalDelivery(
++        attempt.payload,
++        attempt.transportObservation.state,
++      );
++    } else {
++      await settleReplyPendingFinalDelivery(
++        attempt.payload,
++        pending ? "unknown" : finalized?.visibleReplySent === false ? "suppressed" : "delivered",
++      );
++    }
++    await runChannelDeliveryObserver({
++      onDelivered,
++      payload: attempt.payload,
++      info: attempt.info,
++      result: finalized,
++    });
++  } finally {
++    attempt.releaseCustody?.();
++  }
++}
+diff --git a/src/channels/turn/direct-delivery-custody.ts b/src/channels/turn/direct-delivery-custody.ts
+index 35362eb594a10329c8a1555271d6d6f3a76dc308..3cf4b6a1d72fa2e88c391f1cefae2b0af4bd37be 100644
+--- a/src/channels/turn/direct-delivery-custody.ts
++++ b/src/channels/turn/direct-delivery-custody.ts
+@@ -14,10 +14,15 @@ import {
+   preparePendingFinalDispatch,
+   recordPendingFinalDispatchClaim,
+ } from "../../infra/outbound/pending-final-dispatch.js";
++import {
++  pendingFinalTransportObservations,
++  type PendingFinalTransportObservation,
++} from "../../infra/outbound/pending-final-transport-observation.js";
+ import { trackActiveDirectPendingFinalDelivery } from "./direct-delivery-active.js";
+ import type { ChannelDeliveryInfo } from "./types.js";
+ 
+ type DirectPendingFinalCustody = Pick<ChannelDeliveryInfo, "bindPendingFinalDelivery"> & {
++  transportObservation?: PendingFinalTransportObservation;
+   assertPlatformSendAuthorized: () => void;
+   onPlatformSendDispatch: () => Promise<void>;
+   release: () => void;
+@@ -66,7 +71,12 @@ export async function createDirectPendingFinalCustody(
+   }
+   let admission: Promise<void> | undefined;
+   let releaseActiveDelivery: (() => void) | undefined;
++  const observation: PendingFinalTransportObservation | undefined = identity ? {} : undefined;
++  if (identity && observation) {
++    pendingFinalTransportObservations.set(identity, observation);
++  }
+   const custody: DirectPendingFinalCustody = {
++    transportObservation: observation,
+     bindPendingFinalDelivery: (nextPayload) =>
+       setReplyPayloadMetadata(nextPayload, {
+         ...(identity ? { pendingFinalDeliveryCompletion: identity } : {}),
+diff --git a/src/channels/turn/lifecycle.ts b/src/channels/turn/lifecycle.ts
+index bc7961c69ce1d8e8d0d67f17d48360b99e1089f5..db1f00845fcaeba670a81b7e8f8130d11bbc8a69 100644
+--- a/src/channels/turn/lifecycle.ts
++++ b/src/channels/turn/lifecycle.ts
+@@ -1,15 +1,10 @@
+-import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import type { ExecutionIdentityAdmissionToken as ExecutionToken } from "../../audit/execution-identity-admission.js";
+ import { observeAgentRunStart } from "../../auto-reply/agent-run-start.js";
+ import { dispatchInboundMessageWithRoutedChannelDispatcher } from "../../auto-reply/dispatch.js";
+ import { getGroupThreadDispatchContext } from "../../auto-reply/group-thread-context.js";
+ import { copyReplyPayloadMetadata, type ReplyPayload } from "../../auto-reply/reply-payload.js";
+-import {
+-  settleReplyPendingFinalDelivery,
+-  suppressPendingFinalDelivery,
+-} from "../../auto-reply/reply/dispatch-from-config.pending-final.js";
++import { suppressPendingFinalDelivery } from "../../auto-reply/reply/dispatch-from-config.pending-final.js";
+ import type { InternalGetReplyOptions } from "../../auto-reply/reply/get-reply.types.js";
+-import { isReplyDispatchDeliveryPending } from "../../auto-reply/reply/reply-dispatch-outcome.js";
+ import { runWithSessionInitConflictRetry } from "../../auto-reply/reply/session-init-conflict-retry.js";
+ import { withReplySystemEventContext } from "../../auto-reply/reply/system-event-session-key.js";
+ import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+@@ -17,20 +12,13 @@ import {
+   deriveInboundMessageHookContext,
+   resolveInboundReplyHookTarget,
+ } from "../../hooks/message-hook-mappers.js";
+-import { formatErrorMessage, toErrorObject } from "../../infra/errors.js";
++import { toErrorObject } from "../../infra/errors.js";
+ import {
+   applyMessageSendingHook,
+   type ReplyPayloadSuppressedObserver,
+ } from "../../infra/outbound/deliver-hooks.js";
+ import { normalizeEmptyPayloadForDelivery } from "../../infra/outbound/deliver-payload.js";
+-import {
+-  isPlatformMessageNotDispatchedError,
+-  isPlatformMessageRejectedError,
+-} from "../../infra/outbound/deliver-types.js";
+-import {
+-  settleDurableDelivery,
+-  settlePendingFinalDelivery,
+-} from "../../infra/outbound/delivery-completion.js";
++import { isPlatformMessageNotDispatchedError } from "../../infra/outbound/deliver-types.js";
+ import {
+   createMessageSentEmitter,
+   type MessageSentEvent,
+@@ -39,10 +27,10 @@ import {
+   createStructuredOutboundPayloadPlan,
+   summarizeOutboundPayloadForTransport,
+ } from "../../infra/outbound/payloads.js";
++import type { PendingFinalTransportObservation } from "../../infra/outbound/pending-final-transport-observation.js";
+ import type { OutboundPayloadPlan } from "../../infra/outbound/reply-payload-parts.js";
+ import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
+ import { copyChannelParticipantAdmissionEvidence } from "../message-access/admission-evidence.js";
+-import { resolveMessageReceiptPrimaryId } from "../message/receipt.js";
+ import { createChannelReplyPipeline } from "../message/reply-pipeline.js";
+ import { recordInboundSession } from "../session.js";
+ import { bindChannelDeliveryOwner, bindChannelReplyOptionsOwner } from "./delivery-owner.js";
+@@ -50,11 +38,19 @@ import {
+   createSuppressedChannelDeliveryResult,
+   isChannelPartialDeliveryError,
+ } from "./delivery-result.js";
++import {
++  runChannelDeliveryObserver,
++  settleChannelDeliveryAttempt,
++  settleChannelDeliveryAttempts,
++  settleChannelDeliveryFailure,
++  settleFailedPendingFinalDelivery,
++  type AnyChannelDeliveryAdapter,
++  type PendingChannelDeliveryAttempt,
++} from "./delivery-settlement.js";
+ import {
+   createDirectPendingFinalCustody,
+   NO_PENDING_FINAL_CUSTODY,
+   PendingFinalDeliveryNotOwnedError,
+-  resolvePendingFinalCompletion,
+   toCoreManagedDeliveryInfo,
+ } from "./direct-delivery-custody.js";
+ import {
+@@ -69,7 +65,6 @@ import type {
+   AssembledChannelTurn,
+   ChannelEventDeliveryAdapter,
+   ChannelDeliveryInfo,
+-  ChannelDeliveryOutcome,
+   ChannelDeliveryResult,
+   ChannelTurnDeliveryAdapter,
+   ChannelTurnPlan,
+@@ -86,8 +81,6 @@ type RoutedAssembledChannelTurn = Omit<
+   delivery: ChannelTurnDeliveryAdapter;
+ };
+ 
+-type AnyChannelDeliveryAdapter = ChannelEventDeliveryAdapter | ChannelTurnDeliveryAdapter;
+-
+ type ChannelDeliveryOperation<T extends { payload: ReplyPayload }> = {
+   prepare: (payload: ReplyPayload) => T | null;
+   deliver?: (
+@@ -106,14 +99,6 @@ type ChannelDeliveryOperation<T extends { payload: ReplyPayload }> = {
+   ) => ReturnType<typeof deliverInboundReplyWithMessageSendContextCore>;
+ };
+ 
+-type PendingChannelDeliveryAttempt = {
+-  payload: ReplyPayload;
+-  info: ChannelDeliveryInfo;
+-  result: ChannelDeliveryResult | void;
+-  releaseCustody?: () => void;
+-  emitMessageSent?: ReturnType<typeof createMessageSentEmitter>["emitMessageSent"];
+-};
+-
+ export function assembleResolvedChannelTurn<
+   TDispatchResult,
+   TDelivery extends ChannelTurnDeliveryAdapter,
+@@ -181,160 +166,6 @@ function resolveAssembledReplyPipeline(
+   };
+ }
+ 
+-function markChannelDeliveryErrorVisible(error: unknown): unknown {
+-  if (isRecord(error)) {
+-    try {
+-      Object.assign(error, { sentBeforeError: true, visibleReplySent: true });
+-      return error;
+-    } catch {
+-      // Fall back to a wrapper when a platform error object is non-extensible.
+-    }
+-  }
+-  const visibleError = new Error("visible channel reply delivery failed", { cause: error });
+-  Object.assign(visibleError, { sentBeforeError: true, visibleReplySent: true });
+-  return visibleError;
+-}
+-
+-async function runChannelDeliveryObserver(params: {
+-  onDelivered: AnyChannelDeliveryAdapter["onDelivered"] | undefined;
+-  payload: ReplyPayload;
+-  info: Parameters<NonNullable<ChannelEventDeliveryAdapter["onDelivered"]>>[1];
+-  result: Parameters<NonNullable<ChannelEventDeliveryAdapter["onDelivered"]>>[2];
+-}): Promise<void> {
+-  if (!params.onDelivered || isReplyDispatchDeliveryPending(params.result)) {
+-    return;
+-  }
+-  try {
+-    await params.onDelivered(params.payload, params.info, params.result);
+-  } catch (error: unknown) {
+-    throw params.result?.visibleReplySent === false
+-      ? error
+-      : markChannelDeliveryErrorVisible(error);
+-  }
+-}
+-
+-function resolveChannelDeliveryMessageId(
+-  result: ChannelDeliveryOutcome | undefined,
+-): string | undefined {
+-  return result?.receipt
+-    ? resolveMessageReceiptPrimaryId(result.receipt)
+-    : result?.messageIds?.find((messageId) => messageId.trim());
+-}
+-
+-async function settleChannelDeliveryAttempts(
+-  attempts: readonly PendingChannelDeliveryAttempt[],
+-  delivery: AnyChannelDeliveryAdapter,
+-): Promise<void> {
+-  let preferredSettlementError: unknown;
+-
+-  for (const attempt of attempts) {
+-    try {
+-      await settleChannelDeliveryAttempt(attempt, delivery.onDelivered, (error) =>
+-        delivery.onError?.(error, attempt.info),
+-      );
+-    } catch (error: unknown) {
+-      // Any visible partial outcome must win over an earlier generic failure so callers
+-      // retain provider identity and do not retry an already-visible logical payload.
+-      if (
+-        preferredSettlementError === undefined ||
+-        (isChannelPartialDeliveryError(error) &&
+-          !isChannelPartialDeliveryError(preferredSettlementError))
+-      ) {
+-        preferredSettlementError = error;
+-      }
+-    }
+-  }
+-
+-  if (preferredSettlementError !== undefined) {
+-    throw toErrorObject(preferredSettlementError, "channel delivery settlement failed");
+-  }
+-}
+-
+-// Permanent non-dispatch rejection proves no send; an untyped post-claim error stays ambiguous.
+-// Retryable rejection restores prepared custody so recovery can replay instead of faking ambiguity.
+-async function settleFailedPendingFinalDelivery(
+-  payload: ReplyPayload,
+-  error: unknown,
+-): Promise<void> {
+-  const completion = resolvePendingFinalCompletion(payload);
+-  if (!completion) {
+-    return;
+-  }
+-  if (isPlatformMessageRejectedError(error)) {
+-    await settleDurableDelivery(completion, { rejectionError: error.message });
+-  } else if (isPlatformMessageNotDispatchedError(error)) {
+-    await settlePendingFinalDelivery(completion, "prepared", ["queued", "unknown"]);
+-  } else {
+-    await settlePendingFinalDelivery(completion, "unknown", ["queued", "unknown"]);
+-  }
+-}
+-
+-function emitChannelDeliveryFailure(
+-  payload: ReplyPayload,
+-  error: unknown,
+-  emitMessageSent: PendingChannelDeliveryAttempt["emitMessageSent"],
+-): void {
+-  const partial = isChannelPartialDeliveryError(error) ? error.deliveryResult : undefined;
+-  if (!isPlatformMessageNotDispatchedError(error)) {
+-    emitMessageSent?.({
+-      success: false,
+-      content: partial?.content ?? payload.text ?? "",
+-      error: formatErrorMessage(error),
+-      messageId: resolveChannelDeliveryMessageId(partial),
+-    });
+-  }
+-}
+-
+-async function settleChannelDeliveryAttempt(
+-  attempt: PendingChannelDeliveryAttempt,
+-  onDelivered: AnyChannelDeliveryAdapter["onDelivered"] | undefined,
+-  onFinalizationError?: (error: unknown) => Promise<void> | void,
+-): Promise<void> {
+-  try {
+-    let finalized: ChannelDeliveryResult | undefined;
+-    try {
+-      finalized = attempt.result || undefined;
+-      if (finalized?.finalization) {
+-        finalized = { ...finalized, ...(await finalized.finalization), finalization: undefined };
+-      }
+-    } catch (error: unknown) {
+-      if (error instanceof PendingFinalDeliveryNotOwnedError) {
+-        // Deferred provider admission must also leave the earlier attempt untouched.
+-        return;
+-      }
+-      try {
+-        await onFinalizationError?.(error);
+-      } catch {
+-        // Error observers are best-effort and must not replace the native settlement failure.
+-      }
+-      await settleFailedPendingFinalDelivery(attempt.payload, error);
+-      emitChannelDeliveryFailure(attempt.payload, error, attempt.emitMessageSent);
+-      throw toErrorObject(error, "channel delivery finalization failed");
+-    }
+-
+-    const pending = isReplyDispatchDeliveryPending(finalized);
+-    if (!pending && finalized?.visibleReplySent !== false) {
+-      attempt.emitMessageSent?.({
+-        success: true,
+-        content: finalized?.content ?? attempt.payload.text ?? "",
+-        messageId: resolveChannelDeliveryMessageId(finalized),
+-      });
+-    }
+-    await settleReplyPendingFinalDelivery(
+-      attempt.payload,
+-      pending ? "unknown" : finalized?.visibleReplySent === false ? "suppressed" : "delivered",
+-    );
+-    await runChannelDeliveryObserver({
+-      onDelivered,
+-      payload: attempt.payload,
+-      info: attempt.info,
+-      result: finalized,
+-    });
+-  } finally {
+-    attempt.releaseCustody?.();
+-  }
+-}
+-
+ async function applyRoutedDirectMessageSending(params: {
+   turn: RoutedAssembledChannelTurn;
+   payload: ReplyPayload;
+@@ -511,6 +342,7 @@ async function dispatchChannelTurnWithDeliveryOwner(
+     let effectivePayload = preparedPayload;
+     let result: ChannelDeliveryResult | void = undefined;
+     let directInfo: ChannelDeliveryInfo = info;
++    let transportObservation: PendingFinalTransportObservation | undefined;
+     let releaseCustody: (() => void) | undefined;
+     // Provider finalization may outlive the participant's async context.
+     const emitMessageSentForDelivery = delivery.observeMessageSent
+@@ -522,10 +354,10 @@ async function dispatchChannelTurnWithDeliveryOwner(
+       if (ownership === "routed-delivery" && operation.deliverWithProviderMessageSending) {
+         const custody = await createDirectPendingFinalCustody(effectivePayload, params.storePath);
+         releaseCustody = custody?.release;
+-        const providerInfo = {
+-          ...info,
+-          ...(custody ?? NO_PENDING_FINAL_CUSTODY),
+-        };
++        const { transportObservation: observation, ...providerCustody } =
++          custody ?? NO_PENDING_FINAL_CUSTODY;
++        transportObservation = observation;
++        const providerInfo = { ...info, ...providerCustody };
+         directInfo = providerInfo;
+         result = await operation.deliverWithProviderMessageSending(effectiveValue, providerInfo);
+       } else {
+@@ -566,19 +398,42 @@ async function dispatchChannelTurnWithDeliveryOwner(
+           // Leave the earlier attempt's ambiguous or terminal custody untouched.
+           return { visibleReplySent: false };
+         }
+-        await settleFailedPendingFinalDelivery(effectivePayload, error);
+-        if (delivery.observeMessageSent) {
+-          emitChannelDeliveryFailure(effectivePayload, error, emitMessageSentForDelivery);
+-        }
++        await settleChannelDeliveryFailure(
++          effectivePayload,
++          error,
++          emitMessageSentForDelivery,
++          transportObservation,
++        );
+         throw error;
+       } finally {
+         releaseCustody?.();
+       }
+     }
++    const observation = transportObservation;
++    if (observation) {
++      // The provider may return an aggregate positive even when its nested SDK send
++      // found contradictory placement or delivered only part of the answer.
++      const project = (outcome: ChannelDeliveryResult | void): ChannelDeliveryResult | void => {
++        if (observation.state === "unknown") {
++          return { ...outcome, visibleReplySent: false, ambiguous: true };
++        }
++        if (observation.state === "suppressed") {
++          return { ...outcome, visibleReplySent: false };
++        }
++        return outcome;
++      };
++      result = result?.finalization
++        ? {
++            ...result,
++            finalization: result.finalization.then((outcome) => project(outcome) ?? outcome),
++          }
++        : project(result);
++    }
+     const attempt: PendingChannelDeliveryAttempt = {
+       payload: effectivePayload,
+       info: directInfo,
+       result,
++      transportObservation,
+       releaseCustody,
+       emitMessageSent: emitMessageSentForDelivery,
+     };
+diff --git a/src/channels/turn/nested-durable-settlement.integration.test.ts b/src/channels/turn/nested-durable-settlement.integration.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0eb921a8d9a882bbee31d58de450ce1df1afe70e
+--- /dev/null
++++ b/src/channels/turn/nested-durable-settlement.integration.test.ts
+@@ -0,0 +1,194 @@
++import path from "node:path";
++import { afterAll, afterEach, assert, expect, it, vi } from "vitest";
++import { setReplyPayloadMetadata } from "../../auto-reply/reply-payload.js";
++import { loadSessionEntry, replaceSessionEntry } from "../../config/sessions/session-accessor.js";
++import { createPendingFinalFixture } from "../../infra/outbound/delivery-queue.test-helpers.js";
++import { sendDurableMessageBatch } from "../../plugin-sdk/channel-outbound.js";
++import {
++  initializeGlobalHookRunner,
++  resetGlobalHookRunner,
++} from "../../plugins/hook-runner-global.js";
++import type { PluginHookHandlerMap } from "../../plugins/hook-types.js";
++import { addTestHook } from "../../plugins/hooks.test-helpers.js";
++import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../../plugins/runtime.js";
++import { createOutboundTestPlugin, createTestRegistry } from "../../test-utils/channel-plugins.js";
++import { useSessionStoreTempDirs } from "../../test-utils/session-state-cleanup.js";
++import type { ChannelDeliveryResult } from "./delivery-outcome.js";
++import { dispatchRoutedChannelTurn } from "./lifecycle.js";
++
++const dispatchCore = vi.hoisted(() =>
++  vi.fn<
++    typeof import("../../auto-reply/dispatch.js").dispatchInboundMessageWithRoutedChannelDispatcher
++  >(),
++);
++vi.mock("../../auto-reply/dispatch.js", async (original) => ({
++  ...(await original<typeof import("../../auto-reply/dispatch.js")>()),
++  dispatchInboundMessageWithRoutedChannelDispatcher: dispatchCore,
++}));
++vi.mock("../session.js", async (original) => ({
++  ...(await original<typeof import("../session.js")>()),
++  recordInboundSession: vi.fn(async () => undefined),
++}));
++
++const dirs = useSessionStoreTempDirs(afterAll, "nested-durable-final");
++afterEach(() => {
++  resetGlobalHookRunner();
++  resetPluginRuntimeStateForTest();
++  vi.unstubAllEnvs();
++});
++it.each([
++  "direct",
++  "matched",
++  "wrong destination",
++  "deferred wrong destination",
++  "veto",
++  "both parts",
++  "one part vetoed",
++] as const)(
++  "keeps the inner transport's actual final outcome through the routed Discord callback (%s)",
++  async (mode) => {
++    const dir = dirs.make();
++    vi.stubEnv("OPENCLAW_STATE_DIR", dir);
++    const storePath = path.join(dir, "sessions.json");
++    const sessionKey = "agent:main:discord:channel:123";
++    const context = { channel: "discord", to: "channel:123", accountId: "default" };
++    const { completion, entry } = createPendingFinalFixture(storePath, "source-final", sessionKey, {
++      context,
++    });
++    // Keep a pending sibling so terminal custody remains observable after cleanup.
++    entry.pendingFinalDelivery.deliveries.push({ id: "sibling", state: "prepared" });
++    const scope = { storePath, sessionKey };
++    await replaceSessionEntry(scope, entry);
++    const read = () => loadSessionEntry(scope);
++    const wrongDestination = mode === "wrong destination" || mode === "deferred wrong destination";
++    const sends: string[] = [];
++    const plugin = createOutboundTestPlugin({
++      id: "discord",
++      outbound: {
++        deliveryMode: "direct",
++        sendText: async ({ text, onPlatformSendDispatch }) => {
++          await onPlatformSendDispatch?.();
++          sends.push(text);
++          return {
++            channel: "discord",
++            messageId: text,
++            target: {
++              kind: "room",
++              id: wrongDestination ? "channel:456" : "channel:123",
++            },
++          };
++        },
++      },
++    });
++    const registry = createTestRegistry([{ pluginId: "discord", source: "test", plugin }]);
++    const hook: PluginHookHandlerMap["message_sending"] = ({ content }) => ({
++      cancel: mode === "veto" || (mode === "one part vetoed" && content === "Part two"),
++    });
++    addTestHook({ registry, pluginId: "discord", hookName: "message_sending", handler: hook });
++    const sentHook = vi.fn<PluginHookHandlerMap["message_sent"]>();
++    addTestHook({ registry, pluginId: "discord", hookName: "message_sent", handler: sentHook });
++    setActivePluginRegistry(registry);
++    initializeGlobalHookRunner(registry);
++    const payload = setReplyPayloadMetadata(
++      { text: "Answer" },
++      { pendingFinalDeliveryCompletion: completion, pendingFinalDeliveryCleanup: {} },
++    );
++    let outer: unknown;
++    dispatchCore.mockImplementationOnce(async (params) => {
++      const result = await params.dispatcherOptions.deliver(payload, { kind: "final" });
++      outer =
++        result &&
++        typeof result === "object" &&
++        "finalization" in result &&
++        result.finalization instanceof Promise
++          ? await result.finalization
++          : result;
++      return { queuedFinal: true, counts: { tool: 0, block: 0, final: 1 } };
++    });
++    let inner: string | undefined;
++    const multi = mode === "both parts" || mode === "one part vetoed";
++    const unknown = wrongDestination || mode === "one part vetoed";
++    await dispatchRoutedChannelTurn({
++      cfg: { session: { store: storePath } },
++      route: { agentId: "main", sessionKey },
++      channel: "discord",
++      accountId: "default",
++      ctxPayload: {
++        To: context.to,
++        SessionKey: sessionKey,
++        Surface: "discord",
++        CommandAuthorized: false,
++      },
++      delivery: {
++        observeMessageSent: true,
++        deliverWithProviderMessageSending: async (_value, info) => {
++          const bind = info.bindPendingFinalDelivery;
++          assert(bind);
++          const parts = (multi ? ["Part one", "Part two"] : ["Answer"]).map((text) =>
++            bind({ text }),
++          );
++          if (mode === "direct") {
++            // Binding a rendered payload alone does not transfer ownership to the SDK.
++            await info.onPlatformSendDispatch();
++            sends.push("direct");
++            return { visibleReplySent: true, messageIds: ["direct"] };
++          }
++          const nestedSend = async (): Promise<ChannelDeliveryResult> => {
++            const result = await sendDurableMessageBatch({
++              cfg: {},
++              ...context,
++              payloads: parts,
++              onPlatformSendDispatch: info.onPlatformSendDispatch,
++              assertDirectAdapterHandoff: info.assertPlatformSendAuthorized,
++            });
++            inner = read()?.pendingFinalDelivery?.deliveries?.[0]?.state;
++            if (result.status === "failed" || result.status === "partial_failed") {
++              throw result.error;
++            }
++            return result.status === "suppressed"
++              ? { visibleReplySent: false, suppression: { reason: result.reason } }
++              : {
++                  visibleReplySent: true,
++                  messageIds: result.receipt.platformMessageIds,
++                  receipt: result.receipt,
++                };
++          };
++          return mode === "deferred wrong destination"
++            ? { visibleReplySent: false, finalization: nestedSend() }
++            : nestedSend();
++        },
++      },
++    });
++    expect(outer).toMatchObject({
++      visibleReplySent: !unknown && mode !== "veto",
++      ...(unknown ? { ambiguous: true } : {}),
++    });
++    const state = unknown ? "unknown" : mode === "veto" ? "suppressed" : "delivered";
++    expect(inner).toBe(mode === "direct" ? undefined : state);
++    const after = read();
++    const members = after?.pendingFinalDelivery?.deliveries;
++    expect(members?.[0]?.state).toBe(state);
++    expect(members?.[1]).toEqual({ id: "sibling", state: "prepared" });
++    expect(after?.pendingDeliveryNotice?.state).toBe(unknown ? "owed" : undefined);
++    expect(members?.[0]?.receipt).toEqual(
++      mode === "matched"
++        ? { platformMessageId: "Answer", resultCount: 1 }
++        : mode === "both parts"
++          ? { platformMessageId: "Part two", resultCount: 2 }
++          : undefined,
++    );
++    // Count each physical send once, including progress to an unexpected destination.
++    expect(sentHook).toHaveBeenCalledTimes(sends.length);
++    expect(sends).toEqual(
++      mode === "direct"
++        ? ["direct"]
++        : mode === "veto"
++          ? []
++          : multi
++            ? unknown
++              ? ["Part one"]
++              : ["Part one", "Part two"]
++            : ["Answer"],
++    );
++  },
++);
+diff --git a/src/channels/turn/run-channel-turn.delivery.test.ts b/src/channels/turn/run-channel-turn.delivery.test.ts
+index b6ee0bd298534bd02faa90c4693963878ee5aba7..4b73d6ec5b6d9f01e41093abf712b42ac6099a46 100644
+--- a/src/channels/turn/run-channel-turn.delivery.test.ts
++++ b/src/channels/turn/run-channel-turn.delivery.test.ts
+@@ -3,7 +3,7 @@
+ import { channelTurnMocks } from "./run-channel-turn.test-support.js";
+ import { createServer } from "node:http";
+ import path from "node:path";
+-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { createDeferred } from "../../../test/helpers/promise.js";
+ import type { ReplyDispatchRun } from "../../auto-reply/get-reply-options.types.js";
+ import {
+@@ -14,6 +14,8 @@ import { createBlockReplyPipeline } from "../../auto-reply/reply/block-reply-pip
+ import { resolveEffectiveBlockStreamingConfig } from "../../auto-reply/reply/block-streaming.js";
+ import type { DispatchReplyWithBufferedBlockDispatcher } from "../../auto-reply/reply/provider-dispatcher.types.js";
+ import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.js";
++import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
++import { createPendingFinalFixture } from "../../infra/outbound/delivery-queue.test-helpers.js";
+ import { createStructuredOutboundPayloadPlan } from "../../infra/outbound/payloads.js";
+ import type { OutboundPayloadPlan } from "../../infra/outbound/reply-payload-parts.js";
+ import { createPluginRuntimeStore } from "../../plugin-sdk/runtime-store.js";
+@@ -25,9 +27,9 @@ import { createEmptyPluginRegistry } from "../../plugins/registry-empty.js";
+ import { createRuntimeChannel } from "../../plugins/runtime/runtime-channel.js";
+ import type { PluginRuntime } from "../../plugins/runtime/types.js";
+ import { createPluginRecord } from "../../plugins/status.test-helpers.js";
+-import { createSuiteTempRootTracker } from "../../test-helpers/temp-dir.js";
+ import { loadBundledPluginFacade } from "../../test-utils/bundled-plugin-public-surface.js";
+ import { reserveTestPortListener } from "../../test-utils/port-claims.js";
++import { useSessionStoreTempDirs } from "../../test-utils/session-state-cleanup.js";
+ import type { ChannelPlugin } from "../plugins/types.plugin.js";
+ import {
+   readAgentRunTerminalOutcome,
+@@ -81,12 +83,18 @@ const {
+   createMessageSentEmitter,
+ } = channelTurnMocks;
+ 
+-const tempDirs = createSuiteTempRootTracker({ prefix: "openclaw-channel-turn-delivery-" });
++const tempDirs = useSessionStoreTempDirs(afterAll, "openclaw-channel-turn-delivery-");
+ const { mattermostPlugin } = await loadBundledPluginFacade<{ mattermostPlugin: ChannelPlugin }>({
+   pluginId: "mattermost",
+   artifactBasename: "channel-plugin-api.js",
+ });
+ let storePath: string;
++async function seedPreparedDelivery(deliveryId: string, sessionKey: string) {
++  const { completion, entry } = createPendingFinalFixture(storePath, deliveryId, sessionKey);
++  await replaceSessionEntry({ storePath, sessionKey }, entry);
++  const { kind: _kind, ...identity } = completion;
++  return identity;
++}
+ 
+ function runAssembled(
+   overrides: Partial<AssembledChannelTurn>,
+@@ -129,15 +137,16 @@ function runRouted(
+ }
+ 
+ describe("channel turn delivery", () => {
+-  beforeAll(() => tempDirs.setup());
+-  afterAll(() => tempDirs.cleanup());
+-  beforeEach(async () => {
+-    storePath = path.join(await tempDirs.make(), "sessions.json");
++  beforeEach(() => {
++    const dir = tempDirs.make();
++    vi.stubEnv("OPENCLAW_STATE_DIR", dir);
++    storePath = path.join(dir, "sessions.json");
+     resetTurnState();
+     dispatchReplyWithRoutedChannelDispatcherCore.mockImplementation(createDispatch());
+     resolveOutboundDurableFinalDeliverySupport.mockResolvedValue({ ok: true });
+   });
+   afterEach(resetTurnLogger);
++  afterEach(() => vi.unstubAllEnvs());
+ 
+   it.each(["provider", "replacement", "fresh-blocks"] as const)(
+     "posts tool progress through Mattermost HTTP in the original channel owner when %s queues the reply",
+@@ -379,13 +388,7 @@ describe("channel turn delivery", () => {
+ 
+   it("preserves prepared payload custody and literals through preparation and message hooks", async () => {
+     const order: string[] = [];
+-    const completion = {
+-      deliveryId: "delivery-1",
+-      intentId: "intent-1",
+-      sessionId: "session-1",
+-      sessionKey: "agent:main:telegram:peer",
+-      storePath,
+-    };
++    const completion = await seedPreparedDelivery("delivery-1", "agent:main:telegram:peer");
+     const source = setReplyPayloadMetadata(
+       { text: "reply [[reply_to:literal]]" },
+       { pendingFinalDeliveryCompletion: completion },
+@@ -467,13 +470,10 @@ describe("channel turn delivery", () => {
+   ])(
+     "keeps identityless provider completion pending ($deferred, $visibleReplySent)",
+     async ({ deferred, visibleReplySent }) => {
+-      const completion = {
+-        deliveryId: "ambiguous-delivery",
+-        intentId: "ambiguous-intent",
+-        sessionId: "session-1",
+-        sessionKey: "agent:main:discord:peer",
+-        storePath,
+-      };
++      const completion = await seedPreparedDelivery(
++        "ambiguous-delivery",
++        "agent:main:discord:peer",
++      );
+       dispatchReplyWithRoutedChannelDispatcherCore.mockImplementationOnce(
+         createDispatch(
+           [],
+diff --git a/src/config/sessions/pending-final-delivery.ts b/src/config/sessions/pending-final-delivery.ts
+index f4cc13fe420e92e714070d406b33b828e782eaba..1c9a10aea6760f3b4d8a8cc1247cfac7ae02ca9e 100644
+--- a/src/config/sessions/pending-final-delivery.ts
++++ b/src/config/sessions/pending-final-delivery.ts
+@@ -69,6 +69,18 @@ export function clearObservedSessionFinalDelivery(
+   if (!owned || (legacy && (owned.kind !== "transport-only" || owned.deliveries?.length))) {
+     return null;
+   }
++  // The transport owns every durable member. A command result alone cannot retire an
++  // ambiguous send or race a sibling delivery that is still in flight.
++  if (
++    !legacy &&
++    (!owned.deliveries?.length ||
++      !owned.deliveries.every(
++        (member) =>
++          member.state === "suppressed" || (member.state === "delivered" && member.receipt),
++      ))
++  ) {
++    return null;
++  }
+   const pendingFinalDelivery = removeObservedPendingFinal(state, record);
+   return pendingFinalDelivery === state ? null : { pendingFinalDelivery, updatedAt: Date.now() };
+ }
+diff --git a/src/gateway/agent-turn/agent-wait-dedupe.test.ts b/src/gateway/agent-turn/agent-wait-dedupe.test.ts
+index c241646bebc979aa3d15be0f5d1f9deb5cd2bf24..008e15ce1018e80d64b106b96c4830a7d44571a8 100644
+--- a/src/gateway/agent-turn/agent-wait-dedupe.test.ts
++++ b/src/gateway/agent-turn/agent-wait-dedupe.test.ts
+@@ -809,7 +809,12 @@ it.each(["lifecycle-first", "dedupe-first"] as const)(
+         phase: "end",
+         startedAt: 100,
+         endedAt: 300,
+-        terminalDelivery: { status: "sent", resultCount: 1, target: "private-target" },
++        terminalDelivery: {
++          status: "sent",
++          resultCount: 1,
++          finalPayloadDelivered: order === "lifecycle-first",
++          target: "private-target",
++        },
+       });
+     const dedupeTimeout = () => write({ ...hardTimeout, startedAt: 100 }, { ts: 200, ok: false });
+ 
+@@ -825,7 +830,11 @@ it.each(["lifecycle-first", "dedupe-first"] as const)(
+       expect.objectContaining({
+         runId,
+         status: "timeout",
+-        terminalDelivery: { status: "sent", resultCount: 1 },
++        terminalDelivery: {
++          status: "sent",
++          resultCount: 1,
++          finalPayloadDelivered: order === "lifecycle-first",
++        },
+       }),
+     );
+     expect(JSON.stringify(waiter.respond.mock.calls[0]?.[1])).not.toContain("private-target");
+diff --git a/src/infra/database-engine/pending-final-recovery-safety.conformance.test.ts b/src/infra/database-engine/pending-final-recovery-safety.conformance.test.ts
+index 2ad26ce6d42b993d17009353074e2da19f2ceee6..181b313c4817a692b293bfd68517f6351a6a84ff 100644
+--- a/src/infra/database-engine/pending-final-recovery-safety.conformance.test.ts
++++ b/src/infra/database-engine/pending-final-recovery-safety.conformance.test.ts
+@@ -237,7 +237,7 @@ describe(`${engine} pending-final transport receipt safety`, () => {
+       }
+       const deliveries = sessionEntry(scope)?.pendingFinalDelivery?.deliveries;
+       expect(deliveries).toMatchObject([
+-        { id: completion.deliveryId, state: "delivered" },
++        { id: completion.deliveryId, state: "unknown" },
+         { id: "second", state: "delivered", receipt: { platformMessageId: "second-id" } },
+       ]);
+       expect(deliveries?.[0]?.receipt).toBeUndefined();
+diff --git a/src/infra/outbound/delivery-completion.physical-fanout.integration.test.ts b/src/infra/outbound/delivery-completion.physical-fanout.integration.test.ts
+index c2a841cce58c50b4a0598760898053b299ba71ee..23ed6db14f3ac94b1b54e5f37f7ed7735bf024e6 100644
+--- a/src/infra/outbound/delivery-completion.physical-fanout.integration.test.ts
++++ b/src/infra/outbound/delivery-completion.physical-fanout.integration.test.ts
+@@ -3,6 +3,15 @@ import { expect, it, vi } from "vitest";
+ import { chunkText } from "../../auto-reply/chunk.js";
+ import { resolvePendingFinalDeliveryCompletion } from "../../auto-reply/reply/pending-final-delivery.js";
+ import { loadSessionEntry } from "../../config/sessions/session-accessor.js";
++import {
++  initializeGlobalHookRunner,
++  resetGlobalHookRunner,
++} from "../../plugins/hook-runner-global.js";
++import type { PluginHookHandlerMap } from "../../plugins/hook-types.js";
++import { addTestHook } from "../../plugins/hooks.test-helpers.js";
++import { setActivePluginRegistry } from "../../plugins/runtime.js";
++import { createOutboundTestPlugin, createTestRegistry } from "../../test-utils/channel-plugins.js";
++import { prepareOutboundPayloadBatch } from "./deliver-prepare.js";
+ import type { OutboundDeliveryResult } from "./deliver-types.js";
+ import { matrixOutboundForQueueTest } from "./deliver.queue-integration.test-support.js";
+ import {
+@@ -98,7 +107,13 @@ it.each(
+       await enqueueDeliveryOnce(params, completion.deliveryId, tmpDir);
+       await recover();
+     }
+-    const receipt = loadSessionEntry(scope)?.pendingFinalDelivery?.deliveries?.[0]?.receipt;
++    const session = loadSessionEntry(scope);
++    const member = session?.pendingFinalDelivery?.deliveries?.[0];
++    const receipt = member?.receipt;
++    expect(member?.state).toBe(disposition === "complete" ? "delivered" : "unknown");
++    expect(session?.pendingDeliveryNotice?.state).toBe(
++      disposition === "complete" ? undefined : "owed",
++    );
+     if (disposition === "complete") {
+       expect(receipt).toMatchObject({
+         resultCount: 2,
+@@ -117,3 +132,84 @@ it.each(
+     expect(await loadPendingDeliveries(tmpDir)).toEqual([]);
+   },
+ );
++
++it.each(
++  (["live", "recovery"] as const).flatMap((mode) =>
++    (["complete", "half", "all-vetoed"] as const).map((caseName) => ({ mode, caseName })),
++  ),
++)(
++  "settles only the whole multipart final after the ordinary message hook ($mode, $caseName)",
++  async ({ mode, caseName }) => {
++    const tmpDir = fixtures.tmpDir();
++    const { scope, context, entry } = await seedDeliverySession(tmpDir);
++    const payloads = [{ text: "Progress" }, { text: "Part one" }, { text: "Part two" }];
++    await markFinal(scope, entry, payloads.slice(1), context);
++    const owned = resolvePendingFinalDeliveryCompletion(payloads);
++    assert(owned);
++    const completion = { ...owned, finalPayloads: [false, true, true] };
++    const sends: string[] = [];
++    const plugin = createOutboundTestPlugin({
++      id: "matrix",
++      outbound: {
++        ...matrixOutboundForQueueTest,
++        sendText: async ({ text, onPlatformSendDispatch }) => {
++          await onPlatformSendDispatch?.();
++          sends.push(text);
++          return { channel: "matrix", messageId: text };
++        },
++      },
++    });
++    const registry = createTestRegistry([{ pluginId: "matrix", source: "test", plugin }]);
++    const hook = vi.fn<PluginHookHandlerMap["message_sending"]>(({ content }) => ({
++      cancel:
++        caseName === "complete"
++          ? content === "Progress"
++          : caseName === "half"
++            ? content === "Part two"
++            : content !== "Progress",
++    }));
++    addTestHook({ registry, pluginId: "matrix", hookName: "message_sending", handler: hook });
++    setActivePluginRegistry(registry);
++    initializeGlobalHookRunner(registry);
++    try {
++      const params = {
++        cfg: {},
++        ...context,
++        payloads,
++        deliveryCompletion: completion,
++        deliveryIntentId: completion.deliveryId,
++        queuePolicy: "required" as const,
++      };
++      if (mode === "live") {
++        await deliverOutboundPayloads(params);
++      } else {
++        const preparedBatch = await prepareOutboundPayloadBatch(params);
++        await enqueueDeliveryOnce({ ...params, preparedBatch }, completion.deliveryId, tmpDir);
++        const [queued] = await loadPendingDeliveries(tmpDir);
++        expect(queued?.deliveryCompletion).toMatchObject({ finalPayloads: [false, true, true] });
++        await fixtures.recover(deliverOutboundPayloads);
++      }
++      const session = loadSessionEntry(scope);
++      const member = session?.pendingFinalDelivery?.deliveries?.[0];
++      expect(member?.state).toBe(
++        caseName === "complete" ? "delivered" : caseName === "half" ? "unknown" : "suppressed",
++      );
++      expect(member?.receipt).toEqual(
++        caseName === "complete" ? { resultCount: 2, platformMessageId: "Part two" } : undefined,
++      );
++      expect(session?.pendingDeliveryNotice?.state).toBe(caseName === "half" ? "owed" : undefined);
++      await fixtures.recover(deliverOutboundPayloads);
++      expect(sends).toEqual(
++        caseName === "complete"
++          ? ["Part one", "Part two"]
++          : caseName === "half"
++            ? ["Progress", "Part one"]
++            : ["Progress"],
++      );
++      expect(hook).toHaveBeenCalledTimes(3);
++      expect(await loadPendingDeliveries(tmpDir)).toEqual([]);
++    } finally {
++      resetGlobalHookRunner();
++    }
++  },
++);
+diff --git a/src/infra/outbound/delivery-completion.progress-evidence.integration.test.ts b/src/infra/outbound/delivery-completion.progress-evidence.integration.test.ts
+index ecca022f02a185d9748d3aa65da50fc72de3d466..583b77d5d74b70050b61d201eb0a63cdf34bc2f4 100644
+--- a/src/infra/outbound/delivery-completion.progress-evidence.integration.test.ts
++++ b/src/infra/outbound/delivery-completion.progress-evidence.integration.test.ts
+@@ -156,7 +156,11 @@ it.each(
+       await enqueueDeliveryOnce(params, completion.deliveryId, tmpDir());
+       await recover();
+     }
+-    const settledReceipt = loadSessionEntry(scope)?.pendingFinalDelivery?.deliveries?.[0]?.receipt;
++    const session = loadSessionEntry(scope);
++    const member = session?.pendingFinalDelivery?.deliveries?.[0];
++    const settledReceipt = member?.receipt;
++    expect(member?.state).toBe(eligible ? "delivered" : "unknown");
++    expect(session?.pendingDeliveryNotice?.state).toBe(eligible ? undefined : "owed");
+     if (eligible) {
+       expect(settledReceipt).toMatchObject({
+         resultCount: placement === "aggregate-complete" ? 2 : 1,
+diff --git a/src/infra/outbound/delivery-completion.test.ts b/src/infra/outbound/delivery-completion.test.ts
+index 1245c9205d8c10ddb8adbfb65608b954311f03f7..ad93df3db6867296bac031da9f3a28c579e0383d 100644
+--- a/src/infra/outbound/delivery-completion.test.ts
++++ b/src/infra/outbound/delivery-completion.test.ts
+@@ -5,6 +5,7 @@ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { observeHostDataSql } from "../../../test/helpers/sqlite-statement-execution-counter.js";
+ import { renderAssistantRequestFailureCopy } from "../../agents/failover/assistant-request-failure-copy.js";
++import { clearObservedSessionFinalDelivery } from "../../config/sessions/pending-final-delivery.js";
+ import { loadSessionEntry, replaceSessionEntry } from "../../config/sessions/session-accessor.js";
+ import { replaceSessionEntrySync } from "../../config/sessions/session-accessor.sqlite-entry.js";
+ import * as sessionActors from "../../config/sessions/session-actor.js";
+@@ -321,6 +322,144 @@ describe("pending-final delivery completion", () => {
+ 
+   const installContextOnPendingFinal = () => updatePending({ context: noticeContext });
+ 
++  it.each([
++    {
++      name: "only progress reached the channel",
++      flags: [false, true],
++      sent: 0,
++      expected: "suppressed",
++    },
++    {
++      name: "only the final reached the channel",
++      flags: [false, true],
++      sent: 1,
++      expected: "delivered",
++    },
++    {
++      name: "final delivery identity was unavailable",
++      flags: [false, true],
++      sent: 0,
++      expected: "unknown",
++      uncertain: true,
++    },
++    {
++      name: "a legacy mixed batch cannot identify its final",
++      flags: undefined,
++      sent: 0,
++      expected: "unknown",
++    },
++  ])("$name", async ({ flags, sent, expected, uncertain }) => {
++    await installContextOnPendingFinal();
++    const result = { channel: "telegram", messageId: "sent-" + sent };
++    const settled = await settleDurableDelivery(
++      { ...completion, finalPayloads: flags },
++      {
++        result,
++        batch: {
++          results: [result],
++          payloadCount: 2,
++          payloadOutcomes: [
++            { index: sent, status: "sent", results: [result] },
++            {
++              index: 1 - sent,
++              status: "suppressed",
++              reason: uncertain
++                ? "adapter_returned_no_identity"
++                : "cancelled_by_message_sending_hook",
++            },
++          ],
++        },
++      },
++    );
++    expect(settled.state).toBe(expected);
++    const member = read()?.pendingFinalDelivery?.deliveries?.[0];
++    expect(member?.state).toBe(expected);
++    expect(member?.receipt?.platformMessageId).toBe(
++      expected === "delivered" ? result.messageId : undefined,
++    );
++    expect(Boolean(read()?.pendingDeliveryNotice)).toBe(expected === "unknown");
++  });
++
++  it("preserves route contradiction debt when a command tries to clear the original intent", async () => {
++    await installContextOnPendingFinal();
++    const original = read()!;
++    const observed = original.pendingFinalDelivery!;
++    const result = {
++      channel: "telegram",
++      messageId: "elsewhere",
++      target: { kind: "room" as const, id: "other-chat" },
++    };
++    await expect(
++      settleDurableDelivery(
++        { ...completion, finalPayloads: [true] },
++        {
++          result,
++          batch: {
++            results: [result],
++            payloadCount: 1,
++            payloadOutcomes: [{ index: 0, status: "sent", results: [result] }],
++          },
++        },
++      ),
++    ).resolves.toEqual({ state: "unknown" });
++    const uncertain = read()!;
++    expect(uncertain.pendingDeliveryNotice?.state).toBe("owed");
++    expect(uncertain.pendingFinalDelivery?.deliveries).toEqual(deliveries("unknown"));
++    expect(clearObservedSessionFinalDelivery(uncertain, original, observed, false)).toBeNull();
++    await settle("delivered", ["unknown"], {
++      identifiedResult: { channel: "telegram", messageId: "corrected" },
++    });
++    expect(clearObservedSessionFinalDelivery(read(), original, observed, false)).toMatchObject({
++      pendingFinalDelivery: undefined,
++    });
++  });
++
++  it.each(["prepared", "queued", "unknown", "delivered", "suppressed"] as const)(
++    "a veto retains every unsettled or unverified sibling (%s)",
++    async (state) => {
++      await updatePending({
++        deliveries: [
++          { id: deliveryId, state: "suppressed" },
++          { id: "sibling", state },
++        ],
++      });
++      const entry = read()!;
++      const cleared = clearObservedSessionFinalDelivery(
++        entry,
++        entry,
++        entry.pendingFinalDelivery!,
++        false,
++      );
++      if (state === "suppressed") {
++        expect(cleared).toMatchObject({ pendingFinalDelivery: undefined });
++      } else {
++        expect(cleared).toBeNull();
++      }
++    },
++  );
++  it("records the final's own platform identity when a progress item follows it", async () => {
++    await installContextOnPendingFinal();
++    const final = { channel: "telegram", messageId: "answer" },
++      progress = { channel: "telegram", messageId: "notice" };
++    await settleDurableDelivery(
++      { ...completion, finalPayloads: [true, false] },
++      {
++        result: progress,
++        batch: {
++          results: [final, progress],
++          payloadCount: 2,
++          payloadOutcomes: [
++            { index: 0, status: "sent", results: [final] },
++            { index: 1, status: "sent", results: [progress] },
++          ],
++        },
++      },
++    );
++    expect(read()?.pendingFinalDelivery?.deliveries?.[0]?.receipt?.platformMessageId).toBe(
++      "answer",
++    );
++  });
++
+   it("rechecks the writer before recording identified final delivery", async () => {
+     await installContextOnPendingFinal();
+     const initial = read()!;
+diff --git a/src/infra/outbound/delivery-completion.ts b/src/infra/outbound/delivery-completion.ts
+index 0480a4280b240b74435ade6d61a9a27dddacd647..e65e8c20512501974006fcc3ea26afd1f68b0de8 100644
+--- a/src/infra/outbound/delivery-completion.ts
++++ b/src/infra/outbound/delivery-completion.ts
+@@ -1,6 +1,5 @@
+ import { randomUUID } from "node:crypto";
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+-import { resolveMessageReceiptPrimaryId } from "../../channels/message/receipt.js";
+ import {
+   ConversationDeliveryMissingError,
+   markConversationDeliveryQueued,
+@@ -28,7 +27,6 @@ import {
+   withSessionActor,
+ } from "../../config/sessions/session-actor-scope.js";
+ import type { PendingFinalDeliverySettlementInput } from "../../config/sessions/session-pending-final-settlement.js";
+-import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
+ import { resolveStateDir } from "../../config/state-dir.js";
+ import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import { normalizeAgentId } from "../../routing/session-key.js";
+@@ -48,16 +46,19 @@ import { wrapSqliteWorkerError } from "../sqlite-worker-contract.js";
+ import { resolveSystemEventQueueKey } from "../system-event-ownership.js";
+ import { enqueueSystemEvent } from "../system-events.js";
+ import {
++  areOutboundPayloadsIntentionallySuppressed,
+   countPhysicalOutboundSends,
+   type OutboundDeliveryBatch as DeliveryEvidenceBatch,
+   type OutboundDeliveryResult,
+ } from "./deliver-types.js";
+ import {
+-  captureDeliveryPlacementEvidence,
++  identifiedOutboundResultMatchesContext,
++  readOutboundPlatformMessageId,
+   deliveryPlacementMatchesContext,
+   type DeliveryPlacementEvidence,
+ } from "./delivery-placement-evidence.js";
+ import type { DurableDeliveryCompletion } from "./delivery-queue-types.js";
++import { pendingFinalTransportObservations } from "./pending-final-transport-observation.js";
+ 
+ const log = createSubsystemLogger("outbound/delivery-completion");
+ 
+@@ -195,12 +196,6 @@ export async function settlePendingFinalDelivery(
+     return { state: "stale" };
+   }
+   let refused = false;
+-  const evidence = (entry: SessionEntry | undefined): SessionActorDeliveryEvidence => ({
+-    result: resolvePendingFinalResultEvidence(
+-      options,
+-      getPendingFinalDelivery(entry?.pendingFinalDelivery, completion.intentId)?.context,
+-    ),
+-  });
+   const live: SessionActorAuthority = {
+     assertCurrent() {},
+     authorize(_stage, facts) {
+@@ -228,13 +223,30 @@ export async function settlePendingFinalDelivery(
+         // Only receipt evidence needs a captured route/version. State-only custody
+         // changes validate atomically in deliverySettled without a preparatory read.
+         const current = snapshot ?? (options.identifiedResult ? await actor.read(live) : undefined);
++        const context = getPendingFinalDelivery(
++          current?.entry?.pendingFinalDelivery,
++          completion.intentId,
++        )?.context;
++        const result = resolvePendingFinalResultEvidence(
++          options,
++          context,
++          completion.finalPayloads,
++        );
++        // An identified send to a contradictory destination leaves custody uncertain. Older
++        // state-only transitions and entries without a captured route retain their semantics.
++        const contradictory =
++          state === "delivered" &&
++          options.identifiedResult &&
++          context?.channel &&
++          context.to &&
++          !result;
+         return actor.deliverySettled(
+           {
+             commandId: randomUUID(),
+             phaseId: randomUUID(),
+             expected: current?.version,
+-            settlement,
+-            evidence: evidence(current?.entry),
++            settlement: contradictory ? { ...settlement, state: "unknown" } : settlement,
++            evidence: { result },
+           },
+           live,
+         );
+@@ -267,10 +279,65 @@ export async function settlePendingFinalDelivery(
+   return { state: settled };
+ }
+ 
++/** Separate the pending answer from other identified sends in the same transport batch. */
++function pendingFinalBatchOutcome(
++  finalPayloads: boolean[] | undefined,
++  result: OutboundDeliveryResult,
++  batch: DeliveryEvidenceBatch | undefined,
++): { state: "delivered" | "unknown" | "suppressed"; identifiedResult?: OutboundDeliveryResult } {
++  const outcomes = batch?.payloadOutcomes;
++  if (!finalPayloads) {
++    // Legacy entries did not retain membership. A mixed batch cannot prove which item arrived.
++    return batch && batch.payloadCount > 1 && outcomes?.some((item) => item.status !== "sent")
++      ? { state: "unknown" }
++      : { state: "delivered", identifiedResult: result };
++  }
++  if (
++    !Array.isArray(finalPayloads) ||
++    !finalPayloads.length ||
++    !finalPayloads.every((flag) => typeof flag === "boolean") ||
++    (batch && finalPayloads.length !== batch.payloadCount)
++  ) {
++    return { state: "unknown" };
++  }
++  if (!outcomes?.length) {
++    return finalPayloads.length === 1 && finalPayloads[0]
++      ? { state: "delivered", identifiedResult: result }
++      : { state: "unknown" };
++  }
++  const indices = new Set(outcomes.map((item) => item.index));
++  if (
++    indices.size !== finalPayloads.length ||
++    indices.size !== outcomes.length ||
++    outcomes.some(
++      (item) =>
++        !Number.isSafeInteger(item.index) || item.index < 0 || item.index >= finalPayloads.length,
++    )
++  ) {
++    return { state: "unknown" };
++  }
++  const finals = outcomes.filter((item) => finalPayloads[item.index]);
++  if (areOutboundPayloadsIntentionallySuppressed(finals)) {
++    return { state: "suppressed" };
++  }
++  if (
++    !finals.length ||
++    finals.some((item) => item.status !== "sent" || item.incompleteReason || !item.results.length)
++  ) {
++    return { state: "unknown" };
++  }
++  const last = finals.find((item) => item.index === finalPayloads.lastIndexOf(true));
++  const identifiedResult = last?.status === "sent" ? last.results.at(-1) : undefined;
++  return identifiedResult && readOutboundPlatformMessageId(identifiedResult)
++    ? { state: "delivered", identifiedResult }
++    : { state: "unknown" };
++}
++
+ /** Keep contradictions until every physical send has been checked against captured routing. */
+ function resolvePendingFinalResultEvidence(
+   options: { identifiedResult?: OutboundDeliveryResult; batch?: DeliveryEvidenceBatch },
+   context: DeliveryContext | undefined,
++  finalPayloads: readonly boolean[] | undefined,
+ ): SessionActorDeliveryEvidence["result"] {
+   if (!context?.channel || !context.to || !options.identifiedResult) {
+     return undefined;
+@@ -279,10 +346,7 @@ function resolvePendingFinalResultEvidence(
+   const matchesPlacement = (placement: DeliveryPlacementEvidence | undefined): boolean =>
+     deliveryPlacementMatchesContext(placement, destination);
+   const matches = (result: OutboundDeliveryResult): boolean =>
+-    result.channel === context.channel &&
+-    result.outcome !== "not_sent" &&
+-    Boolean(readPlatformMessageId(result)) &&
+-    matchesPlacement(captureDeliveryPlacementEvidence(result));
++    identifiedOutboundResultMatchesContext(result, destination);
+   const batch = options.batch;
+   const results = batch?.results ?? [options.identifiedResult];
+   if (batch) {
+@@ -293,13 +357,18 @@ function resolvePendingFinalResultEvidence(
+       indices.size !== batch.payloadCount ||
+       batch.payloadOutcomes.some(
+         (outcome) =>
++          !Number.isSafeInteger(outcome.index) ||
+           outcome.index < 0 ||
+           outcome.index >= batch.payloadCount ||
+-          outcome.status !== "sent" ||
+-          outcome.incompleteReason !== undefined ||
+-          !matchesPlacement(outcome.reportedPlacement) ||
+-          !outcome.results.length ||
+-          !outcome.results.every(matches),
++          (outcome.status === "suppressed"
++            ? !finalPayloads ||
++              finalPayloads[outcome.index] ||
++              outcome.reason === "adapter_returned_no_identity"
++            : outcome.status !== "sent" ||
++              outcome.incompleteReason !== undefined ||
++              !matchesPlacement(outcome.reportedPlacement) ||
++              !outcome.results.length ||
++              !outcome.results.every(matches)),
+       )
+     ) {
+       return undefined;
+@@ -310,17 +379,18 @@ function resolvePendingFinalResultEvidence(
+   }
+   return {
+     channel: context.channel,
+-    platformMessageId: readPlatformMessageId(options.identifiedResult),
+-    resultCount: countPhysicalOutboundSends(results),
++    platformMessageId: readOutboundPlatformMessageId(options.identifiedResult),
++    resultCount: countPhysicalOutboundSends(
++      batch && finalPayloads
++        ? batch.payloadOutcomes.flatMap((item) =>
++            item.status === "sent" && finalPayloads[item.index] ? item.results : [],
++          )
++        : results,
++    ),
+     verifiedContext: structuredClone(context),
+   };
+ }
+ 
+-function readPlatformMessageId(result: OutboundDeliveryResult): string | undefined {
+-  const receiptId = result.receipt ? resolveMessageReceiptPrimaryId(result.receipt) : undefined;
+-  return receiptId ?? (result.messageId.trim() || undefined);
+-}
+-
+ /**
+  * A plugin notice has no owner record to update; its owner is the posting plugin, which must
+  * still be loaded and enabled in this process. The returned check reads the live registry on
+@@ -421,10 +491,16 @@ export async function settleDurableDelivery(
+     return { state };
+   }
+   if (completion.kind === "pending-final") {
+-    const settled = await settlePendingFinalDelivery(completion, state, undefined, {
++    const final: ReturnType<typeof pendingFinalBatchOutcome> =
++      "result" in evidence
++        ? pendingFinalBatchOutcome(completion.finalPayloads, evidence.result, evidence.batch)
++        : { state };
++    const settled = await settlePendingFinalDelivery(completion, final.state, undefined, {
+       stateDir,
+       stateContext,
+-      ...("result" in evidence ? { identifiedResult: evidence.result, batch: evidence.batch } : {}),
++      ...("identifiedResult" in final && "result" in evidence
++        ? { identifiedResult: final.identifiedResult, batch: evidence.batch }
++        : {}),
+     });
+     if ("rejectionError" in evidence && settled.state === "suppressed") {
+       // The transcript already holds the reply, so tell the next turn it never arrived.
+@@ -439,6 +515,11 @@ export async function settleDurableDelivery(
+         },
+       );
+     }
++    const observation = pendingFinalTransportObservations.get(completion);
++    if (observation) {
++      observation.state =
++        settled.state === "delivered" || settled.state === "suppressed" ? settled.state : "unknown";
++    }
+     return settled;
+   }
+   return conversationResult(
+@@ -448,7 +529,7 @@ export async function settleDurableDelivery(
+         return markConversationDeliverySent(
+           scope,
+           completion.operationId,
+-          readPlatformMessageId(evidence.result),
++          readOutboundPlatformMessageId(evidence.result),
+         );
+       }
+       if ("rejectionError" in evidence) {
+diff --git a/src/infra/outbound/delivery-placement-evidence.ts b/src/infra/outbound/delivery-placement-evidence.ts
+index 40a26133ac6ebe6aca5c90de84296fe5896aaf6f..1a8835e12831204a6441a190994f78586d09baeb 100644
+--- a/src/infra/outbound/delivery-placement-evidence.ts
++++ b/src/infra/outbound/delivery-placement-evidence.ts
+@@ -1,4 +1,7 @@
+-import { listMessageReceiptSourceTargets } from "../../channels/message/receipt.js";
++import {
++  listMessageReceiptSourceTargets,
++  resolveMessageReceiptPrimaryId,
++} from "../../channels/message/receipt.js";
+ import type { OutboundDeliveryResult } from "./deliver-types.js";
+ import type { DeliveryPlacementEvidence } from "./delivery-placement-evidence.types.js";
+ import { normalizeTargetForProvider } from "./target-normalization.js";
+@@ -100,3 +103,20 @@ export function captureDeliveryPlacementEvidence(
+   recorder.observe(result);
+   return recorder.snapshot();
+ }
++
++export function readOutboundPlatformMessageId(result: OutboundDeliveryResult): string | undefined {
++  const receiptId = result.receipt ? resolveMessageReceiptPrimaryId(result.receipt) : undefined;
++  return receiptId ?? (result.messageId.trim() || undefined);
++}
++
++export function identifiedOutboundResultMatchesContext(
++  result: OutboundDeliveryResult,
++  context: { channel: string; to: string; threadId?: string | number | null },
++): boolean {
++  return (
++    result.channel === context.channel &&
++    result.outcome !== "not_sent" &&
++    Boolean(readOutboundPlatformMessageId(result)) &&
++    deliveryPlacementMatchesContext(captureDeliveryPlacementEvidence(result), context)
++  );
++}
+diff --git a/src/infra/outbound/delivery-queue-types.ts b/src/infra/outbound/delivery-queue-types.ts
+index f3a7086da726a56a26df1872ac6ade01fc1819e9..a693408feb388103572adf903d9bf9b2269ae407 100644
+--- a/src/infra/outbound/delivery-queue-types.ts
++++ b/src/infra/outbound/delivery-queue-types.ts
+@@ -38,6 +38,8 @@ export type DurableDeliveryCompletion =
+     }
+   | {
+       kind: "pending-final";
++      /** Terminal-answer membership indexed by the submitted payload position. */
++      finalPayloads?: boolean[];
+       /** Null means an owner was admitted without recoverable authority; fail closed. */
+       commandOwnerReference?: CommandOwnerAssertion["recoveryReference"];
+       /** Older queue records retain the canonical locator's original owner selection. */
+diff --git a/src/infra/outbound/payloads.ts b/src/infra/outbound/payloads.ts
+index 2f67009722c340f7c190f6a496a82384dcb21f9b..95d1ea6dffc78d60b26cea018096d08203189f2d 100644
+--- a/src/infra/outbound/payloads.ts
++++ b/src/infra/outbound/payloads.ts
+@@ -256,6 +256,7 @@ export function projectOutboundPayloadPlanForDelivery(
+ 
+ export function projectOutboundPayloadPlanForOutbound(
+   plan: readonly OutboundPayloadPlan[],
++  onIncluded?: (source: ReplyPayload) => void,
+ ): NormalizedOutboundPayload[] {
+   const normalizedPayloads: NormalizedOutboundPayload[] = [];
+   for (const entry of plan) {
+@@ -271,6 +272,7 @@ export function projectOutboundPayloadPlanForOutbound(
+     ) {
+       continue;
+     }
++    onIncluded?.(payload);
+     normalizedPayloads.push({
+       text,
+       mediaUrls: entry.parts.mediaUrls,
+diff --git a/src/infra/outbound/pending-final-transport-observation.ts b/src/infra/outbound/pending-final-transport-observation.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b60c4b666ed0cc7cc3816d379c29fb5f5d75cefb
+--- /dev/null
++++ b/src/infra/outbound/pending-final-transport-observation.ts
+@@ -0,0 +1,15 @@
++import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
++import type { DurableDeliveryCompletion } from "./delivery-queue-types.js";
++
++type PendingFinalIdentity = Pick<
++  Extract<DurableDeliveryCompletion, { kind: "pending-final" }>,
++  "intentId" | "deliveryId" | "sessionId"
++>;
++export type PendingFinalTransportObservation = { state?: "delivered" | "suppressed" | "unknown" };
++
++// One routed callback and its native SDK send share a live observation. Serialized queue
++// records carry only the durable locator and continue to settle in the session store.
++export const pendingFinalTransportObservations = resolveGlobalSingleton(
++  Symbol.for("openclaw.pendingFinalTransportObservations"),
++  () => new WeakMap<PendingFinalIdentity, PendingFinalTransportObservation>(),
++);
+diff --git a/test/vitest/vitest.database-worker-core-paths.mjs b/test/vitest/vitest.database-worker-core-paths.mjs
+index c85768736eee9fd8a05c840c1589a5d4145ab331..02be8153570b50db291a75cd4b69a635d037c943 100644
+--- a/test/vitest/vitest.database-worker-core-paths.mjs
++++ b/test/vitest/vitest.database-worker-core-paths.mjs
+@@ -261,6 +261,8 @@ export const databaseWorkerCoreTestFiles = [
+   "src/state/openclaw-agent-db.worker-admission.test.ts",
+   "test/e2e/qa-lab/runtime/gateway-codex-delivery-cache.test.ts",
+   "src/channels/feedback-reflection.worker.test.ts",
++  "src/channels/turn/nested-durable-settlement.integration.test.ts",
++  "src/channels/turn/run-channel-turn.delivery.test.ts",
+   "src/channels/turn/pending-delivery-notice.integration.test.ts",
+   "src/channels/turn/run-channel-turn.settlement.test.ts",
+   "src/config/sessions/session-accessor.sqlite-bounded-context.test.ts",
