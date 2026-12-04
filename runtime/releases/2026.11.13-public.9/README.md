@@ -1,6 +1,6 @@
 # OpenClaw 2026.11.13 public edition 9
 
-This edition preserves the newest valid pull-request subscription when gateway requests finish out of order. It keeps the CLI command deadline through backend construction and translates owner-permission prompts across the Control UI. The release checks cover generated validator declarations and the gateway test runner. The manifest records gateway source `6967336f1ccd` and Apple Silicon distribution `186e1101a391`. [Manifest](manifest.json) · [Preceding edition](../2026.11.13-public.8/README.md)
+This edition preserves the newest valid pull-request subscription when gateway requests finish out of order. It keeps the CLI command deadline through backend construction and translates owner-permission prompts across the Control UI. The release checks cover generated validator declarations and the gateway test runner. The heartbeat worker completes process cleanup across service replacement. On launchd the supervisor compares process timestamps at their recorded precision. Forgetting one session preserves mixed owner and runtime text indexed from other eligible sessions. The manifest records gateway source `2e3c2eb42403` and Apple Silicon distribution `2b9e9a828365`. [Manifest](manifest.json) · [Preceding edition](../2026.11.13-public.8/README.md)
 
 From this control-plane repository, use a clean, independent checkout of upstream tag `v2026.11.13`. The following commands reconstruct the source and Apple Silicon companion inputs.
 
