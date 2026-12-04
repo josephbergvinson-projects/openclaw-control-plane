@@ -1,0 +1,660 @@
+diff --git a/src/agents/subagents/registry/subagent-registry-helpers.ts b/src/agents/subagents/registry/subagent-registry-helpers.ts
+index 7a44220a7f98e2908a24617c83eea7cf8cfa5fa1..d4062e252056ee6dce24f5296d0959e4059f937d 100644
+--- a/src/agents/subagents/registry/subagent-registry-helpers.ts
++++ b/src/agents/subagents/registry/subagent-registry-helpers.ts
+@@ -8,6 +8,9 @@ import type {
+   SessionEntryCurrentFacts,
+ } from "../../../config/sessions/session-entry-current.types.js";
+ import { withSessionEntryReadOnlyInWorker } from "../../../config/sessions/session-entry-read-runtime.js";
++import { captureSessionTerminalViewPrecondition } from "../../../config/sessions/session-entry-read-source.js";
++import type { CapturedSessionEntryReadSource } from "../../../config/sessions/session-entry-read-source.types.js";
++import { isSessionTerminalTimingSuperseded } from "../../../config/sessions/session-run-lifecycle-projection.js";
+ import {
+   isTerminalSessionStatus,
+   type InternalSessionEntry,
+@@ -18,10 +21,12 @@ import { computeBackoff } from "../../../infra/backoff.js";
+ import { hasSqliteWorkerOutcomeUnknown } from "../../../infra/sqlite-worker-contract.js";
+ import { defaultRuntime } from "../../../runtime.js";
+ import { isSessionMutationActive } from "../../../sessions/session-controller.lifecycle-projections.js";
++import type { CommittedSubagentStatus } from "../../../sessions/session-lifecycle-events.js";
+ import { resolveSessionRunError } from "../../../sessions/session-run-error-format.js";
+ import { recordGatewaySessionRunFailure } from "../../../sessions/session-run-error.js";
+ import { truncateUtf8Prefix } from "../../../utils/utf8-truncate.js";
+ import { cleanupMaterializedSubagentAttachments } from "../subagent-attachment-cleanup.js";
++import { matchesSubagentChildSessionIdentity } from "./subagent-child-owner-match.js";
+ import { resolveSubagentChildSessionOwner } from "./subagent-child-session-owner.js";
+ import { getDeliveryLastError } from "./subagent-delivery-state.js";
+ import { SUBAGENT_ENDED_REASON_KILLED } from "./subagent-lifecycle-events.js";
+@@ -102,6 +107,7 @@ export async function persistSubagentSessionTiming(
+     assertCommitAllowed?: () => void;
+     assertCurrentEntry?: (entry: SessionEntryCurrentFacts | undefined) => void;
+     sessionEntryCurrent?: SessionEntryCurrentCheck;
++    onTerminalTiming?: (result: CommittedSubagentStatus | "superseded") => void;
+     settledQueuedCancellation?: {
+       storePath: string;
+       sessionId: string;
+@@ -224,7 +230,12 @@ export async function persistSubagentSessionTiming(
+     }
+     return sqliteSessionEntriesEqual(sessionEntry, next) ? null : next;
+   };
+-  const persist = async (expected: SessionEntry | undefined, assertSessionCurrent?: () => void) => {
++  let terminalTiming: CommittedSubagentStatus | "superseded" | undefined;
++  const persist = async (
++    expected: SessionEntry | undefined,
++    assertSessionCurrent?: () => void,
++    source?: CapturedSessionEntryReadSource,
++  ) => {
+     let selected: InternalSessionEntry | undefined;
+     let suppressed = false;
+     const assertCurrent = () => {
+@@ -252,16 +263,30 @@ export async function persistSubagentSessionTiming(
+       skipMaintenance: true,
+       assertCommitAllowed: assertCurrent,
+       update: ([row]) => {
++        if (!row || options?.isCurrentGeneration?.() === false) {
++          return { result: undefined };
++        }
++        const current = row.entry;
++        if (
++          !matchesSubagentChildSessionIdentity(entry, current) ||
++          (status &&
++            isSessionTerminalTimingSuperseded(current, {
++              runId: entry.runId,
++              alternateRunId: entry.swarmRunId,
++              startedAt: entry.execution.startedAt ?? entry.createdAt,
++            }))
++        ) {
++          terminalTiming = "superseded";
++          return { result: undefined };
++        }
+         if (
+-          !row ||
+-          options?.isCurrentGeneration?.() === false ||
+-          (expected &&
+-            (row.entry.sessionId !== expected.sessionId ||
+-              row.entry.lifecycleRevision !== expected.lifecycleRevision))
++          expected &&
++          (current.sessionId !== expected.sessionId ||
++            current.lifecycleRevision !== expected.lifecycleRevision)
+         ) {
+           return { result: undefined };
+         }
+-        selected = row.entry;
++        selected = current;
+         assertCurrent();
+         const next = update(selected);
+         return {
+@@ -275,6 +300,20 @@ export async function persistSubagentSessionTiming(
+       }
+       return undefined;
+     });
++    if (
++      options?.onTerminalTiming &&
++      source &&
++      status &&
++      endedAt !== undefined &&
++      persisted &&
++      entry.childSessionIdentity?.sessionId &&
++      entry.childSessionIdentity.lifecycleRevision
++    ) {
++      terminalTiming = captureSessionTerminalViewPrecondition(source, persisted, {
++        status,
++        endedAt,
++      });
++    }
+     if (persisted && lastRunError && status !== "interrupted") {
+       await recordGatewaySessionRunFailure({
+         target: {
+@@ -299,21 +338,29 @@ export async function persistSubagentSessionTiming(
+       return;
+     }
+     if (options?.sessionEntryCurrent) {
+-      await persist(undefined);
+-      return;
++      await persist(undefined, undefined, options.sessionEntryCurrent.source);
++    } else {
++      await withSessionEntryReadOnlyInWorker(
++        { storePath, sessionKey: childSessionKey, agentId },
++        assertGenerationCurrent,
++        async (read, owner) => {
++          if (!read.ok) {
++            throw read.error;
++          }
++          if (read.value) {
++            await persist(
++              read.value,
++              owner.assertCurrent,
++              owner.kind === "file" ? owner.source : undefined,
++            );
++          }
++        },
++      );
++    }
++    // The retained reader has now revalidated its source after the commit.
++    if (terminalTiming) {
++      options?.onTerminalTiming?.(terminalTiming);
+     }
+-    await withSessionEntryReadOnlyInWorker(
+-      { storePath, sessionKey: childSessionKey, agentId },
+-      assertGenerationCurrent,
+-      async (read, owner) => {
+-        if (!read.ok) {
+-          throw read.error;
+-        }
+-        if (read.value) {
+-          await persist(read.value, owner.assertCurrent);
+-        }
+-      },
+-    );
+   } catch (error) {
+     // A duplicate completion can retire this generation while its reader drains.
+     if (error !== refused) {
+diff --git a/src/agents/subagents/registry/subagent-registry-terminal-effects.ts b/src/agents/subagents/registry/subagent-registry-terminal-effects.ts
+index 88e5af362ea561ebaed5d745f232d027a6cca128..6891e5706dcf2e0b46150424d7773433e68390a1 100644
+--- a/src/agents/subagents/registry/subagent-registry-terminal-effects.ts
++++ b/src/agents/subagents/registry/subagent-registry-terminal-effects.ts
+@@ -1,7 +1,10 @@
+ import type { cleanupBrowserSessionsForLifecycleEnd } from "../../../browser-lifecycle-cleanup.js";
+ import { hasSqliteWorkerOutcomeUnknown } from "../../../infra/sqlite-worker-contract.js";
+ import { scopeLegacySessionKeyToAgent } from "../../../routing/session-key.js";
+-import { emitSessionLifecycleEvent } from "../../../sessions/session-lifecycle-events.js";
++import {
++  emitSessionLifecycleEvent,
++  type CommittedSubagentStatus,
++} from "../../../sessions/session-lifecycle-events.js";
+ import type { OpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.types.js";
+ import { retireSessionMcpRuntime } from "../../agent-bundle-mcp-tools.js";
+ import { releaseSwarmRun } from "../swarm/swarm-scheduler.js";
+@@ -115,6 +118,7 @@ export async function completeTerminalEffects(
+   }
+   const isProvisionalKill = entry.killReconciliation !== undefined;
+ 
++  let committedSubagentStatus: CommittedSubagentStatus | undefined;
+   // Duplicate receipts drain cleanup without replaying best-effort timing writes.
+   if (!suppressSessionEffects && mutated) {
+     try {
+@@ -124,6 +128,13 @@ export async function completeTerminalEffects(
+         }
+       };
+       await persistSubagentSessionTiming(entry, {
++        onTerminalTiming: (result) => {
++          if (result === "superseded") {
++            suppressSessionEffects = true;
++          } else {
++            committedSubagentStatus = result;
++          }
++        },
+         // Recheck at replacement admission so an old completion cannot commit
+         // after session ownership transfers.
+         isCurrentGeneration: isCurrentSessionEffectsOwner,
+@@ -131,6 +142,9 @@ export async function completeTerminalEffects(
+         assertCurrentEntry: context.getSessionEffects(entry)?.assertCurrentEntry,
+         sessionEntryCurrent: context.getSessionEffects(entry)?.nativeCheck,
+       });
++      if (suppressSessionEffects && isCurrentTerminalCallback()) {
++        await persistSessionEffectsSuppression();
++      }
+     } catch (err) {
+       if (hasSqliteWorkerOutcomeUnknown(err)) {
+         throw err;
+@@ -158,12 +172,16 @@ export async function completeTerminalEffects(
+     !suppressSessionEffects &&
+     isCurrentSessionEffectsOwner()
+   ) {
+-    emitSessionLifecycleEvent({
++    const child = {
+       sessionKey: entry.childSessionKey,
+-      reason: "subagent-status",
+       parentSessionKey: entry.requesterSessionKey,
+       label: entry.label,
+-    });
++    };
++    emitSessionLifecycleEvent(
++      committedSubagentStatus
++        ? { ...child, reason: "subagent-status", committedSubagentStatus }
++        : { ...child, reason: "subagent-status" },
++    );
+     // The enclosing steer/session-effects guard admits only the real terminal generation.
+     if (!isProvisionalKill && !context.progressEndedEntries.has(getSubagentRunRuntimeKey(entry))) {
+       context.progressEndedEntries.add(getSubagentRunRuntimeKey(entry));
+diff --git a/src/agents/subagents/registry/subagent-registry.persistence.test.ts b/src/agents/subagents/registry/subagent-registry.persistence.test.ts
+index e15671b1541593964a8a2898e236e9c9206139cd..abba24eec6248f93244484b3ea0e910b6c4cc12d 100644
+--- a/src/agents/subagents/registry/subagent-registry.persistence.test.ts
++++ b/src/agents/subagents/registry/subagent-registry.persistence.test.ts
+@@ -10,6 +10,7 @@ import { patchSessionEntryCore } from "../../../config/sessions/session-accessor
+ import { captureSessionEntryCurrentCheckAsyncInternal } from "../../../config/sessions/session-entry-current-check.js";
+ import { callGateway } from "../../../gateway/call.js";
+ import { runSessionMutation } from "../../../sessions/session-controller.lifecycle.js";
++import type { CommittedSubagentStatus } from "../../../sessions/session-lifecycle-events.js";
+ import { closeOpenClawStateDatabaseAsync } from "../../../state/openclaw-state-db.js";
+ import { createAgentsWaitTool } from "../../tools/agents-wait-tool.js";
+ import { persistSubagentSessionTiming } from "./subagent-registry-helpers.js";
+@@ -133,6 +134,83 @@ describe("subagent registry persistence", () => {
+     },
+   );
+ 
++  it.each([
++    { name: "reused key", existing: { lifecycleRevision: "replacement" } },
++    {
++      name: "new active run",
++      existing: {
++        lifecycleRevision: "original",
++        lifecycleRunId: "next",
++        activeWriterRunId: "next",
++        startedAt: 2_000,
++      },
++    },
++    {
++      name: "new settled run",
++      existing: {
++        lifecycleRevision: "original",
++        lastRunId: "next",
++        status: "done" as const,
++        startedAt: 2_000,
++        endedAt: 2_500,
++      },
++    },
++  ])("leaves the $name untouched when the old run settles after recovery", async ({ existing }) => {
++    const { key, session, storePath, run } = await timingFixture("replaced-timing", 999, {
++      startedAt: 1_000,
++      endedAt: 1_500,
++      outcome: { status: "error", error: "retired run" },
++    });
++    run.childSessionIdentity = { sessionId: session.sessionId, lifecycleRevision: "original" };
++    await patchSessionEntryCore({ storePath, sessionKey: key }, () => existing, {
++      skipMaintenance: true,
++    });
++    const before = (await readSubagentSessionStore(storePath))[key];
++    const observe = vi.fn();
++    await persistSubagentSessionTiming(run, { onTerminalTiming: observe });
++    expect((await readSubagentSessionStore(storePath))[key]).toEqual(before);
++    expect(observe).toHaveBeenCalledExactlyOnceWith("superseded");
++  });
++
++  it("lets a later recovered run settle after its predecessor completed on the same session", async () => {
++    const { key, session, storePath, run } = await timingFixture("next-timing", 999, {
++      startedAt: 1_000,
++      endedAt: 1_500,
++      outcome: { status: "ok" },
++    });
++    run.childSessionIdentity = { sessionId: session.sessionId, lifecycleRevision: "original" };
++    await patchSessionEntryCore(
++      { storePath, sessionKey: key },
++      () => ({
++        lifecycleRevision: "original",
++        lastRunId: "previous",
++        status: "done",
++        startedAt: 100,
++        endedAt: 200,
++      }),
++      { skipMaintenance: true },
++    );
++    const observe = vi.fn<(receipt: CommittedSubagentStatus | "superseded") => void>();
++    await persistSubagentSessionTiming(run, { onTerminalTiming: observe });
++    const current = await captureSessionEntryCurrentCheckAsyncInternal({
++      agentId: "main",
++      storePath,
++      sessionKey: key,
++    });
++    try {
++      expect(current.entry).toMatchObject({ status: "done", endedAt: 1_500 });
++      expect(observe).toHaveBeenCalledExactlyOnceWith(expect.any(Function));
++      const receipt = observe.mock.calls[0]?.[0];
++      expect(
++        current.entry &&
++          typeof receipt === "function" &&
++          receipt(current.entryCurrent?.source, current.entry),
++      ).toBe(true);
++    } finally {
++      current.release();
++    }
++  });
++
+   it.each(["reset", "delete"] as const)(
+     "preserves the retained session row when late timing settles during %s",
+     async (kind) => {
+diff --git a/src/config/sessions/session-entry-read-source.ts b/src/config/sessions/session-entry-read-source.ts
+index f0fd9bad0ce389821cc010a5e27a4ff68e316b09..26f7699c4bbc429a2cab37c637c9d2d7a440e2db 100644
+--- a/src/config/sessions/session-entry-read-source.ts
++++ b/src/config/sessions/session-entry-read-source.ts
+@@ -16,6 +16,7 @@ import type {
+ } from "./session-entry-read-runtime.types.js";
+ import type { CapturedSessionEntryReadSource } from "./session-entry-read-source.types.js";
+ import type { SessionStoreReadCustody } from "./session-store-read-candidates.js";
++import type { InternalSessionEntry, PersistedSessionRunStatus } from "./types.js";
+ 
+ /** Qualify once; the retained reader carries its physical witness to native read admission. */
+ export async function prepareSessionEntryReadSource(
+@@ -105,6 +106,39 @@ export function captureSessionEntryReadSource(
+   };
+ }
+ 
++type TerminalSessionRow = Pick<
++  InternalSessionEntry,
++  "sessionId" | "lifecycleRevision" | "endedAt" | "status" | "lastRunId"
++>;
++
++export type SessionTerminalViewPrecondition = (
++  source: CapturedSessionEntryReadSource | undefined,
++  row: TerminalSessionRow,
++) => boolean;
++
++/** Bind a later prepared view to the terminal postimage witnessed by the writer. */
++export function captureSessionTerminalViewPrecondition(
++  source: CapturedSessionEntryReadSource,
++  row: TerminalSessionRow,
++  expected: { status: PersistedSessionRunStatus; endedAt: number },
++): SessionTerminalViewPrecondition | undefined {
++  const { sessionId, lifecycleRevision, status, endedAt, lastRunId } = row;
++  if (!lifecycleRevision || status !== expected.status || endedAt !== expected.endedAt) {
++    return undefined;
++  }
++  const { agentId, path, databaseIdentity, databaseBirthtime } = source;
++  return (current, view) =>
++    current?.agentId === agentId &&
++    current.path === path &&
++    current.databaseIdentity === databaseIdentity &&
++    current.databaseBirthtime === databaseBirthtime &&
++    view.sessionId === sessionId &&
++    view.lifecycleRevision === lifecycleRevision &&
++    view.endedAt === endedAt &&
++    view.status === status &&
++    view.lastRunId === lastRunId;
++}
++
+ export function assertCapturedSessionEntryReadSource(
+   source: CapturedSessionEntryReadSource,
+   database?: Pick<OpenClawAgentDatabase, "agentId" | "path" | "db">,
+diff --git a/src/config/sessions/session-run-lifecycle-projection.ts b/src/config/sessions/session-run-lifecycle-projection.ts
+index aaf3b03f5b7e9075deacb847059d5c1ee6a9586f..17fbd5a09acb459d203de419be77066e1f7ee591 100644
+--- a/src/config/sessions/session-run-lifecycle-projection.ts
++++ b/src/config/sessions/session-run-lifecycle-projection.ts
+@@ -327,6 +327,34 @@ export function isStaleLifecycleEventForSession(params: {
+   );
+ }
+ 
++function belongsToDifferentRun(id: string | undefined, runId: string, alternateRunId?: string) {
++  return id !== undefined && id !== runId && id !== alternateRunId;
++}
++
++function hasOtherActiveWriter(entry: SessionEntry, runId: string, alternateRunId?: string) {
++  return (
++    belongsToDifferentRun(entry.activeWriterRunId, runId, alternateRunId) ||
++    belongsToDifferentRun(entry.lifecycleRunId, runId, alternateRunId)
++  );
++}
++
++/** An active successor owns the row immediately; settled successors need positive time ordering. */
++export function isSessionTerminalTimingSuperseded(
++  entry: SessionEntry,
++  run: { runId: string; alternateRunId?: string; startedAt: number },
++): boolean {
++  return (
++    hasOtherActiveWriter(entry, run.runId, run.alternateRunId) ||
++    (belongsToDifferentRun(entry.lastRunId, run.runId, run.alternateRunId) &&
++      isStaleLifecycleEventForSession({
++        eventRunId: run.runId,
++        currentRunId: entry.lastRunId,
++        eventStartedAt: run.startedAt,
++        currentStartedAt: entry.startedAt,
++      }))
++  );
++}
++
+ function acceptsCronRunContinuationLifecycleEvent(params: {
+   entry: SessionEntry;
+   event: LifecycleEventLike;
+@@ -348,9 +376,7 @@ export function matchesProviderReviewWriter(
+     entry.lifecycleRevision === fact.target.lifecycleRevision &&
+     (entry.activeWriterRunId === fact.expectedWriterRunId ||
+       entry.lifecycleRunId === fact.expectedWriterRunId) &&
+-    (entry.activeWriterRunId === undefined ||
+-      entry.activeWriterRunId === fact.expectedWriterRunId) &&
+-    (entry.lifecycleRunId === undefined || entry.lifecycleRunId === fact.expectedWriterRunId) &&
++    !hasOtherActiveWriter(entry, fact.expectedWriterRunId) &&
+     (!entry.providerReview || isDeepStrictEqual(entry.providerReview, fact.review))
+   );
+ }
+@@ -386,8 +412,7 @@ export function projectSessionLifecyclePatch(
+       (!unstartedFailure &&
+         entry.activeWriterRunId !== expected.runId &&
+         entry.lifecycleRunId !== expected.runId) ||
+-      (entry.activeWriterRunId !== undefined && entry.activeWriterRunId !== expected.runId) ||
+-      (entry.lifecycleRunId !== undefined && entry.lifecycleRunId !== expected.runId))
++      hasOtherActiveWriter(entry, expected.runId))
+   ) {
+     return { patch: null };
+   }
+diff --git a/src/gateway/server-session-lifecycle-events.ts b/src/gateway/server-session-lifecycle-events.ts
+index 60aae4c9e20a5dbcac127afe8807a3178a12a57d..c62913f7097ecc56f7d6b01c7061d6407621b6d6 100644
+--- a/src/gateway/server-session-lifecycle-events.ts
++++ b/src/gateway/server-session-lifecycle-events.ts
+@@ -125,6 +125,10 @@ export function createLifecycleEventBroadcastHandler(params: {
+           return;
+         }
+         const record = read?.describe(query);
++        const receipt = projection && emittedEvent.committedSubagentStatus;
++        if (receipt && (!record || !read || !receipt(read.readSource(record), record.entry))) {
++          return;
++        }
+         const sessionRow = record && read?.present(record);
+         const activeRunState =
+           capacityState ??
+@@ -134,7 +138,8 @@ export function createLifecycleEventBroadcastHandler(params: {
+           {
+             sessionKey: event.sessionKey,
+             ...(eventAgentId ? { agentId: eventAgentId } : {}),
+-            reason: event.reason,
++            // A cold row can retain the verified terminal reason using current recipient facts.
++            reason: receipt && !captured ? "subagent-status" : event.reason,
+             ...(event.catalogChanged ? { catalogChanged: true } : {}),
+             parentSessionKey: event.parentSessionKey,
+             label: event.label,
+diff --git a/src/gateway/session-event-prepared-row.test.ts b/src/gateway/session-event-prepared-row.test.ts
+index 179f6e129890f68dc6485d2fb362eecb7462648a..451ef4b78b4033d0123d7299108ace76c5b97d0a 100644
+--- a/src/gateway/session-event-prepared-row.test.ts
++++ b/src/gateway/session-event-prepared-row.test.ts
+@@ -2,9 +2,15 @@ import { performance } from "node:perf_hooks";
+ import { expect, it, onTestFinished, vi } from "vitest";
+ import { setRuntimeConfigSnapshot } from "../config/config.js";
+ import { replaceSessionEntrySync } from "../config/sessions/session-accessor.js";
++import {
++  captureSessionEntryReadSource,
++  captureSessionTerminalViewPrecondition,
++} from "../config/sessions/session-entry-read-source.js";
+ import { createMainThreadStallMonitor, getMainThreadTaskName } from "../infra/main-thread-stall.js";
++import type { CommittedSubagentStatus } from "../sessions/session-lifecycle-events.js";
+ import { AsyncWorkScope } from "../shared/async-work-scope.js";
+ import { createDeferredCore } from "../shared/deferred.js";
++import { openOpenClawAgentDatabase } from "../state/openclaw-agent-db.js";
+ import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
+ import { createLifecycleEventBroadcastHandler } from "./server-session-lifecycle-events.js";
+ import {
+@@ -251,3 +257,71 @@ it("keeps prepared exact rows and ancestors inside the synchronous publication",
+     }
+   });
+ });
++
++it("validates a newly discovered terminal row against its committing source and incarnation", async () => {
++  await withOpenClawTestState({ scenario: "minimal" }, async () => {
++    const cfg = { agents: { entries: { main: {} } } };
++    setRuntimeConfigSnapshot(cfg);
++    const sessionKey = "agent:main:subagent:terminal-publication";
++    const agentId = "main";
++    const query = { key: sessionKey, agentId };
++    const entry = {
++      sessionId: "child",
++      lifecycleRevision: "original",
++      updatedAt: 2,
++      endedAt: 2,
++      status: "failed" as const,
++    };
++    const release = retainSessionListForegroundWork();
++    const projection = await createSessionRowProjection({ cfg });
++    try {
++      replaceSessionEntrySync({ agentId, sessionKey }, entry);
++      const source = captureSessionEntryReadSource(
++        openOpenClawAgentDatabase({ agentId }),
++        undefined,
++      );
++      const makeReceipt = (snapshot = entry, origin = source) => {
++        const match = captureSessionTerminalViewPrecondition(origin, snapshot, snapshot);
++        if (!match) {
++          throw new Error("Expected a terminal view precondition");
++        }
++        return match;
++      };
++      const receipt = makeReceipt();
++      const broadcastToConnIds = vi.fn();
++      const handler = createLifecycleEventBroadcastHandler({
++        broadcastToConnIds,
++        sessionEventSubscribers: { getAll: () => new Set(["reader"]) },
++        getSessionRowProjection: () => projection,
++      });
++      const emit = (committedSubagentStatus: CommittedSubagentStatus) =>
++        handler({
++          sessionKey,
++          reason: "subagent-status",
++          label: "old producer label",
++          committedSubagentStatus,
++        });
++      expect(projection.capture(query)).toBeUndefined();
++      await emit(receipt);
++      expect(broadcastToConnIds).toHaveBeenCalledOnce();
++      const payload = broadcastToConnIds.mock.calls[0]?.[1];
++      expect(payload).toMatchObject({ reason: "subagent-status", status: "failed", endedAt: 2 });
++      expect(payload).not.toHaveProperty("committedSubagentStatus");
++      expect(payload?.label).not.toBe("old producer label");
++
++      // Even when the same key and session ID are reused, the old receipt has no new owner.
++      replaceSessionEntrySync(
++        { agentId, sessionKey },
++        { ...entry, lifecycleRevision: "replacement" },
++      );
++      await emit(receipt);
++      const replacement = { ...entry, lifecycleRevision: "replacement" };
++      await emit(makeReceipt(replacement, { ...source, databaseIdentity: "retired-database" }));
++      await emit(makeReceipt({ ...replacement, endedAt: entry.endedAt + 1 }));
++      expect(broadcastToConnIds).toHaveBeenCalledOnce();
++    } finally {
++      projection.dispose();
++      release();
++    }
++  });
++});
+diff --git a/src/gateway/session-message-subagent.test-support.ts b/src/gateway/session-message-subagent.test-support.ts
+index fc82436c73f9e6c77ff18dcb7614a073adc0f197..fc4009fd6c21687fe84af3ae0254086007f7ba92 100644
+--- a/src/gateway/session-message-subagent.test-support.ts
++++ b/src/gateway/session-message-subagent.test-support.ts
+@@ -4,6 +4,10 @@ import { createSubagentRunRecord } from "../agents/subagent-test-fixtures.test-h
+ import { SUBAGENT_ENDED_REASON_ERROR } from "../agents/subagents/registry/subagent-lifecycle-events.js";
+ import { SubagentLifecycleController } from "../agents/subagents/registry/subagent-registry-lifecycle.js";
+ import { persistRegistryFixture } from "../agents/subagents/registry/subagent-registry-state.fixture.test-support.js";
++import {
++  onSessionLifecycleEvent,
++  type SessionLifecycleEvent,
++} from "../sessions/session-lifecycle-events.js";
+ import { waitForSessionEvent } from "./session-message-event.test-support.js";
+ import { writeSessionStore } from "./test-helpers.server.js";
+ 
+@@ -28,7 +32,16 @@ export function registerTerminalSubagentSessionEventTest({
+   }) => Promise<void>;
+   expectRecordFields: (value: unknown, expected: Record<string, unknown>) => void;
+ }) {
+-  test("broadcasts a subagent terminal session to a subscribed gateway exactly once", async () => {
++  test.each([
++    {
++      name: "broadcasts a subagent terminal session to a subscribed gateway exactly once",
++      replaced: false,
++    },
++    {
++      name: "suppresses the retired child on the socket when recovery sees a replaced session",
++      replaced: true,
++    },
++  ])("$name", async ({ replaced }) => {
+     const storePath = await createSessionStoreFile();
+     const identity = {
+       sessionId: "sess-recovered-subscriber",
+@@ -47,6 +60,7 @@ export function registerTerminalSubagentSessionEventTest({
+       entries: {
+         [entry.childSessionKey]: {
+           ...identity,
++          lifecycleRevision: replaced ? "replacement-revision" : identity.lifecycleRevision,
+           spawnedBy: entry.requesterSessionKey,
+           updatedAt: Date.now(),
+         },
+@@ -88,6 +102,15 @@ export function registerTerminalSubagentSessionEventTest({
+     } satisfies Parameters<typeof controller.completeSubagentRun>[0];
+ 
+     await withOperatorSessionSubscriber(async (ws) => {
++      const events: SessionLifecycleEvent[] = [];
++      using committed = {
++        events,
++        [Symbol.dispose]: onSessionLifecycleEvent((event) => {
++          if (event.sessionKey === entry.childSessionKey && event.reason === "subagent-status") {
++            events.push(event);
++          }
++        }),
++      };
+       const waitForRecoveredTerminal = (timeoutMs?: number) =>
+         waitForSessionEvent(
+           ws,
+@@ -101,6 +124,16 @@ export function registerTerminalSubagentSessionEventTest({
+       using observed = collectEventPayloads(ws, "sessions.changed", {
+         sessionKey: entry.childSessionKey,
+       });
++      if (replaced) {
++        await expectNoMessageWithin({
++          action: () => controller.completeSubagentRun(completion),
++          watch: waitForRecoveredTerminal,
++        });
++        expect(runs.get(entry.runId)?.execution.suppressSessionEffects).toBe(true);
++        expect(committed.events).toEqual([]);
++        expect(emitSubagentProgressEndedForRun).not.toHaveBeenCalled();
++        return;
++      }
+       // Snapshot the socket and controller at the deadline while still awaiting the real completion.
+       const changedEvent = waitForRecoveredTerminal().catch(
+         (cause: unknown) =>
+@@ -121,6 +154,13 @@ export function registerTerminalSubagentSessionEventTest({
+       if (event instanceof Error) {
+         throw event;
+       }
++      expect(committed.events).toMatchObject([
++        {
++          reason: "subagent-status",
++          committedSubagentStatus: expect.any(Function),
++        },
++      ]);
++      expect(event.payload).not.toHaveProperty("committedSubagentStatus");
+       expectRecordFields(event.payload, {
+         sessionKey: entry.childSessionKey,
+         reason: "subagent-status",
+diff --git a/src/sessions/session-lifecycle-events.ts b/src/sessions/session-lifecycle-events.ts
+index 4edec62a6dd698edbda47b6e2f45965efdafa814..819b0490feb148ce2433e90371b2e707ff453cb8 100644
+--- a/src/sessions/session-lifecycle-events.ts
++++ b/src/sessions/session-lifecycle-events.ts
+@@ -1,5 +1,9 @@
++import type { SessionTerminalViewPrecondition } from "../config/sessions/session-entry-read-source.js";
+ import { resolveGlobalSet } from "../shared/global-singleton.js";
+ import { notifyListeners, registerListener } from "../shared/listeners.js";
++
++export type CommittedSubagentStatus = SessionTerminalViewPrecondition;
++
+ export type SessionLifecycleEvent = {
+   sessionKey: string;
+   agentId?: string;
+@@ -13,7 +17,12 @@ export type SessionLifecycleEvent = {
+ } & (
+   | { reason: string; swarmGroupId?: never; kind?: never; text?: never }
+   | { reason: "swarm-note"; swarmGroupId: string; kind: "phase" | "log"; text: string }
+-);
++) &
++  /** Process-local evidence. The gateway prepares the recipient's row independently. */
++  (
++    | { reason: "subagent-status"; committedSubagentStatus: CommittedSubagentStatus }
++    | { committedSubagentStatus?: never }
++  );
+ 
+ export type SessionIdentityMutationTarget = {
+   sessionId?: string;

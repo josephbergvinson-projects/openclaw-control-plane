@@ -1,0 +1,248 @@
+diff --git a/extensions/web-readability/web-content-extractor.runtime.ts b/extensions/web-readability/web-content-extractor.runtime.ts
+index 76e37a0279f332d261e11642f0e70eb10ab89290..a9e1e3209a21cd99b784e2c95a2a5766bf363466 100644
+--- a/extensions/web-readability/web-content-extractor.runtime.ts
++++ b/extensions/web-readability/web-content-extractor.runtime.ts
+@@ -118,6 +118,99 @@ function resolveDocumentBase(document: Document, pageUrl: string): void {
+   }
+ }
+ 
++function normalizedLabel(value: string | null): string {
++  return (value ?? "").trim().replace(/\s+/gu, " ").toLowerCase();
++}
++
++// Prefer the product's own microdata scope. Some documents declare the primary
++// product in JSON-LD but leave both the heading and gallery outside an itemscope.
++function identifiesPrimaryProduct(
++  document: Document,
++  scope: Element | null,
++  name: string,
++): boolean {
++  if (scope) {
++    return /(?:^|\s)https?:\/\/schema\.org\/Product(?:\s|$)/u.test(
++      scope.getAttribute("itemtype") ?? "",
++    );
++  }
++  let matched = false;
++  for (const script of document.head.querySelectorAll('script[type="application/ld+json"]')) {
++    try {
++      const data = JSON.parse(script.textContent ?? "");
++      const records: unknown[] = Array.isArray(data)
++        ? data
++        : [data, ...(Array.isArray(data?.["@graph"]) ? data["@graph"] : [])];
++      for (const record of records) {
++        if (!record || typeof record !== "object" || !("@type" in record) || !("name" in record)) {
++          continue;
++        }
++        if (
++          record["@type"] === "Product" &&
++          typeof record.name === "string" &&
++          normalizedLabel(record.name) === name
++        ) {
++          if (matched) {
++            return false;
++          }
++          matched = true;
++        }
++      }
++    } catch {
++      // Malformed metadata supplies no product identity.
++    }
++  }
++  return matched;
++}
++
++// Readability can discard the product gallery when it selects the description.
++// Return one corroborated source link; the caller decides whether to inspect it.
++function primaryProductPhoto(document: Document, pageUrl: string): string | null | undefined {
++  const heading = document.querySelector('main h1[itemprop~="name"]');
++  const main = heading?.closest("main");
++  if (!heading || !main || main.querySelectorAll("h1").length !== 1) {
++    return undefined;
++  }
++  const name = normalizedLabel(heading.textContent);
++  const scope = heading.closest("[itemscope]");
++  if (!name || !identifiesPrimaryProduct(document, scope, name)) {
++    return undefined;
++  }
++  const images = main.querySelectorAll('img[itemprop~="image"]');
++  if (!images.length) {
++    return undefined;
++  }
++  const canonical = document.querySelector('link[rel~="canonical"]')?.getAttribute("href");
++  const base = document.baseURI || pageUrl;
++  if (canonical && URL.parse(canonical, base)?.href === pageUrl.split("#")[0]) {
++    for (const image of images) {
++      if (image.closest("[itemscope]") !== scope) {
++        continue;
++      }
++      const alt = normalizedLabel(image.getAttribute("alt"));
++      const src = image.getAttribute("src")?.trim();
++      if (
++        !src ||
++        src.length > 2048 ||
++        !(alt === name || (alt.startsWith(name) && /^\s+[|–—-]\s+/u.test(alt.slice(name.length))))
++      ) {
++        continue;
++      }
++      const url = URL.parse(src, base);
++      if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) {
++        continue;
++      }
++      // Linked recommendation tiles can advertise a different item with the same name.
++      const href = image.closest("a[href]")?.getAttribute("href");
++      if (href && !href.startsWith("#") && URL.parse(href, base)?.href !== url.href) {
++        continue;
++      }
++      return url.href;
++    }
++  }
++  return null;
++}
++
+ export async function extractReadabilityContent(
+   request: WebContentExtractionRequest,
+ ): Promise<WebContentExtractionResult | null> {
+@@ -132,6 +225,7 @@ export async function extractReadabilityContent(
+     const [{ Readability }, { parseHTML }] = await loadReadabilityDeps();
+     const { document } = parseHTML(cleanHtml, { location: { href: request.url } });
+     resolveDocumentBase(document, request.url);
++    const photo = primaryProductPhoto(document, request.url);
+     const reader = new Readability(document);
+     const parsed = reader.parse();
+     if (!parsed) {
+@@ -141,7 +235,17 @@ export async function extractReadabilityContent(
+     // Render the selected HTML because textContent joins adjacent block elements.
+     const rendered = htmlToMarkdown(parsed.content ?? "", { extractMode: request.extractMode });
+     const text = stripInvisibleUnicode(rendered.text);
+-    return text ? { text, title: title ?? rendered.title } : null;
++    if (!text) {
++      return null;
++    }
++    let resultText = text;
++    if (photo === null) {
++      resultText +=
++        "\n\nThe page includes product images, but none could be matched to the requested item.";
++    } else if (photo && !text.includes(photo)) {
++      resultText += `\n\nProduct photo: ${photo}`;
++    }
++    return { text: resultText, title: title ?? rendered.title };
+   } catch {
+     return null;
+   }
+diff --git a/extensions/web-readability/web-content-extractor.test.ts b/extensions/web-readability/web-content-extractor.test.ts
+index 77b504900d76e279ae030e9b282264627bf07707..d7466ed8acbaa4c9b013fa219874fa0787a94a41 100644
+--- a/extensions/web-readability/web-content-extractor.test.ts
++++ b/extensions/web-readability/web-content-extractor.test.ts
+@@ -11,6 +11,17 @@ const MINIFIED_BLOCKS_HTML =
+   "<p>Para 1. Use <code>[report](draft)</code> and <code>![alt](image.png)</code> literally. Quarterly results were published today with figures for each region and the year over year change, and the summary below explains what moved and why it matters for the next planning cycle.</p><ul><li>alpha</li><li>beta</li></ul>" +
+   "<p>Para 2. Quarterly results were published today with figures for each region and the year over year change, and the summary below explains what moved and why it matters for the next planning cycle.</p></article></body></html>";
+ const literalParagraph = "\nPara 1. Use [report](draft) and ![alt](image.png) literally.";
++const PRODUCT_IMAGE =
++  '<img itemprop="image" alt="Leather sling bag | front view" src="/gallery/style-2.jpg">';
++const PRODUCT_HTML = `<!doctype html><html><head><title>Leather sling bag</title>
++<link rel="canonical" href="/article">
++<script type="application/ld+json">{"@type":"Product","name":"Leather sling bag","sku":"variant-10"}</script>
++</head><body><nav hidden><a href=/browse?tag=bags" target="_blank">Browse</a></nav>
++<main><h1 itemprop="name">Leather sling bag</h1>
++<aside itemscope itemtype="https://schema.org/Product"><img itemprop="image" src="/similar.jpg" alt="Leather sling bag"></aside>
++<figure>${PRODUCT_IMAGE}</figure>
++<article><p>The leather sling bag has five zipped pockets at the front. The textured leather strap and silver fastenings distinguish this model from the other sling bags in the collection.</p></article>
++</main></body></html>`;
+ 
+ async function extractArticle(html: string, extractMode: "text" | "markdown" = "text") {
+   const result = await createReadabilityWebContentExtractor().extract({
+@@ -23,6 +34,49 @@ async function extractArticle(html: string, extractMode: "text" | "markdown" = "
+ }
+ 
+ describe("web readability extractor", () => {
++  it.each(["markdown", "text"] as const)(
++    "keeps the product and its own labelled photograph in %s",
++    async (mode) => {
++      const result = await extractArticle(PRODUCT_HTML, mode);
++      expect(result.text).toContain("five zipped pockets");
++      expect(result.text).toContain("Product photo: https://example.com/gallery/style-2.jpg");
++      expect(result.text).not.toContain("similar.jpg");
++      expect(result.text).not.toContain("Browse");
++    },
++  );
++
++  it.each([
++    ["conflicting canonical", 'href="/article"', 'href="/other-variant"'],
++    [
++      "different colour",
++      'alt="Leather sling bag | front view"',
++      'alt="Blue sling bag | front view"',
++    ],
++    ["missing media", 'src="/gallery/style-2.jpg"', 'src=""'],
++    ["inline placeholder", 'src="/gallery/style-2.jpg"', 'src="data:image/png;base64,AA=="'],
++    ["two primary items", "</h1>", "</h1><h1>Second bag</h1>"],
++    ["ordinary non-product page", '"@type":"Product"', '"@type":"Article"'],
++    ["unrelated structured product", '"name":"Leather sling bag"', '"name":"Another sling bag"'],
++    ["same-named linked variant", PRODUCT_IMAGE, `<a href="/another-style">${PRODUCT_IMAGE}</a>`],
++    [
++      "two product identifiers sharing a name",
++      '"@type":"Product","name":"Leather sling bag","sku":"variant-10"',
++      '"@graph":[{"@type":"Product","name":"Leather sling bag","sku":"10"},{"@type":"Product","name":"Leather sling bag","sku":"20"}]',
++    ],
++  ])("omits a photo association with %s", async (_scenario, from, to) => {
++    const result = await extractArticle(PRODUCT_HTML.replace(from, to));
++    expect(result.text).toContain("five zipped pockets");
++    expect(result.text).not.toContain("Product photo:");
++  });
++
++  it("identifies partial visual evidence without discarding the product description", async () => {
++    const result = await extractArticle(
++      PRODUCT_HTML.replace('alt="Leather sling bag | front view"', 'alt="Blue sling bag"'),
++    );
++    expect(result.text).toContain("five zipped pockets");
++    expect(result.text).toContain("none could be matched");
++  });
++
+   it.each([
+     ["", "/next", "/article#top"],
+     ['<base target="_blank" />', "/next", "/article#top"],
+diff --git a/packages/markdown-core/src/html-scanner.ts b/packages/markdown-core/src/html-scanner.ts
+index 19f5fcffa855ae71580ea18642cc73becf105d88..a43fb49668deb66ee7fe380a074e569b4409d547 100644
+--- a/packages/markdown-core/src/html-scanner.ts
++++ b/packages/markdown-core/src/html-scanner.ts
+@@ -89,6 +89,18 @@ function findTagEnd(html: string, start: number, mode: HtmlTagMode = "render") {
+     if (afterEquals && isAsciiWhitespace(ch)) {
+       continue;
+     }
++    if (!rendering && afterEquals && ch !== '"' && ch !== "'") {
++      // Quotes and equals signs inside an unquoted HTML attribute are literal data.
++      // Keep a malformed link from consuming the tags following its real closing >.
++      while (i < html.length && !isAsciiWhitespace(html.charAt(i)) && html[i] !== ">") {
++        i += 1;
++      }
++      if (html[i] === ">") {
++        return { end: i };
++      }
++      afterEquals = false;
++      continue;
++    }
+     if ((!rendering || afterEquals) && (ch === '"' || ch === "'")) {
+       const quoteEnd = html.indexOf(ch, i + 1);
+       if (rendering && rawTextStartInQuote === undefined) {
+diff --git a/src/agents/tools/web-fetch-visibility.test.ts b/src/agents/tools/web-fetch-visibility.test.ts
+index 51f44f5d916df8fd066d87090bd02af95b9f7072..23b7899749745156dda172bcf2d4769e70f0c12b 100644
+--- a/src/agents/tools/web-fetch-visibility.test.ts
++++ b/src/agents/tools/web-fetch-visibility.test.ts
+@@ -12,6 +12,17 @@ async function expectVisible(html: string, visible = ["Visible sibling"]) {
+ }
+ 
+ describe("sanitizeHtml", () => {
++  it.each(["'", '"'])(
++    "preserves the product after a navigation link with a stray %s",
++    async (quote) => {
++      const menu = `<nav hidden><a href=/browse?section=accessories${quote} target="_blank">Browse</a></nav>`;
++      const product =
++        '<main><h1>Leather sling bag</h1><img src="/bag.jpg" alt="Sling bag"><p>Five zipped pockets.</p></main>';
++
++      expect(await sanitizeHtml(menu + product)).toBe(product);
++    },
++  );
++
+   it("filters real metadata and hidden ordinary names without removing the visible sibling", async () => {
+     const html =
+       '<meta content="Secret metadata"><meta\u00a0 hidden>Secret body</meta\u00a0><p>Visible sibling</p>';
