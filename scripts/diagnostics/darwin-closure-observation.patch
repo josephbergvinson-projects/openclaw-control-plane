@@ -1,3 +1,136 @@
+diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
+index 5f4d4a17fb89..21f3f6083fd8 100644
+--- a/scripts/lib/managed-darwin-session.mts
++++ b/scripts/lib/managed-darwin-session.mts
+@@ -199,11 +199,36 @@ export function captureManagedDarwinSession(
+ // kernel. Its public interface has no POSIX session ID. Ask the system once
+ // per batch for that field alone, including ESRCH for a retired process.
+ const readSessionIdsProgram = `import os,sys
+-for word in sys.stdin.buffer.read().split():
++def sid(pid):
+     try:
+-        print(os.getsid(int(word)))
++        return os.getsid(pid)
+     except ProcessLookupError:
+-        print(0)`;
++        return 0
++if len(sys.argv) == 1:
++    for word in sys.stdin.buffer.read().split():
++        print(sid(int(word)))
++else:
++    import ctypes
++    try:
++        listpids = ctypes.CDLL("/usr/lib/libproc.dylib").proc_listallpids
++    except (AttributeError, OSError):
++        print("unsupported")
++        sys.exit(0)
++    listpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
++    listpids.restype = ctypes.c_int
++    hint = listpids(None, 0)
++    if not 0 < hint < 1048576:
++        raise ValueError("Invalid Darwin process list size")
++    buffer = (ctypes.c_int * (hint + 64))()
++    count = listpids(buffer, ctypes.sizeof(buffer))
++    if not 0 < count < len(buffer):
++        raise ValueError("Incomplete Darwin process list")
++    pids = buffer[:count]
++    if os.getpid() not in pids or len(set(pids)) != count or min(pids) < 0:
++        raise ValueError("Invalid Darwin process list")
++    for pid in pids:
++        if pid > 1 and pid != os.getpid():
++            print(pid, sid(pid))`;
+ 
+ // A launcher forwards SIGTERM to its own process group while the parent
+ // still has to observe and join the managed child. Keep the short-lived
+@@ -234,11 +259,11 @@ function runObservation(
+ }
+ 
+ type SessionReader = (pids: number[], timeoutMs: number) => number[];
+-let systemSessionReader: SessionReader | undefined;
++let systemPython: string | undefined;
+ 
+-function resolveSystemSessionReader(): SessionReader {
+-  if (systemSessionReader) {
+-    return systemSessionReader;
++function resolveSystemPython(): string {
++  if (systemPython) {
++    return systemPython;
+   }
+   // Apple's /usr/bin/python3 is a developer-tools launcher. Resolve it before
+   // spawning the managed child so cold tool selection cannot consume its
+@@ -252,7 +277,13 @@ function resolveSystemSessionReader(): SessionReader {
+   if (!isAbsolute(python) || /[\r\n\0]/u.test(python)) {
+     throw new Error("System Python did not return its interpreter path");
+   }
+-  systemSessionReader = (pids, timeoutMs) => {
++  systemPython = python;
++  return python;
++}
++
++function resolveSystemSessionReader(): SessionReader {
++  const python = resolveSystemPython();
++  return (pids, timeoutMs) => {
+     if (pids.length === 0) {
+       return [];
+     }
+@@ -273,7 +304,36 @@ function resolveSystemSessionReader(): SessionReader {
+     }
+     return lines.map(Number);
+   };
+-  return systemSessionReader;
++}
++
++// Sample PIDs and their first session observations inside the same already
++// running observer. Starting the interpreter between those two kernel reads
++// gives unrelated, short-lived host processes time to disappear in every scan.
++function sampleSystemSessions(timeoutMs: number) {
++  const output = runObservation(
++    resolveSystemPython(),
++    ["-I", "-S", "-B", "-c", readSessionIdsProgram, "census"],
++    timeoutMs,
++    2 * 1024 * 1024,
++  ).stdout;
++  if (output === "unsupported\n") {
++    return undefined;
++  }
++  const lines = output.split("\n");
++  if (lines.pop() !== "" || !lines.length) {
++    throw new Error("Incomplete Darwin process list");
++  }
++  const pids: number[] = [];
++  const sessions: number[] = [];
++  for (const line of lines) {
++    const match = /^([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,9})$/u.exec(line);
++    if (!match || Number(match[1]) <= 1 || Number(match[1]) > MAX_PID) {
++      throw new Error("Invalid Darwin process/session observation");
++    }
++    pids.push(Number(match[1]));
++    sessions.push(Number(match[2]));
++  }
++  return { pids, sessions };
+ }
+ 
+ // proc-safe omits PIDs proven gone while it collects their rows. Preserve the
+@@ -356,13 +416,17 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+     vanished: Set<number>,
+   ): number[] | undefined => {
+     const previousTerminals = new Map(terminalBirths);
+-    const pids = listPids(timeRemaining(deadlineAt));
++    const sample =
++      source.listProcessIds || source.readSessionIds
++        ? undefined
++        : sampleSystemSessions(timeRemaining(deadlineAt));
++    const pids = sample?.pids ?? listPids(timeRemaining(deadlineAt));
+     if (pids.some((pid) => vanished.has(pid))) {
+       throw new Error(
+         "Darwin process census changed during native observation: a confirmed absent PID was listed again",
+       );
+     }
+-    const before = querySessions(pids, timeRemaining(deadlineAt));
++    const before = sample?.sessions ?? querySessions(pids, timeRemaining(deadlineAt));
+     if (
+       before.length !== pids.length ||
+       before.some((sid) => !Number.isSafeInteger(sid) || sid < 0 || sid > MAX_PID)
 diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
 index b6b2d6161d96..5982e5c34402 100644
 --- a/test/scripts/managed-child-process.darwin.test.ts
