@@ -1,0 +1,808 @@
+diff --git a/extensions/browser/browser-maintenance.ts b/extensions/browser/browser-maintenance.ts
+index efac5b67d60b552ad5707e3627f5422ec221ccc7..bcd11cc738e75a6ce6e7772b300762d87beab602 100644
+--- a/extensions/browser/browser-maintenance.ts
++++ b/extensions/browser/browser-maintenance.ts
+@@ -3,6 +3,7 @@ import { closeTrackedBrowserTabsForSessions as closeTrackedBrowserTabs } from ".
+ type CloseTrackedBrowserTabsParams = Parameters<typeof closeTrackedBrowserTabs>[0];
+ 
+ export const supportsSessionEntryCurrent = true;
++export const supportsRunScopedCleanup = true;
+ 
+ /** Route lifecycle cleanup through the currently running Browser runtime when available. */
+ export async function closeTrackedBrowserTabsForSessions(
+diff --git a/extensions/browser/plugin-registration.ts b/extensions/browser/plugin-registration.ts
+index 43e36ed3a549073f31180a4875b8a8c2eeddc2b7..3e7cd7b28154891c2f77be197f816652982eb8f5 100644
+--- a/extensions/browser/plugin-registration.ts
++++ b/extensions/browser/plugin-registration.ts
+@@ -119,6 +119,7 @@ function createBrowserToolOptions(ctx: OpenClawPluginToolContext): BrowserToolOp
+       ? { allowHostControl: ctx.browser.allowHostControl }
+       : {}),
+     ...(ctx.sessionKey ? { agentSessionKey: ctx.sessionKey } : {}),
++    ...(ctx.runId ? { runId: ctx.runId } : {}),
+     ...(ctx.agentId ? { agentId: ctx.agentId } : {}),
+     ...(ctx.agentDir ? { agentDir: ctx.agentDir } : {}),
+     ...(ctx.workspaceDir ? { workspaceDir: ctx.workspaceDir } : {}),
+diff --git a/extensions/browser/src/browser-tool-action-facts.ts b/extensions/browser/src/browser-tool-action-facts.ts
+index 85d826a20424eedef682e9f8b68ff1d7a09cefbb..fad669e0015a585b5b22f7851fb7341a79f586f8 100644
+--- a/extensions/browser/src/browser-tool-action-facts.ts
++++ b/extensions/browser/src/browser-tool-action-facts.ts
+@@ -18,6 +18,7 @@ const definitions = {
+   tabs: { tabBoundOrder: 14 },
+   credentialBindings: { tabBoundOrder: 18 },
+   open: {},
++  retain: {},
+   focus: { tabBoundOrder: 9 },
+   close: { tabBoundOrder: 1 },
+   snapshot: { tabBoundOrder: 13 },
+diff --git a/extensions/browser/src/browser-tool-description.ts b/extensions/browser/src/browser-tool-description.ts
+index 5b16f3ceea9af5949af55089c1787754aa1d38cb..68b7dacacd5fa5d4fa8281426d79653f59e15b5a 100644
+--- a/extensions/browser/src/browser-tool-description.ts
++++ b/extensions/browser/src/browser-tool-description.ts
+@@ -64,6 +64,9 @@ export function createBrowserToolDefinition(
+           "When existing logins/cookies matter, use action=profiles to inspect available profiles, then select the appropriate profile by name. Do not assume a profile name.",
+         ]
+       : []),
++    actions.has("retain")
++      ? "Task tabs close on successful completion. For a requested follow-up, set keepOpen on open or use retain with targetId and keepOpen."
++      : undefined,
+     actions.has("credentialBindings")
+       ? "On a private owner request, credentialBindings with the exact host targetId returns configured account hints for that tab’s HTTPS origin. Use the site’s normal sign-in and browser autofill."
+       : undefined,
+diff --git a/extensions/browser/src/browser-tool-dispatch.ts b/extensions/browser/src/browser-tool-dispatch.ts
+index 9085212f8e56861ea13f44196a4e634ddb45b486..301c8abddebea4ae498a45ffc4b4596cb42dae03 100644
+--- a/extensions/browser/src/browser-tool-dispatch.ts
++++ b/extensions/browser/src/browser-tool-dispatch.ts
+@@ -511,6 +511,14 @@ export async function executeBrowserTabAction(context: {
+       context.assertAccountHintsCurrent();
+       return jsonResult(readTabAccountHints(getConfig(), result.tabs, targetId));
+     }
++    case "retain": {
++      const targetId = readStringParam(params, "targetId", { required: true });
++      if (typeof params.keepOpen !== "boolean") {
++        throw new Error("retain requires keepOpen to be true or false");
++      }
++      await sessionTabs.touch(targetId, params.keepOpen);
++      return jsonResult({ ok: true, targetId, keepOpen: params.keepOpen });
++    }
+     case "open": {
+       const targetUrl = readTargetUrlParam(params);
+       const label = normalizeOptionalString(params.label);
+@@ -530,7 +538,7 @@ export async function executeBrowserTabAction(context: {
+           timeoutMs: toolTimeoutMs,
+         });
+       };
+-      await sessionTabs.trackOpened(opened, closeOpenedTab);
++      await sessionTabs.trackOpened(opened, closeOpenedTab, params.keepOpen === true);
+       await context.onTabActivity(
+         readStringValue(opened.targetId),
+         readStringValue(opened.resolvedProfile),
+diff --git a/extensions/browser/src/browser-tool-session-tabs.test.ts b/extensions/browser/src/browser-tool-session-tabs.test.ts
+index 27e1b46afb2ba99116a26504d3ccbeb110c09435..f0b9c632a759f8ff3f99b7ca16e723cddbb65f98 100644
+--- a/extensions/browser/src/browser-tool-session-tabs.test.ts
++++ b/extensions/browser/src/browser-tool-session-tabs.test.ts
+@@ -39,4 +39,37 @@ describe("browser tool tab persistence", () => {
+     expect(browserActionsMocks.browserAct).toHaveBeenCalledOnce();
+     expect(browserClientMocks.browserTabs).not.toHaveBeenCalled();
+   });
++
++  it("uses the host run identity to open and retain a task tab", async () => {
++    const tool = createBrowserTool({ agentSessionKey: "agent:main:main", runId: "host-run" });
++    browserClientMocks.browserOpenTab.mockResolvedValueOnce({ targetId: "new-tab" });
++    await tool.execute("open-call", {
++      action: "open",
++      profile: "user",
++      targetUrl: "https://example.com/",
++      keepOpen: true,
++    });
++    expect(sessionTabRegistryMocks.trackSessionBrowserTab).toHaveBeenCalledWith(
++      expect.objectContaining({
++        sessionKey: "agent:main:main",
++        targetId: "new-tab",
++        runId: "host-run",
++        keepOpen: true,
++      }),
++    );
++    await tool.execute("release-call", {
++      action: "retain",
++      targetId: "new-tab",
++      profile: "user",
++      keepOpen: false,
++    });
++    expect(sessionTabRegistryMocks.touchSessionBrowserTab).toHaveBeenCalledWith(
++      expect.objectContaining({
++        sessionKey: "agent:main:main",
++        targetId: "new-tab",
++        runId: "host-run",
++        keepOpen: false,
++      }),
++    );
++  });
+ });
+diff --git a/extensions/browser/src/browser-tool-session-tabs.ts b/extensions/browser/src/browser-tool-session-tabs.ts
+index 079591b1594d5c5af4adf565248b7882fc650c86..3b579390206093f094d2b43486c48ac64b1f46cd 100644
+--- a/extensions/browser/src/browser-tool-session-tabs.ts
++++ b/extensions/browser/src/browser-tool-session-tabs.ts
+@@ -39,6 +39,7 @@ function readOpenedTab(result: unknown) {
+ export function createBrowserToolSessionTabs(params: {
+   agentId?: string;
+   sessionKey?: string;
++  runId?: string;
+   requestedProfile?: string;
+   defaultProfile: string;
+   baseUrl?: string;
+@@ -68,6 +69,7 @@ export function createBrowserToolSessionTabs(params: {
+     const route = trackedRoute();
+     return {
+       sessionKey,
++      ...(params.runId ? { runId: params.runId } : {}),
+       targetId,
+       route,
+       profile: trackedProfile(route),
+@@ -75,9 +77,12 @@ export function createBrowserToolSessionTabs(params: {
+     };
+   };
+   return {
+-    touch: async (targetId: string | undefined): Promise<void> => {
++    touch: async (targetId: string | undefined, keepOpen?: boolean): Promise<void> => {
+       if (targetId) {
+-        await params.registry.touchSessionBrowserTab(identity(targetId));
++        await params.registry.touchSessionBrowserTab({
++          ...identity(targetId),
++          ...(keepOpen !== undefined ? { keepOpen } : {}),
++        });
+       }
+     },
+     untrack: async (targetId: string | undefined): Promise<void> => {
+@@ -88,6 +93,7 @@ export function createBrowserToolSessionTabs(params: {
+     trackOpened: async (
+       result: unknown,
+       closeTab: (targetId: string, openedProfile?: string) => Promise<void>,
++      keepOpen?: boolean,
+     ): Promise<void> => {
+       const route = trackedRoute();
+       const fallbackProfile = trackedProfile(route);
+@@ -96,6 +102,8 @@ export function createBrowserToolSessionTabs(params: {
+       try {
+         await params.registry.trackSessionBrowserTab({
+           sessionKey,
++          ...(params.runId ? { runId: params.runId } : {}),
++          ...(keepOpen ? { keepOpen } : {}),
+           targetId: opened.targetId,
+           route,
+           profile,
+diff --git a/extensions/browser/src/browser-tool.schema.ts b/extensions/browser/src/browser-tool.schema.ts
+index 9a46101ca05f5dddcb45b125225ff46f8e5d5b9c..c97066e4cbcfc1fa71c4ba3e09745655d7003fe0 100644
+--- a/extensions/browser/src/browser-tool.schema.ts
++++ b/extensions/browser/src/browser-tool.schema.ts
+@@ -170,6 +170,9 @@ function buildBrowserToolSchema(capabilities: BrowserToolCapabilities) {
+     into: Type.Optional(Type.String()),
+     domains: Type.Optional(Type.Array(Type.String())),
+     targetUrl: Type.Optional(Type.String()),
++    keepOpen: Type.Optional(
++      Type.Boolean({ description: "Keep a task tab for follow-up (open or retain)." }),
++    ),
+     label: Type.Optional(Type.String()),
+     limit: optionalPositiveIntegerSchema(),
+     maxChars: optionalNonNegativeIntegerSchema(),
+diff --git a/extensions/browser/src/browser-tool.ts b/extensions/browser/src/browser-tool.ts
+index 6887160f20005945e132c5dd8845cfa764cd4c5f..4424b120a1a0115e50ed78a1d1e0aed3b6ad0634 100644
+--- a/extensions/browser/src/browser-tool.ts
++++ b/extensions/browser/src/browser-tool.ts
+@@ -216,6 +216,7 @@ export function createBrowserTool(
+     assertInvocationCurrent?: () => void;
+     canReadAccountHints?: boolean;
+     agentSessionKey?: string;
++    runId?: string;
+     agentId?: string;
+     decisions?: DecisionRuntimeV2;
+     runToolBinding?: unknown;
+@@ -530,6 +531,7 @@ export function createBrowserTool(
+       const sessionTabs = createBrowserToolSessionTabs({
+         agentId: opts?.agentId,
+         sessionKey: opts?.agentSessionKey,
++        runId: opts?.runId,
+         requestedProfile: profile,
+         defaultProfile: resolvedBrowser.defaultProfile,
+         baseUrl,
+diff --git a/extensions/browser/src/browser/session-tab-cleanup-claim.ts b/extensions/browser/src/browser/session-tab-cleanup-claim.ts
+index 8bcd54d3d9b50a10f14dba8ab822af9461e52f48..075f04090a0255cee9c64554d2c5f0b71aa79897 100644
+--- a/extensions/browser/src/browser/session-tab-cleanup-claim.ts
++++ b/extensions/browser/src/browser/session-tab-cleanup-claim.ts
+@@ -42,6 +42,7 @@ type CloseTab = (tab: {
+ }) => Promise<void>;
+ export type CloseParams = SessionEntryCurrentPreparation & {
+   authority?: BrowserSessionTabAuthority;
++  completedRunId?: string;
+   /** Gates new cleanup claims, without revoking an already admitted close. */
+   isCurrent?: () => boolean;
+   closeTab?: CloseTab;
+diff --git a/extensions/browser/src/browser/session-tab-process-state.ts b/extensions/browser/src/browser/session-tab-process-state.ts
+index 8ffdb0d5b8763feb42171e51169f10f9f86a007d..c6fcf5689842b0b0a8afd1fb9bc0b15da0fddcd9 100644
+--- a/extensions/browser/src/browser/session-tab-process-state.ts
++++ b/extensions/browser/src/browser/session-tab-process-state.ts
+@@ -14,6 +14,8 @@ export type VolatileSessionTab = SessionTabInteractionIdentity & {
+   kind: "volatile";
+   // Activity preserves this identity; registration replaces it even within one clock tick.
+   registration: object;
++  runId?: string;
++  keepOpen?: boolean;
+   ownership?: BrowserTabOwnership;
+   trackedAt: number;
+   lastUsedAt: number;
+@@ -33,6 +35,8 @@ export function sameVolatileSessionTab(
+     volatileSessionTabTargetKey(left) === volatileSessionTabTargetKey(right) &&
+     left.sessionKey === right.sessionKey &&
+     left.trackedAt === right.trackedAt &&
++    left.runId === right.runId &&
++    left.keepOpen === right.keepOpen &&
+     left.lastUsedAt === right.lastUsedAt
+   );
+ }
+diff --git a/extensions/browser/src/browser/session-tab-registry.sqlite.test-helpers.ts b/extensions/browser/src/browser/session-tab-registry.sqlite.test-helpers.ts
+index baf53198697a3027c9eb92ba34bd3967ffdc7d4a..6c1abe52c0fa167130ab5cdf806dafb99d38a6fc 100644
+--- a/extensions/browser/src/browser/session-tab-registry.sqlite.test-helpers.ts
++++ b/extensions/browser/src/browser/session-tab-registry.sqlite.test-helpers.ts
+@@ -9,6 +9,8 @@ import type { BrowserSessionTabRoute } from "./session-tab-route.js";
+ 
+ type TabIdentity = {
+   sessionKey?: string;
++  runId?: string;
++  keepOpen?: boolean;
+   targetId?: string;
+   route?: BrowserSessionTabRoute;
+   profile?: string;
+@@ -43,6 +45,7 @@ export type CloseTab = (tab: {
+ }) => Promise<void>;
+ 
+ type CleanupParams = SessionEntryCurrentPreparation & {
++  completedRunId?: string;
+   isCurrent?: () => boolean;
+   closeTab?: CloseTab;
+   getResolvedBrowserConfig?: () => ResolvedBrowserConfig | null;
+diff --git a/extensions/browser/src/browser/session-tab-registry.sqlite.test.ts b/extensions/browser/src/browser/session-tab-registry.sqlite.test.ts
+index 25d23b727d32fb4dde9d7639a074bab7f6fe9963..7a7661e4e3663790a5942c4708d43a283dba291a 100644
+--- a/extensions/browser/src/browser/session-tab-registry.sqlite.test.ts
++++ b/extensions/browser/src/browser/session-tab-registry.sqlite.test.ts
+@@ -93,6 +93,35 @@ describe("durable session tab registry", () => {
+     sessionKeys = ["agent:main:main"],
+   ) => registry.closeTrackedBrowserTabsForSessions({ sessionKeys, ...options });
+ 
++  it("retains a requested tab across restart and closes only ordinary tabs from the completed run", async () => {
++    const registry = await freshRegistry("run-owned-tabs");
++    const owner = {
++      agentId: "main",
++      sessionKey: "main",
++      defaultProfile: "remote",
++      runId: "finished",
++      registry,
++    };
++    const tabs = createBrowserToolSessionTabs(owner);
++    for (const keepOpen of [false, true]) {
++      const targetId = keepOpen ? "kept" : "ephemeral";
++      await tabs.trackOpened(
++        { targetId, resolvedProfile: "remote", ownership: ownership(targetId) },
++        async () => {},
++        keepOpen,
++      );
++    }
++    await registry.trackSessionBrowserTab(owned("sibling", "sibling", { runId: "other" }));
++    await expect(tabs.touch("already-open-user-tab", true)).rejects.toThrow("tracked session tab");
++    clearProcessLocalTabState();
++    const reopened = await freshRegistry("run-owned-tabs-restart");
++    const closeTab = vi.fn<CloseTab>(async () => {});
++    await expect(close(reopened, { completedRunId: "finished", closeTab })).resolves.toBe(1);
++    expect(closeTab.mock.calls.map(([tab]) => tab.targetId)).toEqual(["ephemeral"]);
++    await expect(close(reopened, { completedRunId: "finished", closeTab })).resolves.toBe(0);
++    await expect(close(reopened, { closeTab })).resolves.toBe(2);
++  });
++
+   it.each(["volatile", "durable", "restarted"])(
+     "keeps another agent's global tabs during %s cleanup",
+     async (kind) => {
+diff --git a/extensions/browser/src/browser/session-tab-registry.test.ts b/extensions/browser/src/browser/session-tab-registry.test.ts
+index e743dc056844ba276c8f317d58918d08683004a6..5a28db86d29c83a535656544fce51f9047a6d8d3 100644
+--- a/extensions/browser/src/browser/session-tab-registry.test.ts
++++ b/extensions/browser/src/browser/session-tab-registry.test.ts
+@@ -106,6 +106,34 @@ describe("session tab registry", () => {
+     expect(onWarn).not.toHaveBeenCalled();
+   });
+ 
++  it("finishes only tabs created for the completed turn and honors a requested follow-up", async () => {
++    await track("finished", { runId: "turn-1" });
++    const kept = await track("kept", { runId: "turn-1", keepOpen: true });
++    const adopted = await track("adopted", { runId: "turn-1" });
++    await track("concurrent", { runId: "turn-2" });
++    await track("older-registration");
++    await touchSessionBrowserTab({ ...adopted, runId: "turn-2" });
++    await expectClosed(1, { completedRunId: "turn-1" });
++    expect(closeClient).toHaveBeenCalledWith(undefined, "finished", { profile: undefined });
++    await expectClosed(0, { completedRunId: "turn-1" });
++    await expectClosed(2, { completedRunId: "turn-2" });
++    await expect(sweepTrackedBrowserTabs({ now: 10_000, idleMs: 1 })).resolves.toBe(1);
++    await touchSessionBrowserTab({ ...kept, runId: "turn-3", keepOpen: false });
++    await expectClosed(1, { completedRunId: "turn-3" });
++  });
++
++  it("preserves the tab when a successor takes ownership before final cleanup dispatch", async () => {
++    const tab = await track("working-tab", { runId: "original" });
++    const gate = closeGate();
++    const closing = close({ completedRunId: "original", prepareCurrent: gate.prepareCurrent });
++    await whileClosing(gate, () =>
++      touchSessionBrowserTab({ ...tab, runId: "successor", now: 1_000 }),
++    );
++    await expect(closing).resolves.toBe(0);
++    expect(closeClient).not.toHaveBeenCalled();
++    await expectClosed(1, { completedRunId: "successor" });
++  });
++
+   it("retains node tracking when an opaque handle becomes stale", async () => {
+     const closeTarget = vi
+       .fn<() => Promise<{ status: "closed" }>>()
+diff --git a/extensions/browser/src/browser/session-tab-registry.ts b/extensions/browser/src/browser/session-tab-registry.ts
+index 2325926468ff214d67544e9b87b2bc2960869fda..2d55199282e0a258668cf3438ce2f3bdece23624 100644
+--- a/extensions/browser/src/browser/session-tab-registry.ts
++++ b/extensions/browser/src/browser/session-tab-registry.ts
+@@ -103,7 +103,7 @@ function selectStaleTrackedTabs(params: {
+       }
+       continue;
+     }
+-    if (params.sessionFilter && !params.sessionFilter(tab.sessionKey)) {
++    if (tab.keepOpen || (params.sessionFilter && !params.sessionFilter(tab.sessionKey))) {
+       continue;
+     }
+     // Process-scoped handles and ambiguous native ids cannot prove which durable
+@@ -297,6 +297,12 @@ async function prepareTrackedTabCleanup(
+   params: CloseParams & { sessionKeys?: Array<string | undefined> },
+ ) {
+   let dashboardClosed = 0;
++  if (params.completedRunId !== undefined) {
++    return {
++      dashboardClosed,
++      durable: await readDurableTabs(params.onWarn, params.authority, { readOnly: true }),
++    };
++  }
+   let durable = await readDurableTabs(params.onWarn, params.authority);
+   const hasDashboard =
+     durable.some((tab) => tab.dashboard) ||
+@@ -347,12 +353,21 @@ export async function closeTrackedBrowserTabsForSessions(
+     for (const sessionKey of sessionKeys) {
+       volatileTabs.push(...(volatile.get(sessionKey) ?? []));
+     }
+-    const tabs = [...durable.filter((tab) => sessionKeys.has(tab.sessionKey)), ...volatileTabs];
++    const tabs = [
++      ...durable.filter((tab) => sessionKeys.has(tab.sessionKey)),
++      ...volatileTabs,
++    ].filter(
++      (tab) =>
++        params.completedRunId === undefined ||
++        (tab.runId === params.completedRunId &&
++          !tab.keepOpen &&
++          (tab.kind !== "durable" || (!tab.dashboard && tab.cleanupKind !== "lifecycle"))),
++    );
+     return (
+       dashboardClosed +
+       (await closeTrackedTabs(tabs, {
+         ...params,
+-        cleanupKind: "lifecycle",
++        cleanupKind: params.completedRunId === undefined ? "lifecycle" : "sweep",
+       }))
+     );
+   });
+diff --git a/extensions/browser/src/browser/session-tab-store.ts b/extensions/browser/src/browser/session-tab-store.ts
+index 95d4b3ec9e34ea3cfca7a136b4fdfa09fa46dede..62445f5f04dd0386dff0c4a94c767720a95715a0 100644
+--- a/extensions/browser/src/browser/session-tab-store.ts
++++ b/extensions/browser/src/browser/session-tab-store.ts
+@@ -64,6 +64,8 @@ const browserSessionTabRecordSchema = z
+     interactionTargetKind: z.enum(["native", "opaque"]),
+     trackedAt: browserSessionTimestampSchema,
+     lastUsedAt: browserSessionTimestampSchema,
++    runId: z.string().min(1).optional(),
++    keepOpen: z.boolean().optional(),
+     dashboard: z
+       .object({
+         name: z.string().min(1).max(64),
+@@ -487,6 +489,8 @@ export function sameBrowserSessionTabRecord(
+     left.interactionTargetKind === right.interactionTargetKind &&
+     left.trackedAt === right.trackedAt &&
+     left.lastUsedAt === right.lastUsedAt &&
++    left.runId === right.runId &&
++    left.keepOpen === right.keepOpen &&
+     left.dashboard?.name === right.dashboard?.name &&
+     left.dashboard?.sessionKey === right.dashboard?.sessionKey &&
+     left.dashboard?.instanceId === right.dashboard?.instanceId &&
+diff --git a/extensions/browser/src/browser/session-tab-tracking.ts b/extensions/browser/src/browser/session-tab-tracking.ts
+index a6ef063de1536771aff372bd1f9db08dda396847..d22a8a8d7c9d30ce1f474aa8e28750c6cb58b148 100644
+--- a/extensions/browser/src/browser/session-tab-tracking.ts
++++ b/extensions/browser/src/browser/session-tab-tracking.ts
+@@ -50,6 +50,8 @@ import {
+ } from "./session-tab-store.js";
+ 
+ type SessionTabParams = {
++  runId?: string;
++  keepOpen?: boolean;
+   sessionKey?: string;
+   targetId?: string;
+   nativeTargetId?: string;
+@@ -271,6 +273,7 @@ function upsertVolatile(
+   profileAliases: Array<string | undefined>,
+   ownership: BrowserTabOwnership | undefined,
+   now: number,
++  task: Pick<SessionTabParams, "runId" | "keepOpen">,
+ ): void {
+   const state = volatileTabsBySession();
+   const tabs = state.get(identity.sessionKey) ?? new Map<string, VolatileTab>();
+@@ -278,6 +281,8 @@ function upsertVolatile(
+   const existing = tabs.get(key);
+   tabs.set(key, {
+     ...identity,
++    ...(task.runId ? { runId: task.runId } : {}),
++    ...(task.keepOpen ? { keepOpen: true } : {}),
+     kind: "volatile",
+     registration: {},
+     ...(ownership ? { ownership } : {}),
+@@ -362,7 +367,7 @@ export async function trackSessionBrowserTab(
+   const profileAliases = normalizeProfileAliases(params.profileAliases);
+   const now = params.now ?? Date.now();
+   if (isVolatileRoute(identity.route)) {
+-    upsertVolatile(identity, params.aliases ?? [], profileAliases, params.ownership, now);
++    upsertVolatile(identity, params.aliases ?? [], profileAliases, params.ownership, now, params);
+     return undefined;
+   }
+   const register = async (
+@@ -372,7 +377,14 @@ export async function trackSessionBrowserTab(
+     if (!ownership) {
+       if (
+         !(await clearDurableForVolatile(identity, authority, () => {
+-          upsertVolatile(identity, params.aliases ?? [], profileAliases, params.ownership, now);
++          upsertVolatile(
++            identity,
++            params.aliases ?? [],
++            profileAliases,
++            params.ownership,
++            now,
++            params,
++          );
+         }))
+       ) {
+         throw new Error("durable browser tab changed during non-durable transition");
+@@ -410,6 +422,8 @@ export async function trackSessionBrowserTab(
+             identity.targetId === ownership.nativeTargetId ? "native" : "opaque",
+           trackedAt: existing?.trackedAt ?? now,
+           lastUsedAt: now,
++          ...(params.runId ? { runId: params.runId } : {}),
++          ...(params.keepOpen ? { keepOpen: true } : {}),
+           ...(params.dashboard
+             ? { dashboard: params.dashboard }
+             : existing?.dashboard
+@@ -462,16 +476,26 @@ export async function touchSessionBrowserTab(
+   const params = captureSessionTabParams(input);
+   const identity = resolveInteractionIdentity(params);
+   if (!identity) {
++    if (params.keepOpen !== undefined) {
++      throw new Error("Changing tab retention requires a tracked session tab");
++    }
+     return;
+   }
+-  const now = params.now ?? Date.now();
++  const activity = {
++    lastUsedAt: params.now ?? Date.now(),
++    ...(params.runId ? { runId: params.runId } : {}),
++    ...(params.keepOpen !== undefined ? { keepOpen: params.keepOpen } : {}),
++  };
+   const volatile = resolveVolatile(identity);
+   if (volatile) {
+     volatileTabsBySession()
+       .get(identity.sessionKey)
+-      ?.set(volatile.tabKey, { ...volatile.tab, lastUsedAt: now });
++      ?.set(volatile.tabKey, { ...volatile.tab, ...activity });
+   }
+   if (isVolatileRoute(identity.route) || !getOptionalBrowserSessionTabStore()) {
++    if (!volatile && params.keepOpen !== undefined) {
++      throw new Error("Changing tab retention requires a tracked session tab");
++    }
+     return;
+   }
+   await ensureBrowserSessionTabStoreReady(params.authority.runtime);
+@@ -482,12 +506,18 @@ export async function touchSessionBrowserTab(
+       key,
+       (current) => {
+         const record = parseBrowserSessionTabRecord(current);
+-        if (!record) {
++        if (!record || record.sessionKey !== identity.sessionKey) {
+           return undefined;
+         }
++        if (record.cleanupKind === "lifecycle") {
++          if (params.keepOpen !== undefined) {
++            throw new Error("This tab's session has already ended");
++          }
++          return { ...record, lastUsedAt: activity.lastUsedAt };
++        }
+         return {
+-          ...(record.cleanupKind === "sweep" ? withoutBrowserSessionTabCleanup(record) : record),
+-          lastUsedAt: now,
++          ...withoutBrowserSessionTabCleanup(record),
++          ...activity,
+         };
+       },
+       { ...params.authority, onCommitted: () => activeDurableStorageKeys().add(key) },
+@@ -495,6 +525,9 @@ export async function touchSessionBrowserTab(
+   ) {
+     return;
+   }
++  if (!volatile && params.keepOpen !== undefined) {
++    throw new Error("Changing tab retention requires a tracked session tab");
++  }
+   if (identity.profile) {
+     const nativeTargetId = params.nativeTargetId?.trim() || identity.targetId;
+     const coldIdentity = browserSessionTabNativeIdentity({
+@@ -515,7 +548,7 @@ export async function touchSessionBrowserTab(
+         })
+       ) {
+         if (getOptionalBrowserStateRuntime() === params.authority.runtime) {
+-          rememberColdNativeActivity(coldIdentity, now);
++          rememberColdNativeActivity(coldIdentity, activity.lastUsedAt);
+         }
+       }
+     });
+diff --git a/src/agents/command/post-run.ts b/src/agents/command/post-run.ts
+index 60fe19fc80a0825b13c5ffb3e40e3bca97987dc5..47d35ac9f1eb9a5997126ec971357bd1418fb6aa 100644
+--- a/src/agents/command/post-run.ts
++++ b/src/agents/command/post-run.ts
+@@ -1,6 +1,10 @@
+ import { coerceErrorMessage } from "@openclaw/normalization-core/error-coercion";
+ import { getReplyPayloadMetadata } from "../../auto-reply/reply-payload.js";
+ import { recordGoalContinuationSettlement } from "../../auto-reply/reply/goal-continuation-return.js";
++import {
++  cleanupBrowserSessionsForLifecycleEnd,
++  hasCompletedBrowserTask,
++} from "../../browser-lifecycle-cleanup.js";
+ import { recordAgentRunTerminalOutcome } from "../../channels/turn/agent-run-terminal-outcome.js";
+ import type { CliDeps } from "../../cli/deps.types.js";
+ import { getPendingFinalDelivery } from "../../config/sessions/pending-final-delivery.js";
+@@ -603,23 +607,38 @@ export async function finalizeEmbeddedAgentCommand(params: {
+         }),
+       )
+     : terminal.outcome;
++  const deliveredSuccessfully =
++    !hasResultError &&
++    classifyAgentRunTerminalOutcome(outcome) === "success" &&
++    (params.opts.deliver !== true || deliveryResult?.deliverySucceeded === true);
++  if (
++    sessionKey &&
++    runId &&
++    deliveredSuccessfully &&
++    params.opts.bootstrapContextRunKind !== "heartbeat" &&
++    !params.suppressVisibleSessionEffects &&
++    !params.preserveUserFacingSessionModelState &&
++    !sessionReboundDuringRun &&
++    hasCompletedBrowserTask(result)
++  ) {
++    await cleanupBrowserSessionsForLifecycleEnd({
++      cfg,
++      sessionKeys: [sessionKey],
++      completedRunId: runId,
++      isCurrent: () => !deferredLifecycle.signal.aborted,
++      onWarn: (message) => log.warn(message),
++      onError: (error) => log.warn(`browser task cleanup failed: ${String(error)}`),
++    });
++  }
+   recordGoalContinuationSettlement({
+     runId,
+     sessionKey,
+     result,
+     succeeded:
+-      result.meta.agentMeta?.agentHarnessId === OPENCLAW_AGENT_RUNTIME_ID &&
+-      !hasResultError &&
+-      classifyAgentRunTerminalOutcome(outcome) === "success" &&
+-      (params.opts.deliver !== true || deliveryResult?.deliverySucceeded === true),
++      result.meta.agentMeta?.agentHarnessId === OPENCLAW_AGENT_RUNTIME_ID && deliveredSuccessfully,
+   });
+   return {
+-    maintenance:
+-      classifyAgentRunTerminalOutcome(outcome) === "success" &&
+-      !hasResultError &&
+-      (params.opts.deliver !== true || deliveryResult?.deliverySucceeded === true)
+-        ? maintenanceRequest
+-        : undefined,
++    maintenance: deliveredSuccessfully ? maintenanceRequest : undefined,
+     deliveryResult: recordAgentRunTerminalOutcome(
+       deliveryResult,
+       hasResultError || classifyAgentRunTerminalOutcome(outcome) !== "success"
+diff --git a/src/auto-reply/reply/agent-runner-result.ts b/src/auto-reply/reply/agent-runner-result.ts
+index 0309a362bf5eb31042eff184147bbd50446e99f9..863057e09e3c1e6b4a7227714cdd7774d9c610ef 100644
+--- a/src/auto-reply/reply/agent-runner-result.ts
++++ b/src/auto-reply/reply/agent-runner-result.ts
+@@ -6,9 +6,15 @@ import {
+   prepareSessionMaintenanceRequest,
+   scheduleSessionMaintenance,
+ } from "../../agents/session-maintenance/run.js";
++import {
++  cleanupBrowserSessionsForLifecycleEnd,
++  hasCompletedBrowserTask,
++} from "../../browser-lifecycle-cleanup.js";
+ import { getPendingFinalDelivery } from "../../config/sessions/pending-final-delivery.js";
++import { logVerbose } from "../../globals.js";
+ import { withSystemEventOwner } from "../../infra/system-event-ownership.js";
+ import { enqueueSystemEvent } from "../../infra/system-events.js";
++import { runWithGatewayDetachedWorkContinuation } from "../../process/gateway-work-admission.js";
+ import { getReplyOperationSessionReader } from "../../sessions/session-controller.state.js";
+ import { sessionDeliveryChannel } from "../../utils/delivery-context.read.js";
+ import { getCommandOwnerAuthority } from "../command-owner-authority.js";
+@@ -439,5 +445,37 @@ export async function finalizeReplyAgentRun(
+       runFollowup: context.runFollowupTurn,
+     });
+   }
++  const { sessionKey, replyOperation } = context;
++  if (
++    sessionKey &&
++    context.runId &&
++    replyOperation.ownerSettlement &&
++    !context.isHeartbeat &&
++    context.execution.status === "ok" &&
++    !completedAccounting.preserveUserFacingSessionState &&
++    !completedAccounting.fallbackExhausted &&
++    hasCompletedBrowserTask(completedAccounting.runResult)
++  ) {
++    const isCurrent = () =>
++      replyOperation.result?.kind === "completed" && !replyOperation.abortSignal.aborted;
++    void replyOperation.ownerSettlement
++      .then(() => {
++        if (isCurrent()) {
++          return runWithGatewayDetachedWorkContinuation(
++            () =>
++              cleanupBrowserSessionsForLifecycleEnd({
++                cfg: context.cfg,
++                sessionKeys: [sessionKey],
++                completedRunId: context.runId,
++                isCurrent,
++                onWarn: logVerbose,
++                onError: (error) => logVerbose(`browser task cleanup failed: ${String(error)}`),
++              }),
++            "browser:ordinary-completion",
++          );
++        }
++      })
++      .catch((error: unknown) => logVerbose(`browser task cleanup failed: ${String(error)}`));
++  }
+   return context.returnWithQueuedFollowupDrain(result);
+ }
+diff --git a/src/auto-reply/reply/agent-runner-result.usage-diagnostics.test.ts b/src/auto-reply/reply/agent-runner-result.usage-diagnostics.test.ts
+index 5d46a9f1aa77cf2d0c459390770767080fff9688..80b35b6abefcf102bda42d171aecd098409addba 100644
+--- a/src/auto-reply/reply/agent-runner-result.usage-diagnostics.test.ts
++++ b/src/auto-reply/reply/agent-runner-result.usage-diagnostics.test.ts
+@@ -1,4 +1,4 @@
+-import { expect, it } from "vitest";
++import { expect, it, vi } from "vitest";
+ import {
+   onInternalDiagnosticEvent,
+   type DiagnosticEventPayload,
+@@ -10,6 +10,11 @@ import { finalizeReplyAgentRun } from "./agent-runner-result.js";
+ import { createMockFollowupRun, createMockTypingController } from "./test-helpers.js";
+ import { createTypingSignaler } from "./typing-mode.js";
+ 
++const browserClose = vi.hoisted(() => vi.fn(async () => 0));
++vi.mock("../../plugin-sdk/browser-maintenance.js", () => ({
++  closeTrackedBrowserTabsForSessions: browserClose,
++}));
++
+ it("emits usage diagnostics for a deliberate silent reply", async () => {
+   const sessionKey = "agent:main:silent-usage";
+   const sessionId = "silent-usage-session";
+@@ -61,8 +66,17 @@ it("emits usage diagnostics for a deliberate silent reply", async () => {
+       type: "model.usage",
+       usage: { input: 1_200, output: 25, total: 1_225 },
+     });
++    expect(browserClose).not.toHaveBeenCalled();
+   } finally {
+     unsubscribe();
+     replyOperation.complete();
+   }
++  await vi.waitFor(() =>
++    expect(browserClose).toHaveBeenCalledExactlyOnceWith(
++      expect.objectContaining({
++        sessionKeys: [sessionKey],
++        completedRunId: context.runId,
++      }),
++    ),
++  );
+ });
+diff --git a/src/browser-lifecycle-cleanup.ts b/src/browser-lifecycle-cleanup.ts
+index 557fefc12e511faf4a6a9612fd0b6bec6ee3a065..dd7a0332a727e055320b1d603263f5733145f446 100644
+--- a/src/browser-lifecycle-cleanup.ts
++++ b/src/browser-lifecycle-cleanup.ts
+@@ -1,4 +1,6 @@
+ import { normalizeUniqueStringEntries } from "@openclaw/normalization-core/string-normalization";
++import { hasCompletionMessageSessionSpawn } from "./agents/accepted-session-spawn.js";
++import type { EmbeddedAgentRunResult } from "./agents/embedded-agent-runner/types.js";
+ import type { SessionEntryCurrentPreparation } from "./config/sessions/session-entry-current.types.js";
+ import type { OpenClawConfig } from "./config/types.openclaw.js";
+ import { runBestEffortCleanup } from "./infra/non-fatal-cleanup.js";
+@@ -9,10 +11,30 @@ function isBrowserCleanupDisabled(cfg: OpenClawConfig | undefined): boolean {
+   return cfg?.browser?.enabled === false || cfg?.plugins?.entries?.browser?.enabled === false;
+ }
+ 
++/** A yielded run can still need its tabs as soon as its continuation resumes. */
++export function hasCompletedBrowserTask(result: EmbeddedAgentRunResult): boolean {
++  const { meta } = result;
++  return !(
++    result.asyncWorkStarted ||
++    hasCompletionMessageSessionSpawn(result.acceptedSessionSpawns) ||
++    result.didSendDeterministicApprovalPrompt ||
++    result.payloads?.some((payload) => payload.isError) ||
++    result.requesterContinuationSettled ||
++    meta.aborted ||
++    meta.error ||
++    meta.timeoutPhase ||
++    meta.yielded ||
++    meta.continuationPending ||
++    meta.pendingToolCalls?.length ||
++    meta.stopReason === "tool_calls"
++  );
++}
++
+ export async function cleanupBrowserSessionsForLifecycleEnd(
+   params: SessionEntryCurrentPreparation & {
+     cfg?: OpenClawConfig;
+     sessionKeys: string[];
++    completedRunId?: string;
+     isCurrent?: () => boolean;
+     onWarn?: (message: string) => void;
+     onError?: (error: unknown) => void;
+diff --git a/src/plugin-sdk/browser-maintenance.test.ts b/src/plugin-sdk/browser-maintenance.test.ts
+index c254178815c5a5ab893e50a0a191409416ddf999..055d18f2b50c3f1f1cccf5dd9d4028860ff7a807 100644
+--- a/src/plugin-sdk/browser-maintenance.test.ts
++++ b/src/plugin-sdk/browser-maintenance.test.ts
+@@ -109,6 +109,20 @@ describe("browser maintenance", () => {
+     expect(fs.lstatSync(target, { throwIfNoEntry: false })).toBeUndefined();
+   }
+ 
++  it("requires a run-scoped extension before finalizing one turn", async () => {
++    const params = { sessionKeys, completedRunId: "finished" };
++    tryLoadActivatedBundledPluginPublicSurfaceModule.mockResolvedValue(cleanupSurface);
++    await expect(closeTrackedBrowserTabsForSessions(params)).resolves.toBe(0);
++    expect(closeTrackedBrowserTabsForSessionsImpl).not.toHaveBeenCalled();
++    tryLoadActivatedBundledPluginPublicSurfaceModule.mockResolvedValue({
++      ...cleanupSurface,
++      supportsRunScopedCleanup: true,
++    });
++    closeTrackedBrowserTabsForSessionsImpl.mockResolvedValue(1);
++    await expect(closeTrackedBrowserTabsForSessions(params)).resolves.toBe(1);
++    expect(closeTrackedBrowserTabsForSessionsImpl).toHaveBeenCalledExactlyOnceWith(params);
++  });
++
+   it.each(["empty", "activation", "prepared", "native", "unpaired"] as const)(
+     "refuses unavailable or unauthorized cleanup: %s",
+     async (kind) => {
+diff --git a/src/plugin-sdk/browser-maintenance.ts b/src/plugin-sdk/browser-maintenance.ts
+index a389c503d715b28b9fcef0747048cc28910fbd61..873bcac784f27215ec2ac10c59858de8f06ea15c 100644
+--- a/src/plugin-sdk/browser-maintenance.ts
++++ b/src/plugin-sdk/browser-maintenance.ts
+@@ -4,6 +4,7 @@ export { movePathToTrash, type MovePathToTrashOptions } from "./browser-trash.js
+ 
+ type CloseTrackedBrowserTabsParams = SessionEntryCurrentPreparation & {
+   sessionKeys: Array<string | undefined>;
++  completedRunId?: string;
+   /** Gates new cleanup claims; already claimed tabs retain their cleanup owner. */
+   isCurrent?: () => boolean;
+   closeTab?: (tab: { targetId: string; baseUrl?: string; profile?: string }) => Promise<void>;
+@@ -12,6 +13,7 @@ type CloseTrackedBrowserTabsParams = SessionEntryCurrentPreparation & {
+ 
+ type BrowserMaintenanceSurface = {
+   supportsSessionEntryCurrent?: true;
++  supportsRunScopedCleanup?: true;
+   closeTrackedBrowserTabsForSessions: (params: CloseTrackedBrowserTabsParams) => Promise<number>;
+ };
+ 
+@@ -38,7 +40,11 @@ export async function closeTrackedBrowserTabsForSessions(
+     params.onWarn?.(`browser cleanup unavailable: ${String(error)}`);
+     return 0;
+   }
+-  if (!surface || params.isCurrent?.() === false) {
++  if (
++    !surface ||
++    params.isCurrent?.() === false ||
++    (params.completedRunId !== undefined && surface.supportsRunScopedCleanup !== true)
++  ) {
+     return 0;
+   }
+   if (

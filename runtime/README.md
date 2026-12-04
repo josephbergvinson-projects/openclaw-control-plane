@@ -23,6 +23,7 @@ Earlier changes are summarized in the [history index](../docs/history/README.md)
 | OpenClaw 2026.11.13, gateway diagnostics, private recall, file lists, product specifications and skill reads | Codex 0.172 | [Source 806951d8 and Darwin/companion 02341487](releases/2026.11.13-public.7/README.md) |
 | OpenClaw 2026.11.13, skill reads, memory extraction, execution titles, requester follow-ups, final delivery and compaction loss reports | Codex 0.172 | [Source a6195e17 and Darwin/companion 870b1743](releases/2026.11.13-public.8/README.md) |
 | OpenClaw 2026.11.13, session-scoped memory deletion, ordered PR subscriptions and CLI deadlines | Codex 0.172 | [Source 2e3c2eb4 and Darwin/companion 2b9e9a82](releases/2026.11.13-public.9/README.md) |
+| OpenClaw 2026.11.13, compacted session forks, tool receipts, technical downloads and Darwin process verification | Codex 0.172 | [Source e608601d and Darwin/companion 61b3f307](releases/2026.11.13-public.13/README.md) |
 | OpenClaw 2026.10.4, R96 | Codex 0.160 | [R96 reference manifest](manifest.json) |
 
 The earlier November 13 reference reconstructs source `f6ecb7b2` and Darwin/companion `8239cfb2`. [November 13 edition 2](releases/2026.11.13-public.2/README.md)
