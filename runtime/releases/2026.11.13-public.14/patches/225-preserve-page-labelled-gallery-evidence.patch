@@ -1,0 +1,272 @@
+diff --git a/extensions/web-readability/web-content-extractor.runtime.ts b/extensions/web-readability/web-content-extractor.runtime.ts
+index 4bd0f254ff079dbbc3b72f7b5d9b735d85754e72..93e969482428448cc42c99b5cfa8af4213bb131a 100644
+--- a/extensions/web-readability/web-content-extractor.runtime.ts
++++ b/extensions/web-readability/web-content-extractor.runtime.ts
+@@ -220,9 +220,80 @@ function declaredImageUrls(value: unknown, base: string): Set<string> {
+   return urls;
+ }
+ 
+-// Report one visible gallery image or a photo explicitly declared by this page's Product.
++// The gallery is source evidence, separate from the Product's declared image.
++// Keep the page's own labels so same-family views remain distinguishable.
++function labelledGallery(heading: Element | undefined, base: string, pageUrl: string) {
++  const region = `section, article, main, [role=main], body, ${PRODUCT_SCOPE}`;
++  const owner = heading?.closest(region);
++  if (!heading || !owner) {
++    return undefined;
++  }
++  const words = (value: string | null) =>
++    ` ${normalizedLabel(value)
++      .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
++      .trim()} `;
++  const title = words(heading.textContent);
++  const belongs = (element: Element) =>
++    element.closest(region) === owner &&
++    !element.closest(
++      "aside, nav, footer, header, dialog, [role=navigation], [role=complementary], [role=dialog]",
++    );
++  const options = Array.from(
++    owner.querySelectorAll("input[type=radio][checked], select:not([multiple]) option[selected]"),
++  )
++    .slice(0, 64)
++    .filter((control) => belongs(control) && !control.closest("[disabled]"))
++    .map((control) =>
++      words(
++        control.localName === "option"
++          ? (control.getAttribute("label") ?? control.textContent)
++          : control.getAttribute("aria-label") || control.getAttribute("value"),
++      ),
++    )
++    .filter((option) => option.trim());
++  if (!title.trim() || !options.length) {
++    return undefined;
++  }
++  const lines = new Set<string>();
++  for (const image of owner.querySelectorAll("img[alt][src]")) {
++    const card = image.closest("figure, li, [role=listitem], [role=group]");
++    const label = stripInvisibleUnicode(image.getAttribute("alt") ?? "")
++      .trim()
++      .replace(/\s+/gu, " ");
++    const terms = words(label);
++    if (
++      !card ||
++      !belongs(image) ||
++      label.length > 192 ||
++      !terms.includes(title) ||
++      !options.some((option) => terms.includes(option))
++    ) {
++      continue;
++    }
++    const src = image.getAttribute("src")?.trim();
++    const url = src?.startsWith("#") ? undefined : imageUrl(src, base);
++    const links = [card.closest("a[href]"), ...card.querySelectorAll("a[href]")];
++    if (
++      !url ||
++      links.some((link) => {
++        const href = link?.getAttribute("href");
++        const dest = href && !href.startsWith("#") ? URL.parse(href, base)?.href : pageUrl;
++        return dest !== url && dest?.split("#")[0] !== pageUrl;
++      })
++    ) {
++      continue;
++    }
++    lines.add(`Gallery image labelled ${JSON.stringify(label)}: ${url}`);
++    if (lines.size === 6) {
++      break;
++    }
++  }
++  return [...lines].join("\n") || undefined;
++}
++
++// Prefer a visible matched photo or a photo explicitly declared by this page's Product.
+ // Products sharing a name can differ by query URL and SKU, including on microdata pages.
+-function primaryProductPhoto(document: Document, pageUrl: string) {
++function productImageEvidence(document: Document, pageUrl: string) {
+   const base = document.baseURI || pageUrl;
+   const page = URL.parse(pageUrl);
+   if (!page) {
+@@ -244,8 +315,10 @@ function primaryProductPhoto(document: Document, pageUrl: string) {
+         ({ record }) => typeof record.name === "string" && normalizedLabel(record.name) === name,
+       )
+     : [];
++  const canonical = document.querySelector('link[rel~="canonical"]')?.getAttribute("href");
++  const canonicalUrl = canonical ? URL.parse(canonical, base) : null;
+   if (!scope && !exact.length && !named.length) {
+-    return undefined;
++    return canonicalUrl?.href === page.href ? labelledGallery(heading, base, page.href) : undefined;
+   }
+ 
+   const skuElement = Array.from(scope?.querySelectorAll('[itemprop~="sku"]') ?? []).find(
+@@ -264,8 +337,6 @@ function primaryProductPhoto(document: Document, pageUrl: string) {
+   }
+   const record = candidates[0]?.record;
+   const exactRecord = exact.length > 0;
+-  const canonical = document.querySelector('link[rel~="canonical"]')?.getAttribute("href");
+-  const canonicalUrl = canonical ? URL.parse(canonical, base) : null;
+   // A family canonical may omit the query only when the Product itself names the exact variant.
+   const familyCanonical =
+     exactRecord && page.search !== "" && canonicalUrl?.href === page.href.split("?")[0];
+@@ -301,13 +372,16 @@ function primaryProductPhoto(document: Document, pageUrl: string) {
+     if (href && !href.startsWith("#") && URL.parse(href, base)?.href !== url) {
+       continue;
+     }
+-    return { label: "Product photo", url };
++    return `Product photo: ${url}`;
+   }
+   const metadataPhoto = exactRecord ? declared?.values().next().value : undefined;
+   if (metadataPhoto) {
+-    return { label: "Declared product photo", url: metadataPhoto };
++    return `Declared product photo: ${metadataPhoto}`;
+   }
+-  return images.length ? null : undefined;
++  return (
++    (!declared ? labelledGallery(heading, base, page.href) : undefined) ??
++    (images.length ? null : undefined)
++  );
+ }
+ 
+ export async function extractReadabilityContent(
+@@ -324,7 +398,7 @@ export async function extractReadabilityContent(
+     const [{ Readability }, { parseHTML }] = await loadReadabilityDeps();
+     const { document } = parseHTML(cleanHtml, { location: { href: request.url } });
+     resolveDocumentBase(document, request.url);
+-    const photo = primaryProductPhoto(document, request.url);
++    const evidence = productImageEvidence(document, request.url);
+     const reader = new Readability(document);
+     const parsed = reader.parse();
+     // Render the selected HTML because textContent joins adjacent block elements.
+@@ -334,15 +408,15 @@ export async function extractReadabilityContent(
+     const text = stripInvisibleUnicode(rendered?.text ?? "");
+     const title = parsed?.title || rendered?.title || undefined;
+     if (!text) {
+-      // Keep the verified image while the fetcher tries other sources for the description.
+-      return photo ? { text: "", title, supplementalText: `${photo.label}: ${photo.url}` } : null;
++      // Keep the source evidence while the fetcher tries other sources for the description.
++      return evidence ? { text: "", title, supplementalText: evidence } : null;
+     }
+     let resultText = text;
+-    if (photo === null) {
++    if (evidence === null) {
+       resultText +=
+         "\n\nThe page includes product images, but none could be matched to the requested item.";
+-    } else if (photo) {
+-      resultText = `${photo.label}: ${photo.url}\n\n${text}`;
++    } else if (evidence) {
++      resultText = `${evidence}\n\n${text}`;
+     }
+     return { text: resultText, title };
+   } catch {
+diff --git a/extensions/web-readability/web-content-extractor.test.ts b/extensions/web-readability/web-content-extractor.test.ts
+index 1c95498294a118d3b7812a68bd72f9bbe1134488..f5d23075ad863bb49bdf4c1499dce4c978dd1f74 100644
+--- a/extensions/web-readability/web-content-extractor.test.ts
++++ b/extensions/web-readability/web-content-extractor.test.ts
+@@ -74,6 +74,109 @@ describe("web readability extractor", () => {
+     },
+   );
+ 
++  const pageUrl = "https://example.com/workbench?length=long";
++  const image = '<img src="/media/long.jpg" alt="Maker Workbench, Long — front">';
++  const gallery = `<!doctype html><html><head><link rel="canonical" href="${pageUrl}"></head>
++  <body><main><section><h1>Workbench</h1><form><select name="length">
++  <option>Short</option><option selected>Long</option></select></form>
++  <ul><li>${image}</li><li>${image}</li><li><img src="/short.jpg" alt="Workbench short"></li></ul>
++  <p>This adjustable workbench has a replaceable top and a lower shelf for tools.</p>
++  </section></main></body></html>`;
++
++  it("retains a singly pictured length option with its original gallery label", async () => {
++    const result = await extractArticle(gallery, "markdown", pageUrl);
++    expect(result.text).toContain(
++      'Gallery image labelled "Maker Workbench, Long — front": https://example.com/media/long.jpg',
++    );
++    expect(result.text.match(/Gallery image labelled/g)).toHaveLength(1);
++    expect(result.text).not.toMatch(/product photo:|short\.jpg/i);
++  });
++
++  it("uses a radio selection and a single figure without assuming a primary photo", async () => {
++    const figure = gallery
++      .replace(/<\/?(?:main|section)>/g, "")
++      .replace(/<select.*?<\/select>/s, '<input type="radio" name="length" value="long" checked>')
++      .replace(/<ul>.*?<\/ul>/s, `<figure><a href="${pageUrl}">${image}</a></figure>`);
++    const withAccessory = figure.replace(
++      "</head>",
++      '<script type="application/ld+json">{"@type":"Product","name":"Clamp","url":"/clamp","image":"/clamp.jpg"}</script></head>',
++    );
++    const result = await extractArticle(withAccessory, "text", pageUrl);
++    expect(result.text).toContain('Gallery image labelled "Maker Workbench, Long — front"');
++    expect(result.text).not.toMatch(/(?:primary|product) photo:/i);
++  });
++
++  it("keeps both source labels when a sibling shares the heading and choice", async () => {
++    const similar = gallery
++      .replace("<option>Short</option>", "<option>Extra long</option>")
++      .replace('alt="Workbench short"', 'alt="Workbench extra long front"');
++    const result = await extractArticle(similar, "text", pageUrl);
++    expect(result.text).toContain('Gallery image labelled "Maker Workbench, Long — front"');
++    expect(result.text).toContain(
++      'Gallery image labelled "Workbench extra long front": https://example.com/short.jpg',
++    );
++    expect(result.text).not.toMatch(/(?:primary|product) photo:/i);
++  });
++
++  it("retains labels when the matching Product identifies the page but omits its image", async () => {
++    const identified = gallery.replace(
++      /<link[^>]+>/,
++      `<script type="application/ld+json">{"@type":"Product","url":"${pageUrl}"}</script>`,
++    );
++    expect((await extractArticle(identified, "text", pageUrl)).text).toContain(
++      'Gallery image labelled "Maker Workbench, Long — front"',
++    );
++  });
++
++  it.each([
++    ["a different page canonical", gallery.replace(pageUrl, "https://example.com/workbench")],
++    [
++      "a heading without a matching option",
++      gallery.replace("<option selected>Long", "<option selected>Wide"),
++    ],
++    [
++      "a related product link",
++      gallery.replaceAll(image, `<a href="/another-workbench">${image}</a>`),
++    ],
++    [
++      "a separately linked recommendation",
++      gallery.replaceAll(image, `${image}<a href="/other-workbench">Another bench</a>`),
++    ],
++    ["a same-document placeholder", gallery.replaceAll("/media/long.jpg", "#loading")],
++    ["a hidden gallery", gallery.replace("<ul>", "<ul hidden>")],
++    [
++      "a recommendation section",
++      gallery.replace("<ul>", "<section><h2>Related</h2><ul>").replace("</ul>", "</ul></section>"),
++    ],
++    [
++      "a nested product record",
++      gallery.replaceAll(
++        image,
++        `<div itemscope itemtype="https://schema.org/Product">${image}</div>`,
++      ),
++    ],
++    [
++      "a partial word shared by a sibling",
++      gallery.replaceAll("Workbench, Long", "Workbench, Longboard"),
++    ],
++    [
++      "an unsafe image destination",
++      gallery.replaceAll("/media/long.jpg", "https://user:pass@example.com/media.jpg"),
++    ],
++    [
++      "an explicit sibling declaration",
++      gallery.replace(
++        "</head>",
++        '<script type="application/ld+json">{"@type":"Product","name":"Workbench","url":"/other"}</script></head>',
++      ),
++    ],
++    ["an ordinary article without a choice", gallery.replace(/<form>.*?<\/form>/s, "")],
++  ])("does not add gallery evidence for %s", async (_description, html) => {
++    expect((await extractArticle(html, "text", pageUrl)).text).not.toContain(
++      "Gallery image labelled",
++    );
++  });
++
+   it("corroborates an ordinary gallery image with the exact variant's structured image", async () => {
+     const html = LAMP_HTML.replace(
+       JSON.stringify(LAMP_RECORD),

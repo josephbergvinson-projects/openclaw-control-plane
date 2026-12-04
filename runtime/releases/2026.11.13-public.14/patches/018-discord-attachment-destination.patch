@@ -1,0 +1,1698 @@
+diff --git a/src/agents/tools/message-tool-attachments.ts b/src/agents/tools/message-tool-attachments.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..63b81295b5fa268446863b9e32245a8146cf4ae6
+--- /dev/null
++++ b/src/agents/tools/message-tool-attachments.ts
+@@ -0,0 +1,71 @@
++import { Type, type TObject } from "typebox";
++import type { AttachmentDestinationReview } from "../../gateway/message-action-turn-capability.js";
++import type { ReviewedAttachmentSource } from "../../infra/outbound/reviewed-attachment-receipt.js";
++import { createSandboxBridgeReadFile } from "../sandbox-media-paths.js";
++import type { MessageToolOptions } from "./message-tool-execution.types.js";
++
++export function discordAttachmentReviewSchema(schema: TObject, enabled: boolean) {
++  return enabled
++    ? Type.Object({
++        ...schema.properties,
++        reviewedFollowup: Type.Optional(
++          Type.String({
++            description:
++              "For a held Discord attachment, return the review token after checking the destination.",
++          }),
++        ),
++      })
++    : schema;
++}
++
++/** Only this call can project its own suppression. Other transport errors retain their normal outcome. */
++export function createAttachmentSendReview(
++  review: AttachmentDestinationReview | undefined,
++  token: unknown,
++  toolCallId: string,
++  assertCurrent: () => void,
++) {
++  if (!review) {
++    return undefined;
++  }
++  let admitted: ReviewedAttachmentSource | undefined;
++  let held: ReturnType<typeof review>;
++  const suppressed = new Error("Discord attachment destination requires review");
++  return {
++    check: () => {
++      assertCurrent();
++      if (!admitted) {
++        held = review(token, (source) => {
++          admitted = { ...source, toolCallId };
++        });
++        if (held) {
++          throw suppressed;
++        }
++      }
++      return admitted;
++    },
++    held: (error: unknown) =>
++      error === suppressed && held
++        ? { status: "needs_destination_review", deliveryStatus: "suppressed", ...held }
++        : undefined,
++  };
++}
++
++export function resolveMessageToolSandboxMedia(options: MessageToolOptions | undefined) {
++  const sandboxRoot = options?.sandboxRoot?.trim();
++  return sandboxRoot &&
++    options?.sandboxFsBridge &&
++    options.sandboxWorkspaceMediaReadAllowed === true
++    ? {
++        localRoots: [
++          sandboxRoot,
++          ...(options?.sandboxContainerWorkdir ? [options.sandboxContainerWorkdir] : []),
++          ...(options?.sandboxReadOnlyResourceMounts?.map((mount) => mount.containerPath) ?? []),
++        ],
++        readFile: createSandboxBridgeReadFile({
++          sandbox: { root: sandboxRoot, bridge: options.sandboxFsBridge },
++        }),
++        workspaceDir: sandboxRoot,
++      }
++    : undefined;
++}
+diff --git a/src/agents/tools/message-tool-execution.ts b/src/agents/tools/message-tool-execution.ts
+index 420dafe15ec42b84517c6215904b24cf616ccd8f..7865106aef0619c253ca12cf746f388991deda48 100644
+--- a/src/agents/tools/message-tool-execution.ts
++++ b/src/agents/tools/message-tool-execution.ts
+@@ -35,10 +35,14 @@ import { resolveSessionAgentId } from "../agent-scope.js";
+ import { runWithAgentToolSourceExecutionScope } from "../agent-tool-source-execution-guard.js";
+ import * as embeddedMessageDelivery from "../embedded-agent-message-delivery.js";
+ import { resolveMessageToolSourceReplyFinal } from "../embedded-agent-message-tool-source-reply.js";
+-import { createSandboxBridgeReadFile } from "../sandbox-media-paths.js";
+ import { captureAgentWorkspaceReadiness } from "../workspace-readiness.js";
+ import { type AnyAgentTool, jsonResult, readToolStringParam } from "./common.js";
+ import { captureGatewayToolCallerAssertion } from "./gateway-caller-context.js";
++import {
++  discordAttachmentReviewSchema,
++  resolveMessageToolSandboxMedia,
++  createAttachmentSendReview,
++} from "./message-tool-attachments.js";
+ import {
+   createMessageToolDecisionRecorder,
+   resolveTrustedDecisionChannel,
+@@ -209,28 +213,17 @@ function* createMessageToolSteps(
+     (supportsPromptReactions && (!actions || actions.includes("react"))
+       ? " When the current WebChat prompt permits reactions, react with emoji (and optional remove:true) as the agent. Omit channel, target, and messageId. This stays local; use an explicit external channel and messageId for external reactions."
+       : "");
+-  const sandboxRoot = options?.sandboxRoot?.trim();
+-  const sandboxWorkspaceMediaAccess =
+-    sandboxRoot && options?.sandboxFsBridge && options.sandboxWorkspaceMediaReadAllowed === true
+-      ? {
+-          localRoots: [
+-            sandboxRoot,
+-            ...(options?.sandboxContainerWorkdir ? [options.sandboxContainerWorkdir] : []),
+-            ...(options?.sandboxReadOnlyResourceMounts?.map((mount) => mount.containerPath) ?? []),
+-          ],
+-          readFile: createSandboxBridgeReadFile({
+-            sandbox: { root: sandboxRoot, bridge: options.sandboxFsBridge },
+-          }),
+-          workspaceDir: sandboxRoot,
+-        }
+-      : undefined;
++  const sandboxWorkspaceMediaAccess = resolveMessageToolSandboxMedia(options);
+ 
+   return {
+     label: "Message",
+     name: "message",
+     displaySummary: "Send and manage messages across configured channels.",
+     description,
+-    parameters: baseSchema,
++    parameters: discordAttachmentReviewSchema(
++      baseSchema,
++      turnAuthority.hasAttachmentReview && !options?.sourceReplyOnly,
++    ),
+     prepareBeforeToolCallParams: explicitTargetGuard?.prepareBeforeToolCallParams,
+     finalizeBeforeToolCallParams: explicitTargetGuard?.finalizeBeforeToolCallParams,
+     execute: async (toolCallId, args, signal) => {
+@@ -242,6 +235,7 @@ function* createMessageToolSteps(
+       }) as ChannelMessageActionName;
+       const {
+         authorization: trustedTurnContext,
++        reviewAttachmentDestination,
+         currentPromptReaction,
+         sourceReplyOperation,
+         config: rawConfig,
+@@ -250,6 +244,8 @@ function* createMessageToolSteps(
+         hasChannelTurnContext,
+         gatewayTurnCapability,
+       } = turnAuthority.beginInvocation(action);
++      const reviewedFollowup = params.reviewedFollowup;
++      delete params.reviewedFollowup;
+       const messageActionAuthorization: MessageActionAuthorization = trustedTurnContext ?? {};
+       const requestedAccountId = readToolStringParam(params, "accountId");
+       const effectiveCurrentChannel = await resolveEffectiveCurrentChannelContextForRequest(
+@@ -551,6 +547,12 @@ function* createMessageToolSteps(
+           ? assertActionCurrent
+           : undefined,
+         async () => {
++          const attachment = createAttachmentSendReview(
++            reviewAttachmentDestination,
++            reviewedFollowup,
++            toolCallId,
++            assertActionCurrent,
++          );
+           let result: MessageActionResult;
+           try {
+             result = await runWithAgentToolSourceExecutionScope(assertActionCurrent, () =>
+@@ -573,6 +575,7 @@ function* createMessageToolSteps(
+                     trustedTurnContext,
+                   ),
+                   messageActionAuthorization,
++                  beforeDiscordAttachmentSend: attachment?.check,
+                   assertDirectAdapterHandoff: assertActionCurrent,
+                   onPlatformSendDispatch: messageActionAuthorization.scheduled
+                     ? async () => assertActionCurrent()
+@@ -618,6 +621,10 @@ function* createMessageToolSteps(
+               ),
+             );
+           } catch (error) {
++            const held = attachment?.held(error);
++            if (held) {
++              return jsonResult(held);
++            }
+             const partialResult = projectScheduledMessageActionPartialResult({
+               error,
+               action,
+diff --git a/src/agents/tools/message-tool-turn-authority.ts b/src/agents/tools/message-tool-turn-authority.ts
+index a129eb34278c8f91a51e571205b8bd17aea10c8a..8f74a0315b337d6d1ff82832f72153d9e7c68af2 100644
+--- a/src/agents/tools/message-tool-turn-authority.ts
++++ b/src/agents/tools/message-tool-turn-authority.ts
+@@ -5,6 +5,7 @@ import {
+ } from "../../config/sessions/session-source-authority.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import {
++  readMessageActionAttachmentReview,
+   resolveCurrentPromptReaction,
+   resolveMessageActionTurnAuthorization,
+   resolveMessageActionTurnCapability,
+@@ -37,6 +38,7 @@ export function createMessageToolTurnAuthority(params: {
+     agentId && sessionKey ? { token, agentId, runId, sessionKey, sessionId } : undefined;
+   const resolve = () => lookup && resolveMessageActionTurnAuthorization(lookup);
+   return {
++    hasAttachmentReview: Boolean(lookup && readMessageActionAttachmentReview(lookup)),
+     captureCaller: (
+       signal: AbortSignal | undefined,
+       capture: () => SessionSourceAssertion | undefined,
+@@ -68,6 +70,8 @@ export function createMessageToolTurnAuthority(params: {
+       }
+       return {
+         authorization,
++        reviewAttachmentDestination:
++          action === "send" && lookup ? readMessageActionAttachmentReview(lookup) : undefined,
+         currentPromptReaction,
+         sourceReplyOperation,
+         config: admitScheduled ? admitScheduled() : params.getConfig(),
+diff --git a/src/auto-reply/reply/agent-runner-utils.ts b/src/auto-reply/reply/agent-runner-utils.ts
+index d6bcac58eeb0444f77a6e3f4dfa2860b2f64d53c..76523b053cf9ab54a6f88852bfc2e5dc11207a2b 100644
+--- a/src/auto-reply/reply/agent-runner-utils.ts
++++ b/src/auto-reply/reply/agent-runner-utils.ts
+@@ -53,6 +53,7 @@ import {
+ import { hasInboundAudio } from "./inbound-media.js";
+ import { resolveOriginMessageProvider } from "./origin-routing.js";
+ import type { FollowupRun } from "./queue.js";
++import { createDiscordAttachmentReview } from "./queue/discord-attachment-review.js";
+ import { readChannelSourceTurnId } from "./source-turn-id.js";
+ export { resolveModelFallbackOptions } from "./agent-runner-run-params.js";
+ 
+@@ -408,6 +409,13 @@ export function mintReplyMessageActionTurnCapability(
+     requesterSenderId: sender.senderId,
+     requesterSenderName: sender.senderName,
+     requesterSenderUsername: sender.senderUsername,
++    reviewAttachmentDestination:
++      context.currentChannelProvider === "discord" &&
++      String(context.currentMessageId ?? "") === turn.followupRun.messageId &&
++      (!context.currentSourceTurnId ||
++        context.currentSourceTurnId === turn.followupRun.sourceTurnId)
++        ? createDiscordAttachmentReview(context.sessionKey ?? sessionKey, turn.followupRun)
++        : undefined,
+     requesterSenderE164: sender.senderE164,
+     toolContext: {
+       currentChannelId: context.currentChannelId,
+diff --git a/src/auto-reply/reply/get-reply-run-execute.ts b/src/auto-reply/reply/get-reply-run-execute.ts
+index 95c62b89f302bcaa9cd14e06196999f076c3fdbc..a0ec1bf6887cbbf3d3e867307c169d123eb04a4c 100644
+--- a/src/auto-reply/reply/get-reply-run-execute.ts
++++ b/src/auto-reply/reply/get-reply-run-execute.ts
+@@ -11,7 +11,6 @@ import {
+   isFreshChannelCronAuthorityTurn,
+ } from "../../agents/cron-creator-authority-context.js";
+ import { resolveFastModeState } from "../../agents/fast-mode.js";
+-import { runAgentHarnessBeforeMessageWriteHook } from "../../agents/harness/hook-helpers.js";
+ import { bindReplyInputChannel } from "../../agents/harness/host-private-capabilities.js";
+ import { resolveOwnerPromptNumbers } from "../../agents/owner-display.js";
+ import { captureRequesterOrigin } from "../../agents/requester-origin.js";
+@@ -22,6 +21,7 @@ import {
+ } from "../../agents/tool-policy.js";
+ import { readChannelContextAdmissionEvidence } from "../../channels/message-access/admission-evidence.js";
+ import { copyChildSessionPublication } from "../../channels/message-access/child-session-publication.js";
++import { readVerifiedDiscordParticipant } from "../../channels/message-access/verified-discord-participant.js";
+ import type { OpenClawConfig } from "../../config/config.js";
+ import { conversationIdentityFromMsgContext } from "../../config/sessions/conversation-identity-inbound.js";
+ import { resolveGroupSessionKey } from "../../config/sessions/group.js";
+@@ -33,10 +33,7 @@ import {
+ } from "../../sessions/session-participant-input.js";
+ import { MEDIA_ONLY_USER_TEXT } from "../../sessions/user-turn-media.js";
+ import { readUserTurnRequesterOrigin } from "../../sessions/user-turn-transcript-admission.js";
+-import {
+-  createUserTurnTranscriptRecorder,
+-  resolvePersistedUserTurnText,
+-} from "../../sessions/user-turn-transcript.js";
++import { resolvePersistedUserTurnText } from "../../sessions/user-turn-transcript.js";
+ import { buildChannelUserTurnSender } from "../../sessions/user-turn-transcript.metadata.js";
+ import { isReasoningTagProvider } from "../../utils/provider-utils.js";
+ import { bindCommandOwnerAuthority, getCommandOwnerAuthority } from "../command-owner-authority.js";
+@@ -56,6 +53,7 @@ import { createReplyCronAuthorityFactory } from "./get-reply-run.cron-requester.
+ import { hasInboundAudio } from "./inbound-media.js";
+ import { normalizeMessageTimestampMs } from "./message-timestamp.js";
+ import { resolveOriginMessageProvider } from "./origin-routing.js";
++import { createChannelUserTurnTranscriptRecorder } from "./queue/discord-attachment-review.js";
+ import { replyCallbackCustody } from "./reply-callback-custody.js";
+ import { resolveReplySteeringIntent } from "./reply-steering-intent.js";
+ import { resolveReplyToMode } from "./reply-threading.js";
+@@ -345,7 +343,7 @@ export async function executePreparedReplyRun(
+   const userTurnTranscriptRecorder =
+     opts?.userTurnTranscriptRecorder ??
+     (userTurnInput
+-      ? createUserTurnTranscriptRecorder({
++      ? createChannelUserTurnTranscriptRecorder({
+           input: userTurnInput,
+           // An unstarted occurrence may be re-admitted after a policy publication.
+           // Existing completion custody permits that exact source input to resume.
+@@ -364,7 +362,6 @@ export async function executePreparedReplyRun(
+             config: cfg,
+           }),
+           errorContext: "reply user turn transcript",
+-          beforeMessageWrite: runAgentHarnessBeforeMessageWriteHook,
+           onMessagePersisted: isRoomEvent
+             ? async () =>
+                 await updateRoomEventAmbientTranscriptWatermark({
+@@ -432,6 +429,8 @@ export async function executePreparedReplyRun(
+     currentInboundEventKind: inboundEventKind,
+     currentInboundAudio: hasInboundAudio(sessionCtx),
+     gatewayLocalUserIngress: getGatewayLocalUserIngress(ctx),
++    verifiedDiscordParticipant:
++      readVerifiedDiscordParticipant(ctx) ?? readVerifiedDiscordParticipant(sessionCtx),
+     channelAdmissionEvidence:
+       readChannelContextAdmissionEvidence(ctx) ?? readChannelContextAdmissionEvidence(sessionCtx),
+     currentInboundContext,
+diff --git a/src/auto-reply/reply/queue/discord-attachment-review.test.ts b/src/auto-reply/reply/queue/discord-attachment-review.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..27e75883d73855c47981af9075be602110210bf0
+--- /dev/null
++++ b/src/auto-reply/reply/queue/discord-attachment-review.test.ts
+@@ -0,0 +1,233 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { createAdmittedRunOperatorAuthority } from "../../../agents/admitted-run-context.js";
++import { VerifiedDiscordParticipant } from "../../../channels/message-access/verified-discord-participant.js";
++import type { GatewayRequestContext } from "../../../gateway/server-methods/types.js";
++import {
++  initializeGlobalHookRunner,
++  resetGlobalHookRunner,
++} from "../../../plugins/hook-runner-global.js";
++import { createMockPluginRegistry } from "../../../plugins/hooks.test-helpers.js";
++import { findSessionControllerSourceMailbox } from "../../../sessions/session-controller.mailbox.js";
++import { createQueueSettings, createQueueTestRun } from "../queue.test-helpers.js";
++import { buildChannelSourceTurnId } from "../source-turn-id.js";
++import {
++  createChannelUserTurnTranscriptRecorder,
++  createDiscordAttachmentReview,
++} from "./discord-attachment-review.js";
++import { enqueueFollowupRun } from "./enqueue.js";
++import { clearFollowupQueue } from "./state.js";
++import type { FollowupRun } from "./types.js";
++
++const key = "agent:main:discord:channel:123";
++const link = "https://discord.com/channels/123/456/987";
++const firstId = "100000000000000001";
++const laterId = "100000000000000002";
++const gateway = { getRuntimeConfig: () => ({}) } as GatewayRequestContext;
++let current = true;
++const owner = { channelId: "discord", isLive: () => current, resolveGatewayContext: () => gateway };
++const cleanup: Array<() => void> = [];
++afterEach(() => {
++  cleanup.splice(0).forEach((clear) => clear());
++  resetGlobalHookRunner();
++  current = true;
++});
++function physical(id: string, text: string, participant = "one-person", accountId = "acct") {
++  const run = createQueueTestRun(
++    {
++      messageId: id,
++      prompt: "unapproved runner context",
++      originatingChannel: "discord",
++      originatingTo: "channel:123",
++      originatingAccountId: accountId,
++      currentInboundEventKind: "user_request",
++    },
++    { agentId: "main", sessionKey: key, senderId: participant, messageProvider: "discord" },
++  );
++  const context = {
++    MessageSid: id,
++    OriginatingChannel: "discord" as const,
++    AccountId: accountId,
++    SenderId: participant,
++  };
++  VerifiedDiscordParticipant.bind(context, {
++    identity: {
++      type: "observation",
++      pluginId: "discord",
++      accountId,
++      senderKind: "human",
++      id: participant,
++    },
++    binding: { agentId: "main", sessionKey: key, messageId: id, inboundEventKind: "user_request" },
++    promptedAt: 1,
++    owner,
++    gatewayContext: gateway,
++    verifiedPrincipal: { channelId: "discord", accountId, senderId: participant },
++  });
++  run.verifiedDiscordParticipant = VerifiedDiscordParticipant.read(context);
++  run.sourceTurnId = buildChannelSourceTurnId({
++    provider: "discord",
++    accountId,
++    conversationId: run.originatingTo,
++    messageId: id,
++  });
++  run.turnAdoptionLifecycle = { admission: "exclusive", onAdopted: vi.fn() };
++  run.userTurnTranscriptRecorder = createChannelUserTurnTranscriptRecorder({
++    input: {
++      text,
++      idempotencyKey: run.sourceTurnId,
++      transport: { channel: "discord", messageId: id },
++    },
++    target: {
++      agentId: "main",
++      sessionKey: key,
++      sessionId: run.run.sessionId,
++      sessionEntry: undefined,
++    },
++  });
++  return run;
++}
++function enqueue(run: FollowupRun) {
++  expect(
++    enqueueFollowupRun(
++      key,
++      run,
++      createQueueSettings({ mode: "followup" }),
++      "none",
++      undefined,
++      false,
++    ),
++  ).toBe(true);
++  const mailbox = findSessionControllerSourceMailbox(key, run)!;
++  cleanup.push(() => clearFollowupQueue(key, mailbox));
++  return mailbox;
++}
++function prepare() {
++  const first = physical(firstId, "Send both files");
++  const review = createDiscordAttachmentReview(key, first)!;
++  expect(review).toBeTypeOf("function");
++  expect(review()).toBeUndefined();
++  return { first, review };
++}
++describe("physical Discord corrections at attachment dispatch", () => {
++  it.each([
++    link,
++    "<#100000000000000012>",
++    "https://discord.com/channels/100000000000000011/100000000000000012",
++  ])("reviews a newly queued link while preserving its own turn: %s", (reference) => {
++    const { review } = prepare();
++    const later = physical(laterId, "Send those files here " + reference);
++    const mailbox = enqueue(later);
++    const held = review();
++    expect(held?.followup).toBe("Send those files here " + reference);
++    expect(review("invented")).toEqual(held);
++    expect(review(held!.reviewedFollowup)).toBeUndefined();
++    expect(review(held!.reviewedFollowup)?.instruction).toContain("already used");
++    expect(review()?.reviewedFollowup).toBeUndefined();
++    expect(mailbox.items).toEqual([later]);
++    expect(later.turnAdoptionLifecycle?.onAdopted).not.toHaveBeenCalled();
++    expect(later.userTurnTranscriptRecorder?.hasPersisted()).toBe(false);
++  });
++  it.each([
++    "another sender",
++    "different account",
++    "different thread",
++    "different reply",
++    "different session",
++    "without proof",
++    "internal handoff",
++    "bot identity",
++    "unrelated prose",
++  ] as const)("ignores %s", (kind) => {
++    const { review } = prepare();
++    const later = physical(
++      laterId,
++      kind === "unrelated prose"
++        ? "try <@123> or https://discord.com.example/channels/123/456"
++        : link,
++      kind === "another sender" ? "other" : "one-person",
++      kind === "different account" ? "other" : "acct",
++    );
++    if (kind === "different thread") {
++      later.originatingThreadId = "different-thread";
++    }
++    if (kind === "different reply") {
++      later.originatingReplyToId = "some-other-source";
++    }
++    if (kind === "different session") {
++      later.run.sessionId += ":other";
++    }
++    if (kind === "without proof" || kind === "bot identity") {
++      delete later.verifiedDiscordParticipant;
++    }
++    if (kind === "internal handoff") {
++      later.run.inputProvenance = { kind: "internal_system" };
++    }
++    enqueue(later);
++    expect(review()).toBeUndefined();
++  });
++  it("recognizes the same authenticated operator across distinct per-turn grants and protects a different work scope", () => {
++    const grant = (profileId: string) =>
++      createAdmittedRunOperatorAuthority({
++        profileId,
++        scopes: ["operator.write"],
++        source: {},
++        assertCurrent: () => {},
++      });
++    const first = physical(firstId, "send files");
++    first.operatorAuthority = grant("operator");
++    const review = createDiscordAttachmentReview(key, first)!;
++    const different = physical(laterId, link);
++    different.operatorAuthority = grant("other");
++    const mailbox = enqueue(different);
++    expect(review()).toBeUndefined();
++    clearFollowupQueue(key, mailbox);
++    const same = physical("100000000000000003", link);
++    same.operatorAuthority = grant("operator");
++    enqueue(same);
++    expect(review()?.followup).toBe(link);
++  });
++
++  it("revokes a token if the input changed or was withdrawn", () => {
++    const { review } = prepare();
++    const later = physical(laterId, link);
++    const mailbox = enqueue(later);
++    const held = review()!;
++    clearFollowupQueue(key, mailbox);
++    const withdrawn = review(held.reviewedFollowup)!;
++    expect(withdrawn.followup).toBeUndefined();
++    expect(withdrawn.reviewedFollowup).not.toEqual(held.reviewedFollowup);
++    expect(withdrawn.instruction).toContain("no longer pending");
++  });
++  it("requires clarification for multiple references from separate turns or a long handoff", () => {
++    const { review } = prepare();
++    enqueue(physical(laterId, link + "à".repeat(540)));
++    expect(review()).toEqual({ instruction: expect.stringContaining("confirm the destination") });
++    enqueue(physical("100000000000000003", link));
++    expect(review()).toEqual({ instruction: expect.stringContaining("confirm the destination") });
++  });
++  it("never executes a later turn's write hook to reveal unapproved text", () => {
++    const { review } = prepare();
++    const later = physical(laterId, link);
++    enqueue(later);
++    const hook = vi.fn(() => null);
++    initializeGlobalHookRunner(
++      createMockPluginRegistry([{ hookName: "before_message_write", handler: hook }]),
++    );
++    expect(review()).toEqual({ instruction: expect.stringContaining("finish this turn") });
++    expect(hook).not.toHaveBeenCalled();
++  });
++  it("withholds a secret pattern from the sender's visible correction", () => {
++    const { first, review } = prepare();
++    first.run.config.logging = { redactPatterns: ["sensitive-example"] };
++    enqueue(physical(laterId, "sensitive-example " + link));
++    expect(review()?.followup).not.toContain("sensitive-example");
++  });
++  it("rejects retired ingress or a stopped source before handing off", () => {
++    const { first, review } = prepare();
++    current = false;
++    expect(() => review()).toThrow("no longer current");
++    current = true;
++    first.abortSignal = AbortSignal.abort();
++    expect(() => review()).toThrow("stopped");
++  });
++});
+diff --git a/src/auto-reply/reply/queue/discord-attachment-review.ts b/src/auto-reply/reply/queue/discord-attachment-review.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..20e9bdf080a8e921db1bd2f97abf52d2c1e62634
+--- /dev/null
++++ b/src/auto-reply/reply/queue/discord-attachment-review.ts
+@@ -0,0 +1,247 @@
++import { createHash, randomUUID } from "node:crypto";
++import { runAgentHarnessBeforeMessageWriteHook } from "../../../agents/harness/hook-helpers.js";
++import { sanitizeTranscriptMessageForStorage } from "../../../config/sessions/session-accessor.sqlite-transcript-store.js";
++import type { ReviewedAttachmentRequest } from "../../../infra/outbound/reviewed-attachment-receipt.js";
++import { redactToolPayloadTextWithConfig } from "../../../logging/redact.js";
++import { hasGlobalHooks } from "../../../plugins/hook-runner-global.js";
++import { isPluginRegistryRetired } from "../../../plugins/registry-lifecycle.js";
++import { getPluginRuntimeGatewayRequestScope } from "../../../plugins/runtime/gateway-request-scope.js";
++import { getPluginRuntimeGenerationRegistry } from "../../../plugins/runtime/generation-scope.js";
++import { findSessionControllerSourceMailbox } from "../../../sessions/session-controller.mailbox.js";
++import { getUserTurnTranscriptAdmissionOwner } from "../../../sessions/user-turn-transcript-admission.js";
++import { createUserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.js";
++import type { CreateUserTurnTranscriptRecorderParams } from "../../../sessions/user-turn-transcript.types.js";
++import { extractTextFromChatContent } from "../../../shared/chat-content.js";
++import { assertCurrentOperatorAuthority } from "../reply-tool-authority-inbound.js";
++import { buildChannelSourceTurnId } from "../source-turn-id.js";
++import { resolveFollowupReplyDeliveryKey } from "./delivery-context.js";
++import { isFollowupRunAborted, type FollowupRun } from "./types.js";
++
++function hasOtherAdmissionHook(): boolean {
++  return (
++    hasGlobalHooks("before_model_resolve") ||
++    hasGlobalHooks("before_dispatch") ||
++    hasGlobalHooks("before_agent_run") ||
++    hasGlobalHooks("reply_dispatch", { dispatchKind: "agent" }) ||
++    hasGlobalHooks("before_agent_reply", { trigger: "user" })
++  );
++}
++
++/** Ordinary channel input has resolved text and uses the host's own transcript write hook. */
++export function createChannelUserTurnTranscriptRecorder(
++  params: Omit<CreateUserTurnTranscriptRecorderParams, "beforeMessageWrite">,
++) {
++  const recorder = createUserTurnTranscriptRecorder({
++    ...params,
++    beforeMessageWrite: runAgentHarnessBeforeMessageWriteHook,
++  });
++  if (params.input?.transport?.channel !== "discord" || hasOtherAdmissionHook()) {
++    return recorder;
++  }
++  const requestRegistry = getPluginRuntimeGatewayRequestScope()?.pluginRegistry;
++  const generation = getPluginRuntimeGenerationRegistry();
++  const approvedOnly = hasGlobalHooks("before_message_write");
++  const owner = getUserTurnTranscriptAdmissionOwner(recorder)!;
++  const pendingMessage = recorder.getPendingInputMessage;
++  const pendingConsumed = recorder.isPendingInputConsumed;
++  owner.queuedMessage = () => {
++    if (
++      pendingConsumed?.() ||
++      (requestRegistry && isPluginRegistryRetired(requestRegistry)) ||
++      (generation && isPluginRegistryRetired(generation)) ||
++      requestRegistry !== getPluginRuntimeGatewayRequestScope()?.pluginRegistry ||
++      generation !== getPluginRuntimeGenerationRegistry() ||
++      hasOtherAdmissionHook()
++    ) {
++      return undefined;
++    }
++    const approved = pendingMessage?.() ?? owner.message();
++    if (approved || approvedOnly || !recorder.message || hasGlobalHooks("before_message_write")) {
++      return approved;
++    }
++    // The canonical hook is the identity function for this user input. Apply its storage redaction
++    // synchronously, without invoking a plugin, resolving a target, or admitting the queued turn.
++    return sanitizeTranscriptMessageForStorage(recorder.message);
++  };
++  return recorder;
++}
++
++function conversationKey(run: FollowupRun): string {
++  // Separate physical messages have independent operator grants and can have different prompts.
++  // Compare the authenticated audience and authority scope, preserving their independent custody.
++  const authority = run.operatorAuthority;
++  return JSON.stringify([
++    resolveFollowupReplyDeliveryKey({ ...run, originatingReplyToId: undefined }),
++    run.originatingChatId,
++    run.run.agentId,
++    run.run.runtimePolicySessionKey ?? run.run.sessionKey,
++    run.run.chatType,
++    run.run.groupId,
++    run.run.groupSpace,
++    run.run.groupChannel,
++    run.run.conversationRoutePeerId,
++    run.run.agentAccountId,
++    run.run.senderIsOwner === true,
++    run.run.requesterOrigin?.operatorProfileId,
++    run.run.requesterOrigin?.delegatedCreatorProfileId,
++    authority?.profileId,
++    authority && [...new Set(authority.scopes)].toSorted(),
++    [...new Set(run.run.memberRoleIds ?? [])].toSorted(),
++  ]);
++}
++
++function isPhysicalDiscordInput(run: FollowupRun): boolean {
++  return Boolean(
++    run.turnAdoptionLifecycle?.admission === "exclusive" &&
++    run.originatingChannel === "discord" &&
++    run.run.messageProvider === "discord" &&
++    run.userTurnTranscriptRecorder &&
++    (!run.run.inputProvenance || run.run.inputProvenance.kind === "external_user") &&
++    run.currentInboundEventKind !== "room_event" &&
++    run.queuedFollowupReplyDisposition?.kind !== "drop" &&
++    !run.strandedReplyRetry &&
++    !run.stalledTurnRecovery &&
++    !isFollowupRunAborted(run) &&
++    !run.turnAdoptionLifecycle?.abortSignal?.aborted &&
++    run.messageId &&
++    /^\d{17,20}$/.test(run.messageId) &&
++    run.sourceTurnId ===
++      buildChannelSourceTurnId({
++        provider: run.originatingChannel,
++        accountId: run.originatingAccountId,
++        conversationId: run.originatingTo,
++        messageId: run.messageId,
++      }),
++  );
++}
++
++type AttachmentReview = {
++  instruction: string;
++  followup?: string;
++  reviewedFollowup?: string;
++};
++
++/** Minted for the physical sender's tool grant. Neither input changes queue position or owner. */
++export function createDiscordAttachmentReview(key: string, original: FollowupRun) {
++  if (!isPhysicalDiscordInput(original) || !original.verifiedDiscordParticipant?.isCurrent()) {
++    return undefined;
++  }
++  const originalContext = conversationKey(original);
++  let pending: { fingerprint: string; token: string; used?: string } | undefined;
++  return (
++    reviewed?: unknown,
++    accepted?: (source: ReviewedAttachmentRequest) => void,
++  ): AttachmentReview | undefined => {
++    if (isFollowupRunAborted(original) || original.turnAdoptionLifecycle?.abortSignal?.aborted) {
++      throw new Error("The originating Discord turn was stopped.");
++    }
++    assertCurrentOperatorAuthority(original.operatorAuthority);
++    if (!original.verifiedDiscordParticipant?.isCurrent()) {
++      throw new Error("The originating Discord sender is no longer current.");
++    }
++    const queue = findSessionControllerSourceMailbox(key, original);
++    const candidates = (queue?.items ?? []).filter(
++      (later) =>
++        later.messageId &&
++        isPhysicalDiscordInput(later) &&
++        BigInt(later.messageId) > BigInt(original.messageId!) &&
++        later.run.sessionId === original.run.sessionId &&
++        (!later.originatingReplyToId ||
++          later.originatingReplyToId === original.messageId ||
++          later.originatingReplyToId === original.originatingReplyToId) &&
++        conversationKey(later) === originalContext &&
++        original.verifiedDiscordParticipant?.matches(
++          later.verifiedDiscordParticipant,
++          original.messageId!,
++          later.messageId,
++        ),
++    );
++    const relevant: { source: string; text?: string }[] = [];
++    for (const later of candidates) {
++      if (relevant.length > 1 || (relevant.length && !relevant[0]?.text)) {
++        break;
++      }
++      assertCurrentOperatorAuthority(later.operatorAuthority);
++      const recorder = later.userTurnTranscriptRecorder!;
++      const owner = getUserTurnTranscriptAdmissionOwner(recorder);
++      if (owner?.blocked() || owner?.sentToProvider()) {
++        continue;
++      }
++      const message = owner?.queuedMessage?.();
++      if (!message) {
++        // Admission may still transform or suppress the text. Do not execute its hook,
++        // reveal its content, or direct the model to fetch the unapproved Discord input.
++        relevant.push({ source: later.sourceTurnId! });
++        continue;
++      }
++      if (
++        message.idempotencyKey !== later.sourceTurnId ||
++        message.display === false ||
++        message.excludeFromContext ||
++        (message.provenance && message.provenance.kind !== "external_user")
++      ) {
++        continue;
++      }
++      const text = extractTextFromChatContent(message.content, {
++        joinWith: "\n",
++        normalizeText: (value) => value,
++      });
++      if (
++        text &&
++        /(?:\bhttps:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/channels\/(?:@me|\d+)\/\d+\b|<#\d+>)/i.test(
++          text,
++        )
++      ) {
++        relevant.push({
++          source: later.sourceTurnId!,
++          text:
++            Buffer.byteLength(text, "utf8") <= 1024
++              ? redactToolPayloadTextWithConfig(text, original.run.config.logging)
++              : undefined,
++        });
++      }
++    }
++    if (!relevant.length && !pending && reviewed === undefined) {
++      return undefined;
++    }
++    const followup = relevant.length === 1 ? relevant[0]?.text : undefined;
++    if (relevant.length && !followup) {
++      pending = undefined;
++      return {
++        instruction:
++          "This call sent no files. Tell the requester which files are pending and ask them to confirm the destination. Then finish this turn so their queued input can proceed.",
++      };
++    }
++    const fingerprint = createHash("sha256").update(JSON.stringify(relevant)).digest("hex");
++    if (pending?.fingerprint !== fingerprint) {
++      pending = { fingerprint, token: randomUUID() };
++    }
++    if (pending.used) {
++      return {
++        instruction:
++          "Another send already used this review. Check its result before taking further action. This call made no additional attempt.",
++      };
++    }
++    if (reviewed === pending.token) {
++      // Claim synchronously before any await. A second tool call from the same model
++      // response must not hand off another delivery for the same reviewed update.
++      accepted?.({
++        sessionKey: key,
++        sessionId: original.run.sessionId,
++        sourceTurnId: original.sourceTurnId!,
++        messageId: original.messageId!,
++        accountId: original.originatingAccountId,
++        to: original.originatingTo!,
++      });
++      pending.used = pending.token;
++      return undefined;
++    }
++    return {
++      instruction: followup
++        ? "Review this later message from the same requester before choosing the attachment destination. It has its own turn. If the destination is clear, retry with reviewedFollowup; if uncertain, ask."
++        : "The queued input previously shown is no longer pending. Reconsider the original destination before retrying with reviewedFollowup.",
++      ...(followup ? { followup } : {}),
++      reviewedFollowup: pending.token,
++    };
++  };
++}
+diff --git a/src/auto-reply/reply/queue/followup-run-payload.types.ts b/src/auto-reply/reply/queue/followup-run-payload.types.ts
+index fe22b83805166a748116ebfb421c01397c275e91..00c40dabb7cde26ca90c33c2078392dd94169ded 100644
+--- a/src/auto-reply/reply/queue/followup-run-payload.types.ts
++++ b/src/auto-reply/reply/queue/followup-run-payload.types.ts
+@@ -11,6 +11,7 @@ import type {
+ } from "../../../agents/reply-completion.js";
+ import type { InboundEventKind } from "../../../channels/inbound-event/kind.js";
+ import type { ChannelAdmissionEvidence } from "../../../channels/message-access/admission-evidence.types.js";
++import type { VerifiedDiscordParticipant } from "../../../channels/message-access/verified-discord-participant.js";
+ import type { PrepareAssistantTranscriptMessage } from "../../../config/sessions/transcript-assistant-delivery.js";
+ import type { ReplyToMode } from "../../../config/types.base.js";
+ import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+@@ -82,6 +83,7 @@ export type FollowupRunPayload = ReplyCallbackCustodyBinding & {
+   /** Whether the current inbound message contained audio for inbound-only TTS policy. */
+   currentInboundAudio?: boolean;
+   /** Host-minted participant evidence; raw channel identities never live on this object. */
++  verifiedDiscordParticipant?: VerifiedDiscordParticipant;
+   channelAdmissionEvidence?: ChannelAdmissionEvidence;
+   /** Frozen original attach evidence; diagnostic only and never restored from durable queue state. */
+   gatewayLocalUserIngress?: GatewayLocalUserIngress;
+diff --git a/src/channels/inbound-event/host-context-builder.ts b/src/channels/inbound-event/host-context-builder.ts
+index c051e7f89f4594d04694e7bc58df6fb4f705b292..5ad1173fe1cb63b34902133fb2cf67cbd1415b09 100644
+--- a/src/channels/inbound-event/host-context-builder.ts
++++ b/src/channels/inbound-event/host-context-builder.ts
+@@ -19,6 +19,7 @@ import {
+ import { bindChildSessionPublication } from "../message-access/child-session-publication.js";
+ import type { ChannelIngressHostOwner } from "../message-access/ingress-host-owner.js";
+ import type { ChannelIngressContextBinding } from "../message-access/runtime-types.js";
++import { VerifiedDiscordParticipant } from "../message-access/verified-discord-participant.js";
+ 
+ type HostContextParams = {
+   channel: string;
+@@ -90,6 +91,9 @@ export function createHostChannelInboundEventContextBuilder<
+               prepareSessionParticipantInput(built, input.identity, input.promptedAt);
+             }
+           }
++          if (batch.length === 1 && batch[0]) {
++            VerifiedDiscordParticipant.bind(built, batch[0]);
++          }
+           // Publication remains single-source; ordinary ingress can renew without a public audience.
+           const publication = batch.length === 1 ? batch[0]?.childSessionPublication : undefined;
+           if (publication) {
+diff --git a/src/channels/message-access/participant-input.test.ts b/src/channels/message-access/participant-input.test.ts
+index 93ea4a62d45e44be131ef1ed9d6d30f7ebcca02c..b99976c6cbcc08890dac9964e93b47442e34b0ef 100644
+--- a/src/channels/message-access/participant-input.test.ts
++++ b/src/channels/message-access/participant-input.test.ts
+@@ -14,6 +14,7 @@ import {
+   ingressInput,
+   ingressMessage,
+ } from "./host-ingress.test-support.js";
++import { VerifiedDiscordParticipant } from "./verified-discord-participant.js";
+ 
+ const recordParticipant = vi.hoisted(() => vi.fn());
+ const remote = { domain: "workspace-one", idKind: "user-id", id: "profile-collision" };
+@@ -124,3 +125,37 @@ it.each([
+     audit.close();
+   }
+ });
++
++it("keeps a single physically verified Discord sender on the bound source and rejects asserted, mixed, and retargeted input", async () => {
++  const host = createHostIngressFixture("discord");
++  const key = "agent:main:discord:direct:user";
++  const build = async (authentication: "verified" | "asserted", ids: string[]) => {
++    const messages = ids.map((id) =>
++      ingressMessage("discord", key, "person", { messageId: id, accountId: "acct" }),
++    );
++    const admissions = [];
++    for (const message of messages) {
++      admissions.push(
++        await host.ingress.resolveStable(ingressInput(message, { identity: { authentication } })),
++      );
++    }
++    return await host.buildContext({ ...messages.at(-1)!, channelIngress: admissions });
++  };
++  try {
++    const id = "100000000000000001";
++    const next = "100000000000000002";
++    const a = await build("verified", [id]);
++    const b = await build("verified", [next]);
++    const first = VerifiedDiscordParticipant.read(a);
++    expect(first?.matches(VerifiedDiscordParticipant.read(b), id, next)).toBe(true);
++    expect(
++      VerifiedDiscordParticipant.read({ ...a, SessionKey: "agent:work:other" }),
++    ).toBeUndefined();
++    expect(VerifiedDiscordParticipant.read(await build("asserted", [id]))).toBeUndefined();
++    expect(VerifiedDiscordParticipant.read(await build("verified", [id, next]))).toBeUndefined();
++    host.replaceGatewayContext();
++    expect(VerifiedDiscordParticipant.read(a)).toBeUndefined();
++  } finally {
++    host.retire();
++  }
++});
+diff --git a/src/channels/message-access/verified-discord-participant.ts b/src/channels/message-access/verified-discord-participant.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b15ef8454ad91a085380dd352454ab525d7ab4f
+--- /dev/null
++++ b/src/channels/message-access/verified-discord-participant.ts
+@@ -0,0 +1,94 @@
++import type { MsgContext } from "../../auto-reply/templating.js";
++import { DEFAULT_ACCOUNT_ID } from "../../routing/account-id.js";
++import { finalizedContextScopeKey } from "./admission-evidence-scope-key.js";
++import type { ChannelIngressHostOwner, ChannelParticipantInput } from "./ingress-host-owner.js";
++
++const verifiedDiscordParticipant = Symbol("verifiedDiscordParticipant");
++
++/** Physical ingress identity for the live turn. Private fields are never serialized. */
++export class VerifiedDiscordParticipant {
++  readonly #scope: string;
++  readonly #sender: string;
++  readonly #account: string;
++  readonly #message: string;
++  readonly #owner: ChannelIngressHostOwner;
++  readonly #gateway: ChannelParticipantInput["gatewayContext"];
++
++  private constructor(
++    input: ChannelParticipantInput,
++    sender: string,
++    account: string,
++    message: string,
++    scope: string,
++  ) {
++    this.#scope = scope;
++    this.#sender = sender;
++    this.#account = account;
++    this.#message = message;
++    this.#owner = input.owner;
++    this.#gateway = input.gatewayContext;
++  }
++
++  static bind(ctx: MsgContext, input: ChannelParticipantInput) {
++    const principal = input.verifiedPrincipal;
++    const message = input.binding.messageId;
++    const scope = finalizedContextScopeKey(ctx);
++    if (
++      scope &&
++      principal?.channelId === "discord" &&
++      input.owner.channelId === "discord" &&
++      input.gatewayContext &&
++      message &&
++      input.binding.inboundEventKind === "user_request" &&
++      ctx.SenderIsBot !== true &&
++      ctx.SenderId === principal.senderId &&
++      (ctx.AccountId ?? DEFAULT_ACCOUNT_ID) === principal.accountId &&
++      ctx.OriginatingChannel === "discord"
++    ) {
++      Object.assign(ctx, {
++        [verifiedDiscordParticipant]: new VerifiedDiscordParticipant(
++          input,
++          principal.senderId,
++          principal.accountId,
++          message,
++          scope,
++        ),
++      });
++    }
++  }
++
++  static read(this: void, ctx: MsgContext): VerifiedDiscordParticipant | undefined {
++    const hint = Reflect.get(ctx, verifiedDiscordParticipant);
++    return hint instanceof VerifiedDiscordParticipant &&
++      #owner in hint &&
++      hint.isCurrent() &&
++      hint.#scope === finalizedContextScopeKey(ctx) &&
++      hint.#message === (ctx.MessageSidFull ?? ctx.MessageSid)
++      ? hint
++      : undefined;
++  }
++
++  isCurrent() {
++    return this.#owner.isLive() && this.#gateway === this.#owner.resolveGatewayContext?.();
++  }
++
++  matches(
++    other: VerifiedDiscordParticipant | undefined,
++    originalId: string,
++    laterId: string,
++  ): boolean {
++    return Boolean(
++      other &&
++      #owner in other &&
++      this.isCurrent() &&
++      other.isCurrent() &&
++      this.#owner === other.#owner &&
++      this.#message === originalId &&
++      other.#message === laterId &&
++      this.#account === other.#account &&
++      this.#sender === other.#sender,
++    );
++  }
++}
++
++export const readVerifiedDiscordParticipant = VerifiedDiscordParticipant.read;
+diff --git a/src/gateway/message-action-turn-capability.ts b/src/gateway/message-action-turn-capability.ts
+index f279224d813933e5463a23201ed8d2632caa4714..26014a47cd21028e567f91a9a3aeb6a718938b5e 100644
+--- a/src/gateway/message-action-turn-capability.ts
++++ b/src/gateway/message-action-turn-capability.ts
+@@ -9,6 +9,7 @@ import {
+ } from "../config/sessions/session-source-authority.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { pruneMapToMaxSize } from "../infra/map-size.js";
++import type { ReviewedAttachmentRequest } from "../infra/outbound/reviewed-attachment-receipt.js";
+ import { normalizeAgentId } from "../routing/session-key.js";
+ import {
+   readUserTurnPromptReactionSource,
+@@ -113,6 +114,11 @@ export function selectMessageActionRequesterIdentity(
+   };
+ }
+ 
++export type AttachmentDestinationReview = (
++  reviewed?: unknown,
++  accepted?: (source: ReviewedAttachmentRequest) => void,
++) => { instruction: string; followup?: string; reviewedFollowup?: string } | undefined;
++
+ type MessageActionTurnCapability = AgentRuntimeMessageActionContext & {
+   agentId: string;
+   runId: string;
+@@ -120,6 +126,7 @@ type MessageActionTurnCapability = AgentRuntimeMessageActionContext & {
+   scheduled?: ScheduledMessageActionAuthority;
+   deliveryAttempt?: MessageActionDeliveryAttempt;
+   assertDashboardReadCurrent?: () => void;
++  reviewAttachmentDestination?: AttachmentDestinationReview;
+   currentPromptReaction?: CurrentPromptReaction;
+   promptReactionBinding?: PromptReactionBinding;
+ };
+@@ -218,6 +225,7 @@ export function mintMessageActionTurnCapability(params: {
+   scheduled?: ScheduledMessageActionAuthority;
+   deliveryAttempt?: MessageActionDeliveryAttempt;
+   assertDashboardReadCurrent?: () => void;
++  reviewAttachmentDestination?: AttachmentDestinationReview;
+   promptReactionSource?: {
+     source: UserTurnPromptReactionSource;
+     recorder: UserTurnTranscriptRecorder;
+@@ -310,6 +318,7 @@ export function mintMessageActionTurnCapability(params: {
+       assertDashboardReadCurrent();
+     };
+   }
++  capability.reviewAttachmentDestination = params.reviewAttachmentDestination;
+   const promptSource = params.promptReactionSource;
+   if (
+     promptSource &&
+@@ -460,6 +469,11 @@ export function advanceMessageActionPrompt(params: {
+ }
+ 
+ /** Current-prompt callbacks never enter channel authorization or serialized runtime context. */
++/** Bound to this physical source turn and kept out of channel-plugin authorization. */
++export function readMessageActionAttachmentReview(params: MessageActionTurnCapabilityLookup) {
++  return resolveStoredMessageActionTurnCapability(params)?.reviewAttachmentDestination;
++}
++
+ export function resolveCurrentPromptReaction(
+   params: MessageActionTurnCapabilityLookup,
+ ): CurrentPromptReaction | undefined {
+diff --git a/src/infra/delivery-queue-sqlite.types.ts b/src/infra/delivery-queue-sqlite.types.ts
+index 46f573684153d6f542075db1916de853376f0fae..1b18ae9559ba8194dfda39a7f89e90fe8127e2d6 100644
+--- a/src/infra/delivery-queue-sqlite.types.ts
++++ b/src/infra/delivery-queue-sqlite.types.ts
+@@ -1,5 +1,6 @@
+ import { asPositiveSafeInteger } from "@openclaw/normalization-core/number-coercion";
+ import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
++import type { UnknownAttachmentSend } from "./outbound/reviewed-attachment-receipt.js";
+ 
+ export type DeliveryQueueCompletionRetention =
+   | "permanent"
+@@ -84,6 +85,7 @@ export function inferDeliveryQueueFailureRetention(
+ 
+ /** Persisted queue entry fields common to all delivery queue payloads. */
+ export type DeliveryQueueEntryState = {
++  unknownAttachmentSend?: UnknownAttachmentSend;
+   id: string;
+   enqueuedAt: number;
+   retryCount: number;
+@@ -132,7 +134,7 @@ export function hasLiveDeliveryQueueClaim(
+ 
+ /** Strip a terminal queue row to the producer policy needed for admission. */
+ export function projectDeliveryQueueTerminalEntry(
+-  entry: Pick<DeliveryQueueEntryState, "id" | "retryCount">,
++  entry: Pick<DeliveryQueueEntryState, "id" | "retryCount" | "unknownAttachmentSend">,
+   terminalAt: number,
+   terminal: "completed" | "failed",
+   completionRetention?: DeliveryQueueCompletionRetention,
+@@ -149,6 +151,9 @@ export function projectDeliveryQueueTerminalEntry(
+     id: entry.id,
+     enqueuedAt: terminalAt,
+     retryCount,
++    ...(terminal === "failed" && entry.unknownAttachmentSend
++      ? { unknownAttachmentSend: entry.unknownAttachmentSend }
++      : {}),
+     ...(terminal === "completed" ? { acknowledgedAt: terminalAt } : { failedAt: terminalAt }),
+     ...(completionRetention ? { completionRetention } : {}),
+     ...(recoveryState ? { recoveryState } : {}),
+diff --git a/src/infra/delivery-queue.worker.ts b/src/infra/delivery-queue.worker.ts
+index 5656c38e87d012c0f104dd988349d52f68a04055..593c46203c2f81c05e5840194ffd99e5165c94c8 100644
+--- a/src/infra/delivery-queue.worker.ts
++++ b/src/infra/delivery-queue.worker.ts
+@@ -5,7 +5,10 @@ import type {
+   WorkerOperationContext,
+   WorkerOperationHandlers,
+ } from "../state/worker-operation-registry.js";
+-import { loadDeliveryQueueEntryInDatabase } from "./delivery-queue-sqlite-bound.js";
++import {
++  loadDeliveryQueueEntryInDatabase,
++  pruneDeliveryQueueTombstones,
++} from "./delivery-queue-sqlite-bound.js";
+ import {
+   claimDeliveryQueueEntryPlatformSendInDatabase,
+   renewDeliveryQueueEntryPlatformSendLeaseInDatabase,
+@@ -30,6 +33,7 @@ import {
+   updateDeliveryQueueEntryInDatabase,
+   upsertDeliveryQueueEntryInDatabase,
+ } from "./delivery-queue-sqlite.kernel.js";
++import { projectDeliveryQueueTerminalEntry } from "./delivery-queue-sqlite.types.js";
+ import {
+   ackDeliveryInDatabase,
+   retireUnsentDeliveryInDatabase,
+@@ -74,6 +78,10 @@ import {
+   type QueuedDelivery,
+   type DeliveryFailureSettlement,
+ } from "./outbound/delivery-queue-types.js";
++import {
++  UNKNOWN_ATTACHMENT_RETENTION,
++  REVIEWED_ATTACHMENT_RECEIPT_QUEUE,
++} from "./outbound/reviewed-attachment-receipt.js";
+ 
+ type OutboundDeliveryMutation = {
+   id: string;
+@@ -405,17 +413,62 @@ export const deliveryQueueOperations = {
+     "deliveryQueue.finalizeFailure",
+     (database, input: { entry: OutboundDeliverySnapshot }) => {
+       const entry = decodeOutboundDeliverySnapshot(input.entry);
+-      return (
+-        terminalizePendingDeliveryQueueEntryInDatabase(
++      const prepared = prepareDeliveryQueueTerminalEntry({
++        queueName: outboundDeliveryQueueName(entry),
++        id: entry.id,
++        entry,
++        expectedStatus: "failed",
++      });
++      if (
++        terminalizePendingDeliveryQueueEntryInDatabase(database, prepared).status !== "terminalized"
++      ) {
++        return false;
++      }
++      // Record only the exact failed attempt. Stable producer IDs keep their own replay policy.
++      if (
++        entry.settlement?.outcome === "unknown" &&
++        entry.reviewedAttachmentSource &&
++        entry.channel === "discord" &&
++        entry.platformSendAttemptId
++      ) {
++        const evidence = projectDeliveryQueueTerminalEntry(
++          {
++            id: UNKNOWN_ATTACHMENT_RETENTION.idPrefix + entry.platformSendAttemptId,
++            retryCount: entry.retryCount,
++            unknownAttachmentSend: {
++              outcome: "unknown",
++              source: entry.reviewedAttachmentSource,
++              channel: "discord",
++              accountId: entry.accountId,
++              to: entry.to,
++              threadId: entry.threadId,
++              replyToId:
++                entry.effectiveReplyToId === undefined
++                  ? entry.reply?.replyToId
++                  : entry.effectiveReplyToId,
++              platformSendAttemptId: entry.platformSendAttemptId,
++            },
++          },
++          prepared.now,
++          "failed",
++          UNKNOWN_ATTACHMENT_RETENTION,
++        );
++        upsertDeliveryQueueEntryInDatabase(
++          {
++            queueName: REVIEWED_ATTACHMENT_RECEIPT_QUEUE,
++            entry: evidence,
++            metadata: {},
++            status: "failed",
++            insertOnly: true,
++          },
+           database,
+-          prepareDeliveryQueueTerminalEntry({
+-            queueName: outboundDeliveryQueueName(entry),
+-            id: entry.id,
+-            entry,
+-            expectedStatus: "failed",
+-          }),
+-        ).status === "terminalized"
+-      );
++        );
++        pruneDeliveryQueueTombstones(database.db, prepared.now, {
++          queueName: REVIEWED_ATTACHMENT_RECEIPT_QUEUE,
++          idPrefix: UNKNOWN_ATTACHMENT_RETENTION.idPrefix,
++        });
++      }
++      return true;
+     },
+   ),
+   "deliveryQueue.retireUnsent": writeOperation(
+diff --git a/src/infra/outbound/deliver-contracts.ts b/src/infra/outbound/deliver-contracts.ts
+index ea337053b46a2564704a6ab51c4acb7bc04a7728..e021391e4406f2bbbf61e9d6151043ef7c212594 100644
+--- a/src/infra/outbound/deliver-contracts.ts
++++ b/src/infra/outbound/deliver-contracts.ts
+@@ -161,6 +161,7 @@ type OutboundChannelContext = {
+   /** @internal Opaque durable intent id forwarded to provider reconciliation hooks. */
+   deliveryQueueId?: string;
+   /** @internal Channel-valid id reserved before a correlated conversation turn is sent. */
++  reviewedAttachmentSource?: import("./reviewed-attachment-receipt.js").ReviewedAttachmentSource;
+   preparedMessageId?: string;
+   /** @internal Recheck the concrete post-hook send shape before platform I/O. */
+   requiredUnknownSendReconciliation?: boolean;
+diff --git a/src/infra/outbound/delivery-queue-projection.ts b/src/infra/outbound/delivery-queue-projection.ts
+index 318fdb0b9a56219f00c902e76a6c900d815a44af..9eaef917558f5eea2bd8e5503644022340ce8f87 100644
+--- a/src/infra/outbound/delivery-queue-projection.ts
++++ b/src/infra/outbound/delivery-queue-projection.ts
+@@ -25,6 +25,7 @@ export function projectQueuedDeliveryOptions(params: QueuedDeliveryPayload) {
+     session: params.session,
+     transcriptProvenance: params.transcriptProvenance,
+     gatewayClientScopes: params.gatewayClientScopes,
++    reviewedAttachmentSource: params.reviewedAttachmentSource,
+     preparedMessageId: params.preparedMessageId,
+   };
+ }
+diff --git a/src/infra/outbound/delivery-queue-types.ts b/src/infra/outbound/delivery-queue-types.ts
+index c8e475bc31c9f3a431896a484d25be6d3f306c61..f3a7086da726a56a26df1872ac6ade01fc1819e9 100644
+--- a/src/infra/outbound/delivery-queue-types.ts
++++ b/src/infra/outbound/delivery-queue-types.ts
+@@ -113,6 +113,7 @@ export type QueuedDeliveryPayload = {
+   };
+   session?: OutboundSessionContext;
+   gatewayClientScopes?: readonly string[];
++  reviewedAttachmentSource?: import("./reviewed-attachment-receipt.js").ReviewedAttachmentSource;
+   preparedMessageId?: string;
+   pendingDeliveryNoticeOwner?: PendingDeliveryNoticeOwner;
+   deliveryCompletion?: DurableDeliveryCompletion;
+diff --git a/src/infra/outbound/delivery-queue.producer-recovery.test.ts b/src/infra/outbound/delivery-queue.producer-recovery.test.ts
+index cdd7c0303756fef75cef99866cb7e79e1c65deb7..445dc4f1f422dc7b0e97027dfbabc0e4c2bf8d83 100644
+--- a/src/infra/outbound/delivery-queue.producer-recovery.test.ts
++++ b/src/infra/outbound/delivery-queue.producer-recovery.test.ts
+@@ -10,6 +10,10 @@ import {
+   closeOpenClawStateDatabaseForTest,
+   openOpenClawStateDatabase,
+ } from "../../state/openclaw-state-db.js";
++import {
++  pruneDeliveryQueueTombstones,
++  loadDeliveryQueueEntryInDatabase,
++} from "../delivery-queue-sqlite-bound.js";
+ import { updateDeliveryQueueEntryInDatabase } from "../delivery-queue-sqlite.kernel.js";
+ import { resolveDeliveryQueueStateEnv } from "../delivery-queue-state-context.js";
+ import { PlatformMessageNotDispatchedError } from "./deliver-types.js";
+@@ -32,6 +36,10 @@ import {
+   readQueuedEntry,
+   readQueueStatus,
+ } from "./delivery-queue.test-helpers.js";
++import {
++  UNKNOWN_ATTACHMENT_RETENTION,
++  REVIEWED_ATTACHMENT_RECEIPT_QUEUE,
++} from "./reviewed-attachment-receipt.js";
+ 
+ const resolveAdapter = vi.hoisted(() => vi.fn());
+ vi.mock("./channel-resolution.js", () => ({
+@@ -107,6 +115,113 @@ describe("exhausted delivery producer recovery", () => {
+     return options.log;
+   }
+ 
++  it("retains only the reviewed attachment's source and actual unresolved attempt across recovery", async () => {
++    const stateDir = tmpDir();
++    const source = {
++      sessionId: "original-session",
++      sessionKey: "agent:main:discord:channel:original-room",
++      sourceTurnId: "original-source-turn",
++      messageId: "original-message",
++      accountId: "source-account",
++      to: "original-room",
++      toolCallId: "actual-tool-call",
++    };
++    const request = {
++      channel: "discord",
++      accountId: "destination-account",
++      to: "destination-room",
++      threadId: "destination-thread",
++      reply: { source: "explicit" as const, replyToId: "initial-anchor" },
++      payloads: [{ text: "sensitive text", mediaUrl: "https://example.org/private.pdf" }],
++    };
++    const enqueueFile = async (reviewed: boolean, stableId?: string) => {
++      const payload = { ...request, ...(reviewed ? { reviewedAttachmentSource: source } : {}) };
++      const id = stableId
++        ? (await queue.enqueueDeliveryOnce(payload, stableId, stateDir)).id
++        : await queue.enqueueDelivery(payload, stateDir);
++      const attemptId = await queue.claimDeliveryPlatformSendAttempt(id, stateDir);
++      if (!attemptId) {
++        throw new Error("Missing native attempt");
++      }
++      await queue.markDeliveryPlatformSendAttemptStarted(
++        id,
++        stateDir,
++        {
++          replyToId: "actual-anchor",
++        },
++        attemptId,
++      );
++      return { id, attemptId };
++    };
++    const reviewed = await enqueueFile(true, "run:message-tool:stable");
++    const randomReviewed = await enqueueFile(true);
++    const unrelated = await enqueueFile(false);
++    const rejected = await enqueueFile(true);
++    const completed = await enqueueFile(true);
++    const proven = await queue.loadPendingDelivery(rejected.id, stateDir);
++    const staged = await queue.stageDeliveryFailureSettlement(
++      proven!,
++      { outcome: "failed", rejectionError: "403", error: "403" },
++      stateDir,
++      rejected.attemptId,
++    );
++    expect(await queue.finalizeDeliveryFailureSettlement(staged!, stateDir)).toBe(true);
++    await queue.ackDelivery(completed.id, stateDir, {
++      expectedPlatformSendAttemptId: completed.attemptId,
++    });
++
++    closeOpenClawStateDatabaseForTest();
++    await recover("startup");
++    closeOpenClawStateDatabaseForTest();
++    await recover("startup");
++    expect(await queue.loadUnfinishedDeliveries(stateDir)).toEqual([]);
++    expect(queueStatus(reviewed.id)).toBe("failed");
++    const db = openOpenClawStateDatabase({ env: resolveDeliveryQueueStateEnv(stateDir) }).db;
++    db.prepare("UPDATE schema_meta SET app_version = ? WHERE meta_key = 'primary'").run(
++      "synthetic-older-version",
++    );
++    closeOpenClawStateDatabaseForTest();
++    const evidence = (attempt: string) =>
++      loadDeliveryQueueEntryInDatabase(
++        database(),
++        REVIEWED_ATTACHMENT_RECEIPT_QUEUE,
++        UNKNOWN_ATTACHMENT_RETENTION.idPrefix + attempt,
++        "all",
++      );
++    const receipt = evidence(reviewed.attemptId);
++    expect(evidence(randomReviewed.attemptId)?.unknownAttachmentSend?.source).toEqual(source);
++
++    expect(receipt).toEqual({
++      id: UNKNOWN_ATTACHMENT_RETENTION.idPrefix + reviewed.attemptId,
++      enqueuedAt: expect.any(Number),
++      failedAt: expect.any(Number),
++      retryCount: expect.any(Number),
++      completionRetention: UNKNOWN_ATTACHMENT_RETENTION,
++      recoveryState: "completed_bounded",
++      unknownAttachmentSend: {
++        outcome: "unknown",
++        source,
++        channel: "discord",
++        accountId: request.accountId,
++        to: request.to,
++        threadId: request.threadId,
++        replyToId: "actual-anchor",
++        platformSendAttemptId: reviewed.attemptId,
++      },
++    });
++    for (const entry of [unrelated, rejected, completed]) {
++      expect(queueStatus(entry.id)).toBeUndefined();
++      expect(evidence(entry.attemptId)).toBeNull();
++    }
++    pruneDeliveryQueueTombstones(
++      openOpenClawStateDatabase({ env: resolveDeliveryQueueStateEnv(stateDir) }).db,
++      Date.now() + UNKNOWN_ATTACHMENT_RETENTION.maxAgeMs + 1,
++    );
++    expect(evidence(reviewed.attemptId)).toBeNull();
++    expect(evidence(randomReviewed.attemptId)).toBeNull();
++    expect(queueStatus(reviewed.id)).toBe("failed");
++  });
++
+   it("terminalizes expired final reservations and continues to later deliveries", async () => {
+     await reserveProducer("expired-producer");
+     await enqueue("later-control");
+diff --git a/src/infra/outbound/message-action-contracts.ts b/src/infra/outbound/message-action-contracts.ts
+index 6433985b0e453334106f6a869a9a6f8e310f8f17..08263d8433193e03b7ab26865f8695057f941a8f 100644
+--- a/src/infra/outbound/message-action-contracts.ts
++++ b/src/infra/outbound/message-action-contracts.ts
+@@ -31,6 +31,7 @@ import type {
+   OutboundMessageGatewayOptionsInput,
+ } from "./message-gateway-options.js";
+ import type { MessagePollResult, MessageSendResult } from "./message.js";
++import type { ReviewedAttachmentSource } from "./reviewed-attachment-receipt.js";
+ import type { ResolvedMessagingTarget } from "./target-resolver.js";
+ 
+ export type MessageActionGateway = Omit<
+@@ -66,6 +67,8 @@ export type MessageActionInput = Pick<
+ > & {
+   action: ChannelMessageActionName;
+   params: Record<string, unknown>;
++  /** @internal Inspect the prepared Discord attachment immediately before transport receives custody. */
++  beforeDiscordAttachmentSend?: () => ReviewedAttachmentSource | undefined;
+   /** @internal Host-prepared display state for an existing progress message edit. */
+   progressSnapshot?: ChannelProgressDraftCompositorSnapshot;
+   /** @internal Identifies model-authored calls for lossy input normalization. */
+diff --git a/src/infra/outbound/message-action-execution.ts b/src/infra/outbound/message-action-execution.ts
+index 0fcb47a0db7d64aede785fd3d7f14955cd15d96c..7e550b812e85a58a65db5d6d7786dc3fe5002078 100644
+--- a/src/infra/outbound/message-action-execution.ts
++++ b/src/infra/outbound/message-action-execution.ts
+@@ -169,6 +169,7 @@ export async function executeGatewayAction(
+   params: {
+     action: ChannelMessageActionName;
+     reply?: OutboundReplyFacts;
++    beforeAttachmentHandoff?: MessageActionInput["beforeDiscordAttachmentSend"];
+     result: (payload: unknown) => MessageActionResult;
+   },
+ ): Promise<MessageActionResult | null> {
+@@ -251,6 +252,7 @@ export async function executeGatewayAction(
+         assertDirectAdapterHandoff,
+         async () => {
+           assertOutboundHandoffCurrent(assertDirectAdapterHandoff);
++          params.beforeAttachmentHandoff?.();
+           return request<unknown>(call);
+         },
+         { checkAfter: false },
+diff --git a/src/infra/outbound/message-action-send.test.ts b/src/infra/outbound/message-action-send.test.ts
+index 9b8099ddc69233e24a9884e1e650f9e8985bfc4a..d55b7d5f874f5ffd39667ceecb2d313ce49fee02 100644
+--- a/src/infra/outbound/message-action-send.test.ts
++++ b/src/infra/outbound/message-action-send.test.ts
+@@ -73,6 +73,58 @@ describe("runMessageAction plugin dispatch", () => {
+   beforeEach(() => {
+     resetMessageActionRunnerMocks();
+   });
++  it("checks a Discord attachment after gateway identity preparation and before the transport sees it", async () => {
++    const handleAction = vi.fn(async () => jsonResult({ ok: true }));
++    setTestPlugin(
++      createGatewayActionPlugin({
++        pluginId: "discord",
++        label: "Discord",
++        blurb: "Synthetic Discord",
++        actions: ["send"],
++        messaging: { targetResolver: { looksLikeId: () => true } },
++        handleAction,
++      }),
++      "discord",
++    );
++    const correction = new Error("later admitted destination");
++    const events: string[] = [];
++    const review = vi.fn(() => {
++      events.push("review");
++      throw correction;
++    });
++    const gateway = {
++      ...cli,
++      resolveAgentRuntimeIdentityToken: async () => {
++        events.push("identity");
++        return undefined;
++      },
++    };
++    await expect(
++      sendTo(
++        "discord",
++        "channel:100000000000000001",
++        {
++          buffer: Buffer.from("file").toString("base64"),
++          filename: "file.txt",
++          mimeType: "text/plain",
++        },
++        { gateway, beforeDiscordAttachmentSend: review },
++      ),
++    ).rejects.toBe(correction);
++    expect(events).toEqual(["identity", "review"]);
++    expect(handleAction).not.toHaveBeenCalled();
++    expect(mocks.callGatewayLeastPrivilege).not.toHaveBeenCalled();
++    mocks.callGatewayLeastPrivilege.mockResolvedValue({ ok: true, messageId: "normal" });
++    await sendTo(
++      "discord",
++      "channel:100000000000000001",
++      { message: "ordinary text" },
++      { gateway, beforeDiscordAttachmentSend: review },
++    );
++    expect(review).toHaveBeenCalledOnce();
++    expect(mocks.callGatewayLeastPrivilege).toHaveBeenCalledOnce();
++  });
++
+   describe("alias-based plugin action dispatch", () => {
+     useActionHubPluginFixture();
+     it("routes an inherited reply through its canonical root", async () => {
+diff --git a/src/infra/outbound/message-action-send.ts b/src/infra/outbound/message-action-send.ts
+index 816252980b5a19e1fe176b56599dd9664598c6d2..bd5c24c91e196177cf06023a90ba0e923c51be14 100644
+--- a/src/infra/outbound/message-action-send.ts
++++ b/src/infra/outbound/message-action-send.ts
+@@ -589,9 +589,16 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
+ 
+   // Gateway action ownership wins even when this process has a render-capable
+   // outbound adapter; credentials and account selection may exist only remotely.
++  const beforeAttachmentHandoff =
++    !dryRun &&
++    channel === "discord" &&
++    (sendPayload.mediaUrls?.length || readToolStringParam(params, "buffer", { trim: false }))
++      ? input.beforeDiscordAttachmentSend
++      : undefined;
+   const gatewayPluginAction = requiresCoreDelivery
+     ? null
+     : await executeGatewayAction(ctx, {
++        beforeAttachmentHandoff,
+         action,
+         reply,
+         result: (payload) => ({
+@@ -632,6 +639,7 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
+   }
+ 
+   const send = await executeSendAction({
++    beforeAttachmentHandoff,
+     ctx: {
+       ...ctx,
+       mediaAccess,
+diff --git a/src/infra/outbound/message.ts b/src/infra/outbound/message.ts
+index 6caa91019ca833651769ef0c0bc31e86418c6a2b..092af9d22572190b7cff4f8c8f8d0d45fab0c404 100644
+--- a/src/infra/outbound/message.ts
++++ b/src/infra/outbound/message.ts
+@@ -71,6 +71,7 @@ type MessageSendParams = Pick<
+   | "mediaAccess"
+   | "deps"
+   | "preparedMessageId"
++  | "reviewedAttachmentSource"
+   | "deliveryIntentId"
+   | "transcriptRoute"
+   | "transcriptExpectedGeneration"
+@@ -391,6 +392,7 @@ export async function sendMessage(params: MessageSendParams): Promise<MessageSen
+         silent: params.silent,
+         mediaAccess: params.mediaAccess,
+         formatting: params.parseMode ? { parseMode: params.parseMode } : undefined,
++        reviewedAttachmentSource: params.reviewedAttachmentSource,
+         preparedMessageId: params.preparedMessageId,
+         deliveryIntentId: params.deliveryIntentId ?? params.idempotencyKey,
+         deliveryCompletion: params.deliveryCompletion,
+diff --git a/src/infra/outbound/outbound-send-service.test.ts b/src/infra/outbound/outbound-send-service.test.ts
+index ecf8dea4d778e44ec9f929b4ccf9d070da4bfd38..036639520e90af24d2ed480183ab0577bc088d3a 100644
+--- a/src/infra/outbound/outbound-send-service.test.ts
++++ b/src/infra/outbound/outbound-send-service.test.ts
+@@ -381,6 +381,44 @@ it.each([undefined, false])("queues prepared payloads (bestEffort: %s)", async (
+   });
+ });
+ 
++it("rechecks at Discord's prepared local handoff and forwards only the admitted request to core", async () => {
++  const order: string[] = [];
++  const review = vi.fn(() => {
++    order.push("review");
++    throw new Error("files held");
++  });
++  const channelPlugin = {
++    ...plugin("direct", {
++      prepareSendPayload: async ({ payload }) => {
++        await Promise.resolve();
++        order.push("prepared");
++        return payload;
++      },
++    }),
++    id: "discord",
++  };
++  const file = { text: "files", mediaUrl: "https://example.org/synthetic.pdf" };
++  await expect(
++    send({ channelPlugin }, { payload: file, beforeAttachmentHandoff: review }),
++  ).rejects.toThrow("files held");
++  expect(order).toEqual(["prepared", "review"]);
++  expect(mocks.dispatch).not.toHaveBeenCalled();
++  expect(mocks.send).not.toHaveBeenCalled();
++  const source = {
++    sessionId: "sess",
++    sessionKey: "session",
++    sourceTurnId: "scoped",
++    messageId: "original",
++    to: "channel:123",
++    toolCallId: "tool",
++  };
++  await send({ channelPlugin }, { payload: file, beforeAttachmentHandoff: () => source });
++  expectCall(mocks.send, {
++    reviewedAttachmentSource: source,
++    payloads: [expect.objectContaining(file)],
++  });
++});
++
+ it("dispatches plugin polls before attempting shared parsing", async () => {
+   const resolveCorePoll = vi.fn(() => {
+     throw new Error("shared poll fallback should not run");
+diff --git a/src/infra/outbound/reviewed-attachment-receipt.ts b/src/infra/outbound/reviewed-attachment-receipt.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd65b971aceff6f4690c3f2d4584d77cc539aadf
+--- /dev/null
++++ b/src/infra/outbound/reviewed-attachment-receipt.ts
+@@ -0,0 +1,75 @@
++import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
++
++/** The physical request whose validated correction preceded an attachment tool send. */
++export type ReviewedAttachmentRequest = {
++  sessionKey: string;
++  sessionId: string;
++  sourceTurnId: string;
++  messageId: string;
++  accountId?: string;
++  to: string;
++};
++export type ReviewedAttachmentSource = ReviewedAttachmentRequest & { toolCallId: string };
++
++export type UnknownAttachmentSend = {
++  outcome: "unknown";
++  source: ReviewedAttachmentSource;
++  channel: "discord";
++  accountId?: string;
++  to: string;
++  threadId?: string | number | null;
++  replyToId?: string | null;
++  platformSendAttemptId: string;
++};
++
++export const REVIEWED_ATTACHMENT_RECEIPT_QUEUE = "reviewed-attachment-receipts";
++
++export const UNKNOWN_ATTACHMENT_RETENTION = {
++  idPrefix: "reviewed-attachment:v1:",
++  maxAgeMs: 30 * 24 * 60 * 60_000,
++  maxEntries: 2_000,
++} as const;
++
++/** Schema maintenance can recompact older rows. Retain only the native receipt's fields. */
++export function readUnknownAttachmentSend(value: unknown): UnknownAttachmentSend | undefined {
++  const row = asNullableRecord(value);
++  const source = asNullableRecord(row?.source);
++  if (
++    row?.outcome !== "unknown" ||
++    row.channel !== "discord" ||
++    typeof row.to !== "string" ||
++    typeof row.platformSendAttemptId !== "string" ||
++    typeof source?.sessionKey !== "string" ||
++    typeof source.sessionId !== "string" ||
++    typeof source.sourceTurnId !== "string" ||
++    typeof source.messageId !== "string" ||
++    typeof source.toolCallId !== "string" ||
++    typeof source.to !== "string"
++  ) {
++    return undefined;
++  }
++  return {
++    outcome: "unknown",
++    source: {
++      sessionKey: source.sessionKey,
++      sessionId: source.sessionId,
++      sourceTurnId: source.sourceTurnId,
++      messageId: source.messageId,
++      toolCallId: source.toolCallId,
++      to: source.to,
++      ...(typeof source.accountId === "string" ? { accountId: source.accountId } : {}),
++    },
++    channel: "discord",
++    to: row.to,
++    platformSendAttemptId: row.platformSendAttemptId,
++    ...(typeof row.accountId === "string" ? { accountId: row.accountId } : {}),
++    ...(typeof row.threadId === "string" ||
++    typeof row.threadId === "number" ||
++    row.threadId === null
++      ? { threadId: row.threadId }
++      : {}),
++    ...(typeof row.replyToId === "string" || row.replyToId === null
++      ? { replyToId: row.replyToId }
++      : {}),
++  };
++}
+diff --git a/src/sessions/user-turn-transcript-admission.ts b/src/sessions/user-turn-transcript-admission.ts
+index 1a6df88ea49ac2a9e010a88f0e5f38eb6673fb6e..2fc5cadb739cc3ae272474814636e3d8bc09f361 100644
+--- a/src/sessions/user-turn-transcript-admission.ts
++++ b/src/sessions/user-turn-transcript-admission.ts
+@@ -32,6 +32,7 @@ export type UserTurnPromptReactionSource = Readonly<{
+ }>;
+ 
+ type AdmissionOwner = {
++  queuedMessage?: () => PersistedUserTurnMessage | undefined;
+   onOriginalInputCommitted?: (anchor: TranscriptEntryAnchor) => void;
+   prepareMentionInvitation?: (
+     message: PersistedUserTurnMessage,
+diff --git a/src/state/openclaw-state-db-delivery-queue-backfill.ts b/src/state/openclaw-state-db-delivery-queue-backfill.ts
+index 6fa9c7bbb0abb086d0efeeb62c8012ebde28c3fc..b55c988b55f22b794335af291340e041a9b1138e 100644
+--- a/src/state/openclaw-state-db-delivery-queue-backfill.ts
++++ b/src/state/openclaw-state-db-delivery-queue-backfill.ts
+@@ -6,6 +6,12 @@ import {
+   inferDeliveryQueueFailureRetention,
+   projectDeliveryQueueTerminalEntry,
+ } from "../infra/delivery-queue-sqlite.types.js";
++import { OUTBOUND_EXECUTABLE_QUEUE_NAMES } from "../infra/outbound/delivery-queue-namespaces.js";
++import {
++  readUnknownAttachmentSend,
++  UNKNOWN_ATTACHMENT_RETENTION,
++  REVIEWED_ATTACHMENT_RECEIPT_QUEUE,
++} from "../infra/outbound/reviewed-attachment-receipt.js";
+ 
+ function nonNegativeSafeInteger(value: unknown): number | undefined {
+   const number = typeof value === "bigint" ? Number(value) : value;
+@@ -83,7 +89,17 @@ export function compactLegacyDeliveryQueueFailures(db: DatabaseSync): void {
+       continue;
+     }
+     const failedEntry = projectDeliveryQueueTerminalEntry(
+-      { id, retryCount },
++      {
++        id,
++        retryCount,
++        unknownAttachmentSend:
++          (queueName === REVIEWED_ATTACHMENT_RECEIPT_QUEUE ||
++            OUTBOUND_EXECUTABLE_QUEUE_NAMES.some((name) => name === queueName)) &&
++          row.recovery_state === "completed_bounded" &&
++          id.startsWith(UNKNOWN_ATTACHMENT_RETENTION.idPrefix)
++            ? readUnknownAttachmentSend(entry.unknownAttachmentSend)
++            : undefined,
++      },
+       failedAt,
+       "failed",
+       retention,

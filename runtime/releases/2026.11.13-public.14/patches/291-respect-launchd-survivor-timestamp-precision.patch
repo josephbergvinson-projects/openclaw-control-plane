@@ -1,0 +1,79 @@
+diff --git a/src/agents/bash-process-launchd.test.ts b/src/agents/bash-process-launchd.test.ts
+index c7ca6789fe3a829913ff80743bb35c3676e9023f..6e69191636f577af720a7bcca806f896dce8b2de 100644
+--- a/src/agents/bash-process-launchd.test.ts
++++ b/src/agents/bash-process-launchd.test.ts
+@@ -3,6 +3,7 @@ import { once } from "node:events";
+ import fs from "node:fs/promises";
+ import os from "node:os";
+ import path from "node:path";
++import * as processIdentity from "@openclaw/proc-safe/identity";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import type { ManagedRun, SpawnInput } from "../process/supervisor/types.js";
+ import { DURABLE_LAUNCHD_WRAPPER_SOURCE } from "./bash-process-launchd-wrapper.js";
+@@ -18,6 +19,11 @@ vi.mock("../infra/executable-path.js", async (importOriginal) => ({
+   resolveExecutablePath: (name: string) => name,
+ }));
+ 
++// Keep physical process reads except for the explicit timestamp-boundary fixture.
++vi.mock("@openclaw/proc-safe/identity", async (original) => ({
++  ...(await original<typeof import("@openclaw/proc-safe/identity")>()),
++}));
++
+ const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+ const label = supervisor.unitName("quiet-raven:0123456789ab");
+ let dir: string;
+@@ -117,6 +123,40 @@ it("checks the recorded process group after the wrapper is killed", async () =>
+   expect(await read(Date.now())).toMatchObject({ state: "exited", result: "supervisor-lost" });
+ });
+ 
++it("reports live group members born within the recorded exit millisecond", async () => {
++  const member = spawnChild("sleep", ["30"], { detached: true, stdio: "ignore" });
++  const endedAt = Date.now();
++  const pgid = member.pid!;
++  const supported = vi.spyOn(processIdentity, "isSupported").mockReturnValue(true);
++  const identity = vi.spyOn(processIdentity, "readProcessIdentity");
++  try {
++    await status({
++      phase: "exited",
++      pgid,
++      startedAt: endedAt - 1,
++      durationMs: 1,
++      exitCode: 0,
++      exitSignal: null,
++      reason: "exit",
++    });
++    const birth = {
++      pid: pgid,
++      parentPid: process.pid,
++      startTimeResolutionMicros: 1,
++      exited: false,
++    };
++    identity.mockReturnValue({ ...birth, startTimeMicros: endedAt * 1000 + 999 });
++    await expect(supervisor.read(label)).resolves.toMatchObject({ survivors: [{ pid: pgid }] });
++    identity.mockReturnValue({ ...birth, startTimeMicros: (endedAt + 1) * 1000 });
++    await expect(supervisor.read(label)).resolves.toMatchObject({ survivors: [] });
++  } finally {
++    identity.mockRestore();
++    supported.mockRestore();
++    member.kill("SIGKILL");
++    await once(member, "exit");
++  }
++});
++
+ async function runWrapper(command: string, timeoutMs = 0) {
+   const statusPath = path.join(dir, "status.json");
+   const wrapper = path.join(dir, "wrapper.cjs");
+diff --git a/src/agents/bash-process-launchd.ts b/src/agents/bash-process-launchd.ts
+index 8e19ae7416e82ed7330c49705a83e146299bcf8c..958db95cd11c7d04b63020d854f2c8c711c2408c 100644
+--- a/src/agents/bash-process-launchd.ts
++++ b/src/agents/bash-process-launchd.ts
+@@ -139,7 +139,8 @@ function leftovers(pgid: number, startedAt: number, endedAt: number) {
+       return false;
+     }
+     const identity = isSupported() ? readProcessIdentity(row.pid) : null;
+-    return !identity || identity.startTimeMicros / 1000 <= endedAt;
++    // The persisted exit time has millisecond precision.
++    return !identity || Math.floor(identity.startTimeMicros / 1000) <= endedAt;
+   });
+ }
+ 

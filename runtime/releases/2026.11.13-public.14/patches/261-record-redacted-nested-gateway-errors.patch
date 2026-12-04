@@ -1,0 +1,87 @@
+diff --git a/src/gateway/openai-compatible-http.server.usage.test.ts b/src/gateway/openai-compatible-http.server.usage.test.ts
+index 36e3eb23fa765219b3b5705b5647393ffbcf2d59..a43a20228c5a8db9ed3e529fddd48cebacda4209 100644
+--- a/src/gateway/openai-compatible-http.server.usage.test.ts
++++ b/src/gateway/openai-compatible-http.server.usage.test.ts
+@@ -1,9 +1,10 @@
+ import type OpenAI from "openai";
+-import { describe, expect, it } from "vitest";
++import { describe, expect, it, vi } from "vitest";
+ import type { AgentCommandDeliveryResult } from "../agents/command/delivery-result.js";
+ import type { NormalizedUsage } from "../agents/usage.js";
+ import { recordAgentRunTerminalOutcome } from "../channels/turn/agent-run-terminal-outcome.js";
+ import { emitAgentEvent } from "../infra/agent-events.js";
++import * as logger from "../logger.js";
+ import {
+   collectSseEventTypes,
+   findSseEvent,
+@@ -284,3 +285,40 @@ describe("OpenAI-compatible recovered incomplete turns", () => {
+     },
+   );
+ });
++
++describe("OpenAI-compatible HTTP error reporting", () => {
++  it.each([false, true])(
++    "logs redacted failure causes while keeping HTTP errors private (stream=%s)",
++    async (stream) => {
++      using warning = vi.spyOn(logger, "logWarn").mockImplementation(() => {});
++      const primary = Object.assign(new Error("first database open failed"), {
++        code: "SQLITE_BUSY",
++      });
++      const password = "synthetic-diagnostic-password";
++      const cleanup = new Error(
++        `lease cleanup failed at https://fixture:${password}@example.test/`,
++      );
++      agentCommandMock.mockRejectedValueOnce(
++        new AggregateError([primary, cleanup], "SQLite worker failure and cleanup failed", {
++          cause: primary,
++        }),
++      );
++      const response = await post("chat/completions", { stream }, stream ? 200 : 500);
++      const wire = await response.text();
++      const publicErrors = stream
++        ? chunksFrom(parseSseDataLines(wire)).filter((chunk) => "error" in chunk)
++        : [JSON.parse(wire)];
++      expect(publicErrors).toEqual([{ error: { message: "internal error", type: "api_error" } }]);
++      expect(wire).not.toMatch(
++        /database open|SQLITE_BUSY|lease cleanup|synthetic-diagnostic-password/,
++      );
++      const message = warning.mock.calls.find(([line]) =>
++        line.includes("SQLite worker failure and cleanup failed"),
++      )?.[0];
++      expect(message).toContain("first database open failed");
++      expect(message).toContain("SQLITE_BUSY");
++      expect(message).toContain("lease cleanup failed");
++      expect(message).not.toContain(password);
++    },
++  );
++});
+diff --git a/src/gateway/openai-compatible-http.ts b/src/gateway/openai-compatible-http.ts
+index 4761d1b2f646ce4f61af466f6b35b3bf6fef9988..cd4e31ee7f072706ed314876ce00c6bd4c3daaf8 100644
+--- a/src/gateway/openai-compatible-http.ts
++++ b/src/gateway/openai-compatible-http.ts
+@@ -3,6 +3,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
+ import type { z } from "zod";
+ import { emitAgentEvent, onAgentEventForRun } from "../infra/agent-events.js";
+ import type { AgentEventRuntimePayload } from "../infra/agent-events.types.js";
++import { formatErrorMessageWithCode } from "../infra/errors.js";
+ import { logWarn } from "../logger.js";
+ import { retainGatewayRootWorkAdmissionContinuation } from "../process/gateway-work-admission.js";
+ import {
+@@ -119,7 +120,7 @@ export async function sendOpenAiCompatibleJsonResponse(params: {
+     });
+   } catch (error) {
+     if (!params.signal.aborted) {
+-      logWarn(`${params.failureLabel}: ${String(error)}`);
++      logWarn(`${params.failureLabel}: ${formatErrorMessageWithCode(error)}`);
+       fail(resolveOpenAiCompatibleAgentError(error));
+     }
+   }
+@@ -297,7 +298,7 @@ export function startOpenAiCompatibleStream(params: {
+       }
+       terminalPhase = "error";
+       logWarn(
+-        `${chat ? "openai-compat: streaming chat completion" : "openresponses: streaming response"} failed: ${String(error)}`,
++        `${chat ? "openai-compat: streaming chat completion" : "openresponses: streaming response"} failed: ${formatErrorMessageWithCode(error)}`,
+       );
+       fail(resolveOpenAiCompatibleAgentError(error, chat ? streamError : undefined).error);
+     } finally {

@@ -1,0 +1,714 @@
+diff --git a/docs/tools/web-fetch.md b/docs/tools/web-fetch.md
+index 992beaea5535f10ffb093257759cfaf66c26c5db..65f4e83760d8cfc88dc14464a6738b6880e7072b 100644
+--- a/docs/tools/web-fetch.md
++++ b/docs/tools/web-fetch.md
+@@ -46,6 +46,12 @@ Text mode removes complete link destinations, including nested parentheses.
+ An escaped `!` before a link stays literal rather than causing the link text to
+ be omitted as an image.
+ Readability text output keeps headings, paragraphs, and list items on separate lines.
++If a product page identifies the requested variant and its photograph but has
++no readable article, the result can still include the photo URL. A fallback
++can supply a description for the same page. When the reader matches a photograph,
++it puts the labelled URL before the description so a long description can be
++clipped without losing the link. Readability omits common executable script
++bodies before measuring document size.
+ HTML text output preserves visible literal syntax, including link and image examples,
+ backticks, and leading punctuation, rather than interpreting it as Markdown.
+ </ParamField>
+diff --git a/extensions/web-readability/web-content-extractor.runtime.ts b/extensions/web-readability/web-content-extractor.runtime.ts
+index d03fa2023a482ad87394094b074dfb994fd0742c..4bd0f254ff079dbbc3b72f7b5d9b735d85754e72 100644
+--- a/extensions/web-readability/web-content-extractor.runtime.ts
++++ b/extensions/web-readability/web-content-extractor.runtime.ts
+@@ -313,7 +313,7 @@ function primaryProductPhoto(document: Document, pageUrl: string) {
+ export async function extractReadabilityContent(
+   request: WebContentExtractionRequest,
+ ): Promise<WebContentExtractionResult | null> {
+-  const cleanHtml = await sanitizeHtml(request.html);
++  const cleanHtml = await sanitizeHtml(request.html, { omitExecutableScriptText: true });
+   if (
+     cleanHtml.length > READABILITY_MAX_HTML_CHARS ||
+     exceedsEstimatedHtmlNestingDepth(cleanHtml, READABILITY_MAX_ESTIMATED_NESTING_DEPTH)
+@@ -327,24 +327,24 @@ export async function extractReadabilityContent(
+     const photo = primaryProductPhoto(document, request.url);
+     const reader = new Readability(document);
+     const parsed = reader.parse();
+-    if (!parsed) {
+-      return null;
+-    }
+-    const title = parsed.title || undefined;
+     // Render the selected HTML because textContent joins adjacent block elements.
+-    const rendered = htmlToMarkdown(parsed.content ?? "", { extractMode: request.extractMode });
+-    const text = stripInvisibleUnicode(rendered.text);
++    const rendered = parsed?.content
++      ? htmlToMarkdown(parsed.content, { extractMode: request.extractMode })
++      : undefined;
++    const text = stripInvisibleUnicode(rendered?.text ?? "");
++    const title = parsed?.title || rendered?.title || undefined;
+     if (!text) {
+-      return null;
++      // Keep the verified image while the fetcher tries other sources for the description.
++      return photo ? { text: "", title, supplementalText: `${photo.label}: ${photo.url}` } : null;
+     }
+     let resultText = text;
+     if (photo === null) {
+       resultText +=
+         "\n\nThe page includes product images, but none could be matched to the requested item.";
+-    } else if (photo && !text.includes(photo.url)) {
+-      resultText += `\n\n${photo.label}: ${photo.url}`;
++    } else if (photo) {
++      resultText = `${photo.label}: ${photo.url}\n\n${text}`;
+     }
+-    return { text: resultText, title: title ?? rendered.title };
++    return { text: resultText, title };
+   } catch {
+     return null;
+   }
+diff --git a/extensions/web-readability/web-content-extractor.test.ts b/extensions/web-readability/web-content-extractor.test.ts
+index 32eec032a9546b74b9e397a88e3f922b3ffd05ff..1c95498294a118d3b7812a68bd72f9bbe1134488 100644
+--- a/extensions/web-readability/web-content-extractor.test.ts
++++ b/extensions/web-readability/web-content-extractor.test.ts
+@@ -179,6 +179,47 @@ describe("web readability extractor", () => {
+     expect(conflict.text).not.toMatch(/product photo:/i);
+   });
+ 
++  it("retains an exact variant's declared photo when the page has no article", async () => {
++    const html =
++      '<html><head><title>Workshop lamp</title><script type="application/ld+json">' +
++      JSON.stringify(LAMP_RECORD) +
++      "</script></head><body><main></main></body></html>";
++    const result = await extractArticle(html, "text", LAMP_URL);
++    expect(result.text).toBe("");
++    expect(result.supplementalText).toContain(
++      "Declared product photo: https://example.com/photos/red.jpg",
++    );
++    const sibling = await createReadabilityWebContentExtractor().extract({
++      html,
++      url: LAMP_URL.replace("red", "blue"),
++      extractMode: "text",
++    });
++    expect(sibling).toBeNull();
++  });
++
++  it("keeps a verified photo in the first excerpt of a script-heavy page", async () => {
++    const script = [
++      "",
++      ' type="module"',
++      ' type="application/x-javascript"',
++      ' type="Text/ECMAScript"',
++    ]
++      .map((attr) => `<script${attr}>${"x".repeat(510_000)}</script>`)
++      .join("");
++    const html = LAMP_HTML.replace("</head>", `${script}</head>`);
++    const result = await extractArticle(html, "markdown", LAMP_URL);
++    expect(result.text.slice(0, 256)).toContain("https://example.com/photos/red.jpg");
++  });
++
++  it("keeps the Readability cap on a genuinely large article", async () => {
++    const result = await createReadabilityWebContentExtractor().extract({
++      html: SAMPLE_HTML.replace("</article>", `<p>${"a".repeat(1_010_000)}</p></article>`),
++      url: "https://example.com/article",
++      extractMode: "text",
++    });
++    expect(result).toBeNull();
++  });
++
+   it("keeps a similarly labelled undeclared image out of the primary gallery", async () => {
+     const html = LAMP_HTML.replace(
+       '<img src="/photos/red.jpg"',
+diff --git a/src/agents/tools/web-fetch-source.ts b/src/agents/tools/web-fetch-source.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d6da4402ae3e3ae8c02a2d13cec2b2e095cf0c0
+--- /dev/null
++++ b/src/agents/tools/web-fetch-source.ts
+@@ -0,0 +1,62 @@
++import { resolveOptionalIntegerOption } from "@openclaw/normalization-core/number-coercion";
++import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
++import { containsAsciiControlCharacter } from "@openclaw/normalization-core/string-normalization";
++
++// Keep URLs whole for tool chaining, matching the fetch-provider URL bound.
++const WEB_FETCH_RESULT_URL_MAX_CHARS = 2_048;
++
++// Repair model-injected scheme/authority whitespace; preserve path/query whitespace
++// for the URL parser to percent-encode.
++export function sanitizeWebFetchUrl(raw: string): string {
++  let end = raw.length;
++  while (end > 0 && raw.charCodeAt(end - 1) <= 0x20) {
++    end -= 1;
++  }
++  const trimmed = raw.slice(0, end).replace(/^\s+/, "");
++  const repaired = trimmed.replace(/^(https?:\/\/)\s+/i, "$1");
++  return repaired.replace(/^(https?:\/\/[^/?#\s]+)\s+$/i, "$1");
++}
++
++function normalizeProviderFinalUrl(value: unknown): string | undefined {
++  const trimmed = normalizeOptionalString(value);
++  if (!trimmed || containsAsciiControlCharacter(trimmed) || trimmed.includes(" ")) {
++    return undefined;
++  }
++  const url = URL.parse(trimmed);
++  return url && (url.protocol === "http:" || url.protocol === "https:")
++    ? url.toString()
++    : undefined;
++}
++
++export function resolveWebFetchSource(
++  payload: Record<string, unknown>,
++  requestedUrl: string,
++  fetchedUrl: string,
++  supplementalText?: string,
++) {
++  const body = typeof payload.text === "string" ? payload.text : "";
++  const reportedFinalUrl = normalizeProviderFinalUrl(payload.finalUrl);
++  const resolvedFinalUrl = reportedFinalUrl ?? fetchedUrl;
++  // A provider can follow a different redirect. Only combine evidence for the same page.
++  const samePage = !payload.finalUrl || reportedFinalUrl === normalizeProviderFinalUrl(fetchedUrl);
++  let text = body;
++  if (
++    samePage &&
++    supplementalText &&
++    body !== supplementalText &&
++    !body.startsWith(supplementalText + "\n") &&
++    !body.startsWith(supplementalText + "\r\n")
++  ) {
++    text = body ? `${supplementalText}\n\n${body}` : supplementalText;
++  }
++  const providerLength = resolveOptionalIntegerOption(payload.rawLength, { min: 0 }) ?? body.length;
++  // Preserve a whole usable URL when a redirected destination exceeds the output limit.
++  const urlTruncated =
++    resolvedFinalUrl !== requestedUrl && resolvedFinalUrl.length > WEB_FETCH_RESULT_URL_MAX_CHARS;
++  return {
++    text,
++    rawLength: providerLength + (text.length - body.length),
++    finalUrl: urlTruncated ? requestedUrl : resolvedFinalUrl,
++    urlTruncated,
++  };
++}
+diff --git a/src/agents/tools/web-fetch-visibility.ts b/src/agents/tools/web-fetch-visibility.ts
+index 20235101ecd0d29437922b524ce257576188f284..4397dc6d449db50fb931f7164dad04665ac68872 100644
+--- a/src/agents/tools/web-fetch-visibility.ts
++++ b/src/agents/tools/web-fetch-visibility.ts
+@@ -8,6 +8,7 @@ import {
+   skipHtmlComment,
+   startsLikeHtmlTag,
+ } from "../../../packages/markdown-core/src/html-scanner.js";
++import { classifyHtmlScriptType } from "../../shared/html-script-type.js";
+ import { readHtmlAttribute } from "./web-fetch-attributes.js";
+ 
+ // Compile property matchers once: this list is checked for every styled element.
+@@ -262,7 +263,10 @@ type OpenElement = {
+   childNamespace: "html" | "math" | "svg";
+ };
+ 
+-export async function sanitizeHtml(html: string): Promise<string> {
++export async function sanitizeHtml(
++  html: string,
++  options?: { omitExecutableScriptText?: boolean },
++): Promise<string> {
+   let output = "";
+   let cursor = 0;
+   // Scope facts belong to each open frame and restore when it closes. Indexed names
+@@ -528,16 +532,19 @@ export async function sanitizeHtml(html: string): Promise<string> {
+           ? { contentEnd: html.length, end: html.length }
+           : readRawTextBounds(html, parsed.name, read.next, "visibility");
+       if (hiddenRoot < 0 && !shouldRemoveElement(parsed.name, parsed.attrs)) {
+-        // Readability's DOM parser does not recognize double-escaped script data.
+-        // Empty comments preserve token boundaries without retaining their hidden text.
+-        output +=
+-          parsed.name === "script"
+-            ? token +
+-              html
+-                .slice(read.next, bounds.contentEnd)
+-                .replace(/<!--[\s\S]*?(?:-->|$)/g, "<!---->") +
+-              html.slice(bounds.contentEnd, bounds.end)
+-            : html.slice(tagStart, bounds.end);
++        if (parsed.name === "script") {
++          // The article reader only needs data scripts. Keep unrecognized types intact.
++          const omit =
++            options?.omitExecutableScriptText &&
++            classifyHtmlScriptType(readHtmlAttribute(parsed.attrs, "type"));
++          // Empty comments preserve token boundaries in double-escaped script data.
++          const content = omit
++            ? ""
++            : html.slice(read.next, bounds.contentEnd).replace(/<!--[\s\S]*?(?:-->|$)/g, "<!---->");
++          output += token + content + html.slice(bounds.contentEnd, bounds.end);
++        } else {
++          output += html.slice(tagStart, bounds.end);
++        }
+       }
+       cursor = bounds.end;
+       continue;
+diff --git a/src/agents/tools/web-fetch.provider-fallback.test.ts b/src/agents/tools/web-fetch.provider-fallback.test.ts
+index 5ca9201f6c7c499a6967ac68709631cb34eb93c4..7ee708d5ace0aa75d01931a40c6c0903f0727175 100644
+--- a/src/agents/tools/web-fetch.provider-fallback.test.ts
++++ b/src/agents/tools/web-fetch.provider-fallback.test.ts
+@@ -564,6 +564,98 @@ describe("web_fetch", () => {
+     }
+   });
+ 
++  describe("partial direct evidence", () => {
++    const photo = "Declared product photo: https://example.com/photos/lamp.jpg";
++    beforeEach(() => {
++      vi.spyOn(webGuardedFetch, "fetchWithWebToolsNetworkGuard").mockImplementation(
++        fetchWithWebToolsNetworkGuardMock,
++      );
++      vi.spyOn(contentExtractors, "resolvePluginWebContentExtractors").mockReturnValue([
++        {
++          id: "media",
++          pluginId: "media",
++          label: "Media",
++          extract: async () => ({ text: "", supplementalText: photo }),
++        },
++      ]);
++    });
++    it("keeps a redirected provider page distinct from the original variant", async () => {
++      mockHttpResponse("<main></main>", { headers: { "content-type": "text/html" } });
++      setProvider(async () => ({
++        text: "Different item",
++        finalUrl: "https://example.com/another-item",
++      }));
++      const details = await fetchContract("sparse-redirect");
++      expect(details.text).toContain("Different item");
++      expect(details.text).not.toContain(photo);
++    });
++    it("keeps the photo visible when same-page provider text exceeds the output limit", async () => {
++      mockHttpResponse("<main></main>", { headers: { "content-type": "text/html" } });
++      setProvider(async () => ({ text: "Rendered specification. ".repeat(1500) + photo }));
++      const details = await fetchContract("long-render");
++      expect(details.truncated).toBe(true);
++      expect(details.text).toContain(photo);
++    });
++    it.each([
++      ["-large", 2],
++      ["\n", 1],
++      ["\r\n", 1],
++    ] as const)(
++      "keeps the complete verified line if the provider starts with it followed by %j",
++      async (suffix, copies) => {
++        mockHttpResponse("<main></main>", { headers: { "content-type": "text/html" } });
++        setProvider(async () => ({ text: photo + suffix + "Provider description." }));
++        const details = await fetchContract("provider-first-line");
++        expect(details.text?.split(photo)).toHaveLength(copies + 1);
++        expect(details.text).toMatch(/lamp\.jpg\r?\n/);
++      },
++    );
++    it.each([undefined, "https://EXAMPLE.com:443/final"])(
++      "keeps the resolved direct variant when the provider reports %s",
++      async (finalUrl) => {
++        mockHttpResponse("<main></main>", { headers: { "content-type": "text/html" } });
++        setProvider(async () => ({ text: "Rendered specification", rawLength: 82, finalUrl }));
++        const details = await fetchContract("original-address");
++        expect(details).toMatchObject({
++          url: "https://example.com/original-address",
++          finalUrl: "https://example.com/final",
++          rawLength: 82 + 2 + photo.length,
++        });
++        expect(details.text).toContain(photo);
++      },
++    );
++    it.each([undefined, { text: "  " }])(
++      "keeps trying basic HTML after an empty provider result",
++      async (unusable) => {
++        mockHttpResponse("<p>Visible specification</p>", {
++          headers: { "content-type": "text/html" },
++        });
++        setProvider(async () => unusable);
++        const details = await fetchContract("empty-render");
++        expect(details.text).toContain("Visible specification");
++        expect(details.text).toContain(photo);
++      },
++    );
++    it.each(["provider", "basic", "empty"])(
++      "keeps the source evidence with %s fallback",
++      async (mode) => {
++        const body = mode === "basic" ? "<p>Visible specification</p>" : "<main></main>";
++        mockHttpResponse(body, { headers: { "content-type": "text/html" } });
++        if (mode === "provider") {
++          setProvider(async () => ({ text: "Rendered specification" }));
++        }
++        const details = await fetchContract("sparse-" + mode);
++        expect(details.text).toContain(photo);
++        if (mode === "provider") {
++          expect(details.text).toContain("Rendered specification");
++        }
++        if (mode === "basic") {
++          expect(details.text).toContain("Visible specification");
++        }
++      },
++    );
++  });
++
+   describe("output contract", () => {
+     beforeEach(() => {
+       fetchWithWebToolsNetworkGuardMock.mockReset();
+diff --git a/src/agents/tools/web-fetch.ts b/src/agents/tools/web-fetch.ts
+index a00868043b2425871579b493034a3110ac3c9f83..d8d0527924570d1bb1a6ec6a311bd702630247d3 100644
+--- a/src/agents/tools/web-fetch.ts
++++ b/src/agents/tools/web-fetch.ts
+@@ -7,9 +7,7 @@ import {
+ import {
+   normalizeLowercaseStringOrEmpty,
+   normalizeOptionalLowercaseString,
+-  normalizeOptionalString,
+ } from "@openclaw/normalization-core/string-coerce";
+-import { containsAsciiControlCharacter } from "@openclaw/normalization-core/string-normalization";
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import { Type, type Static } from "typebox";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+@@ -45,6 +43,7 @@ import {
+   readToolStringParam,
+   scheduleToolProgress,
+ } from "./common.js";
++import { resolveWebFetchSource, sanitizeWebFetchUrl } from "./web-fetch-source.js";
+ import {
+   extractBasicHtmlContent,
+   htmlToMarkdown,
+@@ -81,8 +80,6 @@ const WEB_FETCH_SPILL_MAX_CHARS = 2_000_000;
+ // shared wrapped allowance leaves at least half of maxChars for page content.
+ const WEB_FETCH_FIELD_MAX_CHARS = 256;
+ const WEB_FETCH_METADATA_MAX_CHARS = 512;
+-// Keep URLs whole for tool chaining, matching the fetch-provider URL bound.
+-const WEB_FETCH_RESULT_URL_MAX_CHARS = 2_048;
+ const DEFAULT_FETCH_USER_AGENT =
+   "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+ 
+@@ -296,17 +293,6 @@ function normalizeContentType(value: string | null | undefined): string | undefi
+   return value?.split(";", 1)[0]?.trim().toLowerCase() || undefined;
+ }
+ 
+-function normalizeProviderFinalUrl(value: unknown): string | undefined {
+-  const trimmed = normalizeOptionalString(value);
+-  if (!trimmed || containsAsciiControlCharacter(trimmed) || trimmed.includes(" ")) {
+-    return undefined;
+-  }
+-  const url = URL.parse(trimmed);
+-  return url && (url.protocol === "http:" || url.protocol === "https:")
+-    ? url.toString()
+-    : undefined;
+-}
+-
+ function throwIfFetchAborted(signal: AbortSignal | undefined): void {
+   if (!signal?.aborted) {
+     return;
+@@ -316,22 +302,12 @@ function throwIfFetchAborted(signal: AbortSignal | undefined): void {
+   throw signal.reason instanceof Error ? signal.reason : new Error("aborted");
+ }
+ 
+-// Repair model-injected scheme/authority whitespace; preserve path/query whitespace
+-// for the URL parser to percent-encode.
+-function sanitizeWebFetchUrl(raw: string): string {
+-  let end = raw.length;
+-  while (end > 0 && raw.charCodeAt(end - 1) <= 0x20) {
+-    end -= 1;
+-  }
+-  const trimmed = raw.slice(0, end).replace(/^\s+/, "");
+-  const repaired = trimmed.replace(/^(https?:\/\/)\s+/i, "$1");
+-  return repaired.replace(/^(https?:\/\/[^/?#\s]+)\s+$/i, "$1");
+-}
+-
+ async function buildWebFetchPayload(params: {
+   providerId?: string;
+   payload: unknown;
++  supplementalText?: string;
+   requestedUrl: string;
++  fetchedUrl: string;
+   extractMode: ExtractMode;
+   maxChars: number;
+   tookMs: number;
+@@ -374,7 +350,18 @@ async function buildWebFetchPayload(params: {
+   const warning = wrapMetadata(payload.warning);
+   const title = wrapMetadata(payload.title);
+   const bodyMaxChars = params.maxChars - (title?.length ?? 0) - (warning?.length ?? 0);
+-  const rawText = typeof payload.text === "string" ? payload.text : "";
++  const {
++    text: rawText,
++    rawLength,
++    finalUrl,
++    urlTruncated,
++  } = resolveWebFetchSource(
++    payload,
++    params.requestedUrl,
++    params.fetchedUrl,
++    params.supplementalText,
++  );
++  metadataTruncated ||= urlTruncated;
+   const initialWrapped = wrapWebFetchContent(rawText, bodyMaxChars);
+   const spillSourceTruncated = payload.truncated === true;
+   const spillOutput = params.output;
+@@ -435,16 +422,6 @@ async function buildWebFetchPayload(params: {
+     };
+   };
+   const wrapped = await spillWebFetchContent();
+-  const providerRawLength =
+-    resolveOptionalIntegerOption(payload.rawLength, { min: 0 }) ?? wrapped.rawLength;
+-  const url = params.requestedUrl;
+-  const resolvedFinalUrl = normalizeProviderFinalUrl(payload.finalUrl) ?? url;
+-  const oversizedFinalUrl =
+-    resolvedFinalUrl !== url && resolvedFinalUrl.length > WEB_FETCH_RESULT_URL_MAX_CHARS;
+-  // As with invalid provider URLs, retain the requested URL rather than invent
+-  // a different destination by clipping a redirect's path or query.
+-  const finalUrl = oversizedFinalUrl ? url : resolvedFinalUrl;
+-  metadataTruncated ||= oversizedFinalUrl;
+   const status = resolveIntegerOption(payload.status, 200, { min: 0 });
+   const contentType =
+     typeof payload.contentType === "string" ? normalizeContentType(payload.contentType) : undefined;
+@@ -464,7 +441,7 @@ async function buildWebFetchPayload(params: {
+   );
+ 
+   return {
+-    url,
++    url: params.requestedUrl,
+     finalUrl,
+     ...(boundedContentType ? { contentType: boundedContentType } : {}),
+     status,
+@@ -479,7 +456,7 @@ async function buildWebFetchPayload(params: {
+     },
+     truncated: wrapped.truncated || metadataTruncated,
+     length: wrapped.length,
+-    rawLength: providerRawLength,
++    rawLength,
+     ...(wrapped.spill ? { spill: wrapped.spill } : {}),
+     fetchedAt,
+     tookMs: resolveOptionalIntegerOption(payload.tookMs, { min: 0 }) ?? params.tookMs,
+@@ -623,6 +600,7 @@ export function createWebFetchTool(options?: {
+           const start = Date.now();
+           async function fetchProviderPayload(
+             urlToFetch: string,
++            supplementalText?: string,
+           ): Promise<Record<string, unknown> | null> {
+             const tookMs = Date.now() - start;
+             const providerFallback = await resolveProviderFallback();
+@@ -642,10 +620,19 @@ export function createWebFetchTool(options?: {
+               throw error;
+             }
+             throwIfFetchAborted(signal);
++            if (
++              !isRecord(rawPayload) ||
++              typeof rawPayload.text !== "string" ||
++              !/\S/u.test(rawPayload.text)
++            ) {
++              return null;
++            }
+             return await buildWebFetchPayload({
+               providerId: providerFallback.provider.id,
+               payload: rawPayload,
++              supplementalText,
+               requestedUrl: url,
++              fetchedUrl: urlToFetch,
+               extractMode,
+               maxChars: fetchMaxChars,
+               tookMs,
+@@ -731,6 +718,7 @@ export function createWebFetchTool(options?: {
+               : undefined;
+ 
+             let title: string | undefined;
++            let supplementalText: string | undefined;
+             let extractor = "raw";
+             let text = body;
+             if (normalizedContentType === "text/markdown") {
+@@ -755,10 +743,11 @@ export function createWebFetchTool(options?: {
+                 config,
+                 signal: extractionSignal,
+               });
++              supplementalText = extracted?.supplementalText;
+               if (!extracted?.text) {
+                 let payload: Record<string, unknown> | null = null;
+                 try {
+-                  payload = await fetchProviderPayload(finalUrl);
++                  payload = await fetchProviderPayload(finalUrl, supplementalText);
+                 } catch {
+                   throwIfFetchAborted(signal);
+                 }
+@@ -769,14 +758,15 @@ export function createWebFetchTool(options?: {
+                   html: body,
+                   extractMode,
+                 });
+-                if (!basic?.text) {
++                if (basic?.text) {
++                  extracted = { ...basic, extractor: "raw-html" };
++                } else if (!extracted?.supplementalText) {
+                   const providerLabel =
+                     (await resolveProviderFallback())?.provider.label ?? "provider fallback";
+                   throw new Error(
+                     `Web fetch extraction failed: Readability, ${providerLabel}, and basic HTML cleanup returned no content.`,
+                   );
+                 }
+-                extracted = { ...basic, extractor: "raw-html" };
+               }
+               ({ text, title, extractor } = extracted);
+             } else if (
+@@ -812,7 +802,9 @@ export function createWebFetchTool(options?: {
+                 warning: responseTruncatedWarning,
+                 truncated: bodyResult.truncated,
+               },
++              supplementalText,
+               requestedUrl: url,
++              fetchedUrl: finalUrl,
+               extractMode,
+               maxChars: fetchMaxChars,
+               tookMs: Date.now() - start,
+diff --git a/src/canvas/widget-script-syntax.ts b/src/canvas/widget-script-syntax.ts
+index f15176e01a50ae6b8cdc9ed16c0da34ed5e15e4d..ac606b1fa95384e4e54e6507da6d8cb16332c639 100644
+--- a/src/canvas/widget-script-syntax.ts
++++ b/src/canvas/widget-script-syntax.ts
+@@ -1,28 +1,8 @@
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import { getLineInfo } from "acorn";
+-import { decodeHTMLAttribute } from "entities";
++import { classifyHtmlScriptType } from "../shared/html-script-type.js";
+ import { validateWidgetScript } from "./widget-script-validation.js";
+ 
+-/** JavaScript MIME type essences per https://mimesniff.spec.whatwg.org/#javascript-mime-type. */
+-const JAVASCRIPT_MIME_ESSENCES = new Set([
+-  "application/ecmascript",
+-  "application/javascript",
+-  "application/x-ecmascript",
+-  "application/x-javascript",
+-  "text/ecmascript",
+-  "text/javascript",
+-  "text/javascript1.0",
+-  "text/javascript1.1",
+-  "text/javascript1.2",
+-  "text/javascript1.3",
+-  "text/javascript1.4",
+-  "text/javascript1.5",
+-  "text/jscript",
+-  "text/livescript",
+-  "text/x-ecmascript",
+-  "text/x-javascript",
+-]);
+-
+ function scriptSourceType(attributes: string): "script" | "module" | undefined {
+   let type: string | undefined;
+   const attributePattern = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+@@ -32,15 +12,10 @@ function scriptSourceType(attributes: string): "script" | "module" | undefined {
+       return undefined;
+     }
+     if (name === "type") {
+-      type ??= decodeHTMLAttribute(attribute[2] ?? attribute[3] ?? attribute[4] ?? "")
+-        .trim()
+-        .toLowerCase();
++      type ??= attribute[2] ?? attribute[3] ?? attribute[4] ?? "";
+     }
+   }
+-  if (type === "module") {
+-    return "module";
+-  }
+-  return !type || JAVASCRIPT_MIME_ESSENCES.has(type) ? "script" : undefined;
++  return classifyHtmlScriptType(type);
+ }
+ 
+ /** Finds a tag's closing bracket without interpreting quoted attribute values as markup. */
+diff --git a/src/plugins/web-content-extractor-types.ts b/src/plugins/web-content-extractor-types.ts
+index 31914161f8ed879f56faec7abbcf7b8dde60598b..f5ea6b871cab0f5557190f45e8af7aef011b6954 100644
+--- a/src/plugins/web-content-extractor-types.ts
++++ b/src/plugins/web-content-extractor-types.ts
+@@ -12,6 +12,8 @@ export type WebContentExtractionRequest = {
+ export type WebContentExtractionResult = {
+   text: string;
+   title?: string;
++  /** Direct page evidence that can accompany text from another extractor or fallback. */
++  supplementalText?: string;
+ };
+ 
+ /** Web content extractor plugin contract. */
+diff --git a/src/shared/html-script-type.ts b/src/shared/html-script-type.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dafa56b6ee46c348fc4d2ee683371a9dbdf806bc
+--- /dev/null
++++ b/src/shared/html-script-type.ts
+@@ -0,0 +1,29 @@
++import { decodeHTMLAttribute } from "entities";
++
++/** JavaScript MIME type essences per https://mimesniff.spec.whatwg.org/#javascript-mime-type. */
++const JAVASCRIPT_MIME_ESSENCES = new Set([
++  "application/ecmascript",
++  "application/javascript",
++  "application/x-ecmascript",
++  "application/x-javascript",
++  "text/ecmascript",
++  "text/javascript",
++  "text/javascript1.0",
++  "text/javascript1.1",
++  "text/javascript1.2",
++  "text/javascript1.3",
++  "text/javascript1.4",
++  "text/javascript1.5",
++  "text/jscript",
++  "text/livescript",
++  "text/x-ecmascript",
++  "text/x-javascript",
++]);
++
++export function classifyHtmlScriptType(rawType?: string): "script" | "module" | undefined {
++  const type = rawType ? decodeHTMLAttribute(rawType).trim().toLowerCase() : "";
++  if (type === "module") {
++    return "module";
++  }
++  return !type || JAVASCRIPT_MIME_ESSENCES.has(type) ? "script" : undefined;
++}
+diff --git a/src/web-fetch/content-extractors.runtime.test.ts b/src/web-fetch/content-extractors.runtime.test.ts
+index 57f8f098420cd37e7c4fb1c569140f203ff926dc..4682f0108827967b598de4afe91e910a73dc929f 100644
+--- a/src/web-fetch/content-extractors.runtime.test.ts
++++ b/src/web-fetch/content-extractors.runtime.test.ts
+@@ -56,6 +56,32 @@ describe("extractReadableContent", () => {
+     });
+   });
+ 
++  it("retains a partial source result while giving subsequent text extractors their turn", async () => {
++    const photo = {
++      title: "Gallery",
++      text: "",
++      supplementalText: "Declared product photo: https://example.com/lamp.jpg",
++    };
++    const first = createExtractor("media", async () => photo);
++    resolvePluginWebContentExtractorsMock.mockReturnValue([first]);
++    await expect(extractReadableContent(request)).resolves.toEqual({
++      ...photo,
++      extractor: "media",
++    });
++    resolvePluginWebContentExtractorsMock.mockReturnValue([
++      first,
++      createExtractor("article", async () => ({
++        text: "Description",
++        supplementalText: undefined,
++      })),
++    ]);
++    await expect(extractReadableContent(request)).resolves.toEqual({
++      text: "Description",
++      supplementalText: photo.supplementalText,
++      extractor: "article",
++    });
++  });
++
+   it("returns null when extractor loading throws", async () => {
+     resolvePluginWebContentExtractorsMock.mockImplementation(() => {
+       throw new Error("loader boom");
+diff --git a/src/web-fetch/content-extractors.runtime.ts b/src/web-fetch/content-extractors.runtime.ts
+index ef49f810884e4fc1bf85eb984ce021d231200694..cf6fe87c4bcdcfad01e774213101442024462028 100644
+--- a/src/web-fetch/content-extractors.runtime.ts
++++ b/src/web-fetch/content-extractors.runtime.ts
+@@ -22,6 +22,7 @@ export async function extractReadableContent(params: {
+     return null;
+   }
+ 
++  let partial: (WebContentExtractionResult & { extractor: string }) | undefined;
+   for (const extractor of extractors) {
+     let result: WebContentExtractionResult | null | undefined;
+     try {
+@@ -45,9 +46,15 @@ export async function extractReadableContent(params: {
+     if (result?.text) {
+       return {
+         ...result,
++        ...(partial && !result.supplementalText
++          ? { supplementalText: partial.supplementalText }
++          : {}),
+         extractor: extractor.id,
+       };
+     }
++    if (!partial && result?.supplementalText) {
++      partial = { ...result, extractor: extractor.id };
++    }
+   }
+-  return null;
++  return partial ?? null;
+ }
