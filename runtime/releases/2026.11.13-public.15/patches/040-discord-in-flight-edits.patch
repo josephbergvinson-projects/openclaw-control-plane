@@ -1,0 +1,1040 @@
+diff --git a/extensions/discord/src/active-turn-thread-route.ts b/extensions/discord/src/active-turn-thread-route.ts
+index 03f2259bbbc3e6791c6a1140d50b1de64d3257ce..fe253eeb11703d750c08cefea9416a87abf26050 100644
+--- a/extensions/discord/src/active-turn-thread-route.ts
++++ b/extensions/discord/src/active-turn-thread-route.ts
+@@ -1,5 +1,15 @@
++import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
+ import { normalizeOptionalString as normalizeId } from "openclaw/plugin-sdk/string-coerce-runtime";
++import { getChannelMessage } from "./internal/api.messages.js";
++import type { Client, GatewayDispatchEvents, ListenerDataByEvent } from "./internal/discord.js";
++import type { DiscordMessagePreflightContext } from "./monitor/message-handler.preflight.types.js";
++import {
++  createDiscordSourceMessageRevisions,
++  type DiscordSourceMessageRevisions,
++} from "./monitor/source-message-revisions.js";
++
+ type ActiveDiscordTurnThreadRoute = {
++  sourceRevisions?: DiscordSourceMessageRevisions;
+   accountId?: string;
+   sourceChannelId: string;
+   sourceMessageId: string;
+@@ -30,6 +40,95 @@ export function beginDiscordActiveTurnThreadRoute(
+   };
+ }
+ 
++/** Preserve a source route until either foreground delivery or its queued successor settles. */
++export function bindDiscordActiveMessageRoute(
++  ctx: DiscordMessagePreflightContext,
++  sessionKey: string | undefined,
++  beforeFinal: () => boolean,
++  callbacks: Pick<ActiveDiscordTurnThreadRoute, "onThreadAdopted" | "onThreadReplyDelivered">,
++) {
++  const sourceRevisions = createDiscordSourceMessageRevisions(ctx, beforeFinal);
++  const begin = () =>
++    beginDiscordActiveTurnThreadRoute(sessionKey, {
++      ...callbacks,
++      sourceRevisions,
++      accountId: ctx.accountId,
++      sourceChannelId: ctx.messageChannelId,
++      sourceMessageId: ctx.canonicalMessageId ?? ctx.message.id,
++      onThreadAdoptionError: (error) =>
++        logVerbose(
++          `discord: failed to move active progress into adopted thread (${String(error)})`,
++        ),
++    });
++  const close = begin();
++  return {
++    close,
++    bindRevision: sourceRevisions?.bind,
++    queued: {
++      begin() {
++        close();
++        return begin();
++      },
++    },
++  };
++}
++
++/** Discord snowflakes identify the source; the account, live client and original author authorize it. */
++export async function notifyDiscordSourceMessageUpdated(
++  accountId: string,
++  client: Client,
++  update: ListenerDataByEvent[GatewayDispatchEvents.MessageUpdate],
++): Promise<void> {
++  if (
++    update.author?.bot ||
++    update.author?.system ||
++    update.webhook_id ||
++    typeof update.content !== "string" ||
++    !update.content.trim() ||
++    !update.edited_timestamp
++  ) {
++    return;
++  }
++  const editedAt = Date.parse(update.edited_timestamp);
++  if (!Number.isFinite(editedAt)) {
++    return;
++  }
++  for (const routes of activeRoutes.values()) {
++    for (const route of routes) {
++      const revisions = route.sourceRevisions;
++      if (
++        revisions &&
++        route.accountId === accountId &&
++        route.sourceChannelId === update.channel_id &&
++        route.sourceMessageId === update.id &&
++        revisions.client === client &&
++        (!update.author || revisions.authorId === update.author.id) &&
++        (!update.guild_id || revisions.guildId === update.guild_id)
++      ) {
++        if (!update.author) {
++          // Discord may omit unchanged fields. Authenticate the same current revision before use.
++          const current = await getChannelMessage(client.rest, update.channel_id, update.id);
++          if (
++            current.id !== update.id ||
++            current.channel_id !== route.sourceChannelId ||
++            current.author.id !== revisions.authorId ||
++            current.author.bot ||
++            current.author.system ||
++            current.webhook_id ||
++            current.content !== update.content ||
++            current.edited_timestamp !== update.edited_timestamp ||
++            !routes.has(route)
++          ) {
++            return;
++          }
++        }
++        await revisions.receive(update.content, editedAt, () => routes.has(route));
++        return;
++      }
++    }
++  }
++}
++
+ export async function notifyDiscordActiveTurnThreadCreated(params: {
+   sessionKey?: string | null;
+   accountId?: string | null;
+diff --git a/extensions/discord/src/internal/listeners.ts b/extensions/discord/src/internal/listeners.ts
+index d403f9d9cdeb67d50638bc6f3045a4ef0e4bd0e7..c5e92437888a2122bb4c8d9eab63c83d98ed9110 100644
+--- a/extensions/discord/src/internal/listeners.ts
++++ b/extensions/discord/src/internal/listeners.ts
+@@ -8,6 +8,7 @@ import {
+   type GatewayGuildCreateDispatchData,
+   type GatewayGuildDeleteDispatchData,
+   type GatewayMessageCreateDispatchData,
++  type GatewayMessageUpdateDispatchData,
+   type GatewayPresenceUpdateDispatchData,
+   type GatewayThreadDeleteDispatchData,
+   type GatewayThreadUpdateDispatchData,
+@@ -48,6 +49,7 @@ export type ListenerDataByEvent = {
+   [GatewayDispatchEvents.GuildCreate]: GatewayGuildCreateDispatchData | APIUnavailableGuild;
+   [GatewayDispatchEvents.GuildDelete]: GatewayGuildDeleteDispatchData;
+   [GatewayDispatchEvents.MessageCreate]: GatewayMessageCreateDispatchData;
++  [GatewayDispatchEvents.MessageUpdate]: GatewayMessageUpdateDispatchData;
+   [GatewayDispatchEvents.InteractionCreate]: APIInteraction;
+   [GatewayDispatchEvents.MessageReactionAdd]: DiscordReactionDispatchData;
+   [GatewayDispatchEvents.MessageReactionRemove]: DiscordReactionDispatchData;
+diff --git a/extensions/discord/src/monitor/listeners.ts b/extensions/discord/src/monitor/listeners.ts
+index 738ad9366d66dd7c01ce09758a4665a43299ddb6..a34f440a24e499f2384030b6855f0862431ad19e 100644
+--- a/extensions/discord/src/monitor/listeners.ts
++++ b/extensions/discord/src/monitor/listeners.ts
+@@ -4,6 +4,7 @@ import { enqueueKeyedTask } from "openclaw/plugin-sdk/keyed-async-queue";
+ import type { PluginStateKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
+ import { resolveAgentRoute } from "openclaw/plugin-sdk/routing";
+ import { danger } from "openclaw/plugin-sdk/runtime-env";
++import { notifyDiscordSourceMessageUpdated } from "../active-turn-thread-route.js";
+ import {
+   type Client,
+   GatewayDispatchEvents,
+@@ -84,6 +85,21 @@ export class DiscordMessageListener {
+   }
+ }
+ 
++export class DiscordMessageUpdateListener {
++  readonly type = GatewayDispatchEvents.MessageUpdate;
++  constructor(
++    private accountId: string,
++    private logger: Pick<Logger, "debug">,
++  ) {}
++
++  handle(update: ListenerDataByEvent[GatewayDispatchEvents.MessageUpdate], client: Client) {
++    // The model may be in a tool call. Keep receiving gateway traffic during steering.
++    void notifyDiscordSourceMessageUpdated(this.accountId, client, update).catch(() =>
++      this.logger.debug("discord: active source edit could not be admitted"),
++    );
++  }
++}
++
+ export class DiscordInteractionListener {
+   readonly type = GatewayDispatchEvents.InteractionCreate;
+   constructor(
+diff --git a/extensions/discord/src/monitor/message-handler.process.ack.test.ts b/extensions/discord/src/monitor/message-handler.process.ack.test.ts
+index a31f665db2be82baf1daec3247e341628e0cd701..33d883a34691daeb25721e5356f40f45c23e1b37 100644
+--- a/extensions/discord/src/monitor/message-handler.process.ack.test.ts
++++ b/extensions/discord/src/monitor/message-handler.process.ack.test.ts
+@@ -7,6 +7,7 @@ import * as replyTesting from "openclaw/plugin-sdk/reply-payload-testing";
+ import * as replyRuntime from "openclaw/plugin-sdk/reply-runtime";
+ import { useAutoCleanupTempDirTracker } from "openclaw/plugin-sdk/test-env";
+ import { expect, it, vi, afterEach } from "vitest";
++import { DiscordMessageUpdateListener } from "./listeners.js";
+ import * as h from "./message-handler.process.test-harness.js";
+ import {
+   expectReactAckCallAt,
+@@ -524,3 +525,46 @@ it.each([false, true])("binds group-thread delivery (warning=%s)", async (warnin
+   }
+   expect(h.createDiscordDraftStream).not.toHaveBeenCalled();
+ });
++
++it("receives an edited request during the original dispatch and delivers one corrected final", async () => {
++  const ctx = await h.createAutomaticSourceDeliveryContext(
++    {
++      ...h.createDirectMessageContextOverrides(),
++      inboundEventKind: "user_request",
++      message: { ...message("1001", "I need on-chain hashes"), timestamp: "2026-11-29T22:43:16Z" },
++      messageText: "I need on-chain hashes",
++      baseText: "I need on-chain hashes",
++    },
++    { disableStatusReactions: true },
++  );
++  const listening = createDeferred<void>();
++  const correction = createDeferred<string>();
++  dispatch.mockImplementationOnce(async (params) => {
++    params?.replyOptions?.onSourceMessageRevisionReady?.(async (revision) => {
++      revision.assertCurrent();
++      correction.resolve(revision.text);
++      return true;
++    });
++    listening.resolve();
++    return sendFinal(params, { text: await correction.promise });
++  });
++  const turn = h.runProcessDiscordMessage(ctx);
++  await listening.promise;
++  expect(deliver).not.toHaveBeenCalled();
++  const listener = new DiscordMessageUpdateListener(ctx.accountId, { debug: vi.fn() });
++  const event = {
++    id: ctx.message.id,
++    channel_id: ctx.messageChannelId,
++    author: { id: ctx.author.id },
++    edited_timestamp: "2026-11-29T22:43:26.275Z",
++    content: "I need transaction IDs",
++  } as Parameters<typeof listener.handle>[0];
++  listener.handle(event, ctx.client);
++  await turn;
++  listener.handle(event, ctx.client);
++  expect(dispatch).toHaveBeenCalledTimes(1);
++  expect(deliver).toHaveBeenCalledTimes(1);
++  expect(deliver).toHaveBeenCalledWith(
++    expect.objectContaining({ replies: [expect.objectContaining({ text: event.content })] }),
++  );
++});
+diff --git a/extensions/discord/src/monitor/message-handler.process.ts b/extensions/discord/src/monitor/message-handler.process.ts
+index 5478aefdc9c459d17e6b0b32442ef0dd3e28b32a..44bb67c6c52a008af76731433406a1e4996cfd7d 100644
+--- a/extensions/discord/src/monitor/message-handler.process.ts
++++ b/extensions/discord/src/monitor/message-handler.process.ts
+@@ -24,7 +24,7 @@ import type {
+ } from "openclaw/plugin-sdk/reply-runtime";
+ import { danger, logVerbose, sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
+ import { getSessionEntryAsync, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
+-import { beginDiscordActiveTurnThreadRoute } from "../active-turn-thread-route.js";
++import { bindDiscordActiveMessageRoute } from "../active-turn-thread-route.js";
+ import { chunkDiscordTextWithMode } from "../chunk.js";
+ import { discordTextHasBroadcastMention } from "../mentions.js";
+ import { buildDiscordMessageProcessContext } from "./message-handler.context.js";
+@@ -177,11 +177,16 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+     feedbackRest: reactions.feedbackRest,
+     deliveryRest: reactions.deliveryRest,
+   });
+-  const beginActiveThreadRoute = () =>
+-    beginDiscordActiveTurnThreadRoute(ctxPayload.SessionKey, {
+-      accountId,
+-      sourceChannelId: messageChannelId,
+-      sourceMessageId: ctx.canonicalMessageId ?? message.id,
++  const { lifecycle } = draftPreview;
++  const activeRoute = bindDiscordActiveMessageRoute(
++    ctx,
++    ctxPayload.SessionKey,
++    () =>
++      !lifecycle.finalStarted &&
++      !lifecycle.finalSucceeded &&
++      !lifecycle.previewFinalized &&
++      !threadReplyDelivered,
++    {
+       onThreadAdopted: async (threadId) => {
+         // Route identity must change before migration so a successful thread
+         // reply remains current-source even when moving the draft later fails.
+@@ -192,14 +197,8 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+       onThreadReplyDelivered: () => {
+         threadReplyDelivered = true;
+       },
+-      onThreadAdoptionError: (error) => {
+-        logVerbose(
+-          `discord: failed to move active progress into adopted thread (${String(error)})`,
+-        );
+-      },
+-    });
+-  const endActiveThreadRoute = beginActiveThreadRoute();
+-  const { lifecycle } = draftPreview;
++    },
++  );
+   const hasCompletedFinalReply = () => lifecycle.finalSucceeded || lifecycle.previewFinalized;
+   const observeFinalDelivery = async () => {
+     if (lifecycle.finalSucceeded) {
+@@ -640,6 +639,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+           },
+       replyOptions: {
+         groupThreadReplyFormatter: formatDiscordGroupThreadReply,
++        onSourceMessageRevisionReady: activeRoute.bindRevision,
+         ...(turnAdoptionLifecycle ? bindIngressLifecycleToReplyOptions(turnAdoptionLifecycle) : {}),
+         abortSignal,
+         skillFilter: ctx.channelConfig?.skills,
+@@ -649,13 +649,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+         // needs a fresh owner so its eventual delivery clears room history.
+         queuedDeliveryCorrelations: [
+           ...(isRoomEvent ? [{ begin: beginQueuedDeliveryCorrelation }] : []),
+-          {
+-            begin: () => {
+-              // Transfer the route before queued execution, even if dispatch is still closing.
+-              endActiveThreadRoute();
+-              return beginActiveThreadRoute();
+-            },
+-          },
++          activeRoute.queued,
+         ],
+         suppressTyping: isRoomEvent ? true : undefined,
+         allowProgressCallbacksWhenSourceDeliverySuppressed:
+@@ -715,7 +709,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+     }
+     throw err;
+   } finally {
+-    endActiveThreadRoute();
++    activeRoute.close();
+     endDeliveryCorrelation();
+     dispatchError ||= readAgentRunTerminalOutcome(dispatchResult) === "failed";
+     const finalReceipt = dispatchResult?.settledReceipt?.counts.final;
+diff --git a/extensions/discord/src/monitor/provider.startup.ts b/extensions/discord/src/monitor/provider.startup.ts
+index ec7000731cf1d04933ddf7ce8ad96cb6d9f1bed2..6830f103e4d448f5bf1d4e896c22f723fc5a7aa7 100644
+--- a/extensions/discord/src/monitor/provider.startup.ts
++++ b/extensions/discord/src/monitor/provider.startup.ts
+@@ -26,6 +26,7 @@ import { createDiscordGatewaySupervisor } from "./gateway-supervisor.js";
+ import { DiscordGuildJoinIntroductionListener } from "./listeners.guild-join.js";
+ import {
+   DiscordMessageListener,
++  DiscordMessageUpdateListener,
+   DiscordPresenceGuildCreateListener,
+   DiscordPresenceGuildDeleteListener,
+   DiscordInteractionListener,
+@@ -200,6 +201,7 @@ export function registerDiscordMonitorListeners(params: {
+   register(
+     new DiscordInteractionListener(params.logger, params.trackInboundEvent),
+     new DiscordMessageListener(params.messageHandler, params.logger, params.trackInboundEvent),
++    new DiscordMessageUpdateListener(params.accountId, params.logger),
+   );
+   const listenerOptions = {
+     readPolicy: params.readPolicy,
+diff --git a/extensions/discord/src/monitor/source-message-revisions.test.ts b/extensions/discord/src/monitor/source-message-revisions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..94765e7cc722d4f30c2f5a5e01681a9b37b6f47c
+--- /dev/null
++++ b/extensions/discord/src/monitor/source-message-revisions.test.ts
+@@ -0,0 +1,152 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import {
++  beginDiscordActiveTurnThreadRoute,
++  notifyDiscordSourceMessageUpdated,
++} from "../active-turn-thread-route.js";
++import { getChannelMessage } from "../internal/api.messages.js";
++import type { GatewayDispatchEvents, ListenerDataByEvent } from "../internal/discord.js";
++import { canViewDiscordGuildChannel } from "../send.permissions.js";
++import { createBaseDiscordMessageContext } from "./message-handler.test-harness.js";
++import { createDiscordSourceMessageRevisions } from "./source-message-revisions.js";
++vi.mock("../internal/api.messages.js", async (original) => ({
++  ...(await original<typeof import("../internal/api.messages.js")>()),
++  getChannelMessage: vi.fn(),
++}));
++vi.mock("../send.permissions.js", () => ({ canViewDiscordGuildChannel: vi.fn() }));
++
++const cleanup: Array<() => void> = [];
++afterEach(() => {
++  cleanup.splice(0).forEach((close) => close());
++  vi.clearAllMocks();
++});
++type Update = ListenerDataByEvent[GatewayDispatchEvents.MessageUpdate];
++async function open() {
++  let active = true,
++    policy = true;
++  const client = { fetchMember: vi.fn(async () => ({ roles: ["reader"] })), rest: {} };
++  const ctx = await createBaseDiscordMessageContext({
++    accountId: "personal",
++    messageChannelId: "channel",
++    data: { guild_id: "guild" },
++    author: { id: "human" },
++    sender: { id: "human", isPluralKit: false },
++    memberRoleIds: ["reader"],
++    message: {
++      id: "message",
++      content: "I need on-chain hashes",
++      timestamp: "2026-11-29T22:43:16.000Z",
++    },
++    client,
++    inboundEventKind: "user_request",
++    isPolicyCurrent: () => policy,
++  });
++  const revisions = createDiscordSourceMessageRevisions(ctx, () => active)!;
++  const close = beginDiscordActiveTurnThreadRoute("session", {
++    accountId: "personal",
++    sourceChannelId: "channel",
++    sourceMessageId: "message",
++    onThreadAdopted() {},
++    sourceRevisions: revisions,
++  });
++  cleanup.push(close);
++  vi.mocked(canViewDiscordGuildChannel).mockResolvedValue(true);
++  const edit = (overrides: Partial<Update> = {}, account = "personal") =>
++    notifyDiscordSourceMessageUpdated(account, ctx.client, {
++      id: "message",
++      channel_id: "channel",
++      guild_id: "guild",
++      author: { id: "human" } as Update["author"],
++      edited_timestamp: "2026-11-29T22:43:26.275Z",
++      content: "I need transaction IDs",
++      ...overrides,
++    } as Update);
++  return {
++    edit,
++    close,
++    revisions,
++    client,
++    finish: () => {
++      active = false;
++    },
++    changePolicy: () => {
++      policy = false;
++    },
++  };
++}
++
++describe("Discord MESSAGE_UPDATE for the active original", () => {
++  it("uses the running source once before its separate final, including an early edit before the backend attaches", async () => {
++    const { edit, finish, revisions } = await open();
++    const seen: string[] = [];
++    await edit();
++    const delivered = Promise.withResolvers<void>();
++    revisions.bind(async ({ text, assertCurrent }) => {
++      assertCurrent();
++      seen.push(text);
++      delivered.resolve();
++      return true;
++    });
++    await delivered.promise;
++    await edit();
++    finish();
++    await edit({ content: "late", edited_timestamp: "2026-11-29T22:44:00Z" });
++    seen.push("final");
++    expect(seen).toEqual(["I need transaction IDs", "final"]);
++  });
++  it("ignores wrong sender, account, guild, channel, source, stale edit, metadata, duplicate content and bot updates", async () => {
++    const { edit, revisions, client } = await open();
++    const handler = vi.fn(async () => true);
++    revisions.bind(handler);
++    for (const change of [
++      { id: "other" },
++      { channel_id: "other" },
++      { guild_id: "other" },
++      { author: { id: "other" } },
++      { author: { id: "human", bot: true } },
++
++      { webhook_id: "webhook" },
++      { content: undefined },
++      { edited_timestamp: null },
++      { edited_timestamp: "2026-11-29T22:43:15Z" },
++      { content: "I need on-chain hashes" },
++    ])
++      await edit(change as Partial<Update>);
++    await edit({}, "company");
++    expect(handler).not.toHaveBeenCalled();
++    expect(client.fetchMember).not.toHaveBeenCalled();
++  });
++  it.each(["verified", "superseded", "different human"] as const)(
++    "handles a partial author payload with a %s Discord readback",
++    async (state) => {
++      const { edit, revisions } = await open();
++      const handler = vi.fn(async () => true);
++      revisions.bind(handler);
++      vi.mocked(getChannelMessage).mockResolvedValueOnce({
++        id: "message",
++        channel_id: "channel",
++        author: { id: state === "different human" ? "other" : "human" },
++        content: "I need transaction IDs",
++        edited_timestamp:
++          state === "superseded" ? "2026-11-29T22:43:27Z" : "2026-11-29T22:43:26.275Z",
++      } as Awaited<ReturnType<typeof getChannelMessage>>);
++      await edit({ author: undefined });
++      expect(handler).toHaveBeenCalledTimes(state === "verified" ? 1 : 0);
++    },
++  );
++  it.each(["permission", "policy", "retired"] as const)(
++    "rejects changed %s during the membership check",
++    async (caseName) => {
++      const { edit, revisions, close, changePolicy } = await open();
++      const handler = vi.fn(async () => true);
++      revisions.bind(handler);
++      vi.mocked(canViewDiscordGuildChannel).mockImplementationOnce(async () => {
++        if (caseName === "policy") changePolicy();
++        if (caseName === "retired") close();
++        return caseName !== "permission";
++      });
++
++      await edit();
++      expect(handler).not.toHaveBeenCalled();
++    },
++  );
++});
+diff --git a/extensions/discord/src/monitor/source-message-revisions.ts b/extensions/discord/src/monitor/source-message-revisions.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d59acce2b5baadea9e000bd38e94e64fea0e8f2d
+--- /dev/null
++++ b/extensions/discord/src/monitor/source-message-revisions.ts
+@@ -0,0 +1,112 @@
++import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
++import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
++import { canViewDiscordGuildChannel } from "../send.permissions.js";
++import type { DiscordMessagePreflightContext } from "./message-handler.preflight.types.js";
++import { resolveDiscordWebhookId } from "./sender-identity.js";
++
++type Ready = NonNullable<GetReplyOptions["onSourceMessageRevisionReady"]>;
++export type DiscordSourceMessageRevisions = NonNullable<
++  ReturnType<typeof createDiscordSourceMessageRevisions>
++>;
++
++export function createDiscordSourceMessageRevisions(
++  ctx: DiscordMessagePreflightContext,
++  beforeFinal: () => boolean,
++) {
++  const { author, client, data, message } = ctx;
++  if (
++    ctx.inboundEventKind !== "user_request" ||
++    !author?.id ||
++    author.bot ||
++    ctx.sender.isPluralKit ||
++    resolveDiscordWebhookId(message) ||
++    (ctx.sourceMessageIds?.length ?? 0) > 1 ||
++    (ctx.canonicalMessageId && ctx.canonicalMessageId !== message.id)
++  ) {
++    return undefined;
++  }
++  const guildId = data.guild_id;
++  const originalRoleIds = new Set(ctx.memberRoleIds);
++  let text = message.content;
++  let lastEditAt =
++    Date.parse(
++      (!message.partial && message.rawData?.edited_timestamp) || message.timestamp || "",
++    ) || 0;
++  let currentTextEditAt = lastEditAt;
++  let revise: Parameters<Ready>[0] | undefined;
++  let pending: (() => Promise<void>) | undefined;
++  let delivery = Promise.resolve();
++  const flush = () => {
++    if (revise && pending) {
++      const action = pending;
++      pending = undefined;
++      delivery = delivery.then(action).catch(() => {
++        logVerbose("discord: active source edit was refused");
++      });
++    }
++    return delivery;
++  };
++  return {
++    client,
++    guildId,
++    authorId: author.id,
++    bind(handler: Parameters<Ready>[0]) {
++      revise = handler;
++      void flush();
++    },
++    receive(content: string, editedAt: number, ownsRoute: () => boolean) {
++      if (
++        editedAt <= lastEditAt ||
++        !beforeFinal() ||
++        !ownsRoute() ||
++        ctx.isPolicyCurrent?.() === false ||
++        ctx.abortSignal?.aborted
++      ) {
++        return Promise.resolve();
++      }
++      lastEditAt = editedAt;
++      if (content === text) {
++        return Promise.resolve();
++      }
++      text = content;
++      currentTextEditAt = editedAt;
++      const assertCurrent = () => {
++        if (
++          !ownsRoute() ||
++          !beforeFinal() ||
++          ctx.abortSignal?.aborted ||
++          ctx.isPolicyCurrent?.() === false ||
++          currentTextEditAt !== editedAt
++        ) {
++          throw new Error("Discord source revision is no longer current");
++        }
++      };
++      pending = async () => {
++        assertCurrent();
++        if (guildId) {
++          const canView = await canViewDiscordGuildChannel(
++            guildId,
++            ctx.messageChannelId,
++            author.id,
++            {
++              cfg: ctx.cfg,
++              accountId: ctx.accountId,
++              rest: client.rest,
++              signal: ctx.abortSignal,
++            },
++            originalRoleIds,
++          );
++          if (!canView) {
++            return;
++          }
++        }
++        assertCurrent();
++        const accepted = await revise?.({ text: content, editedAt, assertCurrent });
++        if (!accepted) {
++          logVerbose("discord: the active turn could not accept the source edit");
++        }
++      };
++      return flush();
++    },
++  };
++}
+diff --git a/extensions/discord/src/send.permissions.ts b/extensions/discord/src/send.permissions.ts
+index 1f2a0b8e4d8a86a7493c75c657fa4fbd60ab40de..92d57aeda4ff0f457333c294021034b843f14e48 100644
+--- a/extensions/discord/src/send.permissions.ts
++++ b/extensions/discord/src/send.permissions.ts
+@@ -166,6 +166,7 @@ async function checkMemberChannelPermissions(
+     channel: APIChannel,
+     rest: RequestClient,
+   ) => boolean | Promise<boolean>,
++  expectedMemberRoles?: ReadonlySet<string>,
+ ): Promise<boolean> {
+   const rest = resolveDiscordRest(opts);
+   try {
+@@ -178,6 +179,13 @@ async function checkMemberChannelPermissions(
+       getGuild(rest, guildId),
+       getGuildMember(rest, guildId, userId),
+     ]);
++    if (
++      expectedMemberRoles &&
++      (expectedMemberRoles.size !== member.roles.length ||
++        member.roles.some((id) => !expectedMemberRoles.has(id)))
++    ) {
++      return false;
++    }
+     if (guild.owner_id === userId) {
+       return true;
+     }
+@@ -223,6 +231,7 @@ export async function canViewDiscordGuildChannel(
+   channelId: string,
+   userId: string,
+   opts: DiscordReactOpts,
++  expectedMemberRoles?: ReadonlySet<string>,
+ ): Promise<boolean> {
+   return checkMemberChannelPermissions(
+     guildId,
+@@ -230,6 +239,7 @@ export async function canViewDiscordGuildChannel(
+     userId,
+     opts,
+     (permissions, channel, rest) => canViewChannel(permissions, channel, rest, userId),
++    expectedMemberRoles,
+   );
+ }
+ 
+diff --git a/extensions/discord/src/send.sends-basic-channel-messages.test.ts b/extensions/discord/src/send.sends-basic-channel-messages.test.ts
+index 6a2b8a7b1836488892b7b6e856cd5f11a37bbf5c..5b32605cb549e28c85581a9045ae65acea15d4e9 100644
+--- a/extensions/discord/src/send.sends-basic-channel-messages.test.ts
++++ b/extensions/discord/src/send.sends-basic-channel-messages.test.ts
+@@ -763,6 +763,30 @@ it.each([
+   }
+ });
+ 
++it.each([
++  [["reader"], true],
++  [["former-role"], false],
++  [[], false],
++] as const)(
++  "checks the original role set %j against the same membership used for channel visibility",
++  async (expected, allowed) => {
++    const { rest, getMock } = permissionFixture({
++      roles: ["reader"],
++      permissions: PermissionFlagsBits.ViewChannel,
++    });
++    await expect(
++      canViewDiscordGuildChannel(
++        "guild1",
++        "chan1",
++        "user1",
++        clientOptions(rest),
++        new Set<string>(expected),
++      ),
++    ).resolves.toBe(allowed);
++    expect(getMock).toHaveBeenCalledTimes(3);
++  },
++);
++
+ it("fails closed when the channel belongs to a different guild", async () => {
+   const { rest, getMock } = makeDiscordRest();
+   getMock.mockResolvedValueOnce({ id: "chan1", guild_id: "guild2", permission_overwrites: [] });
+diff --git a/src/auto-reply/reply/agent-runner-execution.ts b/src/auto-reply/reply/agent-runner-execution.ts
+index 5b6bbc49354c7940f92e780bcbaf1c17967b0ecd..a24ebb9e6fda907d7322e1bafc8455c6074c6886 100644
+--- a/src/auto-reply/reply/agent-runner-execution.ts
++++ b/src/auto-reply/reply/agent-runner-execution.ts
+@@ -290,6 +290,10 @@ async function executeAgentTurnInternalLoop(
+       didNotifyAgentRunStart = true;
+       if (params.replyOperation) {
+         markReplyOperationExecutionStarted(params.replyOperation);
++        params.followupRun.bindSourceMessageRevision?.(
++          params.replyOperation,
++          preparedRunAdmission.assertSourceCurrent,
++        );
+       }
+       params.followupRun.run.internalEventExecution?.onStarted(runId);
+       notifyPreparedAgentRunStart(params.opts, {
+diff --git a/src/auto-reply/reply/get-reply-run-execute.ts b/src/auto-reply/reply/get-reply-run-execute.ts
+index a0ec1bf6887cbbf3d3e867307c169d123eb04a4c..1672c19a719cb975fb7c0a84b20ed6105fd0c05c 100644
+--- a/src/auto-reply/reply/get-reply-run-execute.ts
++++ b/src/auto-reply/reply/get-reply-run-execute.ts
+@@ -35,6 +35,7 @@ import { MEDIA_ONLY_USER_TEXT } from "../../sessions/user-turn-media.js";
+ import { readUserTurnRequesterOrigin } from "../../sessions/user-turn-transcript-admission.js";
+ import { resolvePersistedUserTurnText } from "../../sessions/user-turn-transcript.js";
+ import { buildChannelUserTurnSender } from "../../sessions/user-turn-transcript.metadata.js";
++import type { UserTurnTranscriptTarget } from "../../sessions/user-turn-transcript.types.js";
+ import { isReasoningTagProvider } from "../../utils/provider-utils.js";
+ import { bindCommandOwnerAuthority, getCommandOwnerAuthority } from "../command-owner-authority.js";
+ import { getGroupThreadTurn } from "../group-thread-context.js";
+@@ -59,6 +60,7 @@ import { resolveReplySteeringIntent } from "./reply-steering-intent.js";
+ import { resolveReplyToMode } from "./reply-threading.js";
+ import { resolveInboundReplyToolAuthorityOverlay } from "./reply-tool-authority-inbound.js";
+ import { resolveRoutedDeliveryThreadId } from "./routed-delivery-thread.js";
++import { prepareSourceMessageRevision } from "./source-message-revision.js";
+ import {
+   bindSourceReplyDeliveryRuntime,
+   createSourceReplyDeliveryRuntime,
+@@ -340,6 +342,18 @@ export async function executePreparedReplyRun(
+           sender: persistChannelSender ? buildChannelUserTurnSender(sessionCtx) : undefined,
+         }
+       : undefined;
++  const transcriptTarget = (): UserTurnTranscriptTarget => ({
++    sessionId: preparedSessionState.sessionId,
++    sessionKey: sessionKey ?? preparedSessionState.sessionId,
++    sessionEntry: preparedSessionState.sessionEntry,
++    ...(sessionStore ? { sessionStore } : {}),
++    ...(storePath ? { storePath } : {}),
++    agentId,
++    cwd: workspaceDir,
++    config: cfg,
++  });
++  const verifiedDiscordParticipant =
++    readVerifiedDiscordParticipant(ctx) ?? readVerifiedDiscordParticipant(sessionCtx);
+   const userTurnTranscriptRecorder =
+     opts?.userTurnTranscriptRecorder ??
+     (userTurnInput
+@@ -351,16 +365,7 @@ export async function executePreparedReplyRun(
+           // Durable ingress retries the same channel message under a fresh run ID.
+           reclaimCancelledSourceTurn:
+             sourceTurnId && !opts?.internalEventExecution ? true : undefined,
+-          target: () => ({
+-            sessionId: preparedSessionState.sessionId,
+-            sessionKey: sessionKey ?? preparedSessionState.sessionId,
+-            sessionEntry: preparedSessionState.sessionEntry,
+-            ...(sessionStore ? { sessionStore } : {}),
+-            ...(storePath ? { storePath } : {}),
+-            agentId,
+-            cwd: workspaceDir,
+-            config: cfg,
+-          }),
++          target: transcriptTarget,
+           errorContext: "reply user turn transcript",
+           onMessagePersisted: isRoomEvent
+             ? async () =>
+@@ -429,8 +434,23 @@ export async function executePreparedReplyRun(
+     currentInboundEventKind: inboundEventKind,
+     currentInboundAudio: hasInboundAudio(sessionCtx),
+     gatewayLocalUserIngress: getGatewayLocalUserIngress(ctx),
+-    verifiedDiscordParticipant:
+-      readVerifiedDiscordParticipant(ctx) ?? readVerifiedDiscordParticipant(sessionCtx),
++    verifiedDiscordParticipant,
++    bindSourceMessageRevision: prepareSourceMessageRevision({
++      ready: opts?.onSourceMessageRevisionReady,
++      participant: verifiedDiscordParticipant,
++      sourceTurnId,
++      input: userTurnInput,
++      transcriptTarget,
++      resolveCaller: () =>
++        resolveInboundReplyToolAuthorityOverlay({
++          ctx: sessionCtx,
++          sessionEntry: preparedSessionState.sessionEntry,
++          senderIsOwner: command.senderIsOwner,
++          operatorAuthority: opts?.operatorAuthority,
++          toolsAllow: queuedToolsAllow,
++          disableTools: opts?.disableTools === true,
++        }),
++    }),
+     channelAdmissionEvidence:
+       readChannelContextAdmissionEvidence(ctx) ?? readChannelContextAdmissionEvidence(sessionCtx),
+     currentInboundContext,
+diff --git a/src/auto-reply/reply/queue/followup-run-payload.types.ts b/src/auto-reply/reply/queue/followup-run-payload.types.ts
+index 00c40dabb7cde26ca90c33c2078392dd94169ded..0e0e308ec99718e341a4c8c9e2f293d673b27b04 100644
+--- a/src/auto-reply/reply/queue/followup-run-payload.types.ts
++++ b/src/auto-reply/reply/queue/followup-run-payload.types.ts
+@@ -19,6 +19,7 @@ import type { CronCreatorAuthorityRunScope as CronCreatorAuthorityCapability } f
+ import type { GatewayLocalUserIngress } from "../../../gateway/local-user-ingress.js";
+ import type { MediaFact } from "../../../media/media-facts.js";
+ import type { PromptImageOrderEntry } from "../../../media/prompt-image-order.js";
++import type { ReplyOperation } from "../../../sessions/session-controller.contracts.js";
+ import type { UserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.types.js";
+ import type { ExplicitSkillSelection } from "../../../skills/types.js";
+ import type {
+@@ -79,6 +80,8 @@ export type FollowupRunPayload = ReplyCallbackCustodyBinding & {
+   transcriptPrompt?: string;
+   /** Shared lifecycle owner for the current user-turn transcript append. */
+   userTurnTranscriptRecorder?: UserTurnTranscriptRecorder;
++  /** In-process source edits bind only when this exact input gets its own running operation. */
++  bindSourceMessageRevision?: (operation: ReplyOperation, assertSourceCurrent: () => void) => void;
+   currentInboundEventKind?: InboundEventKind;
+   /** Whether the current inbound message contained audio for inbound-only TTS policy. */
+   currentInboundAudio?: boolean;
+diff --git a/src/auto-reply/reply/source-message-revision.test.ts b/src/auto-reply/reply/source-message-revision.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0868952fdf3b6a09931c91c99f90dd22ae04fdec
+--- /dev/null
++++ b/src/auto-reply/reply/source-message-revision.test.ts
+@@ -0,0 +1,135 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { VerifiedDiscordParticipant } from "../../channels/message-access/verified-discord-participant.js";
++import type { GatewayRequestContext } from "../../gateway/server-methods/types.js";
++import { createReplyOperation } from "../../sessions/session-controller.operation.js";
++import { bindSessionControllerSourceTurnId } from "../../sessions/session-controller.source-turn.js";
++import type { PersistedUserTurnMessage } from "../../sessions/user-turn-transcript.types.js";
++import type { GetReplyOptions } from "../get-reply-options.types.js";
++import { prepareSourceMessageRevision } from "./source-message-revision.js";
++
++type Revise = Parameters<NonNullable<GetReplyOptions["onSourceMessageRevisionReady"]>>[0];
++const sessionKey = "agent:main:discord:channel:revision";
++const sourceTurnId = "discord:acct:channel:revision:source";
++const cleanup: Array<() => void> = [];
++afterEach(() => cleanup.splice(0).forEach((close) => close()));
++
++async function start(boundSource = sourceTurnId) {
++  const operation = createReplyOperation({
++    sessionKey,
++    sessionId: "revision",
++    resetTriggered: false,
++  });
++  cleanup.push(() => operation.complete());
++  operation.setPhase("running");
++  bindSessionControllerSourceTurnId(operation, boundSource);
++  const received: { prompt: string; message?: PersistedUserTurnMessage }[] = [];
++  await operation.bindToolAuthoritySnapshotAsync({
++    fingerprint: () => "same-owner",
++    fingerprintAsync: async () => "same-owner",
++    project: () => "same-owner",
++    projectAsync: async () => "same-owner",
++  });
++  await operation.bindToolAuthorityRouteAsync({ provider: "test", model: "test" });
++  operation.attachBackend({
++    kind: "embedded",
++    runId: "physical-edit-run",
++    cancel() {},
++    messageInjectionV2: {
++      version: 2,
++      isAvailable: () => true,
++      async queueMessage(prompt, options, assertCurrent) {
++        assertCurrent();
++        expect(options?.waitForTranscriptCommit).toBe(true);
++        expect(options?.allowPendingUserInputAnswer).toBe(false);
++        received.push({
++          prompt,
++          message: await options?.userTurnTranscriptRecorder?.resolveMessage(),
++        });
++        options?.onQueueAccepted?.(true);
++      },
++    },
++  });
++  const ctx = {
++    MessageSid: "source",
++    OriginatingChannel: "discord" as const,
++    AccountId: "acct",
++    SenderId: "human",
++  };
++  const gateway = {} as GatewayRequestContext;
++  let current = true;
++  VerifiedDiscordParticipant.bind(ctx, {
++    identity: {
++      type: "observation",
++      pluginId: "discord",
++      accountId: "acct",
++      senderKind: "human",
++      id: "human",
++    },
++    binding: { agentId: "main", sessionKey, messageId: "source", inboundEventKind: "user_request" },
++    promptedAt: 1,
++    gatewayContext: gateway,
++    owner: { channelId: "discord", isLive: () => current, resolveGatewayContext: () => gateway },
++    verifiedPrincipal: { channelId: "discord", accountId: "acct", senderId: "human" },
++  });
++  const ready = vi.fn<(revise: Revise) => void>();
++  prepareSourceMessageRevision({
++    ready,
++    participant: VerifiedDiscordParticipant.read(ctx)!,
++    sourceTurnId,
++    input: {
++      text: "old",
++      sender: { id: "human" },
++      transport: { channel: "discord", messageId: "source" },
++    },
++    transcriptTarget: () => ({
++      sessionKey,
++      sessionId: "revision",
++      sessionEntry: undefined,
++      agentId: "main",
++    }),
++    resolveCaller: () => ({
++      senderId: "human",
++      senderIsOwner: false,
++      disableTools: false,
++      traceAuthorized: false,
++    }),
++  })!(operation, () => {});
++  return {
++    operation,
++    received,
++    revise: ready.mock.calls[0]?.[0],
++    revoke: () => {
++      current = false;
++    },
++  };
++}
++
++describe("a revision of the in-flight source", () => {
++  const revision = { text: "I need transaction IDs", editedAt: 1777777777777, assertCurrent() {} };
++  it("steers the corrected text to the same physical backend and preserves its distinct transcript receipt", async () => {
++    const { revise, received } = await start();
++    expect(await revise!(revision)).toBe(true);
++    expect(received).toHaveLength(1);
++    expect(received[0].prompt).toContain(revision.text);
++    expect(received[0].message).toMatchObject({
++      role: "user",
++      content: revision.text,
++      idempotencyKey: `${sourceTurnId}:edit:${revision.editedAt}`,
++      timestamp: revision.editedAt,
++    });
++  });
++  it.each(["finished", "answered", "replaced ingress"] as const)(
++    "discards the edit when the turn is %s",
++    async (state) => {
++      const { revise, received, operation, revoke } = await start();
++      if (state === "finished") operation.complete();
++      if (state === "answered") operation.markSourceReplyDelivered();
++      if (state === "replaced ingress") revoke();
++      expect(await revise!(revision)).toBe(false);
++      expect(received).toEqual([]);
++    },
++  );
++  it("does not expose a revision handler to another source in the same queue", async () => {
++    expect((await start("a different source")).revise).toBeUndefined();
++  });
++});
+diff --git a/src/auto-reply/reply/source-message-revision.ts b/src/auto-reply/reply/source-message-revision.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fccdce61333da8d34c0f6e44378eae12b895d375
+--- /dev/null
++++ b/src/auto-reply/reply/source-message-revision.ts
+@@ -0,0 +1,88 @@
++import type { VerifiedDiscordParticipant } from "../../channels/message-access/verified-discord-participant.js";
++import type {
++  ReplyOperation,
++  ReplyToolAuthorityOverlay,
++} from "../../sessions/session-controller.contracts.js";
++import {
++  getSessionControllerEntryForOperation,
++  isCurrentSessionControllerOperation,
++} from "../../sessions/session-controller.identity.js";
++import { steerSessionControllerOperation } from "../../sessions/session-controller.steer.js";
++import type {
++  UserTurnInput,
++  UserTurnTranscriptTarget,
++} from "../../sessions/user-turn-transcript.types.js";
++import type { GetReplyOptions } from "../get-reply-options.types.js";
++import { createChannelUserTurnTranscriptRecorder } from "./queue/discord-attachment-review.js";
++
++/** A transport edit belongs to its admitted source for the lifetime of one physical operation. */
++export function prepareSourceMessageRevision(params: {
++  ready?: GetReplyOptions["onSourceMessageRevisionReady"];
++  participant?: VerifiedDiscordParticipant;
++  sourceTurnId?: string;
++  input?: UserTurnInput;
++  transcriptTarget: () => UserTurnTranscriptTarget;
++  resolveCaller: () => ReplyToolAuthorityOverlay;
++}) {
++  const { ready, participant, input, sourceTurnId } = params;
++  if (!ready || !participant || !input || !sourceTurnId) return undefined;
++  return (operation: ReplyOperation, assertSourceCurrent: () => void) => {
++    const isCurrent = () =>
++      !operation.result &&
++      !operation.admissionRetired &&
++      !operation.sourceReplyDelivered &&
++      !operation.abortSignal.aborted &&
++      isCurrentSessionControllerOperation(operation) &&
++      getSessionControllerEntryForOperation(operation).sourceTurnId === sourceTurnId &&
++      participant.isCurrent();
++    if (!isCurrent()) {
++      return;
++    }
++    ready(async (revision) => {
++      if (!isCurrent()) {
++        return false;
++      }
++      const assertCurrent = () => {
++        assertSourceCurrent();
++        revision.assertCurrent();
++        if (!isCurrent()) {
++          throw new Error("The edited source no longer owns this operation");
++        }
++      };
++      assertCurrent();
++      const id = `${sourceTurnId}:edit:${revision.editedAt}`;
++      const { sender, senderIsOwner, requesterOrigin, transport, provenance } = input;
++      const recorder = createChannelUserTurnTranscriptRecorder({
++        input: {
++          text: revision.text,
++          timestamp: revision.editedAt,
++          idempotencyKey: id,
++          sender,
++          senderIsOwner,
++          requesterOrigin,
++          transport,
++          provenance,
++        },
++        target: params.transcriptTarget,
++        errorContext: "edited source message",
++      });
++      const result = await steerSessionControllerOperation({
++        operation,
++        text: `The user edited their original request. Its current text is:\n${revision.text}`,
++        options: {
++          assertCurrent,
++          abortSignal: operation.abortSignal,
++          toolAuthorityOverlay: params.resolveCaller(),
++          allowCollaborativeSteering: false,
++          allowPendingUserInputAnswer: false,
++          isInboundUserMessage: true,
++          steeringMode: "all",
++          waitForTranscriptCommit: true,
++          queueIdentity: id,
++          userTurnTranscriptRecorder: recorder,
++        },
++      });
++      return result.status === "accepted";
++    });
++  };
++}
