@@ -1,0 +1,128 @@
+diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
+index 212d092253688fdc2035c794813badbee7f6cbd2..e5782e432591c496153e9fc71529a69d2217c6f7 100644
+--- a/scripts/lib/managed-darwin-session.mts
++++ b/scripts/lib/managed-darwin-session.mts
+@@ -1,4 +1,4 @@
+-import { execFileSync } from "node:child_process";
++import { execFileSync, spawnSync } from "node:child_process";
+ import { createRequire } from "node:module";
+ import { isAbsolute } from "node:path";
+ import type { listProcesses, ProcessSnapshot } from "@openclaw/proc-safe/inspect";
+@@ -254,8 +254,38 @@ function resolveSystemSessionReader(): SessionReader {
+   return systemSessionReader;
+ }
+ 
++// proc-safe omits PIDs proven gone while it collects their rows. Preserve the
++// OS enumeration first so a disappearing parent forces another scan before
++// an empty session can release admission. Exclude only this short-lived ps.
++function listProcessIds(timeoutMs: number): number[] {
++  const ps = spawnSync("/bin/ps", ["-axo", "pid="], {
++    encoding: "utf8",
++    env: { LC_ALL: "C", PATH: "/usr/bin:/bin" },
++    timeout: timeoutMs,
++    maxBuffer: 1024 * 1024,
++    killSignal: "SIGKILL",
++  });
++  if (ps.error || ps.status !== 0 || !ps.pid) {
++    throw ps.error ?? new Error("Darwin PID enumeration unavailable");
++  }
++  const pids: number[] = [];
++  const lines = ps.stdout.trim().split("\n");
++  for (const row of lines) {
++    const digits = row.trim();
++    if (!/^(?:0|[1-9][0-9]{0,9})$/u.test(digits) || Number(digits) > MAX_PID) {
++      throw new Error("Invalid Darwin PID enumeration");
++    }
++    const pid = Number(digits);
++    if (pid > 1 && pid !== ps.pid) {
++      pids.push(pid);
++    }
++  }
++  return pids;
++}
++
+ type DarwinObservationSource = {
+   listProcesses: typeof listProcesses;
++  listProcessIds?: typeof listProcessIds;
+   readSessionIds: SessionReader;
+ };
+ 
+@@ -297,11 +327,12 @@ function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
+ }
+ 
+ export function createDarwinProcessApi(
+-  source: Pick<DarwinObservationSource, "listProcesses"> & {
++  source: Pick<DarwinObservationSource, "listProcesses" | "listProcessIds"> & {
+     readSessionIds?: SessionReader;
+   },
+ ): DarwinProcessApi {
+   const querySessions = source.readSessionIds ?? resolveSystemSessionReader();
++  const listPids = source.listProcessIds ?? listProcessIds;
+   const terminalBirths = new Map<number, DarwinTerminalIdentity>();
+   const read = (pid: number, deadlineAt: number) => {
+     const rows = source.listProcesses({ pids: [pid], timeoutMs: timeRemaining(deadlineAt) });
+@@ -350,9 +381,11 @@ export function createDarwinProcessApi(
+     },
+     census: (deadlineAt, sessionId) => {
+       const previousTerminals = new Map(terminalBirths);
+-      const rows = source
+-        .listProcesses({ timeoutMs: timeRemaining(deadlineAt) })
+-        .filter((row) => row.pid > 1);
++      const pids = listPids(timeRemaining(deadlineAt));
++      const rows = source.listProcesses({ pids, timeoutMs: timeRemaining(deadlineAt) });
++      if (rows.length !== pids.length) {
++        throw new Error("Darwin process census changed during native observation");
++      }
+       const sids = querySessions(
+         rows.map((row) => row.pid),
+         timeRemaining(deadlineAt),
+diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
+index aa5c2726b3bdd4787e6fe3a2fb5749bc9c5e931f..1f07e69c54171a71dac72d944fd9314324a6eeba 100644
+--- a/test/scripts/managed-child-process.darwin.test.ts
++++ b/test/scripts/managed-child-process.darwin.test.ts
+@@ -453,11 +453,14 @@ function fakeNativeProcessApi() {
+     afterList: undefined as (() => void) | undefined,
+   };
+   const source = {
++    listProcessIds: () => {
++      if (state.count) throw new Error("native census truncated");
++      const pids = [...state.listed];
++      state.afterList?.();
++      return pids;
++    },
+     listProcesses: vi.fn<Parameters<typeof createDarwinProcessApi>[0]["listProcesses"]>(
+       ({ pids }) => {
+-        if (!pids && state.count) {
+-          throw new Error("native census truncated");
+-        }
+         const result: ProcessSnapshot[] = [];
+         for (const pid of pids ?? state.listed) {
+           const row = state.rows.get(pid);
+@@ -477,9 +480,6 @@ function fakeNativeProcessApi() {
+             });
+           }
+         }
+-        if (!pids) {
+-          state.afterList?.();
+-        }
+         return result;
+       },
+     ),
+@@ -575,7 +575,7 @@ finally:
+         if (denied) {
+           api = createDarwinProcessApi({
+             listProcesses: (options) => {
+-              if (!options.pids && deniedQueries++ === 0) {
++              if ((options.pids?.length ?? 0) > 1 && deniedQueries++ === 0) {
+                 throw new Error("Transient native census refusal");
+               }
+               return listProcesses(options);
+@@ -750,7 +750,7 @@ finally:
+   it("retains uncertainty when a selected PID vanishes between the census and session query", () => {
+     const { state, api } = fakeNativeProcessApi();
+     state.afterList = () => state.rows.delete(200);
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("changed during session query");
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("changed during native observation");
+   });
+ 
+   it("distinguishes a successful native signal from ESRCH and other signal errors", () => {

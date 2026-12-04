@@ -1,0 +1,468 @@
+diff --git a/extensions/memory-core/src/memory/hybrid.test.ts b/extensions/memory-core/src/memory/hybrid.test.ts
+index c06054ff6c8b530d9290b4158c32c613a9bdc7df..0f2a4934a6ee0bcdc6b93bd84e1f536a2930d4e1 100644
+--- a/extensions/memory-core/src/memory/hybrid.test.ts
++++ b/extensions/memory-core/src/memory/hybrid.test.ts
+@@ -369,6 +369,25 @@ describe("memory hybrid helpers", () => {
+     expect(merged[1]?.score).toBe(2);
+   });
+ 
++  it("uses the matching passage for display after MMR ranks the original chunk prefixes", async () => {
++    const keyword = [
++      keywordHit("alpha", 1, { snippet: "spindle report" }),
++      keywordHit("beta", 0.9, { snippet: "spindle report" }),
++      keywordHit("gamma", 0.8, { snippet: "bronze casting" }),
++    ];
++    const vector = [vectorHit("semantic", 0.3)];
++    const mmr = { enabled: true, lambda: 0.3 };
++    const original = await merge({ keyword, vector, mmr });
++    for (const row of keyword) {
++      row.matchedSnippet = row.id;
++    }
++    const matched = await merge({ keyword, vector, mmr });
++    for (const row of original) {
++      row.snippet = row.path.slice("memory/".length, -".md".length);
++    }
++    expect(matched).toEqual(original);
++  });
++
+   it("mergeHybridResults prefers keyword snippet when ids overlap", async () => {
+     const merged = await merge({
+       vectorWeight: 0.5,
+diff --git a/extensions/memory-core/src/memory/hybrid.ts b/extensions/memory-core/src/memory/hybrid.ts
+index 60ba08e253fa1dca7609328364a42e79947be867..9b55cfc5e6ff443d338587d163b2ebcc63b867d1 100644
+--- a/extensions/memory-core/src/memory/hybrid.ts
++++ b/extensions/memory-core/src/memory/hybrid.ts
+@@ -47,6 +47,7 @@ type HybridVectorResult<TSource extends HybridSource = HybridSource> = HybridCan
+ };
+ 
+ type HybridKeywordResult<TSource extends HybridSource = HybridSource> = HybridCandidate<TSource> & {
++  matchedSnippet?: string;
+   textScore: number;
+   hasBodyMatch?: boolean;
+   rankingScore?: number;
+@@ -97,8 +98,9 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
+   nowMs?: number;
+ }): Promise<RankedHybridResult<TSource>[]> {
+   const { mmr: mmrConfig, temporalDecay: temporalDecayConfig } = params;
+-  const createCandidate = (r: HybridCandidate<TSource>) => ({
++  const createCandidate = (r: HybridCandidate<TSource> & { matchedSnippet?: string }) => ({
+     ...r,
++    matchedSnippet: r.matchedSnippet,
+     vectorScore: 0,
+     textScore: 0,
+     rankingScore: 0,
+@@ -138,6 +140,7 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
+     }
+     if (r.snippet && r.snippet.length > 0) {
+       existing.snippet = r.snippet;
++      existing.matchedSnippet = r.matchedSnippet;
+     }
+     byId.set(r.id, existing);
+   }
+@@ -190,6 +193,7 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
+         contentScore,
+         lexicalRank,
+         snippet: entry.snippet,
++        matchedSnippet: entry.matchedSnippet,
+         source: entry.source,
+         importance: entry.importance,
+         triggers: entry.triggers,
+@@ -276,14 +280,16 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
+     ...(mmrConfig.enabled ? applyMMRToHybridResults(nonExact, mmrConfig.lambda) : nonExact),
+   ];
+ 
++  // MMR measures diversity on the original chunk prefixes. Render matched passages after ranking.
+   return ranked.map(
+     ({
+       exactPathSpecificity: _exactPathSpecificity,
+       rankingScore: _rankingScore,
+       contentScore: _contentScore,
+       lexicalRank: _lexicalRank,
++      matchedSnippet,
+       ...entry
+-    }) => entry,
++    }) => Object.assign(entry, { snippet: matchedSnippet ?? entry.snippet }),
+   );
+ }
+ 
+diff --git a/extensions/memory-core/src/memory/manager-search-orchestration.test.ts b/extensions/memory-core/src/memory/manager-search-orchestration.test.ts
+index b5346bd46351ad35b1079662cce3fb6dbba908f1..82139f277be924fd51c3d14d8723b9db6870fcd5 100644
+--- a/extensions/memory-core/src/memory/manager-search-orchestration.test.ts
++++ b/extensions/memory-core/src/memory/manager-search-orchestration.test.ts
+@@ -74,6 +74,26 @@ describe("memory index", () => {
+     await manager.sync({ reason: "test", force: true });
+     return manager;
+   }
++
++  it.each([false, true])(
++    "shows the matching passage in a long memory chunk (lexicalOnly=%s)",
++    async (lexicalOnly) => {
++      const decision = "The coral lathe now uses the brass spindle.";
++      await fs.writeFile(
++        path.join(fixture.paths.memory, "workshop.md"),
++        ["# Workshop", "Archived stock report. ".repeat(38), "", decision].join("\n"),
++      );
++      const manager = await syncedManager({ minScore: 0 }, true);
++      const [hit] = await manager.search("coral lathe spindle", { maxResults: 1, lexicalOnly });
++      expect(hit).toMatchObject({
++        path: "memory/workshop.md",
++        startLine: 1,
++        endLine: 4,
++        snippet: expect.stringContaining(decision),
++      });
++      expect(hit!.snippet.length).toBeLessThanOrEqual(700);
++    },
++  );
+   const matchingHit = (
+     fields: Partial<Awaited<ReturnType<Manager["search"]>>[number]> = {
+       path: "memory/2026-01-12.md",
+diff --git a/extensions/memory-core/src/memory/manager-search-postgres.ts b/extensions/memory-core/src/memory/manager-search-postgres.ts
+index 4abc3fa6a7d79827aeb0baaf927e0dd342972972..4232ef592f66391a0ae8caa0442c3ea7fe585d02 100644
+--- a/extensions/memory-core/src/memory/manager-search-postgres.ts
++++ b/extensions/memory-core/src/memory/manager-search-postgres.ts
+@@ -7,6 +7,7 @@ import {
+   type TextQuery,
+ } from "openclaw/plugin-sdk/database-engine-worker-runtime";
+ import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
++import { truncateUtf16Safe } from "openclaw/plugin-sdk/memory-core-host-engine-knn";
+ import { memoryPathPostgresExpressions } from "openclaw/plugin-sdk/memory-core-host-engine-schema";
+ import {
+   DatabaseSearchCapabilityUnavailableError,
+@@ -43,7 +44,7 @@ type SearchDatabase = {
+   };
+ };
+ type VectorRow = MemorySearchRow & { dist: number };
+-type KeywordRow = MemorySearchRow & { rank: number };
++type KeywordRow = MemorySearchRow & { rank: number; matched_snippet?: string | null };
+ type PathRow = KeywordRow & { specificity: ExactPathSpecificity };
+ type KeywordBranchRow = PathRow & { branch: number };
+ 
+@@ -168,6 +169,26 @@ function bodyStatement(
+   if (query.sourceFilter.excludedSessionPaths?.length) {
+     selected = selected.where(sessionExclusion(query.sourceFilter.excludedSessionPaths));
+   }
++  const text = sql.ref("c.text");
++  // Trigram admission can match inside a word, which a token-based headline cannot locate.
++  const substringTerms =
++    intent.kind === "all" || intent.kind === "any"
++      ? intent.clauses.flatMap((clause) => (clause.kind === "contains" ? [clause.text] : []))
++      : [];
++  const focus =
++    substringTerms.length > 0
++      ? sql<number>`coalesce(${sql.join(
++          substringTerms
++            .toSorted((a, b) => b.length - a.length)
++            .map((term) => sql`nullif(strpos(lower(${text}), lower(${term})), 0)`),
++        )})`
++      : sql<number>`strpos(${text}, ${fullText.snippet({ ...index, alias: "c" }, "text", 2, intent, query.snippetMaxChars)})`;
++  const matchedSnippet = sql<
++    string | null
++  >`CASE WHEN octet_length(${text}) > ${query.snippetMaxChars} THEN
++    (SELECT substr(${text}, greatest(1, match_pos - ${Math.floor(query.snippetMaxChars / 3)}), ${query.snippetMaxChars})
++     FROM (SELECT ${focus} AS match_pos OFFSET 0) AS focus WHERE match_pos > 0)
++    END`;
+   // Rank each match once; fetch payloads and calibrate scores only after LIMIT.
+   // Calibration is monotone, so native rank retains the same ordering and ties.
+   return k
+@@ -183,7 +204,8 @@ function bodyStatement(
+       "c.source",
+       "c.start_line",
+       "c.end_line",
+-      sql<string>`left(c.text, ${query.snippetMaxChars})`.as("text"),
++      sql<string>`left(${text}, ${query.snippetMaxChars})`.as("text"),
++      matchedSnippet.as("matched_snippet"),
+       calibrateTextRank(sql<number>`r.rank`, query.ftsTokenizer).as("rank"),
+       sql<ExactPathSpecificity>`0`.as("specificity"),
+       sql<number>`0`.as("branch"),
+@@ -197,12 +219,16 @@ function projectBodyRows(
+   query: MemoryKeywordWorkerQuery["body"],
+ ): BodyKeywordSearchResult[] {
+   // Native ranking stays engine-local; the manager keeps its shared hybrid weights.
+-  return rows.map((row) =>
+-    Object.assign(projectMemorySearchRow(row, query.snippetMaxChars, row.rank), {
++  return rows.map((row) => {
++    const projected = projectMemorySearchRow(row, query.snippetMaxChars, row.rank);
++    const matchedSnippet =
++      row.matched_snippet && truncateUtf16Safe(row.matched_snippet, query.snippetMaxChars);
++    return Object.assign(projected, {
++      ...(matchedSnippet && !projected.snippet.includes(matchedSnippet) ? { matchedSnippet } : {}),
+       textScore: row.rank,
+       hasBodyMatch: true as const,
+-    }),
+-  );
++    });
++  });
+ }
+ 
+ function searchBody(
+@@ -376,6 +402,7 @@ function pathStatements(database: EngineConnection, query: MemoryKeywordWorkerQu
+         "c.start_line",
+         "c.end_line",
+         "c.text",
++        sql<string | null>`NULL::text`.as("matched_snippet"),
+         "p.rank",
+         "p.specificity",
+         sql<number>`${sql.lit(exact ? 1 : 2)}`.as("branch"),
+diff --git a/extensions/memory-core/src/memory/manager-search-retrieval.ts b/extensions/memory-core/src/memory/manager-search-retrieval.ts
+index ef78f9862b1e56298c974c1af72d5c60478425d8..1cfd6d066662bbb9c68047c26b2cfa4b2f7f5d73 100644
+--- a/extensions/memory-core/src/memory/manager-search-retrieval.ts
++++ b/extensions/memory-core/src/memory/manager-search-retrieval.ts
+@@ -42,6 +42,7 @@ export type MemoryRetrievalResult = MemorySearchResult & { sourceMtime?: number
+ type VectorSearchHit = MemoryRetrievalResult & { id: string };
+ 
+ export type KeywordSearchHit = MemoryRetrievalResult & {
++  matchedSnippet?: string;
+   id: string;
+   textScore: number;
+   pathScore: number;
+@@ -412,6 +413,7 @@ export abstract class MemorySearchRetrieval extends MemoryProviderLifecycle {
+           (resultHasBody === existingHasBody && result.snippet.length > existing.snippet.length)
+         ) {
+           existing.snippet = result.snippet;
++          existing.matchedSnippet = result.matchedSnippet;
+         }
+       }
+     }
+@@ -467,10 +469,22 @@ export abstract class MemorySearchRetrieval extends MemoryProviderLifecycle {
+         score,
+         textScore,
+         snippet,
++        matchedSnippet,
+         source,
+         ...metadata
+       }) =>
+-        Object.assign({ path, startLine, endLine, score, textScore, snippet, source }, metadata),
++        Object.assign(
++          {
++            path,
++            startLine,
++            endLine,
++            score,
++            textScore,
++            snippet: matchedSnippet ?? snippet,
++            source,
++          },
++          metadata,
++        ),
+     );
+   }
+ 
+diff --git a/extensions/memory-core/src/memory/manager-search-types.ts b/extensions/memory-core/src/memory/manager-search-types.ts
+index 06fd27f44944290574e2ecfc84a4963a4ffc1bf5..db5362f03d550c68c6fd62f7485575bd5e7d8aed 100644
+--- a/extensions/memory-core/src/memory/manager-search-types.ts
++++ b/extensions/memory-core/src/memory/manager-search-types.ts
+@@ -37,7 +37,11 @@ export type MemoryVectorWorkerQuery = {
+ 
+ export type ExactPathSpecificity = 0 | 1 | 2 | 3;
+ 
+-export type BodyKeywordSearchResult = SearchRowResult & { textScore: number; hasBodyMatch: true };
++export type BodyKeywordSearchResult = SearchRowResult & {
++  textScore: number;
++  hasBodyMatch: true;
++  matchedSnippet?: string;
++};
+ 
+ export type PathKeywordSearchResult = SearchRowResult & {
+   textScore: 0;
+diff --git a/extensions/memory-core/src/memory/manager-search.postgres.test.ts b/extensions/memory-core/src/memory/manager-search.postgres.test.ts
+index 80a57220f2e3ef7120e09f0baa7e303221366454..c901a0639fba1527873ca828ab6f30344b9682b7 100644
+--- a/extensions/memory-core/src/memory/manager-search.postgres.test.ts
++++ b/extensions/memory-core/src/memory/manager-search.postgres.test.ts
+@@ -696,6 +696,27 @@ describe.skipIf(!connection)("PostgreSQL memory search worker", () => {
+     },
+   );
+ 
++  it.each([
++    { tokenizer: "unicode61", query: "coral spindle" },
++    { tokenizer: "trigram", query: "pindl" },
++  ] as const)(
++    "returns a bounded source passage for a late $tokenizer match",
++    async ({ tokenizer, query }) => {
++      using fixture = admitted(() =>
++        createFixture(root, `excerpt-${tokenizer}`, connection!, tokenizer),
++      );
++      const decision = "The coral lathe uses the brass spindle.";
++      const text = "Filed supply report. ".repeat(50) + decision;
++      admitted(() => fixture.publish("workshop", text, []));
++      const response = await fixture.keyword(keywordQuery(query, { tokenizer }));
++      expect(response.body.error).toBeUndefined();
++      const [hit] = response.body.rows;
++      expect(hit?.snippet).toBe(text.slice(0, 80));
++      expect(hit?.matchedSnippet).toContain("brass spindle");
++      expect(hit?.matchedSnippet?.length).toBeLessThanOrEqual(80);
++    },
++  );
++
+   it("ranks trigram similarity before limits for body and path substring queries", async () => {
+     const body = await trigram.keyword(keywordQuery("fragilist", { tokenizer: "trigram" }));
+     expect(body.body.error).toBeUndefined();
+diff --git a/extensions/memory-core/src/memory/manager-search.test.ts b/extensions/memory-core/src/memory/manager-search.test.ts
+index b741149f7f846052f1584e9af700a8c223ff7c58..b3b4cfa8497266f2f8aa7d1df2cc40815ceb02bf 100644
+--- a/extensions/memory-core/src/memory/manager-search.test.ts
++++ b/extensions/memory-core/src/memory/manager-search.test.ts
+@@ -35,6 +35,26 @@ function supportsFts(ftsTokenizer: "unicode61" | "trigram" = "unicode61"): boole
+ 
+ const itWithTrigramFts = supportsFts("trigram") ? it : it.skip;
+ 
++it("anchors a full-text excerpt to the indexed token despite an earlier substring", async () => {
++  const { db, search } = createKeywordSearch();
++  const tail = "Use the coral spindle after inspection.";
++  const text = "spindlehead" + "x".repeat(1000) + "\n" + tail;
++  insertKeywordFixture(db, { id: "parts", path: "memory/parts.md", text });
++  const [hit] = await search("spindle");
++  expect(hit?.matchedSnippet).toContain(tail);
++});
++
++itWithTrigramFts("shows a short substring match near the end of a long chunk", async () => {
++  const { db, search } = createKeywordSearch("trigram");
++  const tail = "The instrument label is 鈴.";
++  const text = "Inventory. ".repeat(100) + tail;
++  insertKeywordFixture(db, { id: "workshop", path: "memory/workshop.md", text });
++  const [hit] = await search("鈴");
++  expect(hit?.snippet).toBe(text.slice(0, 200));
++  expect(hit?.matchedSnippet).toContain(tail);
++  expect(hit?.matchedSnippet?.length).toBeLessThanOrEqual(200);
++});
++
+ itWithTrigramFts("applies fallback lexical boosts without exceeding bounded scores", async () => {
+   const { db, search } = createKeywordSearch("trigram");
+   const rows = [
+diff --git a/extensions/memory-core/src/memory/manager-search.ts b/extensions/memory-core/src/memory/manager-search.ts
+index 9867e2dbcb7df9f9f7d87e63306436a9de18f1bd..8f75ec9b9f6f5c6a3d9a9f48eae10e554a825edf 100644
+--- a/extensions/memory-core/src/memory/manager-search.ts
++++ b/extensions/memory-core/src/memory/manager-search.ts
+@@ -12,7 +12,7 @@ import {
+   normalizeStringEntriesLower,
+   uniqueStrings,
+ } from "openclaw/plugin-sdk/string-coerce-runtime";
+-import { escapeRegExp } from "openclaw/plugin-sdk/text-utility-runtime";
++import { escapeRegExp, sliceUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
+ import {
+   bm25RankToScore,
+   buildMatchQueryFromTerms,
+@@ -315,6 +315,45 @@ function planPathKeywordSearch(params: {
+   return plans;
+ }
+ 
++const snippetMatchStart = "\u0001";
++
++// FTS picks the matching passage. Expand its token window in the original source:
++// a trigram window can cover only a few words, while one very long token can fill it.
++function matchingBodySnippet(
++  text: string,
++  limit: number,
++  fragment: string | null,
++  matchers: readonly RegExp[],
++): string | undefined {
++  if (text.length <= limit || limit < 1) {
++    return undefined;
++  }
++  const passage = fragment?.replace(/^ … | … $/gu, "");
++  const marker = passage?.indexOf(snippetMatchStart) ?? -1;
++  let focus = -1;
++  if (passage && marker >= 0 && !text.includes(snippetMatchStart)) {
++    const start = text.indexOf(passage.replaceAll(snippetMatchStart, ""));
++    if (start >= 0) {
++      focus = start + marker;
++    }
++  }
++  // Substring-only hits have no FTS positions. Return literal source text even if
++  // it happens to contain the marker or the engine cannot locate its fragment.
++  if (focus < 0) {
++    for (const matcher of matchers) {
++      focus = text.search(matcher);
++      if (focus >= 0) {
++        break;
++      }
++    }
++  }
++  if (focus < 0) {
++    return undefined;
++  }
++  const start = Math.min(text.length - limit, Math.max(0, focus - Math.floor(limit / 3)));
++  return start > 0 ? sliceUtf16Safe(text, start, start + limit) : undefined;
++}
++
+ export async function searchKeyword(
+   params: MemoryKeywordWorkerQuery["body"] & { db: DatabaseSync },
+ ): Promise<BodyKeywordSearchResult[]> {
+@@ -350,7 +389,7 @@ export async function searchKeyword(
+   const loadRows = (
+     matchQuery: TextQuery | null,
+     terms: string[],
+-  ): Array<MemorySearchRow & { rank: number | null }> => {
++  ): Array<MemorySearchRow & { rank: number | null; fragment: string | null }> => {
+     const filter = buildSubstringFilter(terms, "text", params.matchAny);
+     if (terms.length > 0) {
+       registerSubstringSqlFunction(params.db, terms);
+@@ -360,7 +399,13 @@ export async function searchKeyword(
+     const match = matchQuery ? fullText.match(index, matchQuery).compile(dialect) : undefined;
+     const matchClause = match?.sql ?? "1=1";
+     const columns = "id, path, source, start_line, end_line, text";
+-    const ranked = `SELECT ${columns}, ${rank} AS rank
++    const fragment = matchQuery
++      ? fullText
++          .snippet(index, "text", 12, matchQuery, undefined, { start: snippetMatchStart, end: "" })
++          .compile(dialect)
++      : undefined;
++    const fragmentSql = fragment?.sql ?? "NULL";
++    const ranked = `SELECT ${columns}, ${fragmentSql} AS fragment, ${rank} AS rank
+       FROM ${params.ftsTable}
+       WHERE ${matchClause}${liveChunkClause}${sourceFilter.sql}
+       ORDER BY rank ${rankOrder} LIMIT +?`;
+@@ -369,20 +414,23 @@ export async function searchKeyword(
+     const mixedOr = params.matchAny && matchQuery && terms.length > 0;
+     const sql = mixedOr
+       ? /* pg-sqlite-only: manager-search.worker.ts:130 returns the PostgreSQL reader first. */ `WITH matches AS MATERIALIZED (${ranked}), substrings AS (
+-           SELECT ${columns}, NULL AS rank FROM ${params.ftsTable}
++           SELECT ${columns}, NULL AS fragment, NULL AS rank FROM ${params.ftsTable}
+            WHERE 1=1${filter}${liveChunkClause}${sourceFilter.sql}
+              AND id NOT IN (SELECT id FROM matches)
+            LIMIT max(0, ? - (SELECT count(*) FROM matches))
+          )
+          SELECT * FROM matches UNION ALL SELECT * FROM substrings
+          ORDER BY rank ${rankOrder} NULLS LAST`
+-      : `SELECT ${columns}, ${matchQuery ? rank : "NULL"} AS rank
++      : `SELECT ${columns}, ${fragmentSql} AS fragment, ${matchQuery ? rank : "NULL"} AS rank
+          FROM ${params.ftsTable}
+          WHERE ${matchClause}${filter}${liveChunkClause}${sourceFilter.sql}
+          ${matchQuery ? `ORDER BY rank ${rankOrder}` : ""} LIMIT +?`;
+-    return executeSqliteQuerySync<MemorySearchRow & { rank: number | null }>(params.db, {
++    return executeSqliteQuerySync<
++      MemorySearchRow & { rank: number | null; fragment: string | null }
++    >(params.db, {
+       compile: () =>
+         CompiledQuery.raw(sql, [
++          ...(fragment?.parameters ?? []),
+           ...(match?.parameters ?? []),
+           ...(mixedOr ? [...sourceFilter.params, params.limit] : []),
+           ...terms,
+@@ -405,6 +453,13 @@ export async function searchKeyword(
+         substring: literalSearchMatcher(token),
+       }))
+     : [];
++  // Prefer a specific literal when several terms share the chosen FTS passage.
++  const focusMatchers = plan.tokens
++    .toSorted((a, b) => b.length - a.length)
++    .map((term) => {
++      const forms = uniqueStrings([term.normalize("NFC"), term.normalize("NFD")]);
++      return new RegExp(forms.map(escapeRegExp).join("|"), "iu");
++    });
+   return rows.map((row) => {
+     // Substring fallback only confirms recall — it has no BM25 ranking, so
+     // treating it as a perfect text match (textScore = 1) let weak substring
+@@ -422,7 +477,14 @@ export async function searchKeyword(
+           ftsScore: textScore,
+         })
+       : textScore;
++    const matchedSnippet = matchingBodySnippet(
++      row.text,
++      params.snippetMaxChars,
++      row.fragment,
++      focusMatchers,
++    );
+     return Object.assign(projectMemorySearchRow(row, params.snippetMaxChars, score), {
++      ...(matchedSnippet ? { matchedSnippet } : {}),
+       textScore,
+       hasBodyMatch: true as const,
+     });

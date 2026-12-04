@@ -1,0 +1,463 @@
+diff --git a/src/agents/embedded-agent-runner/run.compaction-delivery.integration.test.ts b/src/agents/embedded-agent-runner/run.compaction-delivery.integration.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b32428d219ea2d24499e7f8cb56b704c57f001b
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run.compaction-delivery.integration.test.ts
+@@ -0,0 +1,286 @@
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
++import { buildWaitingStatusPayload } from "../../auto-reply/reply/waiting-status.js";
++import { createReplyOperation } from "../../sessions/session-controller.js";
++import { MAX_MESSAGING_HISTORY_ENTRIES } from "../embedded-agent-messaging-history.js";
++import { captureAgentPluginRuntimeRefresh } from "../plugin-runtime-refresh.js";
++import { resolveReplyCompletion } from "../reply-completion.js";
++import { buildEmbeddedRunnerAssistant } from "../test-helpers/embedded-agent-runner-e2e-fixtures.js";
++import {
++  hasVisibleCommittedMessagingToolDeliveryEvidence,
++  resolveSourceReplyDelivery,
++} from "./delivery-evidence.js";
++import { makeCompactionSuccess, makeOverflowError } from "./run.overflow-compaction.fixture.js";
++import {
++  mockedCompactDirect,
++  mockedRunEmbeddedAttempt,
++  resetSharedRunIntegrationHarnessMocks,
++} from "./run.overflow-compaction.harness.js";
++import {
++  cleanupSharedRunIntegrationSessions,
++  createSharedRunIntegrationSession,
++  loadSharedRunIntegrationHarness,
++} from "./run.shared-integration-harness.test-support.js";
++import { createAttemptCarryover } from "./run/attempt-result.js";
++import { shouldContinueInteractiveAcceptedSessionSpawns } from "./run/attempt-terminal-evidence.js";
++import type { EmbeddedRunAttemptResult } from "./run/types.js";
++
++let runEmbeddedAgent: Awaited<ReturnType<typeof loadSharedRunIntegrationHarness>>;
++let session: Awaited<ReturnType<typeof createSharedRunIntegrationSession>>;
++let operation: ReturnType<typeof createReplyOperation>;
++let childRunIds: string[];
++
++function progress(text: string): Partial<EmbeddedRunAttemptResult> {
++  const assistant = buildEmbeddedRunnerAssistant({
++    stopReason: "toolUse",
++    content: [
++      { type: "toolCall", id: "progress-send", name: "message", arguments: { final: false } },
++    ],
++  });
++  return {
++    assistantTexts: [],
++    didSendViaMessagingTool: true,
++    sourceReplyDelivered: true,
++    didDeliverSourceReplyViaMessageTool: true,
++    sourceReplyDeliveryState: "missing",
++    messagingToolSentTexts: [text],
++    messagingToolSentTargets: [
++      { tool: "message", provider: "discord", to: "channel:source", text, sourceReplyFinal: false },
++    ],
++    messagingToolSourceReplyPayloads: [{ text, sourceReplyFinal: false }],
++    toolMetas: [{ toolName: "message", toolCallId: "progress-send", isError: false }],
++    itemLifecycle: { startedCount: 1, completedCount: 1, activeCount: 0 },
++    messagesSnapshot: [
++      assistant,
++      {
++        role: "toolResult",
++        toolCallId: "progress-send",
++        toolName: "message",
++        isError: false,
++        timestamp: 1,
++        content: [{ type: "text", text: "Progress delivered." }],
++      },
++    ],
++  };
++}
++
++async function yieldedChild(parentRunId: string): Promise<Partial<EmbeddedRunAttemptResult>> {
++  const { createSubagentRunRecord } = await import("../subagent-test-fixtures.test-helpers.js");
++  const { addSubagentRunForTests } =
++    await import("../subagents/registry/subagent-registry.test-helpers.js");
++  const child = createSubagentRunRecord({
++    runId: `${parentRunId}-child`,
++    childSessionKey: `agent:main:subagent:${parentRunId}-child`,
++    requesterSessionKey: session.runParams.sessionKey,
++    requesterAgentId: "main",
++    requesterTurnRunId: parentRunId,
++    expectsCompletionMessage: true,
++    completion: { required: true },
++    delivery: { status: "pending" },
++  });
++  await addSubagentRunForTests(child);
++  childRunIds.push(child.runId);
++  return {
++    assistantTexts: [],
++    terminal: { kind: "aborted", source: "yield_cleanup" },
++    yieldDetected: true,
++    acceptedSessionSpawns: [
++      {
++        runId: child.runId,
++        childSessionKey: child.childSessionKey,
++        expectsCompletionMessage: true,
++      },
++    ],
++  };
++}
++
++beforeAll(async () => {
++  runEmbeddedAgent = await loadSharedRunIntegrationHarness();
++});
++
++beforeEach(async () => {
++  resetSharedRunIntegrationHarnessMocks();
++  childRunIds = [];
++  session = await createSharedRunIntegrationSession();
++  operation = createReplyOperation({
++    sessionId: session.runParams.sessionId,
++    sessionKey: session.runParams.sessionKey,
++    resetTriggered: false,
++    turnKind: "visible",
++  });
++});
++
++afterEach(async () => {
++  try {
++    const { mutateSubagentRuns } =
++      await import("../subagents/registry/subagent-registry-persistence.js");
++    await mutateSubagentRuns(childRunIds, () => ({
++      value: undefined,
++      postimages: new Map(childRunIds.map((id) => [id, null])),
++    }));
++  } finally {
++    operation?.complete();
++    await session?.cleanup();
++  }
++});
++
++afterAll(cleanupSharedRunIntegrationSessions);
++
++describe("committed progress across compaction recovery", () => {
++  it.each([false, true])(
++    "keeps one progress card and an owed child final across two attempts (plugin refresh: %s)",
++    async (refreshFirst) => {
++      const firstText = "I am checking the requested source.";
++      const secondText = "The source check is underway.";
++      if (refreshFirst) {
++        mockedRunEmbeddedAttempt.mockImplementationOnce(async (params) => {
++          params.registerPluginRuntimeRefreshConsumer?.(() => true);
++          expect(captureAgentPluginRuntimeRefresh().request()).toBe(true);
++          return session.makeAttemptResult(progress(firstText));
++        });
++      }
++      mockedRunEmbeddedAttempt.mockResolvedValueOnce(
++        session.makeAttemptResult({
++          ...progress(refreshFirst ? secondText : firstText),
++          terminal: { kind: "failed", source: "prompt", error: makeOverflowError() },
++        }),
++      );
++      mockedCompactDirect.mockResolvedValueOnce(
++        makeCompactionSuccess({
++          summary: "The source check is still in progress.",
++          tokensBefore: 150000,
++        }),
++      );
++      mockedRunEmbeddedAttempt.mockResolvedValueOnce(
++        session.makeAttemptResult(await yieldedChild(session.runParams.runId)),
++      );
++
++      const result = await runEmbeddedAgent({ ...session.runParams, replyOperation: operation });
++
++      expect(mockedCompactDirect).toHaveBeenCalledOnce();
++      expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(refreshFirst ? 3 : 2);
++      expect(result.messagingToolSentTexts).toEqual(
++        refreshFirst ? [firstText, secondText] : [firstText],
++      );
++      expect(result.messagingToolSentTargets).toHaveLength(refreshFirst ? 2 : 1);
++      expect(result.messagingToolSourceReplyPayloads).toHaveLength(refreshFirst ? 2 : 1);
++      expect(result.acceptedSessionSpawns).toHaveLength(1);
++      expect(result.meta.error).toBeUndefined();
++      expect(result.meta.continuationPending).toBe(true);
++      expect(result.sourceReplyDelivered).toBe(true);
++      expect(result.didDeliverSourceReplyViaMessageTool).toBe(true);
++      expect(resolveSourceReplyDelivery(result)).toBe("missing");
++      expect(
++        buildWaitingStatusPayload({
++          completion: resolveReplyCompletion("required", "pending"),
++          continuationPending: result.meta.continuationPending,
++          yielded: result.meta.yielded,
++          yieldAcknowledgment: "I will follow up here.",
++          hasVisibleMessageDelivery: hasVisibleCommittedMessagingToolDeliveryEvidence(result),
++        }),
++      ).toBeUndefined();
++
++      // A different logical run cannot borrow the old card or suppress its own waiting status.
++      const freshRunId = `${session.runParams.runId}-fresh`;
++      mockedRunEmbeddedAttempt.mockResolvedValueOnce(
++        session.makeAttemptResult(await yieldedChild(freshRunId)),
++      );
++      const fresh = await runEmbeddedAgent({
++        ...session.runParams,
++        runId: freshRunId,
++        replyOperation: operation,
++      });
++      expect(fresh.messagingToolSentTexts).toEqual([]);
++      expect(fresh.messagingToolSentTargets).toEqual([]);
++      expect(fresh.meta.continuationPending).toBe(true);
++      expect(
++        buildWaitingStatusPayload({
++          completion: resolveReplyCompletion("required", "pending"),
++          continuationPending: fresh.meta.continuationPending,
++          yielded: fresh.meta.yielded,
++          yieldAcknowledgment: "I will follow up here.",
++          hasVisibleMessageDelivery: hasVisibleCommittedMessagingToolDeliveryEvidence(fresh),
++        }),
++      ).toBeDefined();
++    },
++  );
++
++  it.each([
++    {
++      label: "unaccounted text",
++      fields: { messagingToolSentTexts: ["Checking.", "Another send."] },
++    },
++    {
++      label: "unmarked wrong target",
++      fields: {
++        messagingToolSentTargets: [
++          { tool: "message", provider: "discord", to: "channel:other", text: "Checking." },
++        ],
++      },
++    },
++    { label: "aggregate-only send", fields: { messagingToolSentTargets: [] } },
++    {
++      label: "unmarked source payload",
++      fields: { messagingToolSourceReplyPayloads: [{ text: "Checking." }] },
++    },
++    {
++      label: "completed source payload",
++      fields: { messagingToolSourceReplyPayloads: [{ text: "Done.", sourceReplyFinal: true }] },
++    },
++    { label: "delivered source", fields: { sourceReplyDeliveryState: "delivered" } },
++    {
++      label: "unaccounted terminal message delivery",
++      fields: {
++        didDeliverSourceReplyViaMessageTool: true,
++        messagingToolSentTexts: [],
++        messagingToolSentTargets: [],
++        messagingToolSourceReplyPayloads: [],
++      },
++    },
++    {
++      label: "unrelated async work",
++      fields: { toolMetas: [{ toolName: "exec", asyncStarted: true }] },
++    },
++    {
++      label: "external cancellation",
++      fields: { terminal: { kind: "aborted", source: "external" } },
++    },
++  ] satisfies { label: string; fields: Partial<EmbeddedRunAttemptResult> }[])(
++    "does not erase $label when accounting for progress",
++    ({ fields }) => {
++      const attempt = session.makeAttemptResult({
++        ...progress("Checking."),
++        terminal: { kind: "aborted", source: "yield_cleanup" },
++        yieldDetected: true,
++        acceptedSessionSpawns: [
++          {
++            runId: "child",
++            childSessionKey: "agent:main:subagent:child",
++            expectsCompletionMessage: true,
++          },
++        ],
++        ...fields,
++      });
++      expect(
++        shouldContinueInteractiveAcceptedSessionSpawns({
++          attempt,
++          run: { replyOperation: operation },
++        }),
++      ).toBe(false);
++    },
++  );
++
++  it("retains a completed final when later progress fills the bounded delivery history", () => {
++    const carryover = createAttemptCarryover();
++    carryover.apply(session.makeAttemptResult({ sourceReplyDeliveryState: "delivered" }));
++    let latest = session.makeAttemptResult();
++    for (let i = 0; i <= MAX_MESSAGING_HISTORY_ENTRIES; i += 1) {
++      latest = session.makeAttemptResult(progress(`Progress ${i}.`));
++      carryover.apply(latest);
++    }
++    expect(latest.messagingToolSentTargets).toHaveLength(MAX_MESSAGING_HISTORY_ENTRIES);
++    expect(
++      latest.messagingToolSentTargets.every((target) => target.sourceReplyFinal === false),
++    ).toBe(true);
++    expect(resolveSourceReplyDelivery(latest)).toBe("delivered");
++  });
++});
+diff --git a/src/agents/embedded-agent-runner/run/attempt-delivery-state.ts b/src/agents/embedded-agent-runner/run/attempt-delivery-state.ts
+index 175bc5581d089d12749a1b7484a678f5864fbb3a..b9cfe42f71fd13a829f628b89546e633e01e0a77 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-delivery-state.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-delivery-state.ts
+@@ -1,4 +1,6 @@
++import type { AcceptedSessionSpawn } from "../../accepted-session-spawn.js";
+ import { MAX_MESSAGING_HISTORY_ENTRIES } from "../../embedded-agent-messaging-history.js";
++import { resolveSourceReplyDelivery } from "../delivery-evidence.js";
+ import { hasAsyncActivity } from "./attempt-terminal-evidence.js";
+ import type { EmbeddedRunAttemptResult } from "./types.js";
+ 
+@@ -9,13 +11,26 @@ export function copyAttemptDeliveryState(
+ ) {
+   const append = <T>(current: T[], before: T[] | undefined): T[] =>
+     previous ? [...(before ?? []), ...current].slice(-MAX_MESSAGING_HISTORY_ENTRIES) : current;
++  // Backends can project the whole admitted child cohort on each retry.
++  // Acceptance is immutable; repeated receipt projection is not another spawn.
++  const children = new Map<string, AcceptedSessionSpawn>();
++  for (const spawn of [
++    ...(previous?.acceptedSessionSpawns ?? []),
++    ...(attempt.acceptedSessionSpawns ?? []),
++  ]) {
++    if (!children.has(spawn.runId)) {
++      children.set(spawn.runId, spawn);
++    }
++  }
+   return {
+     latestMcpAppChannelView: attempt.latestMcpAppChannelView ?? previous?.latestMcpAppChannelView,
+     latestMcpConnectAction: attempt.latestMcpConnectAction ?? previous?.latestMcpConnectAction,
+     didSendViaMessagingTool: previous?.didSendViaMessagingTool || attempt.didSendViaMessagingTool,
+     sourceReplyDelivered: previous?.sourceReplyDelivered || attempt.sourceReplyDelivered,
+     sourceReplyDeliveryState:
+-      attempt.sourceReplyDeliveryState ?? previous?.sourceReplyDeliveryState,
++      resolveSourceReplyDelivery(previous ?? {}) === "delivered"
++        ? "delivered"
++        : (attempt.sourceReplyDeliveryState ?? previous?.sourceReplyDeliveryState),
+     didDeliverSourceReplyViaMessageTool:
+       previous?.didDeliverSourceReplyViaMessageTool === true ||
+       attempt.didDeliverSourceReplyViaMessageTool === true,
+@@ -42,9 +57,8 @@ export function copyAttemptDeliveryState(
+     successfulCronAdds: previous?.successfulCronAdds
+       ? previous.successfulCronAdds + (attempt.successfulCronAdds ?? 0)
+       : attempt.successfulCronAdds,
+-    acceptedSessionSpawns: previous
+-      ? [...(previous.acceptedSessionSpawns ?? []), ...(attempt.acceptedSessionSpawns ?? [])]
+-      : attempt.acceptedSessionSpawns,
++    acceptedSessionSpawns:
++      previous || attempt.acceptedSessionSpawns ? [...children.values()] : undefined,
+     ...(previous?.asyncWorkStarted ||
+     attempt.asyncWorkStarted ||
+     hasAsyncActivity(attempt.toolMetas)
+diff --git a/src/agents/embedded-agent-runner/run/attempt-result.ts b/src/agents/embedded-agent-runner/run/attempt-result.ts
+index 6994f85630c606abfac52f51c02f130fbb38ba19..3f46a50ab21628af0f10eda4ee83c041cae05c14 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-result.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-result.ts
+@@ -22,6 +22,7 @@ import { markCoreTtsAttemptResult } from "../../tools/tts-tool-result-provenance
+ import { log } from "../logger.js";
+ import { observeReplayMetadata, replayMetadataFromState } from "../replay-state.js";
+ import { buildEmbeddedAgentHookContext } from "./agent-hook-context.js";
++import { copyAttemptDeliveryState, type AttemptDeliveryState } from "./attempt-delivery-state.js";
+ import type { EmbeddedAttemptExecutionPhaseInput } from "./attempt-execution-types.js";
+ import { finalizeEmbeddedAttempt } from "./attempt-finalize.js";
+ import type { EmbeddedAttemptPromptState } from "./attempt-prompt-phase.js";
+@@ -36,6 +37,7 @@ import { isRunnerToolCallBlock } from "./attempt-tool-call-block-type.js";
+ import { resolveToolCallName } from "./attempt-tool-call-name-resolution.js";
+ import { hasComposedVisibleAnswerAfterSettledTools } from "./incomplete-turn-classification.js";
+ import { shouldTreatEmptyAssistantReplyAsSilent } from "./incomplete-turn-recovery.js";
++import { normalizeEmbeddedRunAttemptResult } from "./run-attempt-result.js";
+ import { readSubscriptionCompletionEvidence } from "./subscription-completion-evidence.js";
+ import type { EmbeddedRunAttemptResult } from "./types.js";
+ 
+@@ -43,21 +45,16 @@ type EmbeddedAttemptSubscription = ReturnType<typeof subscribeEmbeddedAgentSessi
+ 
+ /** Keeps attempt-owned state available while retry attempts replace their result object. */
+ export function createAttemptCarryover() {
+-  let latestMcpAppChannelView: EmbeddedRunAttemptResult["latestMcpAppChannelView"];
+-  let latestMcpConnectAction: EmbeddedRunAttemptResult["latestMcpConnectAction"];
++  let deliveryState: AttemptDeliveryState | undefined;
+   let modelAttempt: AgentRuntimeModelAttempt | undefined;
+   return {
+-    apply(
+-      attempt: Pick<
+-        EmbeddedRunAttemptResult,
+-        "latestMcpAppChannelView" | "latestMcpConnectAction" | "modelAttempt"
+-      >,
+-    ): void {
++    apply(attempt: EmbeddedRunAttemptResult): void {
+       modelAttempt = attempt.modelAttempt;
+-      latestMcpAppChannelView = attempt.latestMcpAppChannelView ?? latestMcpAppChannelView;
+-      attempt.latestMcpAppChannelView = latestMcpAppChannelView;
+-      latestMcpConnectAction = attempt.latestMcpConnectAction ?? latestMcpConnectAction;
+-      attempt.latestMcpConnectAction = latestMcpConnectAction;
++      deliveryState = copyAttemptDeliveryState(
++        normalizeEmbeddedRunAttemptResult(attempt),
++        deliveryState,
++      );
++      Object.assign(attempt, deliveryState);
+     },
+     get modelAttempt() {
+       return modelAttempt;
+diff --git a/src/agents/embedded-agent-runner/run/attempt-terminal-evidence.ts b/src/agents/embedded-agent-runner/run/attempt-terminal-evidence.ts
+index 6edd7d511422ad0a437436b90de62124cdedb960..76a950b43d69a639d2666b47d56215c5eb0bb1ba 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-terminal-evidence.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-terminal-evidence.ts
+@@ -8,6 +8,8 @@ import {
+ } from "../../media-generation-activity.js";
+ import {
+   hasMessagingToolDeliveryEvidence,
++  hasUnaccountedMessagingToolAggregateEvidence,
++  hasVisibleCommittedMessagingToolDeliveryEvidence,
+   resolveSourceReplyDelivery,
+ } from "../delivery-evidence.js";
+ import type { RunEmbeddedAgentParams } from "./params.js";
+@@ -133,6 +135,14 @@ export function shouldContinueInteractiveAcceptedSessionSpawns(params: {
+   >;
+ }): boolean {
+   const { attempt, run } = params;
++  const hasCompletionChildren = hasCompletionMessageSessionSpawn(attempt.acceptedSessionSpawns);
++  const cleanExplicitYield =
++    hasCompletionChildren &&
++    attempt.yieldDetected === true &&
++    attempt.terminal.kind === "aborted" &&
++    attempt.terminal.source === "yield_cleanup" &&
++    !attempt.terminal.failure &&
++    !attempt.terminal.timeoutObservation;
+   // Only an in-flight media run still owes this turn its result.
+   const delegatedToMediaRun =
+     resolveSourceReplyDelivery(attempt) === "missing" &&
+@@ -142,9 +152,9 @@ export function shouldContinueInteractiveAcceptedSessionSpawns(params: {
+       return operation !== undefined && !isTerminalMediaGenerationStatus(operation.status);
+     });
+   if (
+-    !(hasCompletionMessageSessionSpawn(attempt.acceptedSessionSpawns) || delegatedToMediaRun) ||
+-    attempt.terminal.kind !== "ok" ||
+-    attempt.yieldDetected === true ||
++    !(hasCompletionChildren || delegatedToMediaRun) ||
++    (attempt.terminal.kind !== "ok" && !cleanExplicitYield) ||
++    (attempt.yieldDetected === true && !cleanExplicitYield) ||
+     run.replyOperation?.turnKind !== "visible" ||
+     run.currentInboundEventKind === "room_event" ||
+     run.silentExpected === true ||
+@@ -155,13 +165,26 @@ export function shouldContinueInteractiveAcceptedSessionSpawns(params: {
+   if (attempt.preparedTerminalReply?.terminalReply.disposition === "visible") {
+     return false;
+   }
+-  // The media run delivers the result, so progress sends do not replace the owed reply.
++  // A source-channel progress edit can be carried into the handoff together
++  // with the child. Unaccounted or terminal sends retain their usual meaning.
++  const targets = attempt.messagingToolSentTargets;
++  const hasSourceProgress =
++    resolveSourceReplyDelivery(attempt) !== "delivered" &&
++    hasVisibleCommittedMessagingToolDeliveryEvidence(attempt) &&
++    targets !== undefined &&
++    targets.length > 0 &&
++    targets.every((target) => target.sourceReplyFinal === false && Boolean(target.to?.trim())) &&
++    (attempt.messagingToolSourceReplyPayloads ?? []).every(
++      (payload) => payload.sourceReplyFinal === false,
++    ) &&
++    !hasUnaccountedMessagingToolAggregateEvidence(attempt);
+   return !hasAttemptTerminalState({
+     ...attempt,
++    yieldDetected: false,
+     acceptedSessionSpawns: [],
+-    ...(delegatedToMediaRun
++    ...(delegatedToMediaRun ? { toolMetas: [] } : {}),
++    ...(delegatedToMediaRun || hasSourceProgress
+       ? {
+-          toolMetas: [],
+           didSendViaMessagingTool: false,
+           didDeliverSourceReplyViaMessageTool: false,
+           messagingToolSentTexts: [],

@@ -1,0 +1,424 @@
+diff --git a/src/agents/embedded-agent-message-delivery.ts b/src/agents/embedded-agent-message-delivery.ts
+index 690d7ae5315b52ab097fad2b4fd80b26bf3730de..9fa599188aa120fa0539fd228ed56780c848be26 100644
+--- a/src/agents/embedded-agent-message-delivery.ts
++++ b/src/agents/embedded-agent-message-delivery.ts
+@@ -16,6 +16,8 @@ import { markFinalSourceReplyResult } from "./tool-source-reply-completion.js";
+ export type EmbeddedMessageDeliveryFact = {
+   status: "settled" | "suppressed" | "dryRun" | "failed";
+   sourceReplyDelivered?: true;
++  /** The send belongs to an input superseded while the provider was settling it. */
++  sourceReplySuperseded?: true;
+   primaryPlatformMessageId?: string;
+   deliveredTargets?: string[];
+   partialDelivery: boolean;
+@@ -442,7 +444,11 @@ export function readEmbeddedMessageDeliveryFact(
+   }
+   return {
+     status: fact.status,
+-    ...(fact.status === "settled" && !fact.partialDelivery && fact.sourceReplyDelivered === true
++    ...(fact.sourceReplySuperseded === true ? { sourceReplySuperseded: true as const } : {}),
++    ...(fact.status === "settled" &&
++    !fact.partialDelivery &&
++    !fact.sourceReplySuperseded &&
++    fact.sourceReplyDelivered === true
+       ? { sourceReplyDelivered: true as const }
+       : {}),
+     ...(fact.primaryPlatformMessageId
+diff --git a/src/agents/embedded-agent-message-tool-source-reply.ts b/src/agents/embedded-agent-message-tool-source-reply.ts
+index f18c76d4e760a24fa5486194d4e7d777e06596ed..86b3f25c226018fd25898abfb7ca9be032e4343f 100644
+--- a/src/agents/embedded-agent-message-tool-source-reply.ts
++++ b/src/agents/embedded-agent-message-tool-source-reply.ts
+@@ -128,6 +128,9 @@ export function isDeliveredMessageToolOnlySourceReplyResult(params: {
+   const deliveryFact =
+     readEmbeddedMessageDeliveryFact(readToolResultDetails(params.hookResult)?.messageDelivery) ??
+     readEmbeddedMessageDeliveryFact(readToolResultDetails(params.result)?.messageDelivery);
++  if (deliveryFact?.sourceReplySuperseded) {
++    return false;
++  }
+   const confirmedCurrentSourceRoute =
+     deliveryFact?.sourceReplyDelivered === true ||
+     resultConfirmsCurrentSourceRoute(params.result) ||
+diff --git a/src/agents/embedded-agent-runner.source-reply-retry.test.ts b/src/agents/embedded-agent-runner.source-reply-retry.test.ts
+index 749114c2e5b1a5dd9145abed73ac8ec731b86b28..e6a1584e3c105eb5e53619a354910dc135c55e94 100644
+--- a/src/agents/embedded-agent-runner.source-reply-retry.test.ts
++++ b/src/agents/embedded-agent-runner.source-reply-retry.test.ts
+@@ -44,6 +44,7 @@ async function loadRuntime() {
+     tool: (await import("./tools/message-tool-execution.js")).createMessageTool,
+     capability: await import("../gateway/message-action-turn-capability.js"),
+     registry: await import("../plugins/runtime.js"),
++    sourceReply: await import("./embedded-agent-message-tool-source-reply.js"),
+     config: await import("../config/config.js"),
+     workspace: await createEmbeddedAgentRunnerTestWorkspace("source-reply-retry-"),
+   };
+@@ -100,6 +101,9 @@ it.each([
+   { mode: "other-target", fault: "rate-limit", delivered: false, failures: 1 },
+   { mode: "dry-run", fault: "rate-limit", delivered: false, failures: 1 },
+   { mode: "steered", fault: "rate-limit", delivered: false, failures: 1 },
++  { mode: "late-receipt", fault: "rate-limit", delivered: false, failures: 1 },
++  { mode: "fresh-final", fault: "rate-limit", delivered: true, failures: 1 },
++  { mode: "steered-again", fault: "rate-limit", delivered: false, failures: 1 },
+ ])(
+   "keeps $mode delivery distinct after $failures $fault failure(s)",
+   async ({ mode, fault, delivered, failures }) => {
+@@ -113,7 +117,15 @@ it.each([
+     };
+     runtime.config.setRuntimeConfigSnapshot(config);
+     const admission = runtime.prepare(config, id, "test", "source-reply-retry-test");
++    const channelStarted = Promise.withResolvers<void>();
++    const finishChannelSend = Promise.withResolvers<void>();
++    const deliveredEvents = vi.fn();
++    operation.onSourceReplyDelivered(deliveredEvents);
+     const channelSend = vi.fn(async ({ params }: ChannelMessageActionContext) => {
++      if (mode === "late-receipt") {
++        channelStarted.resolve();
++        await finishChannelSend.promise;
++      }
+       if (mode === "ambiguous") {
+         throw new Error("synthetic transport closed before receipt");
+       }
+@@ -121,7 +133,7 @@ it.each([
+         content: [{ type: "text" as const, text: "channel receipt" }],
+         details: {
+           ok: mode !== "failure",
+-          messageId: "native-message-1",
++          messageId: "native-" + String(params.message),
+           toJid: params.to,
+           ...(mode === "partial" ? { sentBeforeError: true } : {}),
+         },
+@@ -177,12 +189,32 @@ it.each([
+           final: mode !== "progress",
+           ...(mode === "dry-run" ? { dryRun: true } : {}),
+         });
+-        if (mode === "ambiguous") {
++        if (mode === "late-receipt") {
++          await channelStarted.promise;
++          operation.markSteeredInputAccepted({ inboundAudio: false });
++          finishChannelSend.resolve();
++          const receipt = await sending;
++          expect(receipt).toMatchObject({
++            details: { messageDelivery: { status: "settled", sourceReplySuperseded: true } },
++          });
++          expect(
++            runtime.sourceReply.isDeliveredMessageToolOnlySourceReplyResult({
++              sourceReplyDeliveryMode: "message_tool_only",
++              toolName: "message",
++              args: { action: "send", final: true },
++              result: receipt,
++              allowExplicitSourceRoute: true,
++              deliveryConfirmed: true,
++            }),
++          ).toBe(false);
++        } else if (mode === "ambiguous") {
+           await expect(sending).rejects.toThrow("synthetic transport closed");
+         } else {
+           await sending;
+         }
+-        expect(operation.sourceReplyDelivered).toBe(mode === "final" || mode === "steered");
++        expect(operation.sourceReplyDelivered).toBe(
++          ["final", "steered", "fresh-final", "steered-again"].includes(mode),
++        );
+       }
+       if (attempts <= failures) {
+         const failed = buildEmbeddedRunnerAssistant({
+@@ -200,12 +232,26 @@ it.each([
+               ? [{ toolName: "message", toolCallId: "send-once", replaySafe: mode === "dry-run" }]
+               : [],
+           didSendViaMessagingTool: attempts === 1 && mode !== "dry-run",
++          messagingToolSentTexts:
++            mode === "late-receipt" ? ["The requested work is complete."] : [],
+           sourceReplyDeliveryState:
+             attempts === 1 && operation.sourceReplyDelivered ? "delivered" : "missing",
+         });
+       }
+-      if (mode === "steered") {
++      if (attempts === 2 && ["steered", "fresh-final", "steered-again"].includes(mode)) {
+         operation.markSteeredInputAccepted({ inboundAudio: false });
++        if (mode !== "steered") {
++          await tool.execute("send-follow-up", {
++            action: "send",
++            target: "C123",
++            message: "The additional work is complete.",
++            final: true,
++          });
++          expect(operation.sourceReplyDelivered).toBe(true);
++          if (mode === "steered-again") {
++            operation.markSteeredInputAccepted({ inboundAudio: false });
++          }
++        }
+       }
+       return completedAttempt(params.sessionId);
+     });
+@@ -219,7 +265,14 @@ it.each([
+       });
+       expect(result.sourceReplyDeliveryState).toBe(delivered ? "delivered" : "missing");
+       expect(attempts).toBe(failures + (delivered ? 1 : 2));
+-      expect(channelSend).toHaveBeenCalledTimes(mode === "dry-run" ? 0 : 1);
++      const sentFollowup = mode === "fresh-final" || mode === "steered-again";
++      expect(channelSend).toHaveBeenCalledTimes(sentFollowup ? 2 : mode === "dry-run" ? 0 : 1);
++      expect(deliveredEvents).toHaveBeenCalledTimes(
++        sentFollowup ? 2 : mode === "steered" || mode === "final" ? 1 : 0,
++      );
++      if (mode === "late-receipt") {
++        expect(result.messagingToolSentTexts).toEqual(["The requested work is complete."]);
++      }
+       expect(result.meta.replayInvalid).toBe(true);
+       if (delivered) {
+         expect(result.payloads ?? []).toEqual([]);
+diff --git a/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts b/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
+index c8adb233e8b76e78df6b8ce28944af18f2280f45..3167c43e8784dbbab9705fb1b4b69e1faf07d642 100644
+--- a/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
++++ b/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
+@@ -51,6 +51,7 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+   const pendingToolMedia = createPendingToolMediaCarry();
+   const successfulToolNames = new Set<string>();
+   let delivered: AttemptDeliveryState | undefined;
++  let deliveryRevision: number | undefined;
+   let continuation: RunEmbeddedAgentParamsWithSessionFile | undefined;
+   const closeGeneration = () => {
+     continuation = undefined;
+@@ -60,6 +61,7 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+   /** Called only after the attempt has persisted its completed tool results and released its tools. */
+   function continueAfterAttempt(
+     input: Parameters<typeof normalizeEmbeddedRunAttempt>[0],
++    sourceReplyRevision: number | undefined,
+     assertActive: () => void,
+     isTurnTainted: () => boolean,
+   ): EmbeddedAgentRunResult | undefined {
+@@ -76,6 +78,7 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+       successfulToolNames.add(name);
+     }
+     delivered = copyAttemptDeliveryState(attempt);
++    deliveryRevision = sourceReplyRevision;
+     pendingToolMedia.capture(attempt);
+     const { runInput, sessionPromptState: session, usageAccumulator: usage } = input;
+     const params = runInput.runParams;
+@@ -128,7 +131,7 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+     continueAfterAttempt,
+     mergeToolMedia: pendingToolMedia.merge,
+     get previousGenerationDelivery() {
+-      return delivered;
++      return delivered && { delivery: delivered, sourceReplyRevision: deliveryRevision };
+     },
+     withDeliveryCallbacks: (
+       params: RunEmbeddedAgentParamsWithSessionFile,
+@@ -138,6 +141,8 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+       }
+       // Prior generations retain send facts; each runtime records only its own attempt.
+       const delivery = delivered;
++      const revision = deliveryRevision;
++      const sameSourceInput = () => revision === params.replyOperation?.sourceReplyRevision;
+       const route = {
+         config: params.config,
+         messageProvider: params.messageChannel ?? params.messageProvider,
+@@ -181,6 +186,9 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+         },
+         onPartialReply: callbacks.onPartialReply
+           ? (payload) => {
++              if (!sameSourceInput()) {
++                return callbacks.onPartialReply?.(payload);
++              }
+               if (toolOnlySourceDelivered) {
+                 return false;
+               }
+@@ -214,7 +222,7 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+         onBlockReply: callbacks.onBlockReply
+           ? async (payload, context) => {
+               const metadata = getReplyPayloadMetadata(payload);
+-              if (metadata?.sourceReplyTranscriptMirror) {
++              if (!sameSourceInput() || metadata?.sourceReplyTranscriptMirror) {
+                 await callbacks.onBlockReply?.(payload, context);
+                 return;
+               }
+@@ -228,7 +236,7 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+           : undefined,
+         onReasoningStream: callbacks.onReasoningStream
+           ? (payload) => {
+-              if (!toolOnlySourceDelivered) {
++              if (!sameSourceInput() || !toolOnlySourceDelivered) {
+                 return callbacks.onReasoningStream?.(payload);
+               }
+             }
+diff --git a/src/agents/embedded-agent-runner/run-loop.ts b/src/agents/embedded-agent-runner/run-loop.ts
+index 6e3f287a921a39057a657bb1d066ec1c98901d00..9241f01302d26a17f48482f36022dce804c0c0a1 100644
+--- a/src/agents/embedded-agent-runner/run-loop.ts
++++ b/src/agents/embedded-agent-runner/run-loop.ts
+@@ -206,7 +206,10 @@ export async function runPreparedEmbeddedLoop(
+     });
+     let authRetryPending = false;
+     let accumulatedReplayState = createEmbeddedRunReplayState();
+-    const attemptCarryover = createAttemptCarryover(refresh.previousGenerationDelivery);
++    const attemptCarryover = createAttemptCarryover(
++      refresh.previousGenerationDelivery,
++      params.replyOperation,
++    );
+     while (true) {
+       // Every retry keeps its exact admission; only transcript mutation requires a writer claim.
+       abortSignal?.throwIfAborted();
+@@ -411,6 +414,7 @@ export async function runPreparedEmbeddedLoop(
+         const normalizedAttempt = await normalizeEmbeddedRunAttempt(normalization);
+         const continuation = refresh.continueAfterAttempt(
+           normalization,
++          attemptCarryover.sourceReplyRevision,
+           assertAdmittedActive,
+           turnTaintState.isTainted,
+         );
+diff --git a/src/agents/embedded-agent-runner/run/attempt-delivery-state.ts b/src/agents/embedded-agent-runner/run/attempt-delivery-state.ts
+index b9cfe42f71fd13a829f628b89546e633e01e0a77..a4294c7308516cf673dcea8b92148d1fb244be17 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-delivery-state.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-delivery-state.ts
+@@ -8,7 +8,9 @@ import type { EmbeddedRunAttemptResult } from "./types.js";
+ export function copyAttemptDeliveryState(
+   attempt: EmbeddedRunAttemptResult & { asyncWorkStarted?: true },
+   previous?: Partial<EmbeddedRunAttemptResult> & { asyncWorkStarted?: true },
++  sameSourceInput = true,
+ ) {
++  const previousReply = sameSourceInput ? previous : undefined;
+   const append = <T>(current: T[], before: T[] | undefined): T[] =>
+     previous ? [...(before ?? []), ...current].slice(-MAX_MESSAGING_HISTORY_ENTRIES) : current;
+   // Backends can project the whole admitted child cohort on each retry.
+@@ -26,13 +28,15 @@ export function copyAttemptDeliveryState(
+     latestMcpAppChannelView: attempt.latestMcpAppChannelView ?? previous?.latestMcpAppChannelView,
+     latestMcpConnectAction: attempt.latestMcpConnectAction ?? previous?.latestMcpConnectAction,
+     didSendViaMessagingTool: previous?.didSendViaMessagingTool || attempt.didSendViaMessagingTool,
+-    sourceReplyDelivered: previous?.sourceReplyDelivered || attempt.sourceReplyDelivered,
++    sourceReplyDelivered: previousReply?.sourceReplyDelivered || attempt.sourceReplyDelivered,
+     sourceReplyDeliveryState:
+-      resolveSourceReplyDelivery(previous ?? {}) === "delivered"
++      resolveSourceReplyDelivery(previousReply ?? {}) === "delivered"
+         ? "delivered"
+-        : (attempt.sourceReplyDeliveryState ?? previous?.sourceReplyDeliveryState),
++        : (attempt.sourceReplyDeliveryState ??
++          previousReply?.sourceReplyDeliveryState ??
++          (sameSourceInput ? undefined : resolveSourceReplyDelivery(attempt))),
+     didDeliverSourceReplyViaMessageTool:
+-      previous?.didDeliverSourceReplyViaMessageTool === true ||
++      previousReply?.didDeliverSourceReplyViaMessageTool === true ||
+       attempt.didDeliverSourceReplyViaMessageTool === true,
+     didSendDeterministicApprovalPrompt:
+       previous?.didSendDeterministicApprovalPrompt || attempt.didSendDeterministicApprovalPrompt,
+@@ -48,10 +52,10 @@ export function copyAttemptDeliveryState(
+       attempt.messagingToolSentTargets,
+       previous?.messagingToolSentTargets,
+     ),
+-    messagingToolSourceReplyPayloads: previous
++    messagingToolSourceReplyPayloads: previousReply
+       ? append(
+           attempt.messagingToolSourceReplyPayloads ?? [],
+-          previous.messagingToolSourceReplyPayloads,
++          previousReply.messagingToolSourceReplyPayloads,
+         )
+       : attempt.messagingToolSourceReplyPayloads,
+     successfulCronAdds: previous?.successfulCronAdds
+diff --git a/src/agents/embedded-agent-runner/run/attempt-result.ts b/src/agents/embedded-agent-runner/run/attempt-result.ts
+index 4d7234d34724a75f7d87675a82756cc9186751dc..84dd62c5ae427aaf9321af22211a6edb9f624e89 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-result.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-result.ts
+@@ -44,22 +44,40 @@ import type { EmbeddedRunAttemptResult } from "./types.js";
+ type EmbeddedAttemptSubscription = ReturnType<typeof subscribeEmbeddedAgentSession>;
+ 
+ /** Keeps attempt-owned state available while retry attempts replace their result object. */
+-export function createAttemptCarryover(previousGeneration?: AttemptDeliveryState) {
+-  let deliveryState = previousGeneration;
++export function createAttemptCarryover(
++  previousGeneration?: { delivery: AttemptDeliveryState; sourceReplyRevision?: number },
++  operation?: { readonly sourceReplyRevision?: number },
++) {
++  let deliveryState = previousGeneration?.delivery;
++  let sourceReplyRevision = previousGeneration
++    ? previousGeneration.sourceReplyRevision
++    : operation?.sourceReplyRevision;
+   let modelAttempt: AgentRuntimeModelAttempt | undefined;
+   return {
+     preview(attempt: EmbeddedRunAttemptResult) {
+       const copy = normalizeEmbeddedRunAttemptResult(attempt);
+-      return Object.assign(copy, copyAttemptDeliveryState(copy, deliveryState));
++      return Object.assign(
++        copy,
++        copyAttemptDeliveryState(
++          copy,
++          deliveryState,
++          sourceReplyRevision === operation?.sourceReplyRevision,
++        ),
++      );
+     },
+     apply(attempt: EmbeddedRunAttemptResult): void {
+       modelAttempt = attempt.modelAttempt;
+       deliveryState = copyAttemptDeliveryState(
+         normalizeEmbeddedRunAttemptResult(attempt),
+         deliveryState,
++        sourceReplyRevision === operation?.sourceReplyRevision,
+       );
++      sourceReplyRevision = operation?.sourceReplyRevision;
+       Object.assign(attempt, deliveryState);
+     },
++    get sourceReplyRevision() {
++      return sourceReplyRevision;
++    },
+     get modelAttempt() {
+       return modelAttempt;
+     },
+diff --git a/src/agents/tools/message-tool-turn-authority.ts b/src/agents/tools/message-tool-turn-authority.ts
+index 8f74a0315b337d6d1ff82832f72153d9e7c68af2..5a99abc34b15dd7f9999a5e0e6ccce71df0ebcd4 100644
+--- a/src/agents/tools/message-tool-turn-authority.ts
++++ b/src/agents/tools/message-tool-turn-authority.ts
+@@ -60,6 +60,7 @@ export function createMessageToolTurnAuthority(params: {
+       const sourceReplyOperation =
+         capturedSourceReplyOperation ??
+         (sessionId && runId ? findSessionControllerOperationByRunId(runId) : undefined);
++      const revision = sourceReplyOperation?.sourceReplyRevision;
+       const authorization = resolve();
+       const isRead = isFencedProviderReadAction(action);
+       const dashboardRead = authorization?.assertDashboardReadCurrent;
+@@ -74,6 +75,7 @@ export function createMessageToolTurnAuthority(params: {
+           action === "send" && lookup ? readMessageActionAttachmentReview(lookup) : undefined,
+         currentPromptReaction,
+         sourceReplyOperation,
++        isCurrentSourceInput: () => sourceReplyOperation?.sourceReplyRevision === revision,
+         config: admitScheduled ? admitScheduled() : params.getConfig(),
+         hasChannelTurnContext: Boolean(
+           authorization &&
+diff --git a/src/sessions/session-controller.contracts.ts b/src/sessions/session-controller.contracts.ts
+index 2f3bdb3d46773d2270119ba6b118f5778840ee9d..6ac9fc72e27cf1121e283a4fdb7785f6b7af8a95 100644
+--- a/src/sessions/session-controller.contracts.ts
++++ b/src/sessions/session-controller.contracts.ts
+@@ -164,7 +164,9 @@ export type ReplyOperation = {
+    * Final delivery reads it because the original dispatch context cannot change.
+    */
+   readonly acceptedSteeredInboundAudio: boolean;
+-  /** Sticky fact: a final message-tool send already answered this turn's source. */
++  /** Changes when another input is admitted to this reply operation. */
++  readonly sourceReplyRevision?: number;
++  /** A final message-tool send already answered the currently admitted input. */
+   readonly sourceReplyDelivered: boolean;
+   /** Immutable tool authority accepted by the active backend for steered user turns. */
+   readonly toolAuthorityFingerprint?: string;
+diff --git a/src/sessions/session-controller.operation.ts b/src/sessions/session-controller.operation.ts
+index fdc9799f0fc9ea67bf4169ae34ad6b538f029282..5456714794673dd009a5a7ca8ab2940797d56c4b 100644
+--- a/src/sessions/session-controller.operation.ts
++++ b/src/sessions/session-controller.operation.ts
+@@ -85,6 +85,7 @@ export function createReplyOperation(params: CreateReplyOperationParams): ReplyO
+   let staleExpiryReason: replyRunSettle.ReplyOperationStaleReason | undefined;
+   let terminalRecovery = false;
+   let acceptedSteeredInboundAudio = false;
++  let sourceReplyRevision = 0;
+   let sourceReplyDelivered = false;
+   const sourceReplyListeners = new Set<() => void>();
+   // A recorded yield ends the turn's work before settlement records it as the result.
+@@ -380,6 +381,9 @@ export function createReplyOperation(params: CreateReplyOperationParams): ReplyO
+     get acceptedSteeredInboundAudio() {
+       return acceptedSteeredInboundAudio;
+     },
++    get sourceReplyRevision() {
++      return sourceReplyRevision;
++    },
+     get sourceReplyDelivered() {
+       return sourceReplyDelivered;
+     },
+@@ -466,6 +470,7 @@ export function createReplyOperation(params: CreateReplyOperationParams): ReplyO
+     },
+     markSteeredInputAccepted({ inboundAudio }) {
+       acceptedSteeredInboundAudio ||= inboundAudio;
++      sourceReplyRevision += 1;
+       sourceReplyDelivered = false;
+     },
+     markSourceReplyDelivered() {

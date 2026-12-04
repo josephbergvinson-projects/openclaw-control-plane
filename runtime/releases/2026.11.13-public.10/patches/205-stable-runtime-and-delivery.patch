@@ -1,0 +1,638 @@
+diff --git a/extensions/discord/src/chunk.test.ts b/extensions/discord/src/chunk.test.ts
+index 24308628f087c57399b233f6d34f050aa502539e..165279fe37e78e872f0281f5913cb6802ab4d06f 100644
+--- a/extensions/discord/src/chunk.test.ts
++++ b/extensions/discord/src/chunk.test.ts
+@@ -36,6 +36,42 @@ function inlineCodeSpans(markdown: string) {
+ }
+ 
+ describe("chunkDiscordText", () => {
++  it.each(["length", "newline"] as const)(
++    "keeps section headings with their first bullet in %s mode",
++    (chunkMode) => {
++      const section = "### Decisions\n- Use the shared build";
++      const overview = "First topic.\n\nSecond topic.";
++      for (const limits of [
++        { maxChars: 48, maxLines: 17 },
++        { maxChars: 2000, maxLines: 5 },
++      ]) {
++        const chunks = chunkDiscordTextWithMode(`${overview}\n\n${section}\n- Review tomorrow`, {
++          ...limits,
++          chunkMode,
++        });
++        expect(chunks.some((chunk) => chunk.includes(section))).toBe(true);
++        expect(
++          chunks
++            .map((chunk) => chunk.trim())
++            .join("\n")
++            .replace(/\s+/gu, " "),
++        ).toBe(`${overview}\n${section}\n- Review tomorrow`.replace(/\s+/gu, " "));
++        expect(
++          chunks.every(
++            (chunk) =>
++              chunk.length <= limits.maxChars && chunk.split("\n").length <= limits.maxLines,
++          ),
++        ).toBe(true);
++      }
++    },
++  );
++
++  it("keeps an exact-fit CRLF heading and first bullet in the same message", () => {
++    const heading = "### Decisions\r\n- ";
++    const section = heading + "x".repeat(2000 - heading.length);
++    expect(split(`Overview\r\n${section}\r\n- Next`)).toEqual(["Overview", section, "- Next"]);
++  });
++
+   it.each([
+     { chunkMode: "length" as const, maxLines: Number.POSITIVE_INFINITY },
+     { chunkMode: "newline" as const, maxLines: 50 },
+diff --git a/extensions/discord/src/chunk.ts b/extensions/discord/src/chunk.ts
+index e3ab21f74ad7de2e91913ba04c0b466fb4f032ae..e5f3083d298f7f213dd0e055370e1de4f36087b2 100644
+--- a/extensions/discord/src/chunk.ts
++++ b/extensions/discord/src/chunk.ts
+@@ -138,8 +138,31 @@ function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string
+     consumed = end;
+     return dropsCrLf || end >= frame.end ? undefined : { start: end, end: frame.end };
+   };
+-  for (const line of text.split("\n")) {
++  const lines = text.split("\n");
++  for (let index = 0; index < lines.length; index++) {
++    const line = lines[index]!;
+     const openFence = ranges.fenceAt(lineStart - 1);
++    // Reserve a heading and its first list item together when both fit a fresh message.
++    if (!openFence && /^#{1,6}[ \t]+\S/u.test(line) && !ranges.cutsSpan(lineStart)) {
++      const item = lines[index + 1];
++      if (item && /^[-*+][ \t]+\S/u.test(item)) {
++        // The CR in a following CRLF belongs to the separator, not the list item.
++        const separatorWidth = index + 2 < lines.length && item.endsWith("\r") ? 1 : 0;
++        const end = lineStart + line.length + 1 + item.length - separatorWidth;
++        if (end - lineStart <= maxChars && fits({ start: lineStart, end })) {
++          if (current && !fits({ start: current.start, end })) {
++            current = flush(current);
++          }
++          const start = current?.start ?? lineStart;
++          if (fits({ start, end })) {
++            current = { start, end };
++            lineStart = end + separatorWidth + 1;
++            index++;
++            continue;
++          }
++        }
++      }
++    }
+     const candidateFence = ranges.fenceAt(lineStart + line.length) ?? openFence;
+     const fence = candidateFence?.reopenLine ? candidateFence : null;
+     const charLimit = maxChars - (fence ? fence.closeLine.length + 1 : 0);
+diff --git a/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts b/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
+index d24e548b854b41edf9dd6bb752f7d9c76dae9593..ac3bede3c92434c75f26f46c536bbb13a2286e94 100644
+--- a/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
++++ b/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
+@@ -2,10 +2,7 @@ import { hasOnlyAssistantReasoningContent } from "@openclaw/ai/internal/shared";
+ import { isProviderRefusalAssistantError } from "@openclaw/llm-core/diagnostics";
+ import { getReplyPayloadMetadata } from "../../../auto-reply/reply-payload.js";
+ import { formatErrorMessage } from "../../../infra/errors.js";
+-import {
+-  formatProviderCyberPolicyText,
+-  POSSIBLE_TOOL_SIDE_EFFECTS_NOTE,
+-} from "../../../shared/assistant-error-format.js";
++import { formatProviderCyberPolicyText } from "../../../shared/assistant-error-format.js";
+ import {
+   hasAcceptedSessionSpawn,
+   hasCompletionMessageSessionSpawn,
+@@ -24,6 +21,7 @@ import { buildProviderAuthRecoveryHint } from "../../provider-auth-recovery-hint
+ import {
+   MISSING_REPLY_NOTICE_TEXT,
+   MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT,
++  withToolSideEffectNotice,
+ } from "../../reply-completion.js";
+ import {
+   hasCommittedMessagingToolDeliveryEvidence,
+@@ -218,7 +216,7 @@ export function resolveIncompleteTurnPayloadText(params: {
+   if (params.hadPotentialSideEffects || params.attempt.replayMetadata.hadPotentialSideEffects) {
+     const failureText = promptFailureText ?? providerRefusalText;
+     return failureText
+-      ? `${failureText} ${POSSIBLE_TOOL_SIDE_EFFECTS_NOTE}`
++      ? withToolSideEffectNotice(failureText)
+       : MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT;
+   }
+   if (textToolCallFailureText) {
+diff --git a/src/agents/prepared-model-catalog.worker.ts b/src/agents/prepared-model-catalog.worker.ts
+index 54d8b89d8b631d6163a5187a8290fe248beb3380..8905edd1795ebf1939b5ad2cc4ad1b8900eac8e4 100644
+--- a/src/agents/prepared-model-catalog.worker.ts
++++ b/src/agents/prepared-model-catalog.worker.ts
+@@ -357,13 +357,18 @@ async function runCatalogRequest(
+       discoveryPluginIds.flatMap((id) => discoveryScope?.get(id) ?? []),
+     );
+     const { plannedPluginIds, pluginIds: registeredPluginIds } = prepared;
+-    const retainedProviders = prepared.pluginGeneration.preparedStaticProviderCatalog?.providers;
+     const coveredRefs = prepared.staticProviderIds;
++    const retainedProviders = prepared.pluginGeneration.preparedStaticProviderCatalog?.providers;
++    const requestedRefs = new Set(exactAgentFacts.providerIds.map(normalizeProviderId));
++    // A full registration already owns renewal for every one of its provider refs.
++    // Only an unregistered owner can require another lightweight catalog plan.
+     const uncoveredOAuthScope =
+       mayNeedOAuthOwner &&
+-      exactAgentFacts.providerIds
+-        .map(normalizeProviderId)
+-        .some((ref) => ownedProviderIds.has(ref) && !coveredRefs.has(ref));
++      discoveryPluginIds.some(
++        (id) =>
++          !registeredPluginIds.has(id) &&
++          discoveryScope?.get(id)?.some((ref) => requestedRefs.has(ref) && !coveredRefs.has(ref)),
++      );
+     const needsPlan =
+       uncoveredOAuthScope || discoveryPluginIds.some((id) => !plannedPluginIds.has(id));
+     const discoveryPlan = !needsPlan
+@@ -416,9 +421,7 @@ async function runCatalogRequest(
+     await beginDiscovery();
+     const staticProviderIds = new Set([
+       ...staticOwner.staticProviderIds,
+-      ...exactAgentFacts.providerIds
+-        .map(normalizeProviderId)
+-        .filter((id) => ownedProviderIds.has(id)),
++      ...[...requestedRefs].filter((id) => ownedProviderIds.has(id)),
+     ]);
+     // Unknown credential identities cannot add static hooks. Retain only requested refs
+     // with a plugin owner, including aliases and sibling providers of the same owner.
+diff --git a/src/agents/reply-completion.ts b/src/agents/reply-completion.ts
+index 93e39e8cc10a937b72a790c63f5786d9e2698735..16f1194ce90284d8e92b8e4f412c850c720294ad 100644
+--- a/src/agents/reply-completion.ts
++++ b/src/agents/reply-completion.ts
+@@ -42,7 +42,11 @@ export type ReplyDeliveryFactsObserver = (minimumAssistantMessageIndex?: number)
+ }>;
+ 
+ export const MISSING_REPLY_NOTICE_TEXT = "No answer was returned. Ask again if you still need one.";
+-export const MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT = `${MISSING_REPLY_NOTICE_TEXT} ${POSSIBLE_TOOL_SIDE_EFFECTS_NOTE}`;
++export function withToolSideEffectNotice(text: string): string {
++  return `${text} ${POSSIBLE_TOOL_SIDE_EFFECTS_NOTE}`;
++}
++export const MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT =
++  withToolSideEffectNotice(MISSING_REPLY_NOTICE_TEXT);
+ 
+ /** Only host-authored missing-reply copy may cross the terminal error egress boundary. */
+ export function isHostMissingReplyNoticeText(text: string | undefined): boolean {
+diff --git a/src/agents/tools/message-tool-execution.ts b/src/agents/tools/message-tool-execution.ts
+index 03477e6cc026c0a133a4c3d6eae0887055c31f7d..b533a7878a71aaefbe9d6dd511e4965d80964d6a 100644
+--- a/src/agents/tools/message-tool-execution.ts
++++ b/src/agents/tools/message-tool-execution.ts
+@@ -27,10 +27,9 @@ import { isDeliveredCurrentSourceReplyAsync } from "../../infra/outbound/source-
+ import { readBooleanParam } from "../../plugin-sdk/boolean-param.js";
+ import { stringifyRouteThreadId } from "../../plugin-sdk/channel-route.js";
+ import { getPreparedMessageToolCatalog } from "../../plugins/prepared-message-tool-catalog.js";
+-import { isCronSessionKey, parseAgentSessionKey } from "../../routing/session-key.js";
++import { isCronSessionKey } from "../../routing/session-key.js";
+ import { withChannelReadAuthority } from "../../shared/channel-read-authority.js";
+ import { sessionDeliveryChannel } from "../../utils/delivery-context.read.js";
+-import { normalizeMessageChannel } from "../../utils/message-channel.js";
+ import { resolveSessionAgentId } from "../agent-scope.js";
+ import { runWithAgentToolSourceExecutionScope } from "../agent-tool-source-execution-guard.js";
+ import * as embeddedMessageDelivery from "../embedded-agent-message-delivery.js";
+@@ -79,6 +78,7 @@ import {
+   enforceSourceReplyOnlyMessageAction,
+   enforceSourceReplyOnlyTextDirectives,
+   enforceTrustedTurnExplicitAccount,
++  isCurrentPromptReaction,
+   resolveSourceReplySinkDeliveryMode,
+ } from "./message-tool-source-policy.js";
+ import { buildMessageToolThreadingContext } from "./message-tool-threading-context.js";
+@@ -238,6 +238,7 @@ function* createMessageToolSteps(
+         reviewAttachmentDestination,
+         currentPromptReaction,
+         sourceReplyOperation,
++        isCurrentSourceInput,
+         config: rawConfig,
+         scheduledRead,
+         assertDashboardReadCurrent,
+@@ -344,28 +345,16 @@ function* createMessageToolSteps(
+       if (explicitTargetGuard) {
+         decisions.runBoundary(() => explicitTargetGuard.require(params, action));
+       }
+-      // A live local prompt grant wins over an inherited external delivery route.
+       const requestedChannel = normalizeOptionalLowercaseString(params.channel);
+-      const reactionChannel =
+-        requestedChannel ??
+-        (currentPromptReaction ||
+-        parseAgentSessionKey(options?.agentSessionKey)?.rest.startsWith("dashboard:")
+-          ? "webchat"
+-          : normalizeMessageChannel(options?.currentChannelProvider)) ??
+-        "webchat";
+-      const reactsToCurrentPrompt = action === "react" && reactionChannel === "webchat";
+-      if (reactsToCurrentPrompt && !currentPromptReaction) {
+-        throw new Error("No prompt here permits reactions; pass channel, target, and messageId.");
+-      }
++      const reactsToCurrentPrompt = isCurrentPromptReaction({
++        action,
++        requestedChannel,
++        args: params,
++        agentSessionKey: options?.agentSessionKey,
++        currentChannelProvider: options?.currentChannelProvider,
++        hasPromptGrant: Boolean(currentPromptReaction),
++      });
+       if (reactsToCurrentPrompt && currentPromptReaction) {
+-        const allowedParams = new Set(["action", "channel", "emoji", "remove", "dryRun"]);
+-        if (
+-          Object.keys(params).some((key) => params[key] !== undefined && !allowedParams.has(key))
+-        ) {
+-          throw new Error(
+-            "WebChat reactions only target the current prompt; omit target, messageId, and identity parameters.",
+-          );
+-        }
+         decisions.runBoundary(() =>
+           enforceMessageActionAllowlist({
+             cfg: rawConfig,
+@@ -387,7 +376,8 @@ function* createMessageToolSteps(
+         assertActionCurrent();
+         const sourceReplyDelivered =
+           requestedSourceReplyFinal === true && result.changed && !remove && !dryRun;
+-        if (sourceReplyDelivered) {
++        const sameInput = isCurrentSourceInput();
++        if (sourceReplyDelivered && sameInput) {
+           sourceReplyOperation?.markSourceReplyDelivered();
+         }
+         return embeddedMessageDelivery.attachEmbeddedMessageDeliveryFact(
+@@ -396,7 +386,8 @@ function* createMessageToolSteps(
+             status: dryRun ? "dryRun" : "settled",
+             partialDelivery: false,
+             createdThreadIds: [],
+-            ...(sourceReplyDelivered ? { sourceReplyDelivered: true } : {}),
++            ...(sourceReplyDelivered && sameInput ? { sourceReplyDelivered: true } : {}),
++            ...(sourceReplyDelivered && !sameInput ? { sourceReplySuperseded: true } : {}),
+           },
+         );
+       }
+@@ -712,13 +703,23 @@ function* createMessageToolSteps(
+             result,
+             currentSourceReply,
+           );
+-          groupThread.record(result, sourceReply, currentSourceReply, sourceReplyFinal);
++          const sameInput = isCurrentSourceInput();
++          if (messageDelivery && currentSourceReply && !sameInput) {
++            messageDelivery.sourceReplySuperseded = true;
++          }
++          groupThread.record(
++            result,
++            sourceReply,
++            currentSourceReply && sameInput,
++            sourceReplyFinal,
++          );
+           if (
+             messageDelivery?.status === "settled" &&
+             !messageDelivery.partialDelivery &&
+             sourceReplyFinal !== false &&
+             !result.dryRun &&
+-            currentSourceReply
++            currentSourceReply &&
++            sameInput
+           ) {
+             messageDelivery.sourceReplyDelivered = true;
+             // A later stall cannot erase this answer; recovery and its notice read it.
+diff --git a/src/auto-reply/get-reply-options.types.ts b/src/auto-reply/get-reply-options.types.ts
+index 7fbff1c9518b96b985e03b05981dcdc4908c2bfd..9cefa754a3e27515d5b84c16c10ecd5fd89d229a 100644
+--- a/src/auto-reply/get-reply-options.types.ts
++++ b/src/auto-reply/get-reply-options.types.ts
+@@ -225,6 +225,16 @@ export type GetReplyOptions = {
+   /** Return "reply-dispatch" synchronously to accept the offered completion ownership. */
+   onPreparedAgentRunStart?: (start: PreparedAgentRunStart) => unknown;
+   onRestartResumeSaved?: RestartResumeNotice;
++  /** The ingress owner can revise its authenticated original text while this operation accepts input. */
++  onSourceMessageRevisionReady?: (
++    revise: (revision: {
++      messageId: string;
++      text: string;
++      previousText?: string;
++      editedAt: number;
++      assertCurrent: () => void;
++    }) => Promise<boolean>,
++  ) => void;
+   /**
+    * @deprecated Use onPreparedAgentRunStart with a prepared transcript boundary. Supported through 2026-12-31. Removal in the first January 2027 stable release.
+    * Notifies when an agent run starts. Return "reply-dispatch" synchronously to accept
+@@ -474,6 +484,8 @@ export type GetReplyOptions = {
+   taskSuggestionDeliveryMode?: TaskSuggestionDeliveryMode;
+   /** Starts delivery tracking when this turn later drains as a queued followup. */
+   queuedDeliveryCorrelations?: QueuedReplyDeliveryCorrelation[];
++  /** Lets the source publish its editable receipt while an implicit followup waits for the reply lane. */
++  onQueuedFollowupWaiting?: (assertCurrent: () => void) => void | Promise<void>;
+   /** Called after a queued followup owns the reply lane, before its model run starts. */
+   onQueuedFollowupAdmitted?: () => Promise<void> | void;
+   /** Called after an admitted queued followup finishes, including failed attempts. */
+diff --git a/src/auto-reply/reply/agent-runner-cli-candidate.ts b/src/auto-reply/reply/agent-runner-cli-candidate.ts
+index ec012c7bb7cc477b11c1108f7324189b1a74afea..b5dd1ca8cf5b8c8a93f1814a75d03e529e9aa117 100644
+--- a/src/auto-reply/reply/agent-runner-cli-candidate.ts
++++ b/src/auto-reply/reply/agent-runner-cli-candidate.ts
+@@ -21,7 +21,10 @@ import {
+ } from "../../agents/media-generation-activity.js";
+ import { resolveCyberAccessProgramForProvider } from "../../agents/model-catalog-access-programs.js";
+ import { findModelByNativeAlias, findModelInCatalog } from "../../agents/model-catalog-lookup.js";
+-import { projectReplyPermissionEntry } from "../../agents/owner-permission-default.js";
++import {
++  projectReplyPermissionEntry,
++  readReplyOwnerPermission,
++} from "../../agents/owner-permission-default.js";
+ import { createUnrecordedScheduledAccountRefusal } from "../../agents/scheduled-unrecorded-account.js";
+ import { normalizeChatType } from "../../channels/chat-type.js";
+ import { resolveCollapsedSessionAuthPinSource } from "../../config/sessions/auth-profile-override-provenance.js";
+@@ -336,6 +339,11 @@ export async function runCliFallbackCandidate(
+         let droppedCliSessionReplacement = false;
+         await params.prepareAgentRunStart();
+         assertSettlementCurrent();
++        const permissionEntry = projectReplyPermissionEntry(turn.followupRun.run, sessionEntry);
++        const ownerPermission =
++          permissionEntry !== sessionEntry
++            ? readReplyOwnerPermission(turn.followupRun.run)
++            : undefined;
+         const candidateResult = await runCliAgentWithLifecycle({
+           runId: params.runId,
+           lifecycleGeneration: params.lifecycleGeneration,
+@@ -467,7 +475,7 @@ export async function runCliFallbackCandidate(
+               : {}),
+             sessionKey,
+             sessionTarget,
+-            sessionEntry: projectReplyPermissionEntry(turn.followupRun.run, sessionEntry),
++            sessionEntry: permissionEntry,
+             chatType:
+               normalizeChatType(turn.followupRun.originatingChatType) ??
+               normalizeChatType(turn.sessionCtx.ChatType) ??
+@@ -534,12 +542,14 @@ export async function runCliFallbackCandidate(
+                 }),
+             authProfileId,
+             // The CLI owner rechecks this after awaits and before credential/transport effects.
+-            assertCurrent: scheduledInference
+-              ? () => {
+-                  assertSettlementCurrent();
+-                  scheduledInference.assertCurrent(params.provider);
+-                }
+-              : undefined,
++            assertCurrent:
++              scheduledInference || ownerPermission
++                ? () => {
++                    assertSettlementCurrent();
++                    scheduledInference?.assertCurrent(params.provider);
++                    ownerPermission?.assertCurrent();
++                  }
++                : undefined,
+             nativeAuthOnly: needsRecordedAccount ? true : undefined,
+             mediaImageLayout: params.currentTurnImages.mediaImageLayout,
+             messageChannel: turn.followupRun.originatingChannel,
+diff --git a/src/gateway/server-methods/sessions-dispatch.test-support.ts b/src/gateway/server-methods/sessions-dispatch.test-support.ts
+index d8b2b98f122f6143eec5e821959ca3b1a00386f8..dda4e2e3911fe44725ac99d8a524abadd1dba74d 100644
+--- a/src/gateway/server-methods/sessions-dispatch.test-support.ts
++++ b/src/gateway/server-methods/sessions-dispatch.test-support.ts
+@@ -13,7 +13,7 @@ import {
+   clearRuntimeConfigSnapshot,
+   setRuntimeConfigSnapshot,
+ } from "../../config/runtime-snapshot.js";
+-import { replaceSessionEntry } from "../../config/sessions/session-accessor.sqlite-entry.js";
++import { replaceSessionEntrySync } from "../../config/sessions/session-accessor.sqlite-entry-replace.js";
+ import type { SessionEntry } from "../../config/sessions/types.js";
+ import type { NodeWorkerSupervisorNodeProof } from "../node-registry-private.js";
+ import { findCanonicalStoreMatch } from "../session-utils-store-selection.js";
+@@ -33,7 +33,7 @@ const dispatchTestMocks = vi.hoisted(() => ({
+   resolveTarget: vi.fn(),
+ }));
+ 
+-const sessionTargets = new WeakMap<GatewaySessionStoreTargetWithStore, Promise<string>>();
++const sessionTargets = new WeakMap<GatewaySessionStoreTargetWithStore, string>();
+ const tempDirs = useAutoCleanupTempDirTracker((cleanup) => {
+   afterEach(async () => {
+     for (const dir of tempDirs.dirs) {
+@@ -101,21 +101,20 @@ vi.mock("../session-utils.js", async (importOriginal) => {
+       if (!params.onSelected || target.capturedReadSource) {
+         return target;
+       }
+-      let prepared = sessionTargets.get(target);
+-      if (!prepared) {
+-        prepared = (async () => {
+-          const storePath = path.join(tempDirs.make("openclaw-dispatch-session-"), "sessions.json");
+-          for (const [sessionKey, entry] of Object.entries(target.store)) {
+-            await replaceSessionEntry({ agentId: target.agentId, storePath, sessionKey }, entry);
+-          }
+-          return storePath;
+-        })();
+-        sessionTargets.set(target, prepared);
++      let storePath = sessionTargets.get(target);
++      if (!storePath) {
++        // Seed the physical store before dispatch. Its read worker should see a
++        // committed fixture without racing a separate fixture writer's maintenance.
++        storePath = path.join(tempDirs.make("openclaw-dispatch-session-"), "sessions.json");
++        for (const [sessionKey, entry] of Object.entries(target.store)) {
++          replaceSessionEntrySync({ agentId: target.agentId, storePath, sessionKey }, entry);
++        }
++        sessionTargets.set(target, storePath);
+       }
+       // Workspace admission retains the real worker's publication and physical source.
+       return actual.resolveGatewaySessionStoreTargetInWorker({
+         ...params,
+-        cfg: { ...params.cfg, session: { ...params.cfg.session, store: await prepared } },
++        cfg: { ...params.cfg, session: { ...params.cfg.session, store: storePath } },
+       });
+     },
+   };
+diff --git a/src/gateway/server-methods/sessions.dispatch.device.test.ts b/src/gateway/server-methods/sessions.dispatch.device.test.ts
+index 9fc59d7ae096a7f3a0dd96a22625196551869ff5..fc47626a2a71001208cf26e53cc2b73a9b95864e 100644
+--- a/src/gateway/server-methods/sessions.dispatch.device.test.ts
++++ b/src/gateway/server-methods/sessions.dispatch.device.test.ts
+@@ -1,4 +1,4 @@
+-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+ import {
+   ErrorCodes,
+   type EnvironmentSummary,
+@@ -16,6 +16,7 @@ import { createDeferredCore } from "../../shared/deferred.js";
+ import { closeOpenClawAgentDatabasesAsync } from "../../state/openclaw-agent-db.js";
+ import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
+ import { closeStateDatabaseForTest } from "../../test-utils/database-cleanup.js";
++import { createOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+ import type { NodeWorkerSupervisorNodeProof } from "../node-registry-private.js";
+ import {
+   bindDeviceWorkerAvailability,
+@@ -139,7 +140,14 @@ function deviceEnvironments(
+ }
+ 
+ describe("sessions.dispatch device targets", () => {
++  let gatewayState: Awaited<ReturnType<typeof createOpenClawTestState>> | undefined;
++  beforeAll(async () => {
++    gatewayState = await createOpenClawTestState({ scenario: "minimal" });
++  });
++  afterAll(async () => await gatewayState?.cleanup());
+   beforeEach(() => {
++    // Each test starts after the previous gateway has closed its shared-state handles.
++    openOpenClawStateDatabase();
+     vi.clearAllMocks();
+     dispatchTestMocks.resolveTarget.mockReturnValue(makeSessionTarget());
+   });
+@@ -399,10 +407,6 @@ describe("sessions.dispatch device targets", () => {
+       "rotates the first host only after cleanup when it $name",
+       async ({ afterAllocation, destroyFails, generation }) => {
+         const root = tempDirs.make("openclaw-auto-device-retry-");
+-        if (afterAllocation) {
+-          // Exercise maintenance against warm shared preferences, as in a running Gateway.
+-          openOpenClawStateDatabase();
+-        }
+         const database = openOpenClawStateDatabase({ env: { OPENCLAW_STATE_DIR: root } });
+         const placements = createWorkerSessionPlacementStore({ database, now: () => 1_000 });
+         const first = await createHarness(database, placements, { destroyFails });
+diff --git a/src/gateway/talk/handlers/client-native-control.test-support.ts b/src/gateway/talk/handlers/client-native-control.test-support.ts
+index 916d4f740e3f659f8e6323313f68e06bfe830125..421420291a1aa159fbba75a6230c319eae48136c 100644
+--- a/src/gateway/talk/handlers/client-native-control.test-support.ts
++++ b/src/gateway/talk/handlers/client-native-control.test-support.ts
+@@ -388,7 +388,7 @@ export async function connectNativeSession(
+       socketCreated.promise,
+       handling.then(() => {
+         throw new Error(
+-          `Native offer completed before sideband readiness (HTTP ${response.res.statusCode})`,
++          `Native offer completed before sideband readiness (HTTP ${response.res.statusCode}): ${response.getBody()}`,
+         );
+       }),
+     ]);
+diff --git a/src/infra/agent-run-registry.ts b/src/infra/agent-run-registry.ts
+index 3be4ddcd70908b3e3b9f19fce140ada9baa0c347..711a2d11df692ad9a0f07ef996ac4144f14cfd2e 100644
+--- a/src/infra/agent-run-registry.ts
++++ b/src/infra/agent-run-registry.ts
+@@ -142,9 +142,8 @@ export function registerAgentRunContext(
+   }
+   existing.completionSource ??= context.completionSource;
+   existing.onRestartResumeSaved ??= context.onRestartResumeSaved;
+-  if (context.sessionEventDelivery === false) {
+-    existing.sessionEventDelivery = false;
+-  }
++  existing.privateCompletion ??= context.privateCompletion;
++  existing.sessionEventDelivery ??= context.sessionEventDelivery;
+   for (const key of [
+     "isControlUiVisible",
+     "projectSessionActive",
+diff --git a/src/infra/outbound/outbound-send-service.ts b/src/infra/outbound/outbound-send-service.ts
+index 2835ab6b8f1be11d64862c4fe25944355394a6df..0cfef86644d50dfc979f8d4341746d993509b8f1 100644
+--- a/src/infra/outbound/outbound-send-service.ts
++++ b/src/infra/outbound/outbound-send-service.ts
+@@ -30,6 +30,7 @@ import { formatErrorMessage } from "../errors.js";
+ import { throwIfAborted } from "./abort.js";
+ import type { NormalizedOutboundPayload } from "./deliver.js";
+ import {
++  type MessageActionInput,
+   createChannelActionContext,
+   type ResolvedActionContext,
+ } from "./message-action-contracts.js";
+@@ -75,6 +76,7 @@ export function hasCorePresentationDelivery(outbound?: ChannelOutboundAdapter):
+ }
+ 
+ type SendActionParams = {
++  beforeAttachmentHandoff?: MessageActionInput["beforeDiscordAttachmentSend"];
+   ctx: OutboundSendContext;
+   to: string;
+   message: string;
+@@ -219,6 +221,9 @@ export async function executeSendAction(params: SendActionParams): Promise<{
+           };
+     let pluginHandled: PluginHandledResult | null;
+     try {
++      if (channelPlugin.actions?.handleAction) {
++        params.beforeAttachmentHandoff?.();
++      }
+       pluginHandled = await runPluginActionHistoryScope(() =>
+         tryHandleWithPluginAction({
+           ctx: pluginCtx,
+@@ -297,7 +302,9 @@ export async function executeSendAction(params: SendActionParams): Promise<{
+       ? materializeMessagePresentationFallback({ payload: corePayload, text: params.message })
+       : params.message;
+   const deliveredPayloads: NormalizedOutboundPayload[] = [];
++  const reviewedAttachmentSource = params.beforeAttachmentHandoff?.();
+   const result = await sendMessage({
++    reviewedAttachmentSource,
+     cfg: params.ctx.cfg,
+     to: params.to,
+     content: message,
+diff --git a/src/infra/package-update-activation-permissions.test.ts b/src/infra/package-update-activation-permissions.test.ts
+index def39b3e0cbd0cd93b97b6e5287c8b930212bfa0..51ea69db55b0c0ea108b83a5b71ab6b554fdb837 100644
+--- a/src/infra/package-update-activation-permissions.test.ts
++++ b/src/infra/package-update-activation-permissions.test.ts
+@@ -2,6 +2,7 @@ import fs from "node:fs";
+ import path from "node:path";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { withTestDir } from "../test-helpers/temp-dir.js";
++import { createFileMutationClock } from "./file-mutation-clock.test-support.js";
+ import {
+   privatePackageActivationIdentity,
+   repairPackagePermissions,
+@@ -52,6 +53,7 @@ describe.skipIf(process.platform === "win32")("private package recovery permissi
+         const file = path.join(root, "index.js");
+         fs.writeFileSync(file, "export {};\n");
+         fs.chmodSync(file, 0o664);
++        const advanceCtime = createFileMutationClock();
+         const observed = fs.lstatSync(file, { bigint: true });
+         if (change === "same-mode chmod") {
+           fs.chmodSync(file, 0o664);
+@@ -60,6 +62,7 @@ describe.skipIf(process.platform === "win32")("private package recovery permissi
+         } else {
+           fs.appendFileSync(file, "more");
+         }
++        advanceCtime(observed);
+         expect(fs.lstatSync(file, { bigint: true }).ctimeNs).not.toBe(observed.ctimeNs);
+         const repair = () => repairPackagePermissions(file, observed, 0o644);
+         if (refused) {
+diff --git a/test/fixtures/agents/prompt-snapshots/codex-runtime-happy-path/discord-group-codex-message-tool.md.diff b/test/fixtures/agents/prompt-snapshots/codex-runtime-happy-path/discord-group-codex-message-tool.md.diff
+index 00e8170a32e5c151e8d1e469201a82eee6e8fb59..931ee8d648a7244b2532842eeb0980251bc54235 100644
+--- a/test/fixtures/agents/prompt-snapshots/codex-runtime-happy-path/discord-group-codex-message-tool.md.diff
++++ b/test/fixtures/agents/prompt-snapshots/codex-runtime-happy-path/discord-group-codex-message-tool.md.diff
+@@ -1,5 +1,5 @@
+---- telegram-direct-codex-message-tool.md	sha256=feb90e317c058217cc880b645b0bf6381fe2eff8e2d353ed2e138d902dfcf226
+-+++ discord-group-codex-message-tool.md	sha256=b1711014665f84c929e8a0381173b77be497ec310cdac9d6785cebb6f419ad26
++--- telegram-direct-codex-message-tool.md	sha256=2a0b2b510b685e723fbd31a0c22f0ac63e551348db2492dfadc6bc9a5f26b851
+++++ discord-group-codex-message-tool.md	sha256=9279bb310d9020055ed553ffa04836d076d58fa5b8071c37243f3e213e060a93
+ @@ -1,1 +1,1 @@
+ -# Telegram Direct Codex Message Tool Turn
+ +# Discord Group Codex Message Tool Turn
+@@ -34,10 +34,10 @@
+ +    "chars": 972,
+ +    "roughTokens": 243
+ @@ -250,2 +250,2 @@
+--    "chars": 88211,
+--    "roughTokens": 22053
+-+    "chars": 88845,
+-+    "roughTokens": 22212
++-    "chars": 88234,
++-    "roughTokens": 22059
+++    "chars": 88868,
+++    "roughTokens": 22217
+ @@ -258,2 +258,2 @@
+ -    "chars": 3683,
+ -    "roughTokens": 921
+@@ -49,10 +49,10 @@
+ +    "chars": 15962,
+ +    "roughTokens": 3991
+ @@ -270,2 +270,2 @@
+--    "chars": 102930,
+--    "roughTokens": 25733
+-+    "chars": 104809,
+-+    "roughTokens": 26203
++-    "chars": 102953,
++-    "roughTokens": 25739
+++    "chars": 104832,
+++    "roughTokens": 26208
+ @@ -274,2 +274,2 @@
+ -    "chars": 879,
+ -    "roughTokens": 220
+diff --git a/test/fixtures/agents/prompt-snapshots/codex-runtime-happy-path/telegram-direct-codex-message-tool.md b/test/fixtures/agents/prompt-snapshots/codex-runtime-happy-path/telegram-direct-codex-message-tool.md
+index 8c879e1c461ced23075cb153b817bf00fae0e618..54faf280aaf3ee3a6c084a2b6a66fcd834a08d94 100644
+--- a/test/fixtures/agents/prompt-snapshots/codex-runtime-happy-path/telegram-direct-codex-message-tool.md
++++ b/test/fixtures/agents/prompt-snapshots/codex-runtime-happy-path/telegram-direct-codex-message-tool.md
+@@ -247,8 +247,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the
+     "roughTokens": 0
+   },
+   "dynamicToolsJson": {
+-    "chars": 88211,
+-    "roughTokens": 22053
++    "chars": 88234,
++    "roughTokens": 22059
+   },
+   "openClawBaseInstructions": {
+     "chars": 8358,
+@@ -267,8 +267,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the
+     "roughTokens": 3680
+   },
+   "totalWithDynamicToolsJson": {
+-    "chars": 102930,
+-    "roughTokens": 25733
++    "chars": 102953,
++    "roughTokens": 25739
+   },
+   "userInputText": {
+     "chars": 879,
