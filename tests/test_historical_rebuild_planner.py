@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -90,3 +94,32 @@ class HistoricalRebuildPlannerTests(unittest.TestCase):
                 self.assertIsNone(changed_paths(old, head))
                 self.assertEqual([self.catalog[1]], select_editions(self.catalog, changed_paths(before, head)))
                 self.assertEqual(self.catalog, select_editions(self.catalog, changed_paths(old, head)))
+
+    def test_workflow_catalogs_pass_through_the_real_entrypoint(self):
+        root = Path(__file__).resolve().parents[1]
+        for workflow in ("rebuild-november-editions.yml", "rebuild-november-successors.yml"):
+            with self.subTest(workflow=workflow):
+                workflow_text = (root / ".github/workflows" / workflow).read_text()
+                matches = re.findall(r"^\s+EDITIONS: '([^']+)'$", workflow_text, re.M)
+                self.assertEqual(len(matches), 1)
+                result = subprocess.run(
+                    [sys.executable, "-B", "scripts/plan_historical_rebuild.py"],
+                    cwd=root, check=True, text=True, capture_output=True,
+                    env={**os.environ, "EDITIONS": matches[0], "BASE_SHA": "", "HEAD_SHA": ""},
+                )
+                name, value = result.stdout.strip().split("=", maxsplit=1)
+                self.assertEqual(name, "editions")
+                self.assertEqual(json.loads(value), json.loads(matches[0]))
+
+    def test_workflow_entrypoint_rejects_path_syntax_and_empty_tokens(self):
+        root = Path(__file__).resolve().parents[1]
+        for edition in ("../out", "foo/bar", "-", "..", "x..y", ""):
+            with self.subTest(edition=edition):
+                result = subprocess.run(
+                    [sys.executable, "-B", "scripts/plan_historical_rebuild.py"],
+                    cwd=root, text=True, capture_output=True,
+                    env={**os.environ, "EDITIONS": json.dumps([edition]), "BASE_SHA": "", "HEAD_SHA": ""},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("expected a nonempty edition catalog", result.stderr)

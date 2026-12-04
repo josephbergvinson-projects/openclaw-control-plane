@@ -43,7 +43,7 @@ def changed_paths(base: str, head: str) -> list[str] | None:
 def main() -> None:
     editions = json.loads(os.environ["EDITIONS"])
     if not isinstance(editions, list) or not editions or not all(
-        isinstance(edition, str) and re.fullmatch(r"[A-Za-z0-9.]+", edition)
+        isinstance(edition, str) and re.fullmatch(r"[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*", edition)
         for edition in editions
     ):
         raise ValueError("expected a nonempty edition catalog")
