@@ -1,0 +1,162 @@
+diff --git a/src/gateway/server-session-lifecycle-events.ts b/src/gateway/server-session-lifecycle-events.ts
+index c62913f7097ecc56f7d6b01c7061d6407621b6d6..8bd8bccb235b45c9bf8dcb326bd6498e3a8b4e01 100644
+--- a/src/gateway/server-session-lifecycle-events.ts
++++ b/src/gateway/server-session-lifecycle-events.ts
+@@ -117,7 +117,11 @@ export function createLifecycleEventBroadcastHandler(params: {
+     // Committed lifecycle publications settle with the Gateway, not their producer's scope.
+     await runOutsideAsyncWorkScope(() =>
+       withPreparedEventRow(projection, query, (read, ancestors) => {
+-        const current = captured ?? projection?.capture(query);
++        // A store refresh can replace resident rows without changing this committed terminal.
++        const receipt = projection && emittedEvent.committedSubagentStatus;
++        const current = receipt
++          ? projection?.capture(query)
++          : (captured ?? projection?.capture(query));
+         if (
+           params.getSessionRowProjection?.() !== projection ||
+           (projection && (!current || !projection.isCurrent(current)))
+@@ -125,7 +129,6 @@ export function createLifecycleEventBroadcastHandler(params: {
+           return;
+         }
+         const record = read?.describe(query);
+-        const receipt = projection && emittedEvent.committedSubagentStatus;
+         if (receipt && (!record || !read || !receipt(read.readSource(record), record.entry))) {
+           return;
+         }
+diff --git a/src/gateway/session-event-prepared-row.test.ts b/src/gateway/session-event-prepared-row.test.ts
+index 451ef4b78b4033d0123d7299108ace76c5b97d0a..371920e1ab2163c621425731aa8553aebb44acd7 100644
+--- a/src/gateway/session-event-prepared-row.test.ts
++++ b/src/gateway/session-event-prepared-row.test.ts
+@@ -1,13 +1,16 @@
+ import { performance } from "node:perf_hooks";
+ import { expect, it, onTestFinished, vi } from "vitest";
++import { withinTest } from "../../test/helpers/promise.js";
+ import { setRuntimeConfigSnapshot } from "../config/config.js";
+ import { replaceSessionEntrySync } from "../config/sessions/session-accessor.js";
++import { resetSessionEntryLifecycle } from "../config/sessions/session-accessor.sqlite-lifecycle.js";
+ import {
+   captureSessionEntryReadSource,
+   captureSessionTerminalViewPrecondition,
+ } from "../config/sessions/session-entry-read-source.js";
+ import { createMainThreadStallMonitor, getMainThreadTaskName } from "../infra/main-thread-stall.js";
+ import type { CommittedSubagentStatus } from "../sessions/session-lifecycle-events.js";
++import { sessionChanges } from "../sessions/session-row-changes.js";
+ import { AsyncWorkScope } from "../shared/async-work-scope.js";
+ import { createDeferredCore } from "../shared/deferred.js";
+ import { openOpenClawAgentDatabase } from "../state/openclaw-agent-db.js";
+@@ -325,3 +328,115 @@ it("validates a newly discovered terminal row against its committing source and
+     }
+   });
+ });
++
++it.for([false, true])(
++  "reconciles a held native terminal publication across replacement=%s",
++  async (replaced, { signal }) => {
++    await withOpenClawTestState({ scenario: "minimal" }, async () => {
++      const cfg = { agents: { entries: { main: {} } } };
++      setRuntimeConfigSnapshot(cfg);
++      const agentId = "main";
++      const sessionKey = "agent:main:subagent:held-terminal";
++      const query = { key: sessionKey, agentId };
++      const target = { agentId, sessionKey };
++      const entry = {
++        sessionId: "held-child",
++        lifecycleRevision: "original",
++        updatedAt: 1,
++        endedAt: 2,
++        status: "failed" as const,
++      };
++      replaceSessionEntrySync(target, entry);
++      const otherKey = "agent:main:unrelated-row";
++      replaceSessionEntrySync(
++        { agentId, sessionKey: otherKey },
++        { sessionId: "other-child", lifecycleRevision: "other-original", updatedAt: 1 },
++      );
++      const receipt = captureSessionTerminalViewPrecondition(
++        captureSessionEntryReadSource(openOpenClawAgentDatabase({ agentId }), undefined),
++        entry,
++        entry,
++      );
++      if (!receipt) {
++        throw new Error("Expected a native committed terminal receipt");
++      }
++      const releaseForeground = retainSessionListForegroundWork();
++      const projection = await createSessionRowProjection({ cfg });
++      const entered = createDeferredCore();
++      const release = createDeferredCore();
++      let pending: Promise<void> | undefined;
++      try {
++        await projection.ensureMaterialized();
++        const captured = projection.capture(query);
++        expect(captured?.entry).toMatchObject(entry);
++        const prepare = projection.withPreparedExactRows.bind(projection);
++        projection.withPreparedExactRows = async (queries, consume, options) => {
++          entered.resolve();
++          await release.promise;
++          return await prepare(queries, consume, options);
++        };
++        const broadcastToConnIds = vi.fn();
++        const handler = createLifecycleEventBroadcastHandler({
++          broadcastToConnIds,
++          sessionEventSubscribers: { getAll: () => new Set(["reader"]) },
++          getSessionRowProjection: () => projection,
++        });
++        pending = handler({
++          sessionKey,
++          reason: "subagent-status",
++          committedSubagentStatus: receipt,
++        });
++        await withinTest(entered.promise, signal);
++        replaceSessionEntrySync(target, {
++          ...entry,
++          lifecycleRevision: replaced ? "replacement" : entry.lifecycleRevision,
++          updatedAt: 3,
++          label: "current metadata",
++        });
++        // Another ordinary writer can invalidate the shared physical store while this waits.
++        await resetSessionEntryLifecycle({
++          agentId,
++          storePath: captured!.storeTarget.storePath,
++          target: { canonicalKey: otherKey, storeKeys: [otherKey] },
++          buildNextEntry: () => ({
++            sessionId: "other-child",
++            lifecycleRevision: "other-reset",
++            updatedAt: 3,
++          }),
++        });
++        sessionChanges.emit({ agentId, sessionKey, factsInvalidated: true });
++        sessionChanges.emit({ all: true, scope: "stores" });
++        release.resolve();
++        await withinTest(pending, signal);
++        const prepared = await projection.withPreparedExactRows(
++          () => [query],
++          (read) => {
++            const fresh = read.describe(query);
++            return {
++              label: fresh?.entry.label,
++              receiptMatches: Boolean(fresh && receipt(read.readSource(fresh), fresh.entry)),
++            };
++          },
++        );
++        expect({ ...prepared, broadcasts: broadcastToConnIds.mock.calls.length }).toEqual({
++          label: "current metadata",
++          receiptMatches: !replaced,
++          broadcasts: replaced ? 0 : 1,
++        });
++        if (!replaced) {
++          expect(broadcastToConnIds.mock.calls[0]?.[1]).toMatchObject({
++            reason: "subagent-status",
++            status: "failed",
++            endedAt: 2,
++            session: expect.objectContaining({ sessionId: "held-child" }),
++          });
++        }
++      } finally {
++        release.resolve();
++        await Promise.allSettled(pending ? [pending] : []);
++        projection.dispose();
++        releaseForeground();
++      }
++    });
++  },
++);

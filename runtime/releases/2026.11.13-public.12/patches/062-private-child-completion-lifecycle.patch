@@ -1,0 +1,126 @@
+diff --git a/src/agents/command/session-preparation.test.ts b/src/agents/command/session-preparation.test.ts
+index 2801d2c2d22464a15e38f72edc305dd86ec59323..3242a32a7918bcd30a56422e22e65e55b2b69322 100644
+--- a/src/agents/command/session-preparation.test.ts
++++ b/src/agents/command/session-preparation.test.ts
+@@ -246,6 +246,9 @@ it.each([
+       const hidden = internal || intake !== "public";
+       const active = hidden ? { active: false, runIds: [] } : { active: true };
+       expect(getAgentRunContext(preparedRunId)?.isControlUiVisible).toBe(!hidden);
++      expect(getAgentRunContext(preparedRunId)?.projectSessionLifecycle).toBe(
++        intake === "private" ? false : undefined,
++      );
+       expect(state()).toEqual(active);
+       releaseWait = registerAgentRunCapacityWait(preparedRunId, lifecycleGeneration);
+       expect(state()).toEqual(hidden ? active : { active: true, status: "queued" });
+diff --git a/src/agents/command/session-preparation.ts b/src/agents/command/session-preparation.ts
+index 6d756ad66313497de750f86aa38adce29083e109..ce47c8a23f112c5674ca8aaa58f0559f9bb37af3 100644
+--- a/src/agents/command/session-preparation.ts
++++ b/src/agents/command/session-preparation.ts
+@@ -100,6 +100,7 @@ export async function prepareEmbeddedSessionState(params: {
+       verboseLevel: resolvedVerboseLevel,
+       isControlUiVisible: !params.suppressVisibleSessionEffects && !privateConversationWork,
+       ...(privateConversationWork ? { projectSessionMessages: false } : {}),
++      ...(params.opts.privateCompletion ? { projectSessionLifecycle: false } : {}),
+       // Node and local command ingress may not have a separate chat activity owner.
+       projectSessionActive: !params.suppressVisibleSessionEffects && !privateConversationWork,
+     });
+diff --git a/src/gateway/agent-turn/agent-run-admission-phase.ts b/src/gateway/agent-turn/agent-run-admission-phase.ts
+index fd2bfeb6a3a575447614250e1ea9ca19ac898581..f277cdd2deb5791b7a82226774e7fd0f0b4fd1ee 100644
+--- a/src/gateway/agent-turn/agent-run-admission-phase.ts
++++ b/src/gateway/agent-turn/agent-run-admission-phase.ts
+@@ -17,7 +17,11 @@ import type {
+ import { captureRequesterCronAuthorityAdmissionAssertion } from "../../agents/subagents/requester-cron-authority.js";
+ import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
+ import { assertAgentRunLifecycleGenerationCurrent } from "../../infra/agent-events.js";
+-import { claimAgentRunContext, getAgentRunContext } from "../../infra/agent-run-registry.js";
++import {
++  claimAgentRunContext,
++  getAgentRunContext,
++  registerAgentRunContext,
++} from "../../infra/agent-run-registry.js";
+ import { isCronSessionKey } from "../../routing/session-key.js";
+ import {
+   isCronExecutionInputProvenance,
+@@ -248,6 +252,7 @@ export async function prepareAgentRunDispatch(
+       }
+     : undefined;
+   let admittedRunContext: ReturnType<typeof getAgentRunContext>;
++  let runContextClaimId: string | undefined;
+   if (!activeRunAbort.registered) {
+     activeGatewayWorkAdmission?.release();
+   } else {
+@@ -258,7 +263,7 @@ export async function prepareAgentRunDispatch(
+       });
+     }
+     if (params.resolvedSessionKey) {
+-      claimAgentRunContext(params.runId, {
++      runContextClaimId = claimAgentRunContext(params.runId, {
+         ...(params.suppressVisibleSessionEffects ? {} : { sessionKey: params.resolvedSessionKey }),
+         agentId: getRpcSourceIdentity(activeRunAbort.entry).agentId,
+         isControlUiVisible: controlUiVisible,
+@@ -641,6 +646,14 @@ export async function prepareAgentRunDispatch(
+       },
+       activeRunAbort.controller.signal,
+     );
++    if (userTurn.privateCompletion && runContextClaimId) {
++      // This private input settles its own record. The interrupted user still owns the session's lifecycle.
++      registerAgentRunContext(
++        params.runId,
++        { lifecycleGeneration: params.lifecycleGeneration, projectSessionLifecycle: false },
++        runContextClaimId,
++      );
++    }
+     followupCompletion?.markAccepted(params.runId);
+     params.markAgentRunAccepted(true);
+     adoptedParentResume = undefined;
+diff --git a/src/gateway/server.private-completion.test.ts b/src/gateway/server.private-completion.test.ts
+index 0dfc5c56fee79cb89e949a2bf3a4424e56249dc8..af66dd2d8e770ce730c5702ee18afa33f7ae854d 100644
+--- a/src/gateway/server.private-completion.test.ts
++++ b/src/gateway/server.private-completion.test.ts
+@@ -34,6 +34,7 @@ import {
+   toDatabaseOptions,
+ } from "../config/sessions/session-accessor.sqlite-scope.js";
+ import { emitAgentEvent } from "../infra/agent-events.js";
++import { getAgentRunContext } from "../infra/agent-run-registry.js";
+ import { withPluginRuntimeGatewayContextResolver } from "../plugins/runtime/gateway-request-scope.js";
+ import {
+   getCurrentSessionControllerOwner,
+@@ -366,12 +367,26 @@ describe("private subagent completion processing receipts", () => {
+     ws.on("message", (frame) => frames.push(JSON.parse(rawDataToString(frame))));
+     const privateText = "Internal review note after the permitted message-tool update";
+     const publicText = "The next ordinary answer is visible";
++    await writeSessionStore({
++      entries: {
++        [sessionKey]: {
++          sessionId,
++          updatedAt: Date.now(),
++          abortedLastRun: true,
++          status: "killed",
++          lastRunId: "original-user-run",
++        },
++      },
++    });
+     agentCommandMock.mockImplementation(async (input) => {
+       const command = input as AgentCommandOpts;
+       await command.userTurnTranscriptRecorder?.persistApproved();
+       await command.onExecutionStarted?.();
+       const text = command.privateCompletion ? privateText : publicText;
+       const currentRunId = expectDefined(command.runId, "Expected admitted run id");
++      expect(getAgentRunContext(currentRunId)?.projectSessionLifecycle).toBe(
++        command.privateCompletion ? false : undefined,
++      );
+       // The embedded command re-registers its admitted run before model events.
+       await prepareEmbeddedSessionState({
+         cfg: gatewayContext().getRuntimeConfig(),
+@@ -418,6 +433,11 @@ describe("private subagent completion processing receipts", () => {
+       } satisfies Awaited<ReturnType<typeof agentCommandMock>>;
+     });
+     expect(await dispatch()).toMatchObject({ status: "ok" });
++    expect((await loadSessionEntryAsync(sessionKey)).entry).toMatchObject({
++      abortedLastRun: true,
++      status: "killed",
++      lastRunId: "original-user-run",
++    });
+     const nextRunId = `ordinary-after-${runId}`;
+     const visible = onceMessage(
+       ws,

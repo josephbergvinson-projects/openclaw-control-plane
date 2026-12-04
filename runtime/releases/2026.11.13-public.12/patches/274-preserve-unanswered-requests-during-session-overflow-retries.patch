@@ -1,0 +1,373 @@
+diff --git a/docs/concepts/compaction.md b/docs/concepts/compaction.md
+index 63af7a61ebd8b201b0f97013b16247ee4847aee3..b8823029f706fd7d3d5517f608f0a6daa1f426a9 100644
+--- a/docs/concepts/compaction.md
++++ b/docs/concepts/compaction.md
+@@ -42,6 +42,11 @@ for the next request and after a restart. The provider chooses which messages
+ remain; it does not have to retain every original user message. See
+ [OpenAI server-side compaction](/providers/openai/advanced).
+ 
++When the agent SDK handles a provider context overflow on an unanswered request,
++its retry keeps the original user messages together. If the protected input
++cannot fit, the session retains the provider error for the caller. A turn that
++has already produced a tool call continues from its recorded results.
++
+ Built-in summarization rejects responses cut short by the model's output token limit,
+ even when they contain summary text. In `mode: "default"`, automatic compaction
+ retries invalid summary output once; manual compaction reports the failure without
+diff --git a/src/agents/sessions/agent-session-base.ts b/src/agents/sessions/agent-session-base.ts
+index 7e065fe5d9e478399e10e8ceb176df613f479054..025f65c0ad6af163754eb69734763273a11e7079 100644
+--- a/src/agents/sessions/agent-session-base.ts
++++ b/src/agents/sessions/agent-session-base.ts
+@@ -295,7 +295,7 @@ export abstract class AgentSessionBase {
+ 
+   // Track last assistant message for auto-compaction check
+   protected lastAssistantMessage: AssistantMessage | undefined = undefined;
+-  private lastAssistantEntryId: string | undefined;
++  protected lastAssistantEntryId: string | undefined;
+   protected lastRunEndedForTurnHandoff = false;
+ 
+   /** Internal handler for agent events - shared by subscribe and reconnect */
+@@ -721,11 +721,12 @@ export abstract class AgentSessionBase {
+ 
+   protected abstract isRetryableError(message: AssistantMessage): boolean;
+   protected abstract prepareRetry(message: AssistantMessage): Promise<boolean>;
++  protected abstract canRetryAfterPlacedResult(pendingUserEntryId: string): boolean;
+   protected abstract checkCompaction(
+     assistantMessage: AssistantMessage,
+     skipAbortedCheck?: boolean,
+     requestBudget?: CompactionRequestBudget,
+-  ): Promise<boolean>;
++  ): Promise<boolean | { pendingUserEntryId: string }>;
+   abstract abortRetry(): void;
+   abstract abortCompaction(): void;
+ }
+diff --git a/src/agents/sessions/agent-session-compaction-headroom.test.ts b/src/agents/sessions/agent-session-compaction-headroom.test.ts
+index 566af313bf258b2f2d8b86bb843ede62661d6290..19b3ad2cf8ac2ab2d5fa33072f741752e2c75f3c 100644
+--- a/src/agents/sessions/agent-session-compaction-headroom.test.ts
++++ b/src/agents/sessions/agent-session-compaction-headroom.test.ts
+@@ -287,3 +287,146 @@ it.each([
+   expect(hook).toHaveBeenCalledOnce();
+   expect(streamMocks.streamSimple).not.toHaveBeenCalled();
+ });
++
++it.each([
++  { cap: 16_000, rows: 145, fits: true, history: "ordinary" },
++  { cap: 32_000, rows: 145, fits: true, history: "checkpoint" },
++  { cap: 32_000, rows: 325, fits: false, history: "ordinary" },
++  { cap: 16_000, rows: 146, fits: true, history: "placed background result" },
++  { cap: 16_000, rows: 146, fits: true, history: "completion after placement" },
++])(
++  "preserves both unanswered user messages through provider overflow at $cap/$rows ($history)",
++  async ({ cap, rows, fits, history }) => {
++    const priorCheckpoint = history === "checkpoint";
++    const backgroundResult =
++      history === "placed background result" || history === "completion after placement";
++    const model = { ...testModel, contextWindow: 4_096, maxTokens: 256 };
++    const sessionManager = SessionManager.inMemory();
++    const settingsManager = SettingsManager.inMemory({
++      compaction: {
++        enabled: true,
++        reserveTokens: 1_024,
++        keepRecentTokens: 16_000,
++        maxSummaryChars: cap,
++      },
++      retry: { enabled: false },
++    });
++    for (let i = 0; i < 14; i++) {
++      sessionManager.appendMessage(makeUserMessage("Archived design record. ".repeat(35), i + 1));
++      sessionManager.appendMessage(createAssistant(model, "Earlier decision. ".repeat(30)));
++    }
++    const instruction = "Use the delivery address in the following record.";
++    sessionManager.appendMessage(makeUserMessage(instruction, Date.now()));
++    if (priorCheckpoint) {
++      const retained = sessionManager.getBranch()[4]!;
++      sessionManager.appendCompaction("Earlier archive recorded.", retained.id, 5_000);
++    }
++    const padding = "Incoming request data. ".repeat(rows);
++    const request = padding + "Deliver to office PINE-9746." + padding;
++    const { session } = await createTestSession({
++      model,
++      sessionManager,
++      settingsManager,
++      systemPrompt: "Follow the project rules. ".repeat(160),
++    });
++    const attempts: boolean[] = [];
++    const acceptedInputs: string[][] = [];
++    if (backgroundResult) {
++      const pending = {
++        ...createAssistant(model, "An unrelated scheduled task finished."),
++        provider: "openclaw",
++        model: "automation-result",
++        excludeFromContext: true,
++        openclawModelPlacement: "pending",
++      };
++      sessionManager.appendMessage(pending);
++    }
++    const userRows = () =>
++      sessionManager
++        .getBranch()
++        .filter((entry) => entry.type === "message" && entry.message.role === "user").length;
++    const initialUsers = userRows();
++    streamMocks.streamSimple.mockImplementation(
++      (activeModel: Model, context: Context, options?: SimpleStreamOptions) => {
++        if (session.isCompacting) {
++          return createAssistantResultStream(
++            createAssistant(activeModel, "Earlier design decisions recorded."),
++          );
++        }
++        const tokens = inputTokens(context.systemPrompt, context.messages, context.tools);
++        if (backgroundResult) {
++          // The native beforeRequest callback places the background result after the incoming user.
++          expect(context.messages.at(-2)).toMatchObject({
++            role: "user",
++            content: [{ type: "text", text: request }],
++          });
++          expect(context.messages.at(-1)).toMatchObject({
++            role: "assistant",
++            model: "automation-result",
++          });
++          expect(
++            context.messages.filter(
++              (message) => message.role === "assistant" && message.model === "automation-result",
++            ),
++          ).toHaveLength(1);
++        }
++        const accepted =
++          tokens + (options?.maxTokens ?? activeModel.maxTokens) <= model.contextWindow;
++        attempts.push(accepted);
++        if (!accepted) {
++          return createAssistantResultStream({
++            ...createAssistant(
++              activeModel,
++              priorCheckpoint ? [{ type: "text", text: "" }] : [],
++              "error",
++              tokens,
++            ),
++            errorMessage:
++              "Context length exceeded: input and requested output exceed the model context window.",
++          });
++        }
++        const input = context.messages
++          .filter((m) => m.role === "user")
++          .map((m) =>
++            typeof m.content === "string"
++              ? m.content
++              : m.content.map((b) => (b.type === "text" ? b.text : "")).join(""),
++          );
++        acceptedInputs.push(input);
++        const answer = input.some((text) => text.includes("PINE-9746"))
++          ? "PINE-9746"
++          : "Destination unavailable";
++        return createAssistantResultStream(createAssistant(activeModel, answer));
++      },
++    );
++    if (history === "completion after placement") {
++      session.subscribe((event) => {
++        if (event.type === "compaction_end" && event.outcome.status === "completed") {
++          sessionManager.appendMessage(createAssistant(model, "Completed by the existing owner."));
++        }
++      });
++      await expect(session.prompt(request)).rejects.toMatchObject({
++        code: "openclaw_transcript_not_continuable",
++      });
++      expect(attempts).toEqual([false]);
++      expect(userRows()).toBe(initialUsers + 1);
++      return;
++    }
++    await session.prompt(request);
++    expect(attempts[0]).toBe(false);
++    if (fits) {
++      expect(attempts).toEqual([false, true]);
++      expect(acceptedInputs[0]).toEqual(expect.arrayContaining([instruction, request]));
++      if (backgroundResult) {
++        expect(
++          acceptedInputs[0]?.filter((text) => text === instruction || text === request),
++        ).toEqual([instruction, request]);
++        expect(userRows()).toBe(initialUsers + 1);
++      }
++      expect(session.getLastAssistantText()).toBe("PINE-9746");
++    } else {
++      expect(attempts).not.toContain(true);
++      expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
++    }
++  },
++);
+diff --git a/src/agents/sessions/agent-session-compaction.ts b/src/agents/sessions/agent-session-compaction.ts
+index b6d14b36ff6b3f0c84d5e2608fac78796c60c275..8f7613216620f4efcca4da6d61fda56d31b87918 100644
+--- a/src/agents/sessions/agent-session-compaction.ts
++++ b/src/agents/sessions/agent-session-compaction.ts
+@@ -1,5 +1,7 @@
+ import { isContextOverflow } from "@openclaw/ai/internal/runtime";
+ import { parseCompactionDetails } from "../../../packages/agent-core/src/harness/compaction/compaction-details.js";
++import { iterateSessionContextEntries } from "../../../packages/agent-core/src/harness/session/session.js";
++import { isTranscriptArtifactProvider } from "../../../packages/agent-core/src/harness/session/transcript-model.js";
+ import { InvalidSummaryOutputError } from "../../../packages/agent-core/src/harness/types.js";
+ import { withSessionTranscriptWriteAssertion } from "../../config/sessions/transcript-write-context.js";
+ import type { AssistantMessage, ModelRequestHeaders } from "../../llm/types.js";
+@@ -69,6 +71,22 @@ export const agentSessionSetContextReplacementHook: unique symbol = Symbol.for(
+   "openclaw.agent-session.set-context-replacement-hook",
+ );
+ 
++function assistantProcessedInput(message: AssistantMessage): boolean {
++  if (message.stopReason === "stop" || message.stopReason === "toolUse") {
++    return true;
++  }
++  return message.content.some((block) => {
++    switch (block.type) {
++      case "text":
++        return Boolean(block.text.trim());
++      case "thinking":
++        return Boolean(block.thinking.trim());
++      default:
++        return true;
++    }
++  });
++}
++
+ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+   [agentSessionDeferThresholdCompaction] = false;
+   private onContextReplaced?: (
+@@ -494,7 +512,7 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+     assistantMessage: AssistantMessage,
+     skipAbortedCheck = true,
+     requestBudget?: CompactionRequestBudget,
+-  ): Promise<boolean> {
++  ): Promise<boolean | { pendingUserEntryId: string }> {
+     const settings = this.settingsManager.getCompactionSettings();
+     if (!settings.enabled) {
+       return false;
+@@ -549,12 +567,17 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+       }
+ 
+       this.overflowRecoveryAttempts += 1;
+-      // Keep the failed response in history, but exclude it from the retry context.
+-      const messages = this.agent.state.messages;
+-      if (messages.at(-1)?.role === "assistant") {
+-        this.agent.state.messages = messages.slice(0, -1);
+-      }
+-      return await this.runAutoCompaction("overflow", true, requestBudget);
++      const pendingUserEntryId =
++        !requestBudget && this.lastAssistantEntryId
++          ? this.firstUnprocessedUserAt(this.lastAssistantEntryId)
++          : undefined;
++      const retry = await this.runAutoCompaction(
++        "overflow",
++        true,
++        requestBudget,
++        pendingUserEntryId,
++      );
++      return retry && pendingUserEntryId ? { pendingUserEntryId } : retry;
+     }
+ 
+     if (this[agentSessionDeferThresholdCompaction]) {
+@@ -586,10 +609,43 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+     return false;
+   }
+ 
++  /** Use the failed dispatch's visible branch, including turns retained across a checkpoint. */
++  private firstUnprocessedUserAt(assistantEntryId: string): string | undefined {
++    let first: string | undefined;
++    for (const { entry, context, placement } of iterateSessionContextEntries(
++      this.sessionManager.getBranch(assistantEntryId),
++    )) {
++      // Placed results are input from an earlier task, even though their transcript role is assistant.
++      if (context === "reset-retained" || entry.type !== "message" || placement) {
++        continue;
++      }
++      const { message } = entry;
++      if (message.role === "user") {
++        first ??= entry.id;
++      } else if (
++        message.role === "toolResult" ||
++        (message.role === "assistant" && assistantProcessedInput(message))
++      ) {
++        first = undefined;
++      }
++    }
++    return first;
++  }
++
++  protected canRetryAfterPlacedResult(pendingUserEntryId: string): boolean {
++    const tail = this.agent.state.messages.at(-1);
++    if (tail?.role !== "assistant" || !isTranscriptArtifactProvider(tail.provider)) {
++      return false;
++    }
++    const leaf = this.sessionManager.getLeafId();
++    return Boolean(leaf && this.firstUnprocessedUserAt(leaf) === pendingUserEntryId);
++  }
++
+   private async runAutoCompaction(
+     reason: Exclude<CompactionReason, "manual">,
+     willRetry: boolean,
+     requestBudget?: CompactionRequestBudget,
++    pendingUserEntryId?: string,
+   ): Promise<boolean> {
+     const settings = this.settingsManager.getCompactionSettings();
+     const contextWindow = this.model?.contextWindow;
+@@ -603,17 +659,21 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+       const outcome = await this.runCompactionWork({
+         itemId,
+         mode: "auto",
++        pendingUserEntryId,
+         requestBudget:
+           requestBudget ??
+           (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
+             ? createCompactionRequestBudget({
+                 contextWindow,
+-                reserveTokens: settings.reserveTokens,
++                reserveTokens:
++                  pendingUserEntryId && this.model && this.model.maxTokens > 0
++                    ? Math.min(settings.reserveTokens, this.model.maxTokens)
++                    : settings.reserveTokens,
+                 systemPrompt: this.agent.state.systemPrompt,
+                 tools: this.agent.state.tools,
+               })
+             : undefined),
+-        ...(willRetry ? { requestState: "unresolved" as const } : {}),
++        ...(willRetry && !pendingUserEntryId ? { requestState: "unresolved" as const } : {}),
+         summaryOutputPolicy: "retry-invalid-once",
+         settings,
+         signal: abortController.signal,
+diff --git a/src/agents/sessions/agent-session-prompting.ts b/src/agents/sessions/agent-session-prompting.ts
+index 4e75204f7404ad0e8f45bd42c9ca9a494d148ce2..0668e1804cae5e96aee95091e7152f1f3016ae74 100644
+--- a/src/agents/sessions/agent-session-prompting.ts
++++ b/src/agents/sessions/agent-session-prompting.ts
+@@ -48,7 +48,7 @@ import type { ResourceLoader } from "./resource-loader.js";
+ import { withSessionManagerAppend } from "./session-manager-append-admission.js";
+ import { setSteeringMessageIdentity } from "./steering-message-identity.js";
+ 
+-type PostAgentRunAction = "continue" | "settled" | "handoff";
++type PostAgentRunAction = "continue" | "settled" | "handoff" | { pendingUserEntryId: string };
+ type PromptAdmission = (onAdmitted: (commit?: () => void) => void) => Promise<void>;
+ 
+ function createCustomMessage<T>(
+@@ -133,11 +133,15 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
+       await this.runPreparedAgentLoop(() => this.agent.prompt(messages));
+       while (true) {
+         const action = await this.handlePostAgentRun();
+-        if (action !== "continue") {
++        if (action === "settled" || action === "handoff") {
+           endedForTurnHandoff = action === "handoff";
+           break;
+         }
+-        await this.runPreparedAgentLoop(() => this.agent.continue());
++        await this.runPreparedAgentLoop(() =>
++          typeof action === "object" && this.canRetryAfterPlacedResult(action.pendingUserEntryId)
++            ? this.agent.prompt([])
++            : this.agent.continue(),
++        );
+       }
+     } finally {
+       this.systemPromptOverride = undefined;
+@@ -219,8 +223,9 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
+       this.retryCount = 0;
+     }
+ 
+-    if (await this.checkCompaction(msg)) {
+-      return "continue";
++    const compaction = await this.checkCompaction(msg);
++    if (compaction) {
++      return typeof compaction === "object" ? compaction : "continue";
+     }
+ 
+     // Messages queued by agent_end handlers arrive after the loop's final queue drain.

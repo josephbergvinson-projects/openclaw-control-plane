@@ -1,0 +1,593 @@
+diff --git a/src/agents/agent-hooks/compaction-safeguard-budget.ts b/src/agents/agent-hooks/compaction-safeguard-budget.ts
+index 0db5f1ae8d9aea55526a4de39f743cedf6c9a2b1..b1daec6619c542061b66688179309d6b066a6bec 100644
+--- a/src/agents/agent-hooks/compaction-safeguard-budget.ts
++++ b/src/agents/agent-hooks/compaction-safeguard-budget.ts
+@@ -3,9 +3,14 @@
+ import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import {
+   capCompactionSummary,
++  fitCompactionSummary,
+   SUMMARY_TRUNCATED_MARKER,
+ } from "../../../packages/agent-core/src/harness/compaction/compaction.js";
+-import { createSummaryQualityRetentionPlan } from "./compaction-safeguard-quality.js";
++import type { ContextSection } from "./compaction-safeguard-context.js";
++import {
++  appendSummarySection,
++  createSummaryQualityRetentionPlan,
++} from "./compaction-safeguard-quality.js";
+ 
+ export const CONTEXT_TRUNCATED_MARKER =
+   "\n\n[Earlier compaction context truncated to fit budget]\n\n";
+@@ -17,6 +22,56 @@ export type CompactionSuffix = {
+   contextRanges: Array<{ start: number; end: number; segmentStarts: number[] }>;
+ };
+ 
++export function assembleCompactionSuffix(
++  parts: Record<string, ContextSection | string | undefined>,
++) {
++  let text = "";
++  const contextRanges: CompactionSuffix["contextRanges"] = [];
++  for (const part of Object.values(parts)) {
++    if (!part) {
++      continue;
++    }
++    const section = typeof part === "string" ? part : part.text;
++    if (!section) {
++      continue;
++    }
++    const leadingTrim = text ? 0 : section.length - section.trimStart().length;
++    const appended = leadingTrim > 0 ? section.slice(leadingTrim) : section;
++    const start = text.length;
++    text = appendSummarySection(text, section);
++    if (typeof part !== "string") {
++      contextRanges.push({
++        start,
++        end: start + appended.length,
++        segmentStarts: part.segmentStarts
++          .filter((segmentStart) => segmentStart >= leadingTrim)
++          .map((segmentStart) => start + segmentStart - leadingTrim),
++      });
++    }
++  }
++  // Ensure leading separator so suffix does not merge with body (e.g. when body
++  // ends without newline: "...## Exact identifiers## Tool Failures").
++  if (text && !/^\s/.test(text)) {
++    text = `\n\n${text}`;
++    for (const range of contextRanges) {
++      // A first optional section owns the leading separator.
++      if (range.start > 0) {
++        range.start += 2;
++      }
++      range.end += 2;
++      range.segmentStarts = range.segmentStarts.map((segmentStart) => segmentStart + 2);
++    }
++  }
++  return {
++    text,
++    contextRanges,
++    sections: parts,
++    requiredSections: Object.values(parts).filter(
++      (part): part is string => typeof part === "string" && part.length > 0,
++    ),
++  };
++}
++
+ export type SummaryQualityRetention = Parameters<typeof createSummaryQualityRetentionPlan>[2];
+ 
+ function resolveSuffixTailStart(suffix: CompactionSuffix, tailBudget: number): number {
+@@ -70,14 +125,54 @@ function capCompactionSuffix(suffix: CompactionSuffix, maxChars: number): string
+     : CONTEXT_TRUNCATED_MARKER;
+ }
+ 
+-/** The initial body can use the verbatim context's space, while required sections have a reservation. */
++/** Optional verbatim ranges precede the required sections in the assembled suffix. */
++export function requiredCompactionSuffix(suffix: CompactionSuffix): string {
++  return suffix.text.slice(suffix.contextRanges.at(-1)?.end ?? 0);
++}
++
+ export function compactionSummaryBodyLimit(suffix: CompactionSuffix, maxChars: number): number {
+-  const contextChars = suffix.contextRanges.reduce(
+-    (sum, range) => sum + range.end - range.start,
+-    0,
+-  );
+-  const requiredChars = suffix.text.length - contextChars;
+-  return Math.min(maxChars, Math.max(1, Math.ceil(maxChars / 2), maxChars - requiredChars));
++  const remaining = maxChars - requiredCompactionSuffix(suffix).length;
++  return remaining > 0 ? remaining : Math.ceil(maxChars / 2);
++}
++
++/** Search both foreground budgets with required sections intact before allowing bounded loss. */
++export function fitSafeguardSummary(
++  body: string,
++  suffix: CompactionSuffix & { requiredSections: readonly string[] },
++  maxChars: number,
++  tokenBudget: number | undefined,
++  retention?: SummaryQualityRetention,
++) {
++  const optionalText = suffix.text.slice(0, suffix.contextRanges.at(-1)?.end ?? 0);
++  const fit = (required: string) => {
++    const candidate = { ...suffix, text: optionalText + required };
++    return fitCompactionSummary(
++      tokenBudget,
++      (limit) => budgetCompactionSummary(body, candidate, limit, retention, required.length),
++      maxChars,
++    );
++  };
++  const intact = fit(requiredCompactionSuffix(suffix));
++  if (intact.ok || suffix.requiredSections.length === 0) {
++    return intact;
++  }
++
++  // Prefer the later sections, as when trimming optional context from the head.
++  // Keep whole producer sections. A too-large one must not displace a smaller one.
++  let kept = "";
++  let result = fit(kept);
++  for (const section of suffix.requiredSections.toReversed()) {
++    const withSection = fit(section + kept);
++    if (withSection.ok) {
++      kept = section + kept;
++      result = withSection;
++    }
++  }
++  if (result.ok) {
++    result.value.suffixTrimmed = true;
++    result.value.requiredSectionsOmitted = true;
++  }
++  return result;
+ }
+ 
+ export function budgetCompactionSummary(
+@@ -85,6 +180,7 @@ export function budgetCompactionSummary(
+   suffix: CompactionSuffix,
+   maxChars: number,
+   qualityRetention?: SummaryQualityRetention,
++  requiredReservation = 0,
+ ) {
+   const joined = `${summaryBody}${suffix.text}`;
+   // A body that fits still goes through the retention plan when it omits an
+@@ -100,20 +196,23 @@ export function budgetCompactionSummary(
+       bodyBudget: maxChars,
+       bodyTrimmed: false,
+       suffixTrimmed: false,
++      requiredSectionsOmitted: false,
+     };
+   }
+ 
+   // The fitter must search above the retention minimum, not price an unrelated
+   // head cut whose CJK density can exceed a larger candidate that keeps the facts.
+-  if (retentionPlan && retentionPlan.minimumChars > maxChars) {
++  const minimumBody = retentionPlan?.minimumChars ?? (summaryBody ? 1 : 0);
++  if (requiredReservation + minimumBody > maxChars) {
+     return undefined;
+   }
+ 
+   const bodyCapacity = retentionPlan ? maxChars : summaryBody.length;
+-  const bodySlot = Math.min(
+-    bodyCapacity,
+-    Math.max(compactionSummaryBodyLimit(suffix, maxChars), retentionPlan?.minimumChars ?? 0),
+-  );
++  const requiredChars = requiredCompactionSuffix(suffix).length;
++  const bodyLimit = requiredReservation
++    ? maxChars - requiredReservation
++    : Math.max(Math.ceil(maxChars / 2), maxChars - requiredChars);
++  const bodySlot = Math.min(bodyCapacity, Math.max(bodyLimit, minimumBody));
+   const rendered = retentionPlan?.render(bodySlot);
+   const cappedBody = rendered?.text ?? capCompactionSummary(summaryBody, bodySlot);
+   const suffixBudget = Math.max(0, maxChars - cappedBody.length);
+@@ -124,5 +223,6 @@ export function budgetCompactionSummary(
+     bodyBudget: bodySlot,
+     bodyTrimmed: rendered ? rendered.trimmed : cappedBody.length < summaryBody.length,
+     suffixTrimmed: cappedSuffix.length < suffix.text.length,
++    requiredSectionsOmitted: false,
+   };
+ }
+diff --git a/src/agents/agent-hooks/compaction-safeguard-preparation.test.ts b/src/agents/agent-hooks/compaction-safeguard-preparation.test.ts
+index a23de5d978e871dc01888c11ec6052e280432ff2..048992b68e4b17515caaa93f69d7b3543ae1abf7 100644
+--- a/src/agents/agent-hooks/compaction-safeguard-preparation.test.ts
++++ b/src/agents/agent-hooks/compaction-safeguard-preparation.test.ts
+@@ -238,8 +238,6 @@ describe("canonical safeguard preparation", () => {
+     ).toEqual({
+       readFiles: ["a.ts", "z.ts"],
+       modifiedFiles: ["edited.ts", "new.ts"],
+-      fileOpsSummary:
+-        "\n\n<read-files>\na.ts\nz.ts\n</read-files>\n\n<modified-files>\nedited.ts\nnew.ts\n</modified-files>",
+       toolFailureSection: "\n\n## Tool Failures\n- exec (status=failed exitCode=2): check failed",
+     });
+   });
+diff --git a/src/agents/agent-hooks/compaction-safeguard-preparation.ts b/src/agents/agent-hooks/compaction-safeguard-preparation.ts
+index d33f1a8122753cfcbb2afb93b1e0d4b8ccd941e5..265555f53ee0b36b4d225cad89f31c7d01a00777 100644
+--- a/src/agents/agent-hooks/compaction-safeguard-preparation.ts
++++ b/src/agents/agent-hooks/compaction-safeguard-preparation.ts
+@@ -5,7 +5,6 @@ import {
+   computeFileLists,
+   extractCurrentCompactionUserRequest,
+   extractCompactionMessageText as extractMessageText,
+-  formatFileOperations,
+ } from "../../../packages/agent-core/src/harness/compaction/utils.js";
+ import { buildSessionContext } from "../../../packages/agent-core/src/harness/session/session.js";
+ import type { SessionTreeEntry } from "../../../packages/agent-core/src/harness/types.js";
+@@ -125,7 +124,6 @@ export function prepareCompactionSafeguardSections(params: {
+   return {
+     readFiles,
+     modifiedFiles,
+-    fileOpsSummary: formatFileOperations(readFiles, modifiedFiles),
+     toolFailureSection: formatToolFailuresSection(
+       collectToolFailures(
+         turnPrefixMessages.length > 0
+diff --git a/src/agents/agent-hooks/compaction-safeguard.provider-requests.test.ts b/src/agents/agent-hooks/compaction-safeguard.provider-requests.test.ts
+index 56fb416a6211ccc6967913fcf7293677cda0a703..693c2bd773c24d5e7924f169910ecab10617ddc3 100644
+--- a/src/agents/agent-hooks/compaction-safeguard.provider-requests.test.ts
++++ b/src/agents/agent-hooks/compaction-safeguard.provider-requests.test.ts
+@@ -1,8 +1,12 @@
+ import { estimateStringTokenPressure } from "@openclaw/normalization-core/cjk-chars";
+-import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
++import { buildSessionContext, convertToLlm, type StreamFn } from "openclaw/plugin-sdk/agent-core";
+ import { createAssistantMessageEventStream } from "openclaw/plugin-sdk/llm";
+-import { afterEach, describe, expect, it } from "vitest";
+-import { resetPluginRuntimeStateForTest } from "../../plugins/runtime.js";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import type { CompactionProvider } from "../../plugins/compaction-provider.js";
++import {
++  requireActivePluginRegistry,
++  resetPluginRuntimeStateForTest,
++} from "../../plugins/runtime.js";
+ import * as actualCompactionModule from "../compaction.js";
+ import { makeAgentAssistantMessage } from "../test-helpers/agent-message-fixtures.js";
+ import { createQueuedAssistantStream } from "../test-helpers/assistant-event-stream.test-support.js";
+@@ -24,6 +28,21 @@ import {
+ 
+ const { MAX_COMPACTION_SUMMARY_CHARS } = testing;
+ 
++function replaySummary(compaction: ReturnType<typeof expectCompactionResult>) {
++  const branch = buildSessionContext([
++    {
++      type: "compaction",
++      id: "entry-2",
++      parentId: null,
++      timestamp: new Date(0).toISOString(),
++      ...compaction,
++    },
++  ]);
++  const [message] = convertToLlm(branch.messages);
++  const text = message?.content;
++  return Array.isArray(text) ? text.find((part) => part.type === "text")?.text : text;
++}
++
+ afterEach(() => {
+   testing.setSummarizeCompactionHistoryForTest();
+   resetPluginRuntimeStateForTest();
+@@ -78,7 +97,11 @@ describe("compaction-safeguard provider requests", () => {
+       expect(prompts[0]).toContain(
+         `Keep the final summary body within ${expected} UTF-16 code units.`,
+       );
+-      const summary = expectCompactionResult(result).summary;
++      const compaction = expectCompactionResult(result);
++      const summary = compaction.summary;
++      if (hasRequiredFiles) {
++        expect(replaySummary(compaction)).toContain(required);
++      }
+       if (summaryTokenBudget) {
+         expect(prompts[0]).toContain(
+           `Aim for ${summaryTokenBudget / 2} estimated tokens in the visible summary, including about ${estimateStringTokenPressure(required)} tokens`,
+@@ -92,6 +115,56 @@ describe("compaction-safeguard provider requests", () => {
+     },
+   );
+ 
++  it.each([
++    { budget: 96, complete: true, needsHardBudget: false },
++    { budget: 30, complete: true, needsHardBudget: true },
++    { budget: 12, complete: false, needsHardBudget: true },
++  ])(
++    "fits the custom split-turn provider's file operations at budget $budget",
++    async ({ budget, complete, needsHardBudget }) => {
++      const summarize = vi.fn<CompactionProvider["summarize"]>().mockResolvedValue("田".repeat(80));
++      const id = "test-files";
++      requireActivePluginRegistry().compactionProviders.push({
++        provider: { id, label: id, summarize },
++      });
++      const session = configuredSession({ provider: id, recentTurnsPreserve: 0 });
++      const fileOps = { read: ["r.ts"], edited: ["w.ts"], written: [] };
++      const required =
++        "\n\n<read-files>\nr.ts\n</read-files>\n\n<modified-files>\nw.ts\n</modified-files>";
++      const event = createCompactionEvent({
++        preparation: {
++          summaryTokenBudget: budget,
++          isSplitTurn: true,
++          turnPrefixMessages: [userMessage("Correction", 2)],
++        },
++      });
++      Object.assign(event.preparation.fileOps, fileOps);
++      const { result } = await runCompactionScenario(session, event, { apiKey: null });
++      expect(summarize).toHaveBeenCalledOnce();
++      expect(summarize.mock.calls[0]?.[0].customInstructions).toContain(
++        `Aim for ${budget / 2} estimated tokens in the visible summary, including about ${estimateStringTokenPressure(required)} tokens`,
++      );
++      expect(result.compaction).toMatchObject({
++        details: { readFiles: ["r.ts"], modifiedFiles: ["w.ts"] },
++      });
++      const compaction = expectCompactionResult(result);
++      const pressure = estimateStringTokenPressure(compaction.summary);
++      expect(pressure).toBeLessThanOrEqual(needsHardBudget ? budget : budget / 2);
++      if (needsHardBudget) {
++        expect(pressure).toBeGreaterThan(budget / 2);
++      }
++      if (complete) {
++        expect(replaySummary(compaction)).toContain(required);
++      } else {
++        expect(estimateStringTokenPressure(required)).toBeGreaterThan(budget);
++        const modified = "\n\n<modified-files>\nw.ts\n</modified-files>";
++        expect(compaction.summary.replace(/^田+/u, "")).toBe(modified);
++        expect(replaySummary(compaction)).toContain(modified);
++        expect(result.compaction).toMatchObject({ details: { qualityDegraded: true } });
++      }
++    },
++  );
++
+   it.each([false, true])(
+     "summarizes the prepared context in one canonical request (prefix=%s)",
+     async (prefix) => {
+diff --git a/src/agents/agent-hooks/compaction-safeguard.summary-budget.test.ts b/src/agents/agent-hooks/compaction-safeguard.summary-budget.test.ts
+index 285e6b8f7da34cb4330bd6cc46b4edbbeba3e64b..ea4f8ba90e728057805374e913649c2de86b2b1a 100644
+--- a/src/agents/agent-hooks/compaction-safeguard.summary-budget.test.ts
++++ b/src/agents/agent-hooks/compaction-safeguard.summary-budget.test.ts
+@@ -71,6 +71,37 @@ describe("compaction-safeguard mixed-script summary budget", () => {
+     expect(consumeCompactionSafeguardCancellation(sessionManager)).toBeNull();
+   });
+ 
++  it("retains the pending ask, identifier and affordable file section when another section cannot fit", async () => {
++    const ask = "Check the deployment record for TASK-123456.";
++    const tooLarge = "田".repeat(700) + ".ts";
++    mockSummarizeCompactionHistory.mockResolvedValue(
++      structuredSummary({
++        decisions: CJK_PROSE.repeat(100),
++        asks: ask,
++        identifiers: "TASK-123456",
++      }),
++    );
++    const event = createCompactionEvent({
++      messageText: ask,
++      preparation: { summaryTokenBudget: 400 },
++    });
++    Object.assign(event.preparation.fileOps, { read: ["read.ts"], edited: [tooLarge] });
++    const { result } = await runCompactionScenario(
++      createQualityGuardSessionManager({ qualityGuardMaxRetries: 0 }),
++      event,
++    );
++    const { summary } = expectCompactionResult(result);
++    expect(result.compaction).toMatchObject({
++      details: { qualityDegraded: true, modifiedFiles: [tooLarge] },
++    });
++    expect(summary).toContain(ask);
++    expect(summary).toContain("## Exact identifiers");
++    expect(summary).toContain("TASK-123456");
++    expect(summary).toContain("\n\n<read-files>\nread.ts\n</read-files>");
++    expect(summary).not.toContain("modified-files>");
++    expect(estimateStringChars(summary)).toBeLessThanOrEqual(400 * CHARS_PER_TOKEN_ESTIMATE);
++  });
++
+   it("drops an oversized identifier so the artifact can still be committed", async () => {
+     const latestAsk = "preserve the pending deployment status";
+     const identifier = `https://example.com/${"a".repeat(MAX_COMPACTION_SUMMARY_CHARS)}`;
+diff --git a/src/agents/agent-hooks/compaction-safeguard.test.ts b/src/agents/agent-hooks/compaction-safeguard.test.ts
+index 5b3293281119cbbb51148e898ba2a9d0e1ecc99a..a99303fbbf87ba7d2fc9efc948f637b75f7da8b0 100644
+--- a/src/agents/agent-hooks/compaction-safeguard.test.ts
++++ b/src/agents/agent-hooks/compaction-safeguard.test.ts
+@@ -747,7 +747,9 @@ it("finally trims a raw tool interaction only at its atomic boundary", async ()
+     tokensBefore: 20_000,
+     isSplitTurn: true,
+   });
++  Object.assign(event.preparation.fileOps, { read: ["group.ts"] });
+   const { summary } = await runSummary(session, event, { apiKey: null });
++  expect(summary).toContain("\n\n<read-files>\ngroup.ts\n</read-files>");
+   expect(summary.length).toBeLessThanOrEqual(SUMMARY_LIMIT);
+   expect(summary).toContain("raw terminal answer survives");
+   expect(summary).not.toContain("finalizer-tool-output-");
+diff --git a/src/agents/agent-hooks/compaction-safeguard.ts b/src/agents/agent-hooks/compaction-safeguard.ts
+index cf87511429c265090eedbf0b74c88aa2d6cc0638..60323e02097d304ad0ea6b1e89044151a5706880 100644
+--- a/src/agents/agent-hooks/compaction-safeguard.ts
++++ b/src/agents/agent-hooks/compaction-safeguard.ts
+@@ -4,11 +4,13 @@ import { estimateStringTokenPressure } from "@openclaw/normalization-core/cjk-ch
+ import { compactionSummaryTargetTokens } from "../../../packages/agent-core/src/harness/compaction/compaction-summary-budget.js";
+ import {
+   capCompactionSummary,
+-  fitCompactionSummary,
+   MAX_COMPACTION_SUMMARY_CHARS,
+   SUMMARY_TRUNCATED_MARKER,
+ } from "../../../packages/agent-core/src/harness/compaction/compaction.js";
+-import { clearCompactionPendingAskSection } from "../../../packages/agent-core/src/harness/compaction/utils.js";
++import {
++  clearCompactionPendingAskSection,
++  formatFileOperations,
++} from "../../../packages/agent-core/src/harness/compaction/utils.js";
+ import { formatErrorMessage } from "../../infra/errors.js";
+ import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import {
+@@ -25,8 +27,11 @@ import type { ExtensionAPI, ExtensionContext } from "../sessions/index.js";
+ import { recordSessionModelUsage } from "../sessions/session-model-usage.js";
+ import { resolveCompactionInstructions } from "./compaction-instructions.js";
+ import {
++  assembleCompactionSuffix,
+   budgetCompactionSummary,
+   compactionSummaryBodyLimit,
++  fitSafeguardSummary,
++  requiredCompactionSuffix,
+   CONTEXT_TRUNCATED_MARKER,
+   type CompactionSuffix,
+   type SummaryQualityRetention,
+@@ -53,7 +58,6 @@ import {
+   type CompactionSafeguardHistory,
+ } from "./compaction-safeguard-preparation.js";
+ import {
+-  appendSummarySection,
+   auditSummaryQuality,
+   buildCompactionStructureInstructions,
+   buildStructuredFallbackSummary,
+@@ -232,7 +236,7 @@ export async function executeCompactionSafeguard(
+       },
+     };
+   }
+-  const { readFiles, modifiedFiles, fileOpsSummary, toolFailureSection } =
++  const { readFiles, modifiedFiles, toolFailureSection } =
+     prepared?.facts.sections ??
+     prepareCompactionSafeguardSections({ fileOps: preparation.fileOps, history });
+ 
+@@ -251,6 +255,8 @@ export async function executeCompactionSafeguard(
+   const qualityGuardEnabled = runtime?.qualityGuardEnabled ?? false;
+   const providerId = runtime?.provider;
+   const recentTurnsPreserve = resolveRecentTurnsPreserve(runtime?.recentTurnsPreserve);
++  const readFileSection = formatFileOperations(readFiles, []);
++  const modifiedFileSection = formatFileOperations([], modifiedFiles);
+   let workspaceContextPromise: Promise<string> | undefined;
+   const prepareSummarySuffix = async (sections: {
+     splitTurnSection?: ContextSection;
+@@ -266,47 +272,11 @@ export async function executeCompactionSafeguard(
+       preservedTurnsSection: sections.preservedTurnsSection,
+       splitTurnSection: sections.splitTurnSection,
+       toolFailureSection,
+-      fileOpsSummary,
++      readFileSection,
++      modifiedFileSection,
+       workspaceContext: await workspaceContextPromise,
+     };
+-    let text = "";
+-    const contextRanges: CompactionSuffix["contextRanges"] = [];
+-    for (const part of Object.values(parts)) {
+-      if (!part) {
+-        continue;
+-      }
+-      const section = typeof part === "string" ? part : part.text;
+-      if (!section) {
+-        continue;
+-      }
+-      const leadingTrim = text ? 0 : section.length - section.trimStart().length;
+-      const appended = leadingTrim > 0 ? section.slice(leadingTrim) : section;
+-      const start = text.length;
+-      text = appendSummarySection(text, section);
+-      if (typeof part !== "string") {
+-        contextRanges.push({
+-          start,
+-          end: start + appended.length,
+-          segmentStarts: part.segmentStarts
+-            .filter((segmentStart) => segmentStart >= leadingTrim)
+-            .map((segmentStart) => start + segmentStart - leadingTrim),
+-        });
+-      }
+-    }
+-    // Ensure leading separator so suffix does not merge with body (e.g. when body
+-    // ends without newline: "...## Exact identifiers## Tool Failures").
+-    if (text && !/^\s/.test(text)) {
+-      text = `\n\n${text}`;
+-      for (const range of contextRanges) {
+-        // A first optional section owns the leading separator.
+-        if (range.start > 0) {
+-          range.start += 2;
+-        }
+-        range.end += 2;
+-        range.segmentStarts = range.segmentStarts.map((segmentStart) => segmentStart + 2);
+-      }
+-    }
+-    return { text, contextRanges, sections };
++    return assembleCompactionSuffix(parts);
+   };
+   const instructionsForSuffix = (suffix: CompactionSuffix) => {
+     const instructions = [
+@@ -320,10 +290,10 @@ export async function executeCompactionSafeguard(
+     const target = compactionSummaryTargetTokens(preparation.summaryTokenBudget);
+     if (target !== undefined) {
+       // Verbatim excerpts are optional. Only the suffix after them competes with the body.
+-      const requiredSuffix = suffix.text.slice(suffix.contextRanges.at(-1)?.end ?? 0);
++      const requiredSuffix = requiredCompactionSuffix(suffix);
+       const requiredTokens = estimateStringTokenPressure(requiredSuffix);
+       instructions.push(
+-        `Aim for ${target} estimated tokens in the visible summary, including about ${requiredTokens} tokens the runtime appends for required sections. Write the most important facts first.`,
++        `Aim for ${target} estimated tokens in the visible summary, including about ${requiredTokens} tokens for required sections. The runtime appends whole sections as space permits. Write the most important facts first.`,
+       );
+     }
+     return instructions.join("\n");
+@@ -334,11 +304,7 @@ export async function executeCompactionSafeguard(
+     qualityRetention?: SummaryQualityRetention,
+   ) => {
+     const fit = (retention?: SummaryQualityRetention) =>
+-      fitCompactionSummary(
+-        preparation.summaryTokenBudget,
+-        (maxChars) => budgetCompactionSummary(body, suffix, maxChars, retention),
+-        maxSummaryChars,
+-      );
++      fitSafeguardSummary(body, suffix, maxSummaryChars, preparation.summaryTokenBudget, retention);
+     let fitted = fit(qualityRetention);
+     const losses = new Set<CompactionLoss>();
+     const qualityRetentionInfeasible = !fitted.ok && Boolean(qualityRetention);
+@@ -379,7 +345,7 @@ export async function executeCompactionSafeguard(
+     }
+     return { ...finalized, qualityRetentionInfeasible };
+   };
+-  const compactionResult = (summary: string, provenance?: { qualityDegraded: true }) => ({
++  const compactionResult = (summary: string, qualityDegraded = false) => ({
+     compaction: {
+       summary,
+       firstKeptEntryId: preparation.firstKeptEntryId,
+@@ -388,7 +354,7 @@ export async function executeCompactionSafeguard(
+         readFiles,
+         modifiedFiles,
+         ...(latestUnresolvedUserRequest ? { latestUnresolvedUserRequest } : {}),
+-        ...provenance,
++        ...(qualityDegraded ? { qualityDegraded: true as const } : {}),
+       },
+     },
+   });
+@@ -424,7 +390,7 @@ export async function executeCompactionSafeguard(
+             splitTurnSection: context.splitTurnSection,
+           });
+           const finalized = finalizeSummaryText(reconcileRequestSelection(providerResult), suffix);
+-          return compactionResult(finalized.summary);
++          return compactionResult(finalized.summary, finalized.requiredSectionsOmitted);
+         }
+         log.warn(
+           `Compaction provider "${compactionProvider.id}" returned empty result, falling back to LLM.`,
+@@ -522,7 +488,7 @@ export async function executeCompactionSafeguard(
+         `Compaction safeguard: ${diagnostic}; using degraded summary; ` +
+           "reasonCode=quality_guard_degraded_fallback",
+       );
+-      return compactionResult(summary, { qualityDegraded: true });
++      return compactionResult(summary, true);
+     };
+ 
+     for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+@@ -576,7 +542,7 @@ export async function executeCompactionSafeguard(
+       );
+ 
+       if (!qualityGuardEnabled) {
+-        return compactionResult(finalized.summary);
++        return compactionResult(finalized.summary, finalized.requiredSectionsOmitted);
+       }
+       const quality = auditSummaryQuality({
+         summary: finalized.summary,
+@@ -588,7 +554,7 @@ export async function executeCompactionSafeguard(
+         identifierPolicy,
+       });
+       if (quality.ok && !finalized.qualityRetentionInfeasible) {
+-        return compactionResult(finalized.summary);
++        return compactionResult(finalized.summary, finalized.requiredSectionsOmitted);
+       }
+       const reasonCount = quality.reasons.length + Number(finalized.qualityRetentionInfeasible);
+       if (!bestSummary || reasonCount < bestSummary.reasonCount) {
+diff --git a/src/agents/embedded-agent-runner/prepared-compaction-plan.ts b/src/agents/embedded-agent-runner/prepared-compaction-plan.ts
+index 5e579a626c81fecd773da0378c43c21dc87e81a5..01463b6b11df70467baa6bf2b1e77ebfa9e59ec4 100644
+--- a/src/agents/embedded-agent-runner/prepared-compaction-plan.ts
++++ b/src/agents/embedded-agent-runner/prepared-compaction-plan.ts
+@@ -16,7 +16,6 @@ import {
+   computeFileLists,
+   extractCompactionMessageText,
+   formatCompactionUserLabel,
+-  formatFileOperations,
+ } from "../../../packages/agent-core/src/harness/compaction/utils.js";
+ import { convertToLlm } from "../../../packages/agent-core/src/harness/messages.js";
+ import {
+@@ -400,7 +399,6 @@ export function prepareCompactionPlan(
+         sections: {
+           readFiles,
+           modifiedFiles,
+-          fileOpsSummary: formatFileOperations(readFiles, modifiedFiles),
+           toolFailureSection: formatToolFailuresSection(
+             collectToolFailuresFromFacts(oracle.map((message) => message.failure)),
+           ),
