@@ -1,0 +1,189 @@
+diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
+index 84f58657bb5c..e3ef90ac0136 100644
+--- a/scripts/lib/managed-darwin-session.mts
++++ b/scripts/lib/managed-darwin-session.mts
+@@ -128,6 +128,16 @@ export function captureManagedDarwinSession(
+     }
+     return members;
+   };
++  // A parent can fork after the first PID enumeration and exit before its
++  // identity query. Only a second complete, empty snapshot certifies retirement.
++  const confirmEmpty = (deadlineAt: number): DarwinSessionObservation => {
++    const remaining = snapshot(deadlineAt);
++    if (remaining.length) {
++      return { state: "live", survivingPids: remaining.map((member) => member.pid) };
++    }
++    retired = true;
++    return { state: "dead" };
++  };
+   const inspect = (deadlineAt: number): DarwinSessionObservation => {
+     if (retired) {
+       return { state: "dead" };
+@@ -137,14 +147,7 @@ export function captureManagedDarwinSession(
+       if (members.length) {
+         return { state: "live", survivingPids: members.map((member) => member.pid) };
+       }
+-      // A parent can fork after the first PID enumeration and exit before its
+-      // identity query. A second complete census closes that disappearing-parent gap.
+-      const remaining = snapshot(deadlineAt);
+-      if (remaining.length) {
+-        return { state: "live", survivingPids: remaining.map((member) => member.pid) };
+-      }
+-      retired = true;
+-      return { state: "dead" };
++      return confirmEmpty(deadlineAt);
+     } catch (error) {
+       return {
+         state: "indeterminate",
+@@ -165,6 +168,9 @@ export function captureManagedDarwinSession(
+         const members = snapshot(deadlineAt).toSorted(
+           (a, b) => Number(a.pid === pid) - Number(b.pid === pid),
+         );
++        if (!members.length) {
++          return confirmEmpty(deadlineAt);
++        }
+         for (const member of members) {
+           if (Date.now() >= deadlineAt) {
+             throw new Error("Managed Darwin session signaling exhausted its cleanup deadline");
+diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
+index ad542c547f44..cdd167c0a2ea 100644
+--- a/test/scripts/managed-child-process.darwin.test.ts
++++ b/test/scripts/managed-child-process.darwin.test.ts
+@@ -272,6 +272,37 @@ describe("owned Darwin sessions", () => {
+     expect(session.inspect(Date.now() + 1000)).toEqual({ state: "live", survivingPids: [300] });
+   });
+ 
++  it("uses two complete empty snapshots to prove there is nothing to signal", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.identities.clear();
++    api.census
++      .mockReturnValueOnce([])
++      .mockReturnValueOnce([])
++      .mockImplementation(() => {
++        throw new Error("Observation budget spent");
++      });
++    expect(session.signal("SIGTERM", Date.now() + 1000)).toEqual({ state: "dead" });
++    expect(api.census).toHaveBeenCalledTimes(2);
++    expect(api.signal).not.toHaveBeenCalled();
++  });
++
++  it("keeps a later member or failed second snapshot observable without sending a signal", () => {
++    const api = fakeApi();
++    const session = captureManagedDarwinSession(api, 200, 100);
++    api.identities.delete(200);
++    api.census.mockReturnValueOnce([]).mockImplementationOnce(() => {
++      throw new Error("Incomplete second observation");
++    });
++    expect(session.signal("SIGTERM", Date.now() + 1000).state).toBe("indeterminate");
++    api.census.mockReturnValueOnce([]).mockReturnValueOnce([300]);
++    expect(session.signal("SIGTERM", Date.now() + 1000)).toEqual({
++      state: "live",
++      survivingPids: [300],
++    });
++    expect(api.signal).not.toHaveBeenCalled();
++  });
++
+   it("does not certify disappearing census candidates as an empty session", () => {
+     const api = fakeApi();
+     const session = captureManagedDarwinSession(api, 200, 100);
+@@ -509,6 +540,7 @@ describe.runIf(process.platform === "darwin")("Darwin kernel ownership", () => {
+       const directory = createTempDir("darwin-held-zombie-");
+       const ready = path.join(directory, "ready.json");
+       const admission = path.join(directory, "admission");
++      const owner = createVitestResourceOwner(directory);
+       let api = loadDarwinProcessApi();
+       const parent = spawn(
+         "/usr/bin/python3",
+@@ -521,6 +553,8 @@ describe.runIf(process.platform === "darwin")("Darwin kernel ownership", () => {
+           `import ctypes,json,os,sys,time
+ q=ctypes.CDLL('/usr/lib/libproc.dylib',use_errno=True).proc_pidinfo
+ q.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];q.restype=ctypes.c_int
++open(sys.argv[1]+'.started','w').close()
++if sys.stdin.readline().strip() != 'begin': sys.exit(0)
+ pid=os.fork()
+ if pid==0: os._exit(0)
+ try:
+@@ -542,6 +576,9 @@ finally:
+         { detached: true, stdio: ["pipe", "pipe", "pipe"] },
+       );
+       const closed = once(parent, "close");
++      const exited = new AbortController();
++      parent.once("close", () => exited.abort(new Error("Held-zombie fixture exited")));
++      const fixtureSignal = AbortSignal.any([signal, exited.signal]);
+       let output = "";
+       parent.stdout.on("data", (bytes: Buffer) => {
+         output += bytes.toString();
+@@ -552,7 +589,10 @@ finally:
+       let fixture: { parentPid: number; zombiePid: number; sid: number } | undefined;
+       let managedPid: number | undefined;
+       try {
+-        await waitForFile(ready, AbortSignal.any([signal, AbortSignal.timeout(4000)]));
++        // Start the readiness budget when the interpreter can actually observe the child.
++        await waitForFile(ready + ".started", fixtureSignal);
++        parent.stdin.write("begin\n");
++        await waitForFile(ready, AbortSignal.any([fixtureSignal, AbortSignal.timeout(4000)]));
+         fixture = JSON.parse(fs.readFileSync(ready, "utf8"));
+         expect(fixture!.parentPid).toBe(parent.pid);
+         const parentIdentity = api.identity(parent.pid!);
+@@ -591,28 +631,26 @@ finally:
+             },
+           });
+         }
+-        expect(
+-          await runManagedCommand({
+-            bin: process.execPath,
+-            args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
+-            stdio: ["pipe", "pipe", "pipe"],
+-            localCheckAdmission: admission,
+-            requireProcessTreeExit: true,
+-            darwinProcessApi: api,
+-            cleanupDrainTimeoutMs: 1000,
+-            onReady: (child) => {
+-              managedPid = child.pid;
+-              child.stdin?.end();
+-            },
+-          }),
+-        ).toBe(0);
++        const outcome = await runManagedCommand({
++          bin: process.execPath,
++          args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
++          stdio: ["pipe", "pipe", "pipe"],
++          localCheckAdmission: admission,
++          env: { ...process.env, TMPDIR: directory },
++          requireProcessTreeExit: true,
++          darwinProcessApi: api,
++          cleanupDrainTimeoutMs: 1000,
++          onReady: (child) => {
++            managedPid = child.pid;
++            child.stdin?.end();
++          },
++        }).catch((error: unknown) => error);
+         expect(managedPid).not.toBe(fixture!.sid);
+         expect(queryKernel(managedPid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
+         const readCompleteCensus = (sessionId: number) =>
+           api.census(Date.now() + 1000, sessionId, "complete");
+         expect(readCompleteCensus(managedPid!)).toEqual([]);
+         expect(readCompleteCensus(managedPid!)).toEqual([]);
+-        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
+         expect(readCompleteCensus(parent.pid!)).toEqual([parent.pid]);
+         // The zombie has not been reaped to make the successful certificate possible.
+         expect(queryTerminalKernel(fixture!.zombiePid)).toMatchObject({
+@@ -630,6 +668,17 @@ finally:
+           ),
+         ).toEqual(expectedPublic);
+         expect(deniedQueries > 0).toBe(denied);
++        if (outcome instanceof Error) {
++          expect(outcome).toMatchObject({
++            code: "EPROCESSGROUP_CLEANUP_FAILED",
++            processTreeState: "indeterminate",
++          });
++          await expectRetainedAdmission(admission, owner);
++          throw outcome;
++        }
++        expect(outcome).toBe(0);
++        owner.assertReleased();
++        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
+       } finally {
+         parent.stdin.end("reap\n");
+         expect(await closed).toEqual([0, null]);
