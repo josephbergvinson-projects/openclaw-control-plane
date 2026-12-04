@@ -1,92 +1,103 @@
-diff --git a/package.json b/package.json
-index f7a41bd3472f..13f9359ee718 100644
---- a/package.json
-+++ b/package.json
-@@ -2548,6 +2548,7 @@
-     "ipaddr.js": "2.5.0",
-     "jscpd": "5.4.2",
-     "jsdom": "30.1.3",
-+    "koffi": "3.3.4",
-     "markdown-it": "15.0.3",
-     "markdown-it-anchor": "10.0.0",
-     "marked": "18.1.2",
-diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index e4dc56c734e9..385c1d0d5fed 100644
---- a/pnpm-lock.yaml
-+++ b/pnpm-lock.yaml
-@@ -559,6 +559,9 @@ importers:
-       jsdom:
-         specifier: 30.1.3
-         version: 30.1.3(@noble/hashes@2.4.0)
-+      koffi:
-+        specifier: 3.3.4
-+        version: 3.3.4
-       markdown-it:
-         specifier: 15.0.3
-         version: 15.0.3
 diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
-index 5f4d4a17fb89..ac9e1053d246 100644
+index 5f4d4a17fb89..a5c9cd95c94d 100644
 --- a/scripts/lib/managed-darwin-session.mts
 +++ b/scripts/lib/managed-darwin-session.mts
-@@ -1,5 +1,6 @@
- import { spawnSync } from "node:child_process";
- import { createRequire } from "node:module";
-+import { constants } from "node:os";
- import { isAbsolute } from "node:path";
- import type { listProcesses, ProcessSnapshot } from "@openclaw/proc-safe/inspect";
+@@ -234,11 +234,11 @@ function runObservation(
+ }
  
-@@ -236,7 +237,50 @@ function runObservation(
  type SessionReader = (pids: number[], timeoutMs: number) => number[];
- let systemSessionReader: SessionReader | undefined;
+-let systemSessionReader: SessionReader | undefined;
++let pythonPath: string | undefined;
  
-+function loadNativeSessionReader(): SessionReader | undefined {
-+  let ffi: typeof import("koffi");
-+  let getsid: (pid: number) => number;
-+  try {
-+    // The tool checkout includes the native binding. A production-only install
-+    // can still use the same POSIX call through the system interpreter.
-+    ffi = createRequire(import.meta.url)("koffi") as typeof import("koffi");
-+    getsid = ffi.load("/usr/lib/libSystem.B.dylib").func("int getsid(int)");
-+  } catch {
-+    return undefined;
-+  }
-+  return createDarwinSessionIdReader(getsid, ffi.errno);
-+}
-+
-+export function createDarwinSessionIdReader(
-+  getsid: (pid: number) => number,
-+  getErrno: () => number,
-+): SessionReader {
-+  return (pids, timeoutMs) => {
-+    const deadline = Date.now() + timeoutMs;
-+    const sessions = pids.map((pid) => {
-+      timeRemaining(deadline);
-+      const sid = getsid(pid);
-+      if (sid >= 0) {
-+        return sid;
-+      }
-+      const errno = getErrno();
-+      if (sid === -1 && errno === constants.errno.ESRCH) {
-+        return 0;
-+      }
-+      throw new Error(`Darwin session ID observation failed: errno=${errno}`);
-+    });
-+    if (pids.length) {
-+      timeRemaining(deadline);
-+    }
-+    return sessions;
-+  };
-+}
-+
- function resolveSystemSessionReader(): SessionReader {
-+  if (systemSessionReader) {
-+    return systemSessionReader;
-+  }
-+  systemSessionReader = loadNativeSessionReader();
-   if (systemSessionReader) {
-     return systemSessionReader;
+-function resolveSystemSessionReader(): SessionReader {
+-  if (systemSessionReader) {
+-    return systemSessionReader;
++function systemPython(): string {
++  if (pythonPath) {
++    return pythonPath;
    }
-@@ -310,6 +354,11 @@ function timeRemaining(deadlineAt: number) {
+   // Apple's /usr/bin/python3 is a developer-tools launcher. Resolve it before
+   // spawning the managed child so cold tool selection cannot consume its
+@@ -252,7 +252,13 @@ function resolveSystemSessionReader(): SessionReader {
+   if (!isAbsolute(python) || /[\r\n\0]/u.test(python)) {
+     throw new Error("System Python did not return its interpreter path");
+   }
+-  systemSessionReader = (pids, timeoutMs) => {
++  pythonPath = python;
++  return python;
++}
++
++function resolveSystemSessionReader(): SessionReader {
++  const python = systemPython();
++  return (pids, timeoutMs) => {
+     if (pids.length === 0) {
+       return [];
+     }
+@@ -273,12 +279,59 @@ function resolveSystemSessionReader(): SessionReader {
+     }
+     return lines.map(Number);
+   };
+-  return systemSessionReader;
+ }
+ 
+-// proc-safe omits PIDs proven gone while it collects their rows. Preserve the
+-// OS enumeration first so a disappearing parent forces another scan before
+-// an empty session can release admission. Exclude only this short-lived ps.
++// Start the observer before ps. The POSIX lookups then follow the same complete
++// census without an interpreter launch between the two observations.
++const listProcessSessionsProgram = `import os, subprocess, sys
++with subprocess.Popen(["/bin/ps", "-axo", "pid="], stdout=subprocess.PIPE) as ps:
++    data = ps.stdout.read(1024 * 1024 + 1)
++    ps.stdout.close()
++    if ps.wait() != 0 or len(data) > 1024 * 1024 or not data.strip():
++        raise ValueError("Incomplete PID enumeration")
++seen = set()
++for row in data.splitlines():
++    digits = row.strip()
++    if not digits.isdigit() or len(digits) > 10 or (len(digits) > 1 and digits.startswith(b"0")):
++        raise ValueError("Invalid Darwin PID")
++    pid = int(digits)
++    if pid > 0x7fffffff or pid in seen:
++        raise ValueError("Inconsistent Darwin PID")
++    seen.add(pid)
++    if pid <= 1 or pid == ps.pid:
++        continue
++    try:
++        sid = os.getsid(pid)
++    except ProcessLookupError:
++        sid = 0
++    print(pid, sid)
++if os.getpid() not in seen or ps.pid not in seen:
++    raise ValueError("Incomplete PID enumeration")`;
++
++function listProcessSessions(timeoutMs: number) {
++  const { stdout } = runObservation(
++    systemPython(),
++    ["-I", "-S", "-B", "-c", listProcessSessionsProgram],
++    timeoutMs,
++    2 * 1024 * 1024,
++  );
++  const lines = stdout.split("\n");
++  if (lines.pop() !== "" || !lines.length) {
++    throw new Error("Incomplete Darwin session census");
++  }
++  const pids: number[] = [];
++  const sessions: number[] = [];
++  for (const line of lines) {
++    const pair = /^([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,9})$/u.exec(line);
++    if (!pair || Number(pair[1]) > MAX_PID || Number(pair[2]) > MAX_PID) {
++      throw new Error("Invalid Darwin process/session pair");
++    }
++    pids.push(Number(pair[1]));
++    sessions.push(Number(pair[2]));
++  }
++  return { pids, sessions };
++}
++
+ function listProcessIds(timeoutMs: number): number[] {
+   const ps = runObservation("/bin/ps", ["-axo", "pid="], timeoutMs, 1024 * 1024);
+   const pids: number[] = [];
+@@ -310,6 +363,11 @@ function timeRemaining(deadlineAt: number) {
    return Math.min(remaining, MAX_QUERY_MS);
  }
  
@@ -98,7 +109,38 @@ index 5f4d4a17fb89..ac9e1053d246 100644
  function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
    const birth = row.identity;
    const group = row.processGroupId;
-@@ -450,7 +499,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+@@ -341,7 +399,14 @@ function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
+ 
+ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinProcessApi {
+   const querySessions = source.readSessionIds ?? resolveSystemSessionReader();
+-  const listPids = source.listProcessIds ?? listProcessIds;
++  const listSessions = (deadline: number) => {
++    if (!source.listProcessIds && !source.readSessionIds) {
++      return listProcessSessions(timeRemaining(deadline));
++    }
++    const pids = (source.listProcessIds ?? listProcessIds)(timeRemaining(deadline));
++    const sessions = querySessions(pids, timeRemaining(deadline));
++    return { pids, sessions };
++  };
+   const terminalBirths = new Map<number, DarwinTerminalIdentity>();
+   const read = (pid: number, deadlineAt: number) => {
+     const rows = source.listProcesses({ pids: [pid], timeoutMs: timeRemaining(deadlineAt) });
+@@ -356,13 +421,12 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+     vanished: Set<number>,
+   ): number[] | undefined => {
+     const previousTerminals = new Map(terminalBirths);
+-    const pids = listPids(timeRemaining(deadlineAt));
++    const { pids, sessions: before } = listSessions(deadlineAt);
+     if (pids.some((pid) => vanished.has(pid))) {
+       throw new Error(
+         "Darwin process census changed during native observation: a confirmed absent PID was listed again",
+       );
+     }
+-    const before = querySessions(pids, timeRemaining(deadlineAt));
+     if (
+       before.length !== pids.length ||
+       before.some((sid) => !Number.isSafeInteger(sid) || sid < 0 || sid > MAX_PID)
+@@ -450,7 +514,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
        terminalBirths.set(pid, birth);
      }
      if (newlyTerminal) {
@@ -107,7 +149,7 @@ index 5f4d4a17fb89..ac9e1053d246 100644
      }
      return members;
    };
-@@ -497,7 +546,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+@@ -497,7 +561,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
        const members =
          scan(deadlineAt, sessionId, vanished) ?? scan(deadlineAt, sessionId, vanished);
        if (!members) {
@@ -117,45 +159,10 @@ index 5f4d4a17fb89..ac9e1053d246 100644
        return members;
      },
 diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
-index b6b2d6161d96..e0617b5474c8 100644
+index b6b2d6161d96..bf9dd9da9c99 100644
 --- a/test/scripts/managed-child-process.darwin.test.ts
 +++ b/test/scripts/managed-child-process.darwin.test.ts
-@@ -1,6 +1,7 @@
- import { execFileSync, spawn, type ChildProcess } from "node:child_process";
- import { once } from "node:events";
- import fs from "node:fs";
-+import { constants } from "node:os";
- import path from "node:path";
- import { listProcesses, type ProcessSnapshot } from "@openclaw/proc-safe/inspect";
- import { describe, expect, it, vi } from "vitest";
-@@ -9,6 +10,7 @@ import * as darwinSession from "../../scripts/lib/managed-darwin-session.mts";
- import {
-   captureManagedDarwinSession,
-   createDarwinProcessApi,
-+  createDarwinSessionIdReader,
-   loadDarwinProcessApi,
-   type DarwinProcessIdentity,
- } from "../../scripts/lib/managed-darwin-session.mts";
-@@ -18,6 +20,18 @@ import { createScriptTestHarness } from "./test-helpers.js";
- 
- const { createTempDir } = createScriptTestHarness();
- 
-+it("preserves missing, denied and expired native session observations", () => {
-+  let errno = constants.errno.ESRCH;
-+  const getsid = vi.fn((pid: number) => (pid === 7 ? 42 : -1));
-+  const read = createDarwinSessionIdReader(getsid, () => errno);
-+  expect(read([7, 8], 1000)).toEqual([42, 0]);
-+  errno = constants.errno.EPERM;
-+  expect(() => read([8], 1000)).toThrow("Darwin session ID observation failed");
-+  getsid.mockClear();
-+  expect(() => read([7], 0)).toThrow("deadline");
-+  expect(getsid).not.toHaveBeenCalled();
-+});
-+
- it.skipIf(process.platform !== "darwin")(
-   "uses a caller's verified native API without loading the source checkout addon",
-   async () => {
-@@ -348,6 +362,55 @@ print(json.dumps({'bytes':n,'errno':e,**({'pid':int.from_bytes(b.raw[12:16],'lit
+@@ -348,6 +348,55 @@ print(json.dumps({'bytes':n,'errno':e,**({'pid':int.from_bytes(b.raw[12:16],'lit
    );
  }
  
@@ -211,7 +218,7 @@ index b6b2d6161d96..e0617b5474c8 100644
  async function retireOwnedFixture(leaf: DarwinProcessIdentity) {
    const api = loadDarwinProcessApi();
    const current = api.identity(leaf.pid);
-@@ -404,25 +467,10 @@ function compilePublicTerminalProbe(directory: string) {
+@@ -404,25 +453,10 @@ function compilePublicTerminalProbe(directory: string) {
    const source = path.join(directory, "public-terminal.c");
    const binary = path.join(directory, "public-terminal");
    fs.writeFileSync(source, publicTerminalProbe);
@@ -239,7 +246,7 @@ index b6b2d6161d96..e0617b5474c8 100644
      { timeout: 10000 },
    );
    expect(JSON.parse(execFileSync(binary, { encoding: "utf8", timeout: 2000 }))).toEqual({
-@@ -601,10 +649,12 @@ finally:
+@@ -601,10 +635,12 @@ finally:
          ).toBe(0);
          expect(managedPid).not.toBe(fixture!.sid);
          expect(queryKernel(managedPid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
@@ -255,7 +262,7 @@ index b6b2d6161d96..e0617b5474c8 100644
          // The zombie has not been reaped to make the successful certificate possible.
          expect(queryTerminalKernel(fixture!.zombiePid)).toMatchObject({
            bytes: 136,
-@@ -842,11 +892,13 @@ print(listed)`;
+@@ -842,11 +878,13 @@ print(listed)`;
            }
          };
        };
@@ -273,7 +280,7 @@ index b6b2d6161d96..e0617b5474c8 100644
        }
      },
    );
-@@ -877,7 +929,7 @@ print(listed)`;
+@@ -877,7 +915,7 @@ print(listed)`;
            throw Object.assign(new Error("Session lookup denied"), { code: "EPERM" });
          });
        }
@@ -282,7 +289,7 @@ index b6b2d6161d96..e0617b5474c8 100644
          scenario === "access denied" ? "Session lookup denied" : "census changed",
        );
      },
-@@ -902,10 +954,16 @@ print(listed)`;
+@@ -902,10 +940,16 @@ print(listed)`;
      }
    });
  
@@ -300,7 +307,7 @@ index b6b2d6161d96..e0617b5474c8 100644
        const admission = path.join(directory, "admission");
        const capture = darwinSession.captureManagedDarwinSession;
        let child: ChildProcess | undefined;
-@@ -918,30 +976,33 @@ print(listed)`;
+@@ -918,30 +962,33 @@ print(listed)`;
          .mockImplementation((api, pid, parentPid) => {
            actual = capture(api, pid, parentPid);
            return {
@@ -345,7 +352,7 @@ index b6b2d6161d96..e0617b5474c8 100644
              },
            };
          });
-@@ -951,24 +1012,30 @@ print(listed)`;
+@@ -951,24 +998,30 @@ print(listed)`;
            args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
            stdio: ["pipe", "pipe", "pipe"],
            localCheckAdmission: admission,
@@ -380,7 +387,7 @@ index b6b2d6161d96..e0617b5474c8 100644
        } finally {
          mockedCapture.mockRestore();
          if (child?.pid) {
-@@ -1010,14 +1077,7 @@ print(listed)`;
+@@ -1010,14 +1063,7 @@ print(listed)`;
          processTreeState: "indeterminate",
        });
        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
@@ -396,7 +403,7 @@ index b6b2d6161d96..e0617b5474c8 100644
        expect(queryKernel(child!.pid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
      } finally {
        loader.mockRestore();
-@@ -1050,6 +1110,7 @@ print(listed)`;
+@@ -1050,6 +1096,7 @@ print(listed)`;
      "joins independent-output children in another owned PGID after %s",
      async (mode, { signal }) => {
        const directory = createTempDir("darwin-session-child-");
@@ -404,7 +411,7 @@ index b6b2d6161d96..e0617b5474c8 100644
        const admission = path.join(directory, "admission");
        const ready = path.join(directory, "ready.json");
        const script = path.join(directory, "fork.py");
-@@ -1092,6 +1153,7 @@ else:
+@@ -1092,6 +1139,7 @@ else:
        const command = runManagedCommand({
          bin: "/usr/bin/python3",
          args: ["-I", "-S", "-B", script, ready],
@@ -412,7 +419,7 @@ index b6b2d6161d96..e0617b5474c8 100644
          stdio: ["pipe", "pipe", "pipe"],
          localCheckAdmission: admission,
          requireProcessTreeExit: true,
-@@ -1118,6 +1180,7 @@ else:
+@@ -1118,6 +1166,7 @@ else:
          }
          leaf = observed.identity;
          expect(leaf.sid).toBe(child?.pid);
@@ -420,7 +427,7 @@ index b6b2d6161d96..e0617b5474c8 100644
          expect(leaf.pgid).toBe(leaf.pid);
          expect(leaf.pgid).not.toBe(child?.pid);
          if (mode === "abort") {
-@@ -1136,16 +1199,34 @@ else:
+@@ -1136,16 +1185,34 @@ else:
            child?.stdin?.end("exit\n");
          }
          const outcome = await command;
