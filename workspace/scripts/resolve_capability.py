@@ -5870,6 +5870,12 @@ def compact_output(payload: dict[str, Any]) -> dict[str, Any]:
     output["operation_contract"]["operations"] = requested_operations(
         contract.get("operations") or {}
     )
+    if (
+        payload["execution_guard"]["decision"] == "require_registered_operation"
+        and payload["route_binding"]["selection_inputs_consistent"]
+        and contract["operation_label_canonical"]
+    ):
+        output["operation_contract"]["native_supported_operations"] = contract["native_supported_operations"]
     return output
 
 

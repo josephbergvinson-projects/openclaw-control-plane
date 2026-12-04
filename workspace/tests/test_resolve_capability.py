@@ -7129,6 +7129,39 @@ class CompactOutputTests(unittest.TestCase):
             if field != "operations":
                 self.assertEqual(full["operation_contract"][field], value, field)
 
+    def test_compact_unknown_operation_lists_only_the_selected_native_catalogue(self):
+        routes = json.loads((ROOT / "registry/integration_routes.json").read_text())["routes"]
+        route = next(r for r in routes if r["route_id"] == "google-workspace-company-alpha-operator-gog")
+        base = ["--system", "gmail", "--intent", "send", "--candidate-lane", "declared_native",
+                "--principal", route["required_principal"], "--account", route["required_account"]]
+        for operation, expected_route, includes_write in [
+            ("gmail-send", route["route_id"], True),
+            ("gmail-reply", "google-gmail-company-alpha-operator", False),
+        ]:
+            with self.subTest(operation=operation):
+                args = [*base, "--required-operation", operation]
+                code, full, _ = self.invoke(args)
+                compact_code, compact, _ = self.invoke([*args, "--compact"])
+                self.assertEqual(compact_code, code)
+                self.assert_decision_unchanged(full, compact)
+                self.assertEqual(compact["execution_guard"]["decision"], "require_registered_operation")
+                self.assertEqual(compact["execution_guard"]["selected_route_id"], expected_route)
+                self.assertFalse(compact["execution_guard"]["allowed"])
+                names = compact["operation_contract"]["native_supported_operations"]
+                self.assertEqual(names, full["operation_contract"]["native_supported_operations"])
+                self.assertEqual("gmail-write" in names, includes_write)
+                self.assertNotIn(operation, names)
+
+        for args in [
+            [*base, "--required-operation", "gmail-write"],
+            [*base, "--required-operation", "gmail-send", "--account", "unbound@example.invalid"],
+            [*base, "--required-operation", "Invalid Operation"],
+        ]:
+            _, full, _ = self.invoke(args)
+            _, compact, _ = self.invoke([*args, "--compact"])
+            self.assert_decision_unchanged(full, compact)
+            self.assertNotIn("native_supported_operations", compact["operation_contract"])
+
     def test_default_cli_and_resolve_keep_full_diagnostic_contract(self):
         args = ["--system", "google-workspace", "--intent", "read",
                 "--required-operation", "calendar-read", "--portfolio", "company-beta"]
