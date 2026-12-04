@@ -1,0 +1,286 @@
+diff --git a/docs/tools/web-fetch.md b/docs/tools/web-fetch.md
+index 65f4e83760d8cfc88dc14464a6738b6880e7072b..60509729e71e912d63a9137755997ba88d32a61f 100644
+--- a/docs/tools/web-fetch.md
++++ b/docs/tools/web-fetch.md
+@@ -74,14 +74,16 @@ Truncate output to this many characters. Clamped to `tools.web.fetch.maxCharsCap
+   partial source content
+ 
+ `length` is the wrapped `text` length. `rawLength` is the extracted content length
+-before external-content wrapping.
++before output clipping and external-content wrapping. A provider can report this
++length. The extractor selects readable content before these measurements.
+ 
+ `text`, `title`, and `warning` share `maxChars`, including their content wrappers.
+ Titles and warnings retain at most 256 characters each, with a combined wrapped
+ allowance of at most 512 characters and half of `maxChars`. Warnings take priority
+ over titles; unused metadata space stays available to the body. `truncated` is
+-also true when metadata is shortened or omitted; metadata-only truncation does
+-not create a body spill file.
++also records a partial HTTP response, provider-reported truncation, or shortened
++metadata. When the byte cap cuts off an HTTP response, the warning gives the
++number of bytes read. A shortened title alone does not create a body spill file.
+ 
+ JSON framing and protocol metadata are additional overhead. `contentType`,
+ `extractor`, and `fetchedAt` are capped at 256, 128, and 64 characters respectively.
+diff --git a/extensions/web-readability/prose-collections.ts b/extensions/web-readability/prose-collections.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..95c800ad598734ea2478934d62bf204c496f885d
+--- /dev/null
++++ b/extensions/web-readability/prose-collections.ts
+@@ -0,0 +1,111 @@
++const SECONDARY_CONTENT =
++  "aside, nav, footer, form, dialog, [role=navigation], [role=complementary], [role=dialog], [role=contentinfo], [role=banner]";
++const LIST_ITEM = "li, dd, [role=listitem]";
++const NAMED = "[aria-label], [aria-labelledby]";
++
++function collections(document: Document) {
++  const main = document.querySelector("main, [role=main]") ?? document.body;
++  const primary = main.querySelector("h1")?.closest("article") ?? main;
++  return primary.querySelectorAll("ol, ul, dl, [role=list], details");
++}
++
++function contentSibling(node: Node, direction: "previousSibling" | "nextSibling") {
++  let sibling = node[direction];
++  while (
++    sibling &&
++    (sibling.nodeType === 8 || (sibling.nodeType === 3 && !sibling.textContent?.trim()))
++  ) {
++    sibling = sibling[direction];
++  }
++  return sibling;
++}
++
++// Readability scores five ancestors per paragraph. A single deeply wrapped entry can
++// win over its collection. Track actual source paragraphs across the reader's DOM moves.
++export function collectionSerializer(document: Document, readOriginal: () => Document) {
++  const base = document.baseURI;
++  const blocks = collections(document);
++  if (!blocks.length) {
++    return undefined;
++  }
++  const branches = new Map<Node, { sources: number[]; disclosure: boolean }>();
++  const origins = new WeakMap<Element, { sources: number[]; text: string; disclosure: boolean }>();
++  for (const [index, block] of blocks.entries()) {
++    if (block.closest(SECONDARY_CONTENT) || block.parentElement?.closest(`${LIST_ITEM}, details`)) {
++      continue;
++    }
++    const disclosure = block.localName === "details";
++    const entries = disclosure
++      ? [block]
++      : Array.from(block.children).filter(
++          (child) =>
++            child.matches(LIST_ITEM) && child.querySelector("p") && !child.querySelector("article"),
++        );
++    if (!disclosure && entries.length < 2) {
++      continue;
++    }
++    // Only adjacent collections are peers. Layout-only divs can wrap each one;
++    // a heading, other content, or separately named collection breaks the group.
++    let branch = block;
++    while (
++      branch.parentElement?.matches("div:not([role], [aria-label], [aria-labelledby])") &&
++      !contentSibling(branch, "previousSibling") &&
++      !contentSibling(branch, "nextSibling")
++    ) {
++      branch = branch.parentElement;
++    }
++    const previous = contentSibling(branch, "previousSibling");
++    const neighbor = previous && branches.get(previous);
++    const named = block.matches(NAMED);
++    const sources = !named && neighbor?.disclosure === disclosure ? neighbor.sources : [];
++    sources.push(index);
++    if (!named) {
++      branches.set(branch, { sources, disclosure });
++    }
++    for (const entry of entries) {
++      const origin = { sources, text: entry.textContent ?? "", disclosure };
++      for (const paragraph of entry.querySelectorAll("p")) {
++        origins.set(paragraph, origin);
++      }
++    }
++  }
++  const elementType = document.defaultView?.Element;
++  if (!elementType) {
++    return undefined;
++  }
++  return (selected: Node): string => {
++    if (!(selected instanceof elementType)) {
++      return selected.textContent ?? "";
++    }
++    const first = selected.querySelector("p");
++    const origin = first && origins.get(first);
++    if (
++      !origin ||
++      (origin.disclosure && origin.sources.length < 2) ||
++      !origin.text.includes(selected.textContent?.trim() ?? "") ||
++      !Array.from(selected.querySelectorAll("p")).every((p) => origins.get(p) === origin)
++    ) {
++      return selected.innerHTML;
++    }
++    // Reopen the sanitized markup only for a verified single-entry selection.
++    const original = collections(readOriginal());
++    return origin.sources
++      .map((index) => {
++        const source = original.item(index);
++        for (const noise of source.querySelectorAll(SECONDARY_CONTENT)) {
++          noise.remove();
++        }
++        for (const link of source.querySelectorAll("a[href]")) {
++          const href = link.getAttribute("href");
++          const url = href && URL.parse(href, base);
++          if (url && ["https:", "http:", "mailto:", "tel:"].includes(url.protocol)) {
++            link.setAttribute("href", url.href);
++          } else {
++            link.removeAttribute("href");
++          }
++        }
++        return source.outerHTML;
++      })
++      .join("\n");
++  };
++}
+diff --git a/extensions/web-readability/web-content-extractor.runtime.ts b/extensions/web-readability/web-content-extractor.runtime.ts
+index 93e969482428448cc42c99b5cfa8af4213bb131a..21d71096dd9d342cf7a8511448fb567c338e9f36 100644
+--- a/extensions/web-readability/web-content-extractor.runtime.ts
++++ b/extensions/web-readability/web-content-extractor.runtime.ts
+@@ -6,6 +6,7 @@ import {
+   type WebContentExtractionRequest,
+   type WebContentExtractionResult,
+ } from "openclaw/plugin-sdk/web-content-extractor";
++import { collectionSerializer } from "./prose-collections.js";
+ 
+ const READABILITY_MAX_HTML_CHARS = 1_000_000;
+ const READABILITY_MAX_ESTIMATED_NESTING_DEPTH = 3_000;
+@@ -396,10 +397,13 @@ export async function extractReadabilityContent(
+   }
+   try {
+     const [{ Readability }, { parseHTML }] = await loadReadabilityDeps();
+-    const { document } = parseHTML(cleanHtml, { location: { href: request.url } });
++    const readOriginal = () => parseHTML(cleanHtml, { location: { href: request.url } }).document;
++    const document = readOriginal();
+     resolveDocumentBase(document, request.url);
+     const evidence = productImageEvidence(document, request.url);
+-    const reader = new Readability(document);
++    const reader = new Readability(document, {
++      serializer: collectionSerializer(document, readOriginal),
++    });
+     const parsed = reader.parse();
+     // Render the selected HTML because textContent joins adjacent block elements.
+     const rendered = parsed?.content
+diff --git a/extensions/web-readability/web-content-extractor.test.ts b/extensions/web-readability/web-content-extractor.test.ts
+index f5d23075ad863bb49bdf4c1499dce4c978dd1f74..a885796387ad396c97ebe8cfd1b55f00acac85ac 100644
+--- a/extensions/web-readability/web-content-extractor.test.ts
++++ b/extensions/web-readability/web-content-extractor.test.ts
+@@ -74,6 +74,73 @@ describe("web readability extractor", () => {
+     },
+   );
+ 
++  it.each([
++    ["markdown", "list"],
++    ["text", "list"],
++    ["markdown", "details"],
++    ["text", "dl"],
++  ] as const)("keeps peer entries around a long reference in %s (%s)", async (mode, shape) => {
++    const row = (label: string, answer: string) => {
++      if (shape === "details") {
++        return `<details><summary>${label}</summary>${answer}</details>`;
++      }
++      if (shape === "dl") {
++        return `<dt>${label}</dt><dd>${answer}</dd>`;
++      }
++      return `<div role="listitem"><div><h2>${label}</h2><div><div><div><div>${answer}</div></div></div></div></div></div>`;
++    };
++    const reference =
++      "<p>Inspect the mirror, record the reading, and compare the previous measurement before adjusting the mounting screws.</p>";
++    const first =
++      row(
++        "Visiting hours",
++        '<p>Reserve a visit through the <a href="../visits">booking calendar</a>.</p>',
++      ) +
++      row(
++        "Safety",
++        "<p>Bring sturdy footwear for the short walk uphill to the observation deck.</p>",
++      );
++    const last =
++      row("Mirror alignment", reference.repeat(12)) +
++      row(
++        "Site entrance",
++        '<p>Use the <a href="/map">site map</a>.<span hidden>Unpublished note</span></p>',
++      );
++    const collection =
++      shape === "dl"
++        ? `<dl>${first}${last}</dl>`
++        : shape === "list"
++          ? [first, last].map((rows) => `<div><div role="list">${rows}</div></div>`).join("\n")
++          : first + last;
++    const html = `<html><body><main><h1>Observatory handbook</h1>${collection}
++      <h2>Gift shop</h2><ul><li><p>Seasonal cookbook</p></li><li><p>Mountain cookbook</p></li></ul>
++      <aside><ul><li><p>Gift shop</p></li><li><p>Membership sale</p></li></ul></aside></main></body></html>`;
++    const { text } = await extractArticle(html, mode);
++    expect(text).toMatch(
++      /Visiting hours[\s\S]*booking calendar[\s\S]*Mirror alignment[\s\S]*Site entrance[\s\S]*site map/,
++    );
++    expect(text).not.toMatch(/Gift shop|cookbook|Membership sale|Unpublished note/);
++    if (mode === "markdown") {
++      expect(text).toContain("[booking calendar](https://example.com/visits)");
++      expect(text).toContain("[site map](https://example.com/map)");
++    } else {
++      expect(text).not.toContain("https://");
++    }
++  });
++
++  it("does not substitute directory entries for a standalone article with the same prose", async () => {
++    const report =
++      "<p>Observations from eight consecutive nights showed the mirror was stable after its mount was repaired.</p>".repeat(
++        10,
++      );
++    const html = `<html><body><main><article><h1>Instrument bulletin</h1>${report}</article>
++      <section><h2>More editions</h2><ul><li><div><div><div><div>${report}</div></div></div></div></li>
++      <li><p>Unrelated directory listing</p></li></ul></section></main></body></html>`;
++    const { text } = await extractArticle(html);
++    expect(text).toContain("eight consecutive nights");
++    expect(text).not.toContain("Unrelated directory listing");
++  });
++
+   const pageUrl = "https://example.com/workbench?length=long";
+   const image = '<img src="/media/long.jpg" alt="Maker Workbench, Long — front">';
+   const gallery = `<!doctype html><html><head><link rel="canonical" href="${pageUrl}"></head>
+diff --git a/src/agents/tools/web-fetch.test.ts b/src/agents/tools/web-fetch.test.ts
+index fc2439a76f0693e94cd24e2d01901b3a506f2fdb..ec4161f46647d1fcd8116d07bf9bbe5b4b986e7e 100644
+--- a/src/agents/tools/web-fetch.test.ts
++++ b/src/agents/tools/web-fetch.test.ts
+@@ -31,7 +31,7 @@ describe("web_fetch terminal presentation", () => {
+         "Origin: https://example.com",
+         "Status: 200",
+         "Content type: text/html",
+-        "Content length: 1200 characters",
++        "Extracted text length: 1200 characters",
+         "Truncated: yes",
+       ].join("\n"),
+     );
+diff --git a/src/agents/tools/web-fetch.ts b/src/agents/tools/web-fetch.ts
+index d8d0527924570d1bb1a6ec6a311bd702630247d3..c5ecd8c2a2bf142166ce3b8559bc099a0d3604b3 100644
+--- a/src/agents/tools/web-fetch.ts
++++ b/src/agents/tools/web-fetch.ts
+@@ -139,9 +139,9 @@ const WebFetchOutputSchema = Type.Object(
+       },
+       { additionalProperties: false },
+     ),
+-    truncated: Type.Boolean(),
+-    length: Type.Integer({ minimum: 0 }),
+-    rawLength: Type.Integer({ minimum: 0 }),
++    truncated: Type.Boolean({ description: "Source, output, or metadata was clipped." }),
++    length: Type.Integer({ minimum: 0, description: "Returned text length including framing." }),
++    rawLength: Type.Integer({ minimum: 0, description: "Extracted length before output limits." }),
+     spill: Type.Optional(
+       Type.Object(
+         {
+@@ -245,7 +245,7 @@ function formatWebFetchTerminalPresentation(result: unknown): { text: string } |
+     lines.push(`Content type: ${details.contentType.trim()}`);
+   }
+   if (typeof details.rawLength === "number" && Number.isFinite(details.rawLength)) {
+-    lines.push(`Content length: ${Math.max(0, Math.floor(details.rawLength))} characters`);
++    lines.push(`Extracted text length: ${Math.max(0, Math.floor(details.rawLength))} characters`);
+   }
+   if (details.truncated === true) {
+     lines.push("Truncated: yes");

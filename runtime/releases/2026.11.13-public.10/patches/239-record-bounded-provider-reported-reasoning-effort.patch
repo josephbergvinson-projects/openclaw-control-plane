@@ -1,0 +1,247 @@
+diff --git a/docs/providers/openai/advanced.md b/docs/providers/openai/advanced.md
+index 84ce10104f5c054d48d7dcdf7a1c0496c3d3234d..d7bed44dd16afdb1d0ad86ac54d65929d32c47ab 100644
+--- a/docs/providers/openai/advanced.md
++++ b/docs/providers/openai/advanced.md
+@@ -68,6 +68,13 @@ value into `plugins.entries.openai.config.personality` when that key is unset.
+ 
+ ## Advanced configuration
+ 
++The embedded Responses transport records the provider's `reportedReasoningEffort`
++in assistant-message diagnostics, independently of the effort observed in the
++outbound request. Values are bounded to known effort names, `null`, `"absent"`
++(not reported), or `"unrecognized"`; arbitrary provider text is not retained.
++Failed responses use an attempt diagnostic rather than a completion marker.
++Reasoning-token usage measures tokens and does not establish the reported effort.
++
+ The `transport` and `serviceTier` examples below are authored embedded-provider
+ request settings, so an otherwise eligible `auto` route stays on OpenClaw
+ instead of selecting Codex implicitly. Valid `fastMode` / `fast_mode` values
+diff --git a/packages/ai/src/providers/openai-chatgpt-responses-streaming.test.ts b/packages/ai/src/providers/openai-chatgpt-responses-streaming.test.ts
+index b318d35e3d7079eb5516be12a008f0bdf215278b..8d1cbc30cda29a7290ec88bd25707f40a0bb8c89 100644
+--- a/packages/ai/src/providers/openai-chatgpt-responses-streaming.test.ts
++++ b/packages/ai/src/providers/openai-chatgpt-responses-streaming.test.ts
+@@ -344,6 +344,11 @@ describe("OpenAI ChatGPT Responses inference streaming", () => {
+     });
+     const result = await stream.result();
+     expect(result.diagnostics).toMatchObject([
++      {
++        type: "openai_responses_attempt",
++        timestamp: expect.any(Number),
++        details: { reportedReasoningEffort: "absent" },
++      },
+       refusal("misalignment", {
+         explanation: failedResponse.response.error.misalignment.detailed_explanation,
+         continuation: failedResponse.response.error.misalignment.steer,
+diff --git a/packages/ai/src/providers/openai-chatgpt-responses.cache.test.ts b/packages/ai/src/providers/openai-chatgpt-responses.cache.test.ts
+index e80e47c9d3d8bdcb09b092ce5149cdd291caba84..e9758bd73833537fc0dc07acf4aaf0a3ac84a842 100644
+--- a/packages/ai/src/providers/openai-chatgpt-responses.cache.test.ts
++++ b/packages/ai/src/providers/openai-chatgpt-responses.cache.test.ts
+@@ -448,7 +448,12 @@ describe("ChatGPT Responses cached transport", () => {
+     const terminal = {
+       type: "openai_responses_terminal",
+       timestamp: expect.any(Number),
+-      details: { eventType: "response.completed", stopReason: "stop", endTurn: "absent" },
++      details: {
++        eventType: "response.completed",
++        stopReason: "stop",
++        endTurn: "absent",
++        reportedReasoningEffort: "absent",
++      },
+     };
+     try {
+       const firstStickyResult = await runSession("sticky-sse-fallback");
+diff --git a/packages/ai/src/providers/openai-responses-provider-refusal.test.ts b/packages/ai/src/providers/openai-responses-provider-refusal.test.ts
+index d76175198496a0f8f1270a825c880e696882f6bc..8caddae0267391bbb021d75061a8c16db9fee3bb 100644
+--- a/packages/ai/src/providers/openai-responses-provider-refusal.test.ts
++++ b/packages/ai/src/providers/openai-responses-provider-refusal.test.ts
+@@ -59,6 +59,15 @@ it.each(
+     }
+     const { detailed_explanation: explanation, error_type: errorType } = error.misalignment;
+     expect(output.diagnostics).toEqual([
++      ...(failureShape === "response.failed"
++        ? [
++            {
++              type: "openai_responses_attempt",
++              timestamp: expect.any(Number),
++              details: { reportedReasoningEffort: "absent" },
++            },
++          ]
++        : []),
+       {
+         type: "provider_refusal",
+         timestamp: expect.any(Number),
+diff --git a/packages/ai/src/transports/openai-responses-client.terminal-error.test.ts b/packages/ai/src/transports/openai-responses-client.terminal-error.test.ts
+index 38fc3e098418ffbc14129eede5d4cd422c514381..eb006abae85b587f2ce9d77c2efc8e3bbf8760ee 100644
+--- a/packages/ai/src/transports/openai-responses-client.terminal-error.test.ts
++++ b/packages/ai/src/transports/openai-responses-client.terminal-error.test.ts
+@@ -7,6 +7,7 @@ import type { SdkResponse } from "./openai-responses-sdk.test-support.js";
+ 
+ const sseState = vi.hoisted(() => ({
+   outcomes: [] as Array<Error | SdkResponse>,
++  requests: [] as Array<Record<string, unknown>>,
+   signal: undefined as AbortSignal | undefined,
+ }));
+ 
+@@ -29,7 +30,7 @@ vi.mock("openai/resources/responses/ws.js", () => ({
+ import { createOpenAIResponsesTransportStreamFn } from "./openai-responses-client.js";
+ import type { OpenAIResponsesOptions } from "./openai-responses-contracts.js";
+ import * as responsesDiagnostics from "./openai-responses-debug.js";
+-import { createModel } from "./openai-responses-prompt-observer.test-support.js";
++import { createModel, outputMessage } from "./openai-responses-prompt-observer.test-support.js";
+ import {
+   argumentDelta,
+   collectEventTypes,
+@@ -71,7 +72,12 @@ function terminalDiagnostic(details: Record<string, unknown>) {
+   return {
+     type: "openai_responses_terminal",
+     timestamp: expect.any(Number),
+-    details: { eventType: "response.incomplete", endTurn: "absent", ...details },
++    details: {
++      eventType: "response.incomplete",
++      endTurn: "absent",
++      reportedReasoningEffort: "absent",
++      ...details,
++    },
+   };
+ }
+ 
+@@ -97,6 +103,7 @@ function expectWarning(detail: string) {
+ }
+ 
+ beforeEach(() => {
++  sseState.requests.length = 0;
+   for (const log of [logWarn, logDebug, logInfo]) {
+     log.mockClear();
+   }
+@@ -113,6 +120,74 @@ afterEach(() => {
+   configureAiTransportHost(initialHost);
+ });
+ 
++it.each(
++  [
++    { label: "different", reasoning: { effort: "low" }, expected: "low" },
++    { label: "absent", reasoning: undefined, expected: "absent" },
++    { label: "matching", reasoning: { effort: "xhigh" }, expected: "xhigh" },
++    { label: "null", reasoning: null, expected: null },
++    {
++      label: "unrecognized",
++      reasoning: { effort: "PRIVATE-EFFORT-MARKER" },
++      expected: "unrecognized",
++    },
++  ].flatMap((entry) =>
++    ["response.completed", "response.failed"].map((type) => ({
++      label: entry.label,
++      reasoning: entry.reasoning,
++      expected: entry.expected,
++      type,
++    })),
++  ),
++)("retains $label provider-reported effort on $type independently of the send", async (entry) => {
++  const failed = entry.type === "response.failed";
++  queueEvents(
++    terminalEvent(
++      "resp_effort",
++      undefined,
++      {
++        status: failed ? "failed" : "completed",
++        model: "served-model",
++        ...(entry.reasoning === undefined ? {} : { reasoning: entry.reasoning }),
++        output: failed ? [] : [outputMessage("ok", "msg_effort")],
++        usage: { ...tokenUsage, output_tokens_details: { reasoning_tokens: 3 } },
++        ...(failed
++          ? { error: { code: "server_error", message: "synthetic provider failure" } }
++          : {}),
++      },
++      entry.type,
++    ),
++  );
++  const options = {
++    apiKey: "test-key",
++    transport: "sse",
++    reasoningEffort: "xhigh",
++  } satisfies SimpleStreamOptions & OpenAIResponsesOptions;
++  const stream = await createOpenAIResponsesTransportStreamFn()(
++    createModel({ id: "gpt-5.4", reasoning: true }),
++    { messages: [], tools: [] },
++    options,
++  );
++  const result = await stream.result();
++  expect(sseState.requests).toHaveLength(1);
++  expect(sseState.requests[0]).toMatchObject({ reasoning: { effort: "xhigh" } });
++  expect(result).toMatchObject({
++    stopReason: failed ? "error" : "stop",
++    responseModel: "served-model",
++    usage: { output: 9, reasoningTokens: 3 },
++  });
++  const diagnostic = result.diagnostics?.find(
++    ({ type }) => type === (failed ? "openai_responses_attempt" : "openai_responses_terminal"),
++  );
++  expect(diagnostic?.details).toMatchObject({ reportedReasoningEffort: entry.expected });
++  expect(JSON.stringify(diagnostic)).not.toContain("PRIVATE-EFFORT-MARKER");
++  if (failed) {
++    expect(result.diagnostics?.some(({ type }) => type === "openai_responses_terminal")).toBe(
++      false,
++    );
++  }
++});
++
+ it("logs the actual output budget, served tier, and usage after a long incomplete stream", async () => {
+   vi.stubEnv("OPENCLAW_DEBUG_SSE", "peek");
+   let now = 1_000;
+diff --git a/packages/ai/src/transports/openai-responses-effort-observation.ts b/packages/ai/src/transports/openai-responses-effort-observation.ts
+index a88235d0f00fdc2cec971dddb8386e9cc1496e13..689c901914983254e1158959fbb62c8dc83fb756 100644
+--- a/packages/ai/src/transports/openai-responses-effort-observation.ts
++++ b/packages/ai/src/transports/openai-responses-effort-observation.ts
+@@ -5,7 +5,7 @@ const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as
+ type ObservedEffort = OpenAIReasoningEffort | "absent" | "unrecognized" | null;
+ 
+ /** Exact wire values only. No normalization of provider/custom onPayload text. */
+-function observeReasoningEffort(reasoning: unknown): ObservedEffort {
++export function observeReasoningEffort(reasoning: unknown): ObservedEffort {
+   const value: unknown = isRecord(reasoning) ? reasoning.effort : reasoning;
+   if (value === undefined) {
+     return "absent";
+diff --git a/packages/ai/src/transports/openai-responses-stream-terminal-internal.ts b/packages/ai/src/transports/openai-responses-stream-terminal-internal.ts
+index 6956827c069ae8f58c00563748285e050a2a9fdf..3c915aafd4b08f2245927cb0c59f732df2919a00 100644
+--- a/packages/ai/src/transports/openai-responses-stream-terminal-internal.ts
++++ b/packages/ai/src/transports/openai-responses-stream-terminal-internal.ts
+@@ -42,9 +42,13 @@ import {
+   OPENAI_RESPONSES_REASONING_REPLAY_BLOCK_META_KEY,
+   type OpenAIResponsesReasoningReplayMetadata,
+ } from "./openai-responses-contracts.js";
++import { observeReasoningEffort } from "./openai-responses-effort-observation.js";
+ import { normalizeOpenAIResponsesReasoningReplayItem } from "./openai-responses-replay.js";
+ import type { ResponsesOutputTracker } from "./openai-responses-stream-slots-internal.js";
+-import type { ResponsesStreamOptions } from "./openai-responses-stream-types-internal.js";
++import type {
++  CompletedResponse,
++  ResponsesStreamOptions,
++} from "./openai-responses-stream-types-internal.js";
+ import {
+   IncompleteToolCallError,
+   parseTerminalToolCallArguments,
+@@ -472,6 +476,7 @@ export function createResponsesTerminalController(params: {
+       timestamp: Date.now(),
+       details: {
+         eventType: terminalEventType,
++        reportedReasoningEffort: observeReasoningEffort(response.reasoning),
+         // Keep the canonical status interpretation before tool validation replaces
+         // output.stopReason with an error. Conflicting statuses cannot authorize retry.
+         stopReason: terminal.stopReason,
+@@ -511,7 +516,15 @@ export function createResponsesTerminalController(params: {
+   };
+   return {
+     finalizeResponse,
+-    finalizeFailedResponse: finalizeTerminalFacts,
++    finalizeFailedResponse(response: CompletedResponse, responseId?: string) {
++      finalizeTerminalFacts(response, responseId);
++      // Failures must not become completion markers used by recovery.
++      appendAssistantMessageDiagnostic(output, {
++        type: "openai_responses_attempt",
++        timestamp: Date.now(),
++        details: { reportedReasoningEffort: observeReasoningEffort(response.reasoning) },
++      });
++    },
+     recordIncompleteToolCall,
+     recoverTerminalOutput,
+     recordCompletedText,

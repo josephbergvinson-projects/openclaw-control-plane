@@ -1,0 +1,133 @@
+diff --git a/src/agents/tools/in-process-gateway.test.ts b/src/agents/tools/in-process-gateway.test.ts
+index 0b5f6a07380cbc08e71b15af0db9f88a944db616..24d6c713b4435bc069aff2518dd1ff0a9c83ed2f 100644
+--- a/src/agents/tools/in-process-gateway.test.ts
++++ b/src/agents/tools/in-process-gateway.test.ts
+@@ -335,6 +335,56 @@ describe("trusted in-process Gateway session creation", () => {
+ });
+ 
+ describe("request-shaped in-process Gateway dispatch", () => {
++  it.each(["original", "other account", "other tool", "without admitted caller"])(
++    "binds only the original sessions_send requester (%s)",
++    async (scope) => {
++      const origin = {
++        sessionKey: mainCaller.sessionKey,
++        senderId: "alice",
++        accountId: "personal",
++        messageProvider: "discord",
++      };
++      let current = true;
++      const input = {
++        method: "agent",
++        params: {
++          inputProvenance: {
++            kind: "inter_session",
++            sourceTool: scope === "other tool" ? "unrelated" : "sessions_send",
++          },
++        },
++        agentToolCaller: {
++          ...mainCaller,
++          requesterOrigin: {
++            ...origin,
++            accountId: scope === "other account" ? "team" : "personal",
++          },
++        },
++      };
++      if (scope === "without admitted caller") {
++        await callAgentToolGatewayRequest(input);
++      } else {
++        await asCaller(
++          {
++            operationalRunInstance: { instanceId: "requester-instance", runId: "requester-run" },
++            requesterOrigin: origin,
++            receiptAuthority: () => current,
++          },
++          () => callAgentToolGatewayRequest(input),
++        );
++      }
++      const delegated = mocks.dispatch.mock.calls.at(-1)?.[2]?.agentToolCaller;
++      expect(delegated?.requesterOrigin).toEqual(input.agentToolCaller.requesterOrigin);
++      if (scope === "original") {
++        expect(delegated?.assertCurrent).toBeTypeOf("function");
++        delegated?.assertCurrent?.();
++        current = false;
++        expect(() => delegated?.assertCurrent?.()).toThrow();
++      } else {
++        expect(delegated?.assertCurrent).toBeUndefined();
++      }
++    },
++  );
+   it("marks only an owner-bound plugin approval request for host admission", async () => {
+     const identity = {
+       ...runtimeIdentity,
+diff --git a/src/agents/tools/in-process-gateway.ts b/src/agents/tools/in-process-gateway.ts
+index cc78e29ea185437df7202d07a53be05456d44c2f..33db6d93364311ef6cd6a23bea0a90f3caec06f5 100644
+--- a/src/agents/tools/in-process-gateway.ts
++++ b/src/agents/tools/in-process-gateway.ts
+@@ -1,4 +1,5 @@
+ import { AsyncLocalStorage } from "node:async_hooks";
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import {
+   captureExternalSessionCommitGuard,
+   composeSessionSourceAssertion,
+@@ -212,6 +213,44 @@ export function getInProcessGatewayToolContext(
+   return getInProcessGatewayRequestContext(callerGatewayContextResolver(explicitResolver));
+ }
+ 
++/** A sessions_send handoff can use only the current in-process caller's selected channel identity. */
++function bindSessionsSendMcpCaller(
++  request: AgentToolGatewayRequest,
++  assertCallerCurrent: ReturnType<typeof captureGatewayToolCallerAssertion>,
++): TrustedAgentToolCaller | undefined {
++  const target = request.agentToolCaller;
++  if (
++    request.method !== "agent" ||
++    !target?.requesterOrigin ||
++    target.assertCurrent ||
++    !isRecord(request.params) ||
++    !isRecord(request.params.inputProvenance) ||
++    request.params.inputProvenance.sourceTool !== "sessions_send"
++  ) {
++    return target;
++  }
++  const caller = getGatewayToolCallerIdentity();
++  if (!caller || caller.agentId !== target.agentId || caller.sessionKey !== target.sessionKey) {
++    return target;
++  }
++  const selection = resolveGatewayToolOperatorSelection({ requireRequesterOrigin: true });
++  const origin = selection.requesterOrigin;
++  if (
++    (!assertCallerCurrent && !selection.operatorAuthority) ||
++    !origin?.senderId ||
++    origin.senderId !== target.requesterOrigin.senderId ||
++    origin.messageProvider !== target.requesterOrigin.messageProvider ||
++    origin.accountId !== target.requesterOrigin.accountId
++  ) {
++    return target;
++  }
++  return {
++    ...target,
++    requesterOrigin: origin,
++    assertCurrent: composeSessionSourceAssertion([assertCallerCurrent, selection.assertCurrent]),
++  };
++}
++
+ /**
+  * Dispatches a request-shaped built-in tool call through the local Gateway
+  * router without opening a loopback transport. Outside a Gateway process, the
+@@ -345,6 +384,7 @@ async function callAgentToolGatewayRequestBound<T>(
+       composeSessionSourceAssertion([assertMutationCurrent]),
+     );
+   }
++  const agentToolCaller = bindSessionsSendMcpCaller(request, assertCallerCurrent);
+   const dispatchOptions = {
+     prepareDispatchCurrent: request.prepareDispatchCurrent,
+     ...(request.replyExpectation ? { replyExpectation: request.replyExpectation } : {}),
+@@ -354,7 +394,7 @@ async function callAgentToolGatewayRequestBound<T>(
+       ? { allowHostPluginApprovalRequest: true }
+       : {}),
+     ...(request.agentRunTracking ? { agentRunTracking: request.agentRunTracking } : {}),
+-    ...(request.agentToolCaller ? { agentToolCaller: request.agentToolCaller } : {}),
++    ...(agentToolCaller ? { agentToolCaller } : {}),
+     ...(sessionCreation ? { sessionCreation } : {}),
+     ...(positional?.onExecution ? { onExecution: positional.onExecution } : {}),
+     syntheticScopes: scopes,

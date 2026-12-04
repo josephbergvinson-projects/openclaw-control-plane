@@ -1,0 +1,891 @@
+diff --git a/src/commands/doctor-config-flow.cron-owners.test.ts b/src/commands/doctor-config-flow.cron-owners.test.ts
+index 49004296b893478beeff1d0c24dbdae2d3924245..a580836c6b54147058348dae26a7d8b6799aecbe 100644
+--- a/src/commands/doctor-config-flow.cron-owners.test.ts
++++ b/src/commands/doctor-config-flow.cron-owners.test.ts
+@@ -10,8 +10,13 @@ import { makeCronJob } from "../cron/delivery.test-helpers.js";
+ import { createCronServiceWithStateForTest } from "../cron/service.test-harness.js";
+ import { waitForCronRunQueue } from "../cron/service/run-queue.js";
+ import { captureCronSchedulerWakeForTest } from "../cron/service/scheduler-actor.test-support.js";
+-import { saveCronJobsStore } from "../cron/store.js";
++import {
++  loadCronQuarantinedJobs,
++  saveCronJobsStore,
++  saveCronQuarantinedJobs,
++} from "../cron/store.js";
+ import { resolveCronStoreKeyInDatabase } from "../cron/store/paths.js";
++import { readCronQuarantinedJobsInDatabase } from "../cron/store/quarantine.kernel.js";
+ import { loadCronRows, loadedCronStoreFromRows } from "../cron/store/row-codec.js";
+ import type { CronJob } from "../cron/types.js";
+ import { runInitialConfigWriteHealth } from "../flows/doctor-health-contribution-runners.config.js";
+@@ -151,6 +156,176 @@ async function repair() {
+   });
+ }
+ 
++it("keeps the global cron webhook until persisted notifications survive a failed repair and retry", async () => {
++  const webhook = "https://example.invalid/fallback";
++  const explicit = "https://example.invalid/explicit";
++  await state.writeConfig({ gateway: { mode: "local" }, cron: { webhook } });
++  await saveCronJobsStore(storePath, {
++    version: 1,
++    jobs: [
++      makeCronJob({
++        id: "inherited",
++        agentId: "main",
++        enabled: false,
++        delivery: { mode: "announce", channel: "discord", to: "example" },
++      }),
++      makeCronJob({
++        id: "explicit",
++        agentId: "main",
++        enabled: false,
++        delivery: { mode: "webhook", to: explicit },
++      }),
++    ],
++  });
++  const db = openOpenClawStateDatabase().db;
++  db.prepare(
++    "UPDATE cron_jobs SET job_json = json_set(job_json, '$.notify', json('true')) WHERE store_key = ?",
++  ).run(storeKey());
++  const originals = rows();
++  const source = await fs.readFile(state.configPath, "utf8");
++  const backup = vi
++    .spyOn(sqliteSnapshot, "createVerifiedSqliteSnapshot")
++    .mockRejectedValueOnce(new Error("synthetic cron backup failure"));
++  try {
++    await expect(repair()).rejects.toThrow("Cannot retire cron.webhook");
++    expect(backup).toHaveBeenCalled();
++    expect(await fs.readFile(state.configPath, "utf8")).toBe(source);
++    expect(rows()).toEqual(originals);
++  } finally {
++    backup.mockRestore();
++  }
++
++  await repair();
++  expect(JSON.parse(await fs.readFile(state.configPath, "utf8")).cron).not.toHaveProperty(
++    "webhook",
++  );
++  const repaired = rows();
++  for (const row of repaired) {
++    const job = JSON.parse(row.job_json);
++    expect(job).not.toHaveProperty("notify");
++    expect(job.delivery).toEqual(
++      row.job_id === "explicit"
++        ? { mode: "webhook", to: explicit }
++        : {
++            mode: "announce",
++            channel: "discord",
++            to: "example",
++            completionDestination: { mode: "webhook", to: webhook },
++          },
++    );
++  }
++  expect(repaired.map((row) => row.state_json)).toEqual(originals.map((row) => row.state_json));
++  const savedBackups = await backups();
++  expect(savedBackups).toHaveLength(1);
++  await repair();
++  expect(rows()).toEqual(repaired);
++  expect(await backups()).toEqual(savedBackups);
++});
++
++it.each(["sqlite", "sidecar"] as const)(
++  "preserves the historical webhook on dormant %s jobs without activating them",
++  async (source) => {
++    const webhook = "https://example.invalid/old-webhook";
++    await state.writeConfig({ gateway: { mode: "local" }, cron: { webhook } });
++    const delivery = { mode: "announce" as const, channel: "discord", to: "previous-channel" };
++    const job = makeCronJob({ id: "dormant", agentId: "main", enabled: true, delivery });
++    const dormant = {
++      sourceIndex: 3,
++      quarantinedAtMs: 100,
++      reason: "invalid-schedule",
++      updatedAtMs: 50,
++      state: { lastRunAtMs: 40 },
++      scheduleIdentity: "old-schedule",
++      job: { ...job, notify: true },
++    };
++    const opaque = {
++      sourceIndex: 4,
++      quarantinedAtMs: 101,
++      reason: "invalid-payload",
++      raw: "broken",
++    };
++    const entries = [dormant, opaque];
++    const sidecar = state.statePath("cron", "jobs-quarantine.json");
++    const original = JSON.stringify({ version: 1, jobs: entries });
++    if (source === "sqlite") {
++      await saveCronQuarantinedJobs({ storePath, nowMs: 200, entries });
++      const backup = vi
++        .spyOn(sqliteSnapshot, "createVerifiedSqliteSnapshot")
++        .mockRejectedValueOnce(new Error("synthetic quarantine backup failure"));
++      try {
++        await expect(repair()).rejects.toThrow("Cannot retire cron.webhook");
++        expect(JSON.parse(await fs.readFile(state.configPath, "utf8")).cron).toMatchObject({
++          webhook,
++        });
++        expect(await loadCronQuarantinedJobs(storePath)).toEqual(entries);
++      } finally {
++        backup.mockRestore();
++      }
++    } else {
++      await fs.mkdir(path.dirname(sidecar), { recursive: true });
++      await fs.writeFile(sidecar, original);
++    }
++    await repair();
++    expect(JSON.parse(await fs.readFile(state.configPath, "utf8")).cron).not.toHaveProperty(
++      "webhook",
++    );
++    expect(rows()).toEqual([]);
++    const expected = [
++      {
++        ...dormant,
++        job: {
++          ...job,
++          delivery: { ...delivery, completionDestination: { mode: "webhook", to: webhook } },
++        },
++      },
++      opaque,
++    ];
++    const repaired = await loadCronQuarantinedJobs(storePath);
++    expect(repaired).toHaveLength(expected.length);
++    expect(repaired).toEqual(expect.arrayContaining(expected));
++    const snapshots = await backups();
++    if (source === "sqlite") {
++      expect(snapshots).toHaveLength(1);
++    } else {
++      expect(await fs.readFile(sidecar + ".migrated", "utf8")).toBe(original);
++      await expect(fs.stat(sidecar)).rejects.toMatchObject({ code: "ENOENT" });
++    }
++    await repair();
++    expect(await loadCronQuarantinedJobs(storePath)).toEqual(repaired);
++    expect(await backups()).toEqual(snapshots);
++  },
++);
++
++it("retains the webhook when existing quarantine is unreadable and treats an absent quarantine as empty", async () => {
++  const empty = new DatabaseSync(":memory:");
++  try {
++    expect(readCronQuarantinedJobsInDatabase(empty, "historical-store")).toEqual([]);
++    expect(empty.prepare("SELECT name FROM sqlite_schema").all()).toEqual([]);
++  } finally {
++    empty.close();
++  }
++  await state.writeConfig({
++    gateway: { mode: "local" },
++    cron: { webhook: "https://example.invalid/fallback" },
++  });
++  await saveCronQuarantinedJobs({
++    storePath,
++    nowMs: 100,
++    entries: [{ sourceIndex: 0, reason: "invalid-schedule", job: { id: "broken", notify: true } }],
++  });
++  const scope = "cron.quarantine:" + storeKey();
++  const db = openOpenClawStateDatabase().db;
++  db.prepare("UPDATE diagnostic_events SET payload_json = '{}' WHERE scope = ?").run(scope);
++  const source = await fs.readFile(state.configPath, "utf8");
++  await expect(repair()).rejects.toThrow(/Invalid stored cron quarantine entry/);
++  expect(await fs.readFile(state.configPath, "utf8")).toBe(source);
++  expect(
++    openOpenClawStateDatabase()
++      .db.prepare("SELECT payload_json FROM diagnostic_events WHERE scope = ?")
++      .get(scope)?.payload_json,
++  ).toBe("{}");
++});
++
+ function createCron(defaultAgentId?: string) {
+   const clock = createGatewaySchedulerClock(Date.now());
+   const scheduler = createTestGatewayScheduler(clock.clock);
+diff --git a/src/commands/doctor/cron/legacy-notify.ts b/src/commands/doctor/cron/legacy-notify.ts
+index 85c7d83ab112a3926ef07d5c1dde7973a191541a..7b8cabe25c90c786fc92dbbfc14fe7d4b2a63f77 100644
+--- a/src/commands/doctor/cron/legacy-notify.ts
++++ b/src/commands/doctor/cron/legacy-notify.ts
+@@ -11,6 +11,19 @@ type LegacyNotifyMigrationOutcome = {
+   warnings: string[];
+ };
+ 
++/** A stored notification with its own webhook no longer depends on the global fallback. */
++export function needsLegacyCronWebhook(job: Record<string, unknown>): boolean {
++  if (job.notify !== true) {
++    return false;
++  }
++  const delivery = asNullableRecord(job.delivery);
++  return ![delivery, asNullableRecord(delivery?.completionDestination)].some(
++    (target) =>
++      normalizeOptionalLowercaseString(target?.mode) === "webhook" &&
++      normalizeHttpWebhookUrl(target?.to),
++  );
++}
++
+ export function migrateLegacyNotifyFallback(params: {
+   jobs: Array<Record<string, unknown>>;
+   legacyWebhook?: string;
+@@ -29,7 +42,7 @@ export function migrateLegacyNotifyFallback(params: {
+ 
+     const jobName =
+       normalizeOptionalString(raw.name) ?? normalizeOptionalString(raw.id) ?? "<unnamed>";
+-    if (raw.notify !== true) {
++    if (!needsLegacyCronWebhook(raw)) {
+       delete raw.notify;
+       changed = true;
+       continue;
+@@ -47,18 +60,6 @@ export function migrateLegacyNotifyFallback(params: {
+         "threadId" in delivery ||
+         (to !== undefined && !validWebhookTo));
+     const completionDestination = asNullableRecord(delivery?.completionDestination);
+-    const completionMode = normalizeOptionalLowercaseString(completionDestination?.mode);
+-    const completionTo = normalizeOptionalString(completionDestination?.to);
+-    const validCompletionTo = completionTo ? normalizeHttpWebhookUrl(completionTo) : undefined;
+-
+-    if (
+-      (mode === "webhook" && validWebhookTo) ||
+-      (completionMode === "webhook" && validCompletionTo)
+-    ) {
+-      delete raw.notify;
+-      changed = true;
+-      continue;
+-    }
+ 
+     if (configuredLegacyWebhook && !legacyWebhook) {
+       // Keep the marker so doctor can retry after the operator fixes the target.
+diff --git a/src/commands/doctor/cron/legacy-owner.ts b/src/commands/doctor/cron/legacy-owner.ts
+index d55684508bd5ab98b2f40a3632dbc33c3e709b4d..72e85fa02eae7edfd281d8808900fa29272eadc1 100644
+--- a/src/commands/doctor/cron/legacy-owner.ts
++++ b/src/commands/doctor/cron/legacy-owner.ts
+@@ -1,4 +1,6 @@
+ import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
++import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
++import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+ import { note } from "../../../../packages/terminal-core/src/note.js";
+ import { listAgentEntries } from "../../../agents/agent-scope-config.js";
+ import {
+@@ -11,11 +13,12 @@ import { resolveCronJobsStorePathFromConfig } from "../../../cron/store/paths.js
+ import { normalizeAgentId } from "../../../routing/session-key.js";
+ import { getOpenClawDatabaseMaintenanceScope } from "../../../state/openclaw-state-db-async-lifecycle.js";
+ import { resolveOpenClawStateSqlitePath } from "../../../state/openclaw-state-db.paths.js";
++import { needsLegacyCronWebhook } from "./legacy-notify.js";
+ import { loadLegacyCronRepairState } from "./legacy-repair.js";
+ import { repairLegacyCronJobOwnersForDoctor, resolveStoredCronJobOwner } from "./store-repair.js";
+ 
+-/** Runs under Doctor's config lock before retiring the source roster's owner marker. */
+-export async function repairLegacyCronOwnersBeforeConfigWrite(params: {
++/** Runs under Doctor's config lock before retiring values used by stored jobs. */
++export async function prepareLegacyCronConfigWrite(params: {
+   snapshot: ConfigFileSnapshot;
+   nextConfig: OpenClawConfig;
+   env?: NodeJS.ProcessEnv;
+@@ -26,12 +29,18 @@ export async function repairLegacyCronOwnersBeforeConfigWrite(params: {
+   const legacyOwner = [params.snapshot.sourceConfigBeforeMigrations, params.snapshot.parsed]
+     .map(resolveLegacyAgentRosterOwner)
+     .find((owner) => owner !== undefined);
+-  if (!legacyOwner) {
++  const removingWebhook =
++    normalizeOptionalString(asOptionalRecord(source.cron)?.webhook) &&
++    !Object.hasOwn(params.nextConfig.cron ?? {}, "webhook");
++  if (!legacyOwner && !removingWebhook) {
+     return [];
+   }
+   // Old update drivers can lose the source selector. Their cron-disabled copy
+   // may validate a canonical roster, but must not guess which jobs to reassign.
+-  if (await canDeferRehearsalCronMigration(source, params.snapshot.path, env)) {
++  if (
++    !removingWebhook &&
++    (await canDeferRehearsalCronMigration(source, params.snapshot.path, env))
++  ) {
+     return [];
+   }
+   params.assertCurrent?.();
+@@ -43,6 +52,27 @@ export async function repairLegacyCronOwnersBeforeConfigWrite(params: {
+     readOnly: true,
+   });
+   params.assertCurrent?.();
++  if (removingWebhook && state) {
++    // The runtime projection deliberately omits notify. Inspect authored definitions
++    // again under the write lock, including jobs that can be restored from quarantine.
++    const pending = state.ownerRows.find((row) => {
++      const job = safeParseJsonRecord(row.job_json);
++      return !job || needsLegacyCronWebhook(job);
++    });
++    const pendingQuarantine = [
++      ...state.persistedQuarantine,
++      ...(state.legacyQuarantine?.jobs ?? []),
++    ].some((entry) => entry.job && needsLegacyCronWebhook(entry.job));
++    if (pending || pendingQuarantine) {
++      const target = pending ? `job ${pending.job_id}` : "a quarantined job";
++      throw new Error(
++        `Cannot retire cron.webhook while ${target} has unverified notification delivery. Repair the stored job or webhook and rerun "openclaw doctor --fix".`,
++      );
++    }
++  }
++  if (!legacyOwner) {
++    return [];
++  }
+   const ownerless =
+     state?.rawJobs.some((job) => !resolveStoredCronJobOwner(job)) ||
+     state?.ownerRows.some((row) => !resolveStoredCronJobOwner(safeParseJsonRecord(row.job_json)));
+diff --git a/src/commands/doctor/cron/legacy-repair-admission.ts b/src/commands/doctor/cron/legacy-repair-admission.ts
+index 7517cdd29c0e6c3fda92ffbbd66ce9a4091f3bc9..b9e258e445ea16c3a6181a0d49ff25a59a224be8 100644
+--- a/src/commands/doctor/cron/legacy-repair-admission.ts
++++ b/src/commands/doctor/cron/legacy-repair-admission.ts
+@@ -1,30 +1,54 @@
+ import { isDeepStrictEqual } from "node:util";
+-import { assertCronJobsStoreUnchanged, CronJobsStoreChangedError } from "../../../cron/store.js";
++import {
++  assertCronJobsStoreUnchanged,
++  CronJobsStoreChangedError,
++  saveCronJobsStore,
++  saveCronQuarantinedJobs,
++  type QuarantinedCronConfigJob,
++} from "../../../cron/store.js";
+ import { resolveCronStoreKeyInDatabase } from "../../../cron/store/paths.js";
++import {
++  deleteCronQuarantinedJobsFromDatabase,
++  prepareCronQuarantineRegistration,
++  readCronQuarantinedJobsInDatabase,
++  registerCronQuarantineInDatabase,
++} from "../../../cron/store/quarantine.kernel.js";
++import type { CronJob } from "../../../cron/types.js";
+ import type { EngineConnection } from "../../../infra/sql-connection.js";
+ import { captureOpenClawStateReadContext } from "../../../state/openclaw-state-worker-context.js";
++import type { LegacyCronRepairState } from "./legacy-repair.js";
+ import { inspectCronOwnerRowsForDoctor } from "./store-inventory.js";
++import { backupCronStoreForDoctor, commitCronDoctorRepair } from "./store-repair.js";
+ 
+ /** Backup and commit must validate the same inspected rows under the captured source owner. */
+-export function captureLegacyCronRepairAdmission(state: {
+-  storePath: string;
+-  ownerRows: ReturnType<typeof inspectCronOwnerRowsForDoctor>;
+-  jobsFingerprint: string | undefined;
+-  legacyImport?: { assertCurrent: () => void };
+-}) {
++export async function commitLegacyCronRepair(params: {
++  state: LegacyCronRepairState;
++  storeChanged: boolean;
++  quarantineEntries: QuarantinedCronConfigJob[];
++  deleteQuarantineEntries: QuarantinedCronConfigJob[];
++}): Promise<{ changes: string[]; warnings: string[] }> {
++  const { state, storeChanged, quarantineEntries, deleteQuarantineEntries } = params;
++  const changes: string[] = [];
++  const warnings: string[] = [];
++  const quarantine = quarantineEntries.length
++    ? { entries: quarantineEntries, nowMs: Date.now() }
++    : undefined;
+   const source = captureOpenClawStateReadContext();
+   const assertCurrent = () => {
+     source.admission.assertCurrent();
+     source.maintenanceScope?.assertDatabaseAccess(source.admission.databasePath);
+   };
+-  const assertRowsUnchanged = (db: EngineConnection): undefined => {
++  const assertSnapshotCurrent = (db: EngineConnection): undefined => {
+     assertCurrent();
+     state.legacyImport?.assertCurrent();
++    const storeKey = resolveCronStoreKeyInDatabase(db, state.storePath);
+     if (
+-      !isDeepStrictEqual(
+-        inspectCronOwnerRowsForDoctor(db, resolveCronStoreKeyInDatabase(db, state.storePath)),
+-        state.ownerRows,
+-      )
++      !isDeepStrictEqual(inspectCronOwnerRowsForDoctor(db, storeKey), state.ownerRows) ||
++      (deleteQuarantineEntries.length > 0 &&
++        !isDeepStrictEqual(
++          readCronQuarantinedJobsInDatabase(db, storeKey),
++          state.persistedQuarantine,
++        ))
+     ) {
+       throw new CronJobsStoreChangedError(state.storePath);
+     }
+@@ -32,5 +56,75 @@ export function captureLegacyCronRepairAdmission(state: {
+       assertCronJobsStoreUnchanged(db, state.storePath, state.jobsFingerprint);
+     }
+   };
+-  return { assertCurrent, assertRowsUnchanged };
++  if (storeChanged) {
++    const store = {
++      version: 1,
++      // SAFETY: Doctor has normalized each authored job through the cron store migration above.
++      jobs: state.rawJobs as unknown as CronJob[],
++    } as const;
++    const saveOptions = {
++      ...(quarantine ? { quarantine } : {}),
++      ...(deleteQuarantineEntries.length > 0 ? { deleteQuarantineEntries } : {}),
++      preserveRuntimeState: true,
++    };
++    if (state.ownerRows.length > 0 || state.persistedQuarantine.length > 0) {
++      const backup = await backupCronStoreForDoctor(
++        { env: process.env },
++        {
++          plan: [
++            "legacy",
++            state.storePath,
++            state.ownerRows,
++            state.jobsFingerprint,
++            state.persistedQuarantine,
++            store,
++            quarantineEntries,
++            deleteQuarantineEntries,
++          ],
++          assertCurrent,
++          assertRowsUnchanged: assertSnapshotCurrent,
++        },
++      );
++      changes.push(`Saved pre-repair cron backup: ${backup.backupPath}`);
++      warnings.push(...backup.warnings);
++    }
++    await saveCronJobsStore(state.storePath, store, {
++      ...saveOptions,
++      transactionHooks: { beforeWrite: assertSnapshotCurrent },
++    });
++  } else if (quarantine && deleteQuarantineEntries.length > 0) {
++    const backup = await commitCronDoctorRepair(
++      { env: process.env },
++      { assertCurrent, assertOwnedInTransaction: assertCurrent },
++      {
++        plan: [
++          "quarantine-webhooks",
++          state.storePath,
++          state.persistedQuarantine,
++          quarantineEntries,
++        ],
++        assertRowsUnchanged: assertSnapshotCurrent,
++        write(db) {
++          const storeKey = resolveCronStoreKeyInDatabase(db, state.storePath);
++          registerCronQuarantineInDatabase(
++            db,
++            prepareCronQuarantineRegistration({
++              ...quarantine,
++              storePath: storeKey,
++            }),
++          );
++          deleteCronQuarantinedJobsFromDatabase({
++            database: db,
++            storePath: storeKey,
++            entries: deleteQuarantineEntries,
++          });
++        },
++      },
++    );
++    changes.push(`Saved pre-repair cron backup: ${backup.backupPath}`);
++    warnings.push(...backup.warnings);
++  } else if (quarantine) {
++    await saveCronQuarantinedJobs({ storePath: state.storePath, ...quarantine });
++  }
++  return { changes, warnings };
+ }
+diff --git a/src/commands/doctor/cron/legacy-repair.ts b/src/commands/doctor/cron/legacy-repair.ts
+index 1d7e676035f0bca40a32f74ad88c8c4dc0036b58..116eba3d17fdbb0da076a74a3755cd0b6177809e 100644
+--- a/src/commands/doctor/cron/legacy-repair.ts
++++ b/src/commands/doctor/cron/legacy-repair.ts
+@@ -14,14 +14,11 @@ import {
+   loadCronJobsStoreWithConfigJobsReadOnly,
+   loadCronQuarantinedJobs,
+   resolveCronJobsStorePath,
+-  saveCronJobsStore,
+   saveCronJobsStoreChanges,
+-  saveCronQuarantinedJobs,
+   type CronQuarantinedJob,
+   type QuarantinedCronConfigJob,
+ } from "../../../cron/store.js";
+ import { fingerprintCronJobRows } from "../../../cron/store/row-codec.js";
+-import type { CronJob } from "../../../cron/types.js";
+ import {
+   collectErrorGraphCandidates,
+   formatErrorMessage as errorMessage,
+@@ -50,7 +47,7 @@ import {
+   loadLegacyCronQuarantineForMigration,
+   type LegacyCronQuarantine,
+ } from "./legacy-quarantine-migration.js";
+-import { captureLegacyCronRepairAdmission } from "./legacy-repair-admission.js";
++import { commitLegacyCronRepair } from "./legacy-repair-admission.js";
+ import { archiveLegacyCronFile } from "./quarantine-archive.js";
+ import { mergeRuntimeEntryIntoConfigJob } from "./repair-plan.js";
+ import { planCronCodexRefRewriteAgainstPersistedConfig } from "./runtime-policy-migration.js";
+@@ -66,7 +63,7 @@ import {
+   recoverValidQuarantinedCronScheduleJobs,
+   type CronCodexRuntimePolicyTarget,
+ } from "./store-migration.js";
+-import { backupCronStoreForDoctor, inspectCronJobOwnersForDoctor } from "./store-repair.js";
++import { inspectCronJobOwnersForDoctor } from "./store-repair.js";
+ 
+ export type CronOwnerProjection =
+   | { kind: "explicit"; agentId: string }
+@@ -271,9 +268,7 @@ export async function applyLegacyCronStoreRepair(params: {
+         `Cron job ${job} has an unsupported delivery mode. Review its intended delivery and set mode to "none", "announce", or "webhook"; Doctor cannot infer the intended route.`,
+     ),
+   );
+-  const legacyWebhook = normalizeOptionalString(
+-    (params.cfg.cron as Record<string, unknown> | undefined)?.webhook,
+-  );
++  const legacyWebhook = normalizeOptionalString(asOptionalRecord(params.cfg.cron)?.webhook);
+   const notifyMigration = migrateLegacyNotifyFallback({
+     jobs: state.rawJobs.filter((job) => canRepairCronDeliveryForDoctor(job.delivery)),
+     legacyWebhook,
+@@ -326,72 +321,54 @@ export async function applyLegacyCronStoreRepair(params: {
+     normalized.mutated ||
+     notifyMigration.changed ||
+     quarantineRecovery.recoveredJobs.length > 0;
+-  const changed = state.legacyQuarantine !== undefined || storeChanged;
+-  if (!changed && warnings.length === 0) {
+-    return { changes, warnings };
+-  }
+-
+-  const quarantineEntries: (QuarantinedCronConfigJob | CronQuarantinedJob)[] = [
+-    ...(params.recoverQuarantinedScheduleJobs === true
+-      ? quarantineRecovery.retainedEntries.filter(
+-          (entry) => !persistedQuarantineEntrySet.has(entry),
+-        )
+-      : (state.legacyQuarantine?.jobs ?? [])),
+-    ...state.invalidConfigRows,
+-    ...normalized.removedJobs.map((entry) => ({
+-      sourceIndex: entry.sourceIndex,
+-      reason: entry.reason,
+-      job: entry.job,
+-    })),
+-  ];
+-  const quarantine =
+-    quarantineEntries.length > 0 ? { entries: quarantineEntries, nowMs: Date.now() } : undefined;
++  const stillQuarantined =
++    params.recoverQuarantinedScheduleJobs === true
++      ? quarantineRecovery.retainedEntries
++      : [...state.persistedQuarantine, ...(state.legacyQuarantine?.jobs ?? [])];
+   const deleteQuarantineEntries = quarantineRecovery.recoveredEntries.filter((entry) =>
+     persistedQuarantineEntrySet.has(entry),
+   );
+-
+-  if (storeChanged || quarantine) {
+-    try {
+-      if (storeChanged) {
+-        const store = {
+-          version: 1,
+-          jobs: state.rawJobs as unknown as CronJob[],
+-        } as const;
+-        const { assertCurrent, assertRowsUnchanged: assertSnapshotCurrent } =
+-          captureLegacyCronRepairAdmission(state);
+-        const saveOptions = {
+-          ...(quarantine ? { quarantine } : {}),
+-          ...(deleteQuarantineEntries.length > 0 ? { deleteQuarantineEntries } : {}),
+-          preserveRuntimeState: true,
+-        };
+-        if (state.ownerRows.length > 0 || state.persistedQuarantine.length > 0) {
+-          const backup = await backupCronStoreForDoctor(
+-            { env: process.env },
+-            {
+-              plan: [
+-                "legacy",
+-                state.storePath,
+-                state.ownerRows,
+-                state.jobsFingerprint,
+-                state.persistedQuarantine,
+-                store,
+-                quarantineEntries,
+-                deleteQuarantineEntries,
+-              ],
+-              assertCurrent,
+-              assertRowsUnchanged: assertSnapshotCurrent,
+-            },
+-          );
+-          changes.push(`Saved pre-repair cron backup: ${backup.backupPath}`);
+-          warnings.push(...backup.warnings);
++  const quarantineEntries: QuarantinedCronConfigJob[] = [];
++  for (const entry of [
++    ...stillQuarantined,
++    ...state.invalidConfigRows,
++    ...normalized.removedJobs,
++  ]) {
++    // Keep dormant definitions dormant. Copy before conversion: persisted entries
++    // are also the compare-and-swap evidence and identify the old quarantine key.
++    if (
++      legacyWebhook &&
++      entry.job?.notify === true &&
++      canRepairCronDeliveryForDoctor(entry.job.delivery)
++    ) {
++      const job = { ...entry.job };
++      const migration = migrateLegacyNotifyFallback({ jobs: [job], legacyWebhook });
++      warnings.push(...migration.warnings);
++      if (migration.changed) {
++        quarantineEntries.push({ ...entry, job });
++        if (persistedQuarantineEntrySet.has(entry)) {
++          deleteQuarantineEntries.push(entry);
+         }
+-        await saveCronJobsStore(state.storePath, store, {
+-          ...saveOptions,
+-          transactionHooks: { beforeWrite: assertSnapshotCurrent },
+-        });
+-      } else if (quarantine) {
+-        await saveCronQuarantinedJobs({ storePath: state.storePath, ...quarantine });
++        continue;
+       }
++    }
++    if (!persistedQuarantineEntrySet.has(entry)) {
++      quarantineEntries.push(entry);
++    }
++  }
++  if (!state.legacyQuarantine && !storeChanged && !quarantineEntries.length && !warnings.length) {
++    return { changes, warnings };
++  }
++  if (storeChanged || quarantineEntries.length) {
++    try {
++      const result = await commitLegacyCronRepair({
++        state,
++        storeChanged,
++        quarantineEntries,
++        deleteQuarantineEntries,
++      });
++      changes.push(...result.changes);
++      warnings.push(...result.warnings);
+     } catch (err) {
+       rethrowSqliteSchemaVersionError(err);
+       if (state.legacyImport) {
+@@ -466,11 +443,14 @@ export async function repairLegacyCronStoreWithoutPrompt(params: {
+   const storePath = resolveCronJobsStorePath(
+     normalizeOptionalString(readLegacyCronStorePath(params.cfg)),
+   );
++  const legacyWebhook = normalizeOptionalString(asOptionalRecord(params.cfg.cron)?.webhook);
+   let state: LegacyCronRepairState | null;
+   try {
+     state = await loadLegacyCronRepairState({
+       cfg: params.cfg,
+-      onlyIfLegacyDetected: true,
++      // SQLite jobs may depend on the global webhook without a quarantine sidecar.
++      onlyIfLegacyDetected: !legacyWebhook,
++      readOnly: Boolean(legacyWebhook),
+     });
+   } catch (err) {
+     rethrowSqliteSchemaVersionError(err);
+@@ -481,7 +461,13 @@ export async function repairLegacyCronStoreWithoutPrompt(params: {
+       ],
+     };
+   }
+-  if (!state) {
++  if (
++    !state ||
++    (!state.legacyQuarantine &&
++      !state.rawJobs.some((job) => job.notify === true) &&
++      !state.persistedQuarantine.some((entry) => entry.job?.notify === true) &&
++      !state.invalidConfigRows.some((entry) => entry.job?.notify === true))
++  ) {
+     return imported;
+   }
+   const repaired = await applyLegacyCronStoreRepair({ ...params, state });
+diff --git a/src/commands/doctor/cron/store-repair.ts b/src/commands/doctor/cron/store-repair.ts
+index a63d00b92deef82de2bee87db5be06b5aa3f4978..33da75212d5ea6eb422e7604b0fe09f0b1076816 100644
+--- a/src/commands/doctor/cron/store-repair.ts
++++ b/src/commands/doctor/cron/store-repair.ts
+@@ -428,7 +428,7 @@ export async function backupCronStoreForDoctor(
+   return { backupPath, warnings: backup.warnings };
+ }
+ 
+-async function commitCronDoctorRepair(
++export async function commitCronDoctorRepair(
+   scope: DoctorCronScope,
+   authority: PluginDoctorRepairAuthority,
+   repair: {
+diff --git a/src/commands/doctor/shared/automatic-config-repair.ts b/src/commands/doctor/shared/automatic-config-repair.ts
+index 582aa1780391f7703572b98ee0aa442c0a9fa25f..d151a9bdbe3f89197bc8ab2e9c5a46a572da494c 100644
+--- a/src/commands/doctor/shared/automatic-config-repair.ts
++++ b/src/commands/doctor/shared/automatic-config-repair.ts
+@@ -245,8 +245,8 @@ export async function commitAutomaticConfigRepair(
+     // references here, under the same snapshot/hash and read-time environment.
+     transform: async (_current, { snapshot: currentSnapshot }) => {
+       await beforeWrite?.(currentSnapshot);
+-      const { repairLegacyCronOwnersBeforeConfigWrite } = await import("../cron/legacy-owner.js");
+-      const changes = await repairLegacyCronOwnersBeforeConfigWrite({
++      const { prepareLegacyCronConfigWrite } = await import("../cron/legacy-owner.js");
++      const changes = await prepareLegacyCronConfigWrite({
+         snapshot: currentSnapshot,
+         nextConfig: plan.writeConfig,
+       });
+diff --git a/src/commands/doctor/shared/legacy-config-migrations.runtime.retired-media.ts b/src/commands/doctor/shared/legacy-config-migrations.runtime.retired-media.ts
+index a0b18afbc5b1f170bc63f97842a7481a78c443d4..3b0e378a1bb64b2b25c8db59d6e4c1c6b1ff3f75 100644
+--- a/src/commands/doctor/shared/legacy-config-migrations.runtime.retired-media.ts
++++ b/src/commands/doctor/shared/legacy-config-migrations.runtime.retired-media.ts
+@@ -267,18 +267,20 @@ export function consolidateMediaCapabilityConfig(
+   if (!media) {
+     return;
+   }
+-  const sharedModels = Array.isArray(media.models) ? media.models.filter(isRecord) : [];
++  const sharedModels = media.models === undefined ? [] : media.models;
++  if (!Array.isArray(sharedModels) || !sharedModels.every(isRecord)) {
++    return;
++  }
+   const migratedModels: Record<string, unknown>[] = [];
+   let changed = false;
+ 
+   for (const capability of MEDIA_CAPABILITIES) {
+     const config = getRecord(media[capability]);
+-    if (!config) {
++    if (!config || !Array.isArray(config.models) || !config.models.every(isRecord)) {
+       continue;
+     }
+-    const legacyModels = Array.isArray(config.models) ? config.models.filter(isRecord) : [];
+     const migratedSignatures = new Set<string>();
+-    for (const legacyModel of legacyModels) {
++    for (const legacyModel of config.models) {
+       const migrated = scopeLegacyMediaModel(legacyModel, capability);
+       if (!migrated) {
+         continue;
+@@ -290,20 +292,16 @@ export function consolidateMediaCapabilityConfig(
+       migratedSignatures.add(signature);
+       migratedModels.push(migrated);
+     }
+-    if (Object.hasOwn(config, "models")) {
+-      delete config.models;
+-      changed = true;
+-    }
++    delete config.models;
++    changed = true;
+     if (Object.keys(config).length === 0) {
+       delete media[capability];
+     }
+-    changed = changed || legacyModels.length > 0;
+-  }
+-  const canonicalModels = [...migratedModels, ...sharedModels];
+-  if (canonicalModels.length > 0) {
+-    media.models = canonicalModels;
+   }
+   if (changed) {
++    if (migratedModels.length > 0 || Array.isArray(media.models)) {
++      media.models = [...migratedModels, ...sharedModels];
++    }
+     changes.push(
+       "Consolidated tools.media image/audio/video model settings into capability-tagged tools.media.models entries.",
+     );
+diff --git a/src/commands/doctor/shared/legacy-config-product-media-upgrade.test.ts b/src/commands/doctor/shared/legacy-config-product-media-upgrade.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc1bc71c3b40ba404ddf90fc4dce0211603322e8
+--- /dev/null
++++ b/src/commands/doctor/shared/legacy-config-product-media-upgrade.test.ts
+@@ -0,0 +1,53 @@
++import { expect, it } from "vitest";
++import { applyLegacyDoctorMigrations } from "./legacy-config-compat.js";
++import { consolidateMediaCapabilityConfig } from "./legacy-config-migrations.runtime.retired-media.js";
++
++it("preserves authored media settings and the explicit system agent across product retirement", () => {
++  const shared = { provider: "example", model: "shared" };
++  const audio = { provider: "example", model: "audio" };
++  const agents = {
++    ownership: "explicit",
++    defaults: { systemAgent: { agentId: "ops" } },
++    entries: { main: {}, ops: {} },
++  };
++  const raw = {
++    agents,
++    systemAgent: { rescue: { enabled: false } },
++    crestodian: { rescue: { enabled: true } },
++    marketplaces: { feeds: {} },
++    commitments: { enabled: false },
++    cli: { banner: { taglineMode: "off" } },
++    tools: { media: { image: {}, audio: { models: [audio], enabled: false }, models: [shared] } },
++  };
++  const result = applyLegacyDoctorMigrations(raw, { sourceConfigBeforeMigrations: raw });
++  expect(result.next).toMatchObject({
++    agents,
++    tools: {
++      media: {
++        image: {},
++        audio: { enabled: false },
++        models: [{ ...audio, capabilities: ["audio"] }, shared],
++      },
++    },
++  });
++  for (const path of ["systemAgent", "crestodian", "marketplaces", "commitments", "cli.banner"]) {
++    expect(result.next).not.toHaveProperty(path);
++  }
++  expect(result.next).not.toHaveProperty("tools.media.audio.models");
++  expect(
++    applyLegacyDoctorMigrations(result.next, { sourceConfigBeforeMigrations: result.next }).next,
++  ).toBeNull();
++});
++
++it.each([
++  { audio: { models: [{ provider: "example", model: "audio" }] }, models: "malformed" },
++  { models: ["malformed", { provider: "example", model: "shared" }] },
++  { audio: { models: [{ provider: "example", model: "audio" }] }, models: ["malformed"] },
++  { audio: { models: ["malformed", { provider: "example", model: "audio" }] }, models: [] },
++])("preserves shared input when there is no model list to consolidate into it", (media) => {
++  const raw = { tools: { media: structuredClone(media) } };
++  const changes: string[] = [];
++  consolidateMediaCapabilityConfig(raw, changes);
++  expect(raw.tools.media).toEqual(media);
++  expect(changes).toEqual([]);
++});
+diff --git a/src/cron/store/quarantine.kernel.ts b/src/cron/store/quarantine.kernel.ts
+index fe63c9d45667b9182d85f25ff2b9762e37f3ada0..e807eefc91207c266f498db2d3a0a25e21b559af 100644
+--- a/src/cron/store/quarantine.kernel.ts
++++ b/src/cron/store/quarantine.kernel.ts
+@@ -1,4 +1,5 @@
+ import { createHash } from "node:crypto";
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import { executeSqliteQuerySync, getNodeSqliteKysely } from "../../infra/kysely-sync.js";
+ import type { EngineConnection } from "../../infra/sql-connection.js";
+ import {
+@@ -6,6 +7,7 @@ import {
+   prepareSqliteAuditRecord,
+   type PreparedSqliteAuditRecord,
+ } from "../../infra/sqlite-audit-record.kernel.js";
++import { tableExists } from "../../state/openclaw-state-db-schema-helpers.js";
+ import type { DB as OpenClawStateKyselyDatabase } from "../../state/openclaw-state-db.generated.js";
+ import type { CronQuarantinedJob, QuarantinedCronConfigJob } from "../types-shared.js";
+ 
+@@ -87,10 +89,26 @@ export function deleteCronQuarantinedJobsFromDatabase(params: {
+   }
+ }
+ 
++function isStoredQuarantineEntry(entry: unknown): entry is CronQuarantinedJob {
++  return (
++    isRecord(entry) &&
++    typeof entry.sourceIndex === "number" &&
++    typeof entry.quarantinedAtMs === "number" &&
++    typeof entry.reason === "string" &&
++    (entry.job === undefined ? "raw" in entry : isRecord(entry.job)) &&
++    (entry.state === undefined || isRecord(entry.state)) &&
++    (entry.updatedAtMs === undefined || typeof entry.updatedAtMs === "number") &&
++    (entry.scheduleIdentity === undefined || typeof entry.scheduleIdentity === "string")
++  );
++}
++
+ export function readCronQuarantinedJobsInDatabase(
+   database: EngineConnection,
+   storeKey: string,
+ ): CronQuarantinedJob[] {
++  if (!tableExists(database, "diagnostic_events")) {
++    return [];
++  }
+   return executeSqliteQuerySync(
+     database,
+     getNodeSqliteKysely<CronQuarantineDatabase>(database)
+@@ -99,7 +117,12 @@ export function readCronQuarantinedJobsInDatabase(
+       .where("scope", "=", cronQuarantineScope(storeKey))
+       .orderBy("sequence", "asc"),
+   ).rows.map((row) => {
+-    // SAFETY: This scope stores CronQuarantinedJob payloads serialized by the quarantine owner.
+-    return JSON.parse(row.payload_json) as CronQuarantinedJob;
++    const entry: unknown = JSON.parse(row.payload_json);
++    if (!isStoredQuarantineEntry(entry)) {
++      throw new Error(
++        "Invalid stored cron quarantine entry; inspect its recovery record before retrying Doctor.",
++      );
++    }
++    return entry;
+   });
+ }
+diff --git a/src/flows/doctor-health-contribution-runners.config.ts b/src/flows/doctor-health-contribution-runners.config.ts
+index 96c4406b3a8d05f9ea69586002a2ef31c3b966e9..38a9aa521a03fa1d3b86e8bf516236fa7473c923 100644
+--- a/src/flows/doctor-health-contribution-runners.config.ts
++++ b/src/flows/doctor-health-contribution-runners.config.ts
+@@ -331,15 +331,15 @@ export async function runWriteConfigHealth(
+                 );
+               }
+             }
+-            const { repairLegacyCronOwnersBeforeConfigWrite } =
++            const { prepareLegacyCronConfigWrite } =
+               await import("../commands/doctor/cron/legacy-owner.js");
+-            const cronOwnerChanges = await repairLegacyCronOwnersBeforeConfigWrite({
++            const cronChanges = await prepareLegacyCronConfigWrite({
+               snapshot,
+               nextConfig,
+               env: ctx.env ?? process.env,
+               assertCurrent,
+             });
+-            for (const change of cronOwnerChanges) {
++            for (const change of cronChanges) {
+               ctx.runtime.log(change);
+             }
+             return { nextConfig };

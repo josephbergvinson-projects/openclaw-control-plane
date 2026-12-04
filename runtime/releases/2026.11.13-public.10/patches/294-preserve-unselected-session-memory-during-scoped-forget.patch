@@ -1,0 +1,167 @@
+diff --git a/docs/cli/memory.md b/docs/cli/memory.md
+index 8c408a10e520d697d5eb3e8be03803c916a84f31..4b348b340cba32b72745ed1af669d5ad137da5a7 100644
+--- a/docs/cli/memory.md
++++ b/docs/cli/memory.md
+@@ -431,7 +431,8 @@ snapshots, even when the first purge already removed the shared file content.
+ It also clears stale index records for internal dreaming-narrative, cron, or
+ heartbeat sessions when the selection is nonempty. Index cleanup can therefore
+ include more than the selected sessions, and all chunks from a changed memory
+-file may be invalidated for later reindexing.
++file may be invalidated for later reindexing. An eligible, unselected transcript
++retains its indexed chunks when owner messages and runtime messages share a chunk.
+ 
+ The `artifacts` counters are:
+ 
+diff --git a/extensions/memory-core/src/memory-forget-index-read.ts b/extensions/memory-core/src/memory-forget-index-read.ts
+index 9599d6b8d8cd0b662f7b03c37dc9bee9fa71e72a..8275d6491db23bd4c49ff0850855f0615f560bf1 100644
+--- a/extensions/memory-core/src/memory-forget-index-read.ts
++++ b/extensions/memory-core/src/memory-forget-index-read.ts
+@@ -50,10 +50,7 @@ export async function readMemoryForgetIndexInWorker(
+               "provenance.chunk_id",
+               "chunk.id",
+             )
+-            .select([
+-              "provenance.origin_class as originClass",
+-              "provenance.session_kind as sessionKind",
+-            ]),
++            .select("provenance.session_kind as sessionKind"),
+         )
+         .select((eb) =>
+           eb
+@@ -82,8 +79,8 @@ export async function readMemoryForgetIndexInWorker(
+         referencesSession(chunk.path, params.agentId, params.sessionIds) ||
+         (params.sessionIds.size > 0 &&
+           chunk.source === "sessions" &&
+-          (chunk.originClass === "system" ||
+-            !isMemorySessionIndexable({ sessionKind: chunk.sessionKind ?? "unknown" }) ||
++          // Chunk trust can be system for mixed owner/runtime text in an eligible session.
++          (!isMemorySessionIndexable({ sessionKind: chunk.sessionKind ?? "unknown" }) ||
+             referencesSession(chunk.path, params.agentId, params.excludedSessionIds))),
+     );
+     const removedSessionPaths = new Set(
+diff --git a/extensions/memory-core/src/memory-forget.sources.test.ts b/extensions/memory-core/src/memory-forget.sources.test.ts
+index 721a6a3736789bb916f561638f58547b364c7985..554ddb4fedae689f375f62c2a970f5fa3ad8b619 100644
+--- a/extensions/memory-core/src/memory-forget.sources.test.ts
++++ b/extensions/memory-core/src/memory-forget.sources.test.ts
+@@ -61,6 +61,24 @@ describe("memory forget source removal", () => {
+     };
+   }
+ 
++  it("still removes stale cron and heartbeat sources with a nonempty session selection", async () => {
++    const options = { agentId: "main", env: { OPENCLAW_STATE_DIR: h.stateDir } };
++    const data = memoryIndexFixture(openOpenClawAgentDatabase(options).db);
++    const staleKinds = ["cron", "heartbeat"];
++    for (const kind of staleKinds) {
++      const sessionPath = `sessions/main/${kind}.jsonl`;
++      data.source(sessionPath, "sessions", kind);
++      data.chunk(kind, sessionPath, { source: "sessions" });
++      data.provenance(kind, "agent", kind);
++    }
++    const selection = indexSelection();
++    const stale = await planMemoryIndex(selection, options);
++    expect(stale.chunks.map((chunk) => chunk.id).toSorted()).toEqual(staleKinds);
++    expect(stale.sources).toHaveLength(2);
++    selection.sessionIds.clear();
++    expect(await planMemoryIndex(selection, options)).toMatchObject({ chunks: [], sources: [] });
++  });
++
+   it("skips unselectable sources while preserving explicit file removals", async () => {
+     const { db, path: databasePath } = openOpenClawAgentDatabase({ agentId: "main" });
+     db.prepare(`INSERT INTO memory_index_sources (path, source, hash, mtime, size)
+diff --git a/extensions/memory-core/src/memory/manager-index.test-support.ts b/extensions/memory-core/src/memory/manager-index.test-support.ts
+index a1fb5fd0d5ac3f923c7aac3342624d0a0161290d..aff896ace8e02eaaf6369642a7e1810341a0ce07 100644
+--- a/extensions/memory-core/src/memory/manager-index.test-support.ts
++++ b/extensions/memory-core/src/memory/manager-index.test-support.ts
+@@ -65,6 +65,7 @@ type SessionTranscript = {
+     content: string;
+     role: "assistant" | "user";
+     senderIsOwner?: boolean;
++    provenance?: { kind: "internal_system"; sourceTool: string };
+     timestamp: number | string;
+   }>;
+   sessionId: string;
+@@ -451,6 +452,7 @@ export function createManagerIndexFixture(deps: {
+           role: message.role,
+           timestamp: message.timestamp,
+           content: [{ type: "text", text: message.content }],
++          ...(message.provenance ? { provenance: message.provenance } : {}),
+           ...(message.senderIsOwner ? { __openclaw: { senderIsOwner: true } } : {}),
+         },
+       });
+diff --git a/extensions/memory-core/src/memory/manager-search-orchestration.test.ts b/extensions/memory-core/src/memory/manager-search-orchestration.test.ts
+index 82139f277be924fd51c3d14d8723b9db6870fcd5..c929b8e07ffdd73a685ec63733b201911e6e0f31 100644
+--- a/extensions/memory-core/src/memory/manager-search-orchestration.test.ts
++++ b/extensions/memory-core/src/memory/manager-search-orchestration.test.ts
+@@ -12,6 +12,7 @@ import { memoryCpuProcessEntrypoints } from "./manager-cpu-entrypoints.js";
+ import * as memoryCpuWorkerRuntime from "./manager-cpu-worker-runtime.js";
+ import {
+   createManagerIndexFixture,
++  readPublishedSessionIndex,
+   holdMemoryTestOperation as hold,
+ } from "./manager-index.test-support.js";
+ 
+@@ -459,6 +460,64 @@ describe("memory index", () => {
+     expect(keywordSpy).toHaveBeenCalledTimes(1);
+   });
+ 
++  it("preserves unrelated mixed-origin transcript chunks when forgetting a session", async () => {
++    const cfg = keywordConfig({ sources: ["sessions"], rememberAcrossConversations: true });
++    await seedMemoryIndexSessionTranscript({
++      sessionId: "target",
++      messages: [
++        { role: "user", senderIsOwner: true, content: "Remove the slate pulley.", timestamp: 1000 },
++      ],
++    });
++    await seedMemoryIndexSessionTranscript({
++      sessionId: "survivor",
++      messages: [
++        {
++          role: "user",
++          senderIsOwner: true,
++          content: "The violet stapler belongs in Room 45.",
++          timestamp: 2000,
++        },
++        {
++          role: "user",
++          provenance: { kind: "internal_system", sourceTool: "scheduler" },
++          content: "The maintenance pass completed.",
++          timestamp: 3000,
++        },
++      ],
++    });
++    const manager = await getPersistentManager(cfg);
++    await manager.sync({ reason: "test", force: true });
++    const db = Reflect.get(manager, "db") as DatabaseSync;
++    const survivorPath = "sessions/main/survivor.jsonl";
++    const readSurvivor = () => ({
++      ...readPublishedSessionIndex(db, survivorPath, "stapler"),
++      provenance: db
++        .prepare(`
++        SELECT p.* FROM memory_index_chunk_provenance p
++        JOIN memory_index_chunks c ON c.id = p.chunk_id WHERE c.path = ?
++      `)
++        .all(survivorPath),
++    });
++    const before = readSurvivor();
++    expect(before).toMatchObject({
++      source: { path: survivorPath },
++      chunks: [{ text: expect.stringContaining("violet stapler") }],
++      search: [{ path: survivorPath }],
++      provenance: [{ origin_class: "system", session_kind: "interactive" }],
++    });
++    const selection = { cfg, agentId: "main", sessionIds: ["target"] };
++    for (const dryRun of [true, false]) {
++      const result = await forgetMemoryEntries({ ...selection, dryRun });
++      expect(result.artifacts).toMatchObject({ indexChunks: 1, indexSources: 1, ftsRows: 1 });
++      expect(readSurvivor()).toEqual(before);
++    }
++    expect(readPublishedSessionIndex(db, "sessions/main/target.jsonl", "pulley")).toEqual({
++      source: undefined,
++      chunks: [],
++      search: [],
++    });
++  });
++
+   it("keeps remember-only session transcripts out of ordinary manager searches", async () => {
+     const manager = await getFreshManager(keywordConfig({ rememberAcrossConversations: true }));
+     if (!manager.status().fts?.available) {

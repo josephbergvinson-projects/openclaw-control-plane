@@ -1,0 +1,161 @@
+diff --git a/extensions/openai/realtime-quicksilver-session-owner.ts b/extensions/openai/realtime-quicksilver-session-owner.ts
+index 06404ba5e1f2420ba5779af5731a0f6b77fffa7c..b0c60c52aee1e9e0db73efc23bc6f6df84c8bf24 100644
+--- a/extensions/openai/realtime-quicksilver-session-owner.ts
++++ b/extensions/openai/realtime-quicksilver-session-owner.ts
+@@ -1,6 +1,9 @@
+ import { resolveGlobalSingleton } from "openclaw/plugin-sdk/global-singleton";
+ import type { OpenAIRealtimeHost } from "./realtime-host.js";
+-import { createOpenAIQuicksilverBrowserSessionBroker } from "./realtime-quicksilver-session.js";
++import {
++  createOpenAIQuicksilverBrowserSessionBroker,
++  createOpenAIQuicksilverWebSocket,
++} from "./realtime-quicksilver-session.js";
+ 
+ const OPENAI_QUICKSILVER_SESSION_OWNER_KEY = Symbol.for(
+   "openclaw.openai.quicksilverBrowserSessionOwner.v1",
+@@ -33,7 +36,11 @@ export function acquireOpenAIQuicksilverBrowserSessionBroker(
+ ): BrokerSession {
+   const owner = resolveBrokerOwner();
+   if (owner.current) {
+-    // Re-registration refreshes live presentation/config, not the broker's native operation table.
++    // Providers retain the operations for their registration. Offers already issued keep theirs.
++    owner.current.session.broker = owner.current.session.brokerForRegistration(
++      context,
++      createOpenAIQuicksilverWebSocket,
++    );
+     owner.current.params.getConfig = params.getConfig;
+     owner.current.params.logger = params.logger;
+     return owner.current.session;
+diff --git a/extensions/openai/realtime-quicksilver-session-retirement.test.ts b/extensions/openai/realtime-quicksilver-session-retirement.test.ts
+index 8005c13e71a9ac7cab9c51ee9f8e4b1317f4a7bd..8254f9d9b4813ab1b90000f4ea9251602e7696b0 100644
+--- a/extensions/openai/realtime-quicksilver-session-retirement.test.ts
++++ b/extensions/openai/realtime-quicksilver-session-retirement.test.ts
+@@ -61,7 +61,36 @@ describe("GA Realtime call retirement", () => {
+     vi.useRealTimers();
+   });
+ 
+-  it("refreshes broker config and logger without replacing its native operations or reservations", async () => {
++  it("gives a fresh offer its replacement registration's host operations", async () => {
++    const retiredHeaders = vi.fn(() => {
++      throw new Error("retired plugin instance");
++    });
++    const headers = vi.fn(openAIRealtimeHost.resolveProviderRequestHeaders);
++    vi.stubGlobal(
++      "fetch",
++      retirementFetch(() => new Response(null, { status: 204 })),
++    );
++    const params = { getConfig: () => undefined, logger: { debug: vi.fn(), warn: vi.fn() } };
++    const original = acquireBroker(params, {
++      ...openAIRealtimeHost,
++      resolveProviderRequestHeaders: retiredHeaders,
++    });
++    try {
++      const replacement = acquireBroker(params, {
++        ...openAIRealtimeHost,
++        resolveProviderRequestHeaders: headers,
++      });
++      const session = await reserveGaSession(replacement, () => retirementBridge());
++      const response = await offer(original, session.clientSecret);
++      expect(response.res.statusCode, response.readBody()).toBe(201);
++      expect(retiredHeaders).not.toHaveBeenCalled();
++      expect(headers).toHaveBeenCalledOnce();
++    } finally {
++      await releaseBroker(original);
++    }
++  });
++
++  it("refreshes broker config and logger while retaining operations for an existing reservation", async () => {
+     const originalHeaders = vi.fn(openAIRealtimeHost.resolveProviderRequestHeaders);
+     const replacementHeaders = vi.fn(openAIRealtimeHost.resolveProviderRequestHeaders);
+     const originalConfig = vi.fn(() => undefined);
+diff --git a/extensions/openai/realtime-quicksilver-session.ts b/extensions/openai/realtime-quicksilver-session.ts
+index 5bc079bb9c475a8eb09668ba037c78ef3f2ad40a..de51839eb386d2fcd07743fbd3935c1c548fede6 100644
+--- a/extensions/openai/realtime-quicksilver-session.ts
++++ b/extensions/openai/realtime-quicksilver-session.ts
+@@ -87,6 +87,8 @@ type PreparedOpenAIQuicksilverSessionRequest = OpenAIQuicksilverSessionRequest &
+ };
+ 
+ type PendingOffer = {
++  context: OpenAIRealtimeHost;
++  createSocket: OpenAIQuicksilverSocketFactory;
+   auth: OpenAIQuicksilverAuth;
+   expiresAt: number;
+   requestIds: OpenAIQuicksilverRequestIds;
+@@ -106,6 +108,9 @@ export type OpenAIQuicksilverBrowserSessionBroker = {
+   cancelBrowserSession: (session: RealtimeVoiceBrowserSession) => Promise<void> | void;
+ };
+ 
++export const createOpenAIQuicksilverWebSocket: OpenAIQuicksilverSocketFactory = (url, options) =>
++  new WebSocket(url, options);
++
+ export function createOpenAIQuicksilverBrowserSessionBroker(
+   params: {
+     getConfig: () => OpenClawConfig | undefined;
+@@ -114,7 +119,7 @@ export function createOpenAIQuicksilverBrowserSessionBroker(
+     webSocketFactory?: OpenAIQuicksilverSocketFactory;
+     onCleanupComplete?: () => void;
+   },
+-  context: OpenAIRealtimeHost,
++  initialContext: OpenAIRealtimeHost,
+ ) {
+   const pendingOffers = new Map<string, PendingOffer>();
+   const inFlightOffers = new Map<
+@@ -123,7 +128,6 @@ export function createOpenAIQuicksilverBrowserSessionBroker(
+   >();
+   const reservations = new Set<string>();
+   const shutdownController = new AbortController();
+-  const createSocket = params.webSocketFactory ?? ((url, options) => new WebSocket(url, options));
+   let cleanedUp = false;
+   let cleanupInFlight: Promise<void> | undefined;
+ 
+@@ -195,7 +199,10 @@ export function createOpenAIQuicksilverBrowserSessionBroker(
+     }
+   };
+ 
+-  const broker: OpenAIQuicksilverBrowserSessionBroker = {
++  const brokerForRegistration = (
++    context: OpenAIRealtimeHost,
++    createSocket: OpenAIQuicksilverSocketFactory,
++  ): OpenAIQuicksilverBrowserSessionBroker => ({
+     capabilities: OPENAI_QUICKSILVER_CAPABILITIES,
+     createBrowserSession: async (
+       request: OpenAIQuicksilverSessionRequest,
+@@ -238,6 +245,8 @@ export function createOpenAIQuicksilverBrowserSessionBroker(
+         ownerConnId: request.clientControl?.owner === "gateway" ? request.ownerConnId : undefined,
+       });
+       const offer: PendingOffer = {
++        context,
++        createSocket,
+         auth,
+         expiresAt,
+         requestIds: createOpenAIQuicksilverRequestIds(),
+@@ -281,7 +290,7 @@ export function createOpenAIQuicksilverBrowserSessionBroker(
+         releaseReservation(session.clientSecret);
+       }
+     },
+-  };
++  });
+ 
+   const handleOffer = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+     const corsAllowed = applyRealtimeOfferCorsHeaders(req, res, params.getConfig());
+@@ -321,6 +330,7 @@ export function createOpenAIQuicksilverBrowserSessionBroker(
+       respondRealtimeOffer(res, 401, "Invalid or expired realtime session token");
+       return true;
+     }
++    const { context, createSocket } = offer;
+     // Offer credentials are single-use so a captured browser request cannot join twice.
+     // In-flight creation now owns the reservation through late allocation/retirement.
+     reserveOpenAIQuicksilverSession(token, {
+@@ -688,7 +698,11 @@ export function createOpenAIQuicksilverBrowserSessionBroker(
+   };
+ 
+   return {
+-    broker,
++    broker: brokerForRegistration(
++      initialContext,
++      params.webSocketFactory ?? createOpenAIQuicksilverWebSocket,
++    ),
++    brokerForRegistration,
+     handler: handleOffer,
+     cleanup,
+     getSessionCounts: () => ({

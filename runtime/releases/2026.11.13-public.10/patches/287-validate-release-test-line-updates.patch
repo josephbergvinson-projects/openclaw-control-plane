@@ -1,0 +1,365 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 384ff01afefbd8606a0e361617d97f29cc76c7b6..bddcd77306d8c69545cadf717fb4212f8d5c00e4 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -149,6 +149,7 @@ jobs:
+       hybrid_hosted_main_checks: ${{ steps.manifest.outputs.hybrid_hosted_main_checks }}
+       hybrid_hosted_base_rows: ${{ steps.manifest.outputs.hybrid_hosted_base_rows }}
+       hybrid_hosted_total_rows: ${{ steps.manifest.outputs.hybrid_hosted_total_rows }}
++      test_line_revisions: ${{ steps.test_line_history.outputs.revisions }}
+       diff_base_revision: &diff_base ${{ steps.diff_base.outputs.sha }}
+       diff_head_revision: ${{ steps.diff_base.outputs.head_sha }}
+       checkout_base_revision: ${{ steps.checkout_base.outputs.sha }}
+@@ -1353,6 +1354,14 @@ jobs:
+           echo "sha=$base_sha" >> "$GITHUB_OUTPUT"
+           echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+ 
++      - name: Resolve release ref updates for the test-line budget
++        id: test_line_history
++        if: steps.diff_base.outputs.private_release_base != ''
++        env:
++          GH_TOKEN: ${{ github.token }}
++          RELEASE_BASE: ${{ steps.diff_base.outputs.private_release_base }}
++          RELEASE_HEAD: ${{ steps.diff_base.outputs.head_sha }}
++        run: node scripts/ci-release-test-line-updates.mjs "$RELEASE_BASE" "$RELEASE_HEAD"
+       - name: Resolve checkout comparison base
+         id: checkout_base
+         env:
+@@ -3164,6 +3173,7 @@ jobs:
+     timeout-minutes: 60
+     env:
+       CHECKOUT_BASE_SHA: *ci_diff_base
++      CHECKOUT_GIT_COMMITS_JSON: ${{ needs.preflight.outputs.test_line_revisions || 'null' }}
+     steps:
+       - *linux_node_checkout_step
+       - name: Prepare release-gate ratchet merge tree
+@@ -3272,7 +3282,11 @@ jobs:
+             run_check timeout-race pnpm check:test-timeout-race-ratchet "${ratchet_base_args[@]}"
+             run_check mock-exports pnpm check:test-mock-exports "${ratchet_base_args[@]}"
+             if has_package_script check:test-lines-ratchet; then
+-              run_check test-lines pnpm check:test-lines-ratchet "${ratchet_base_args[@]}"
++              if [[ "$CHECKOUT_GIT_COMMITS_JSON" == null ]]; then
++                run_check test-lines pnpm check:test-lines-ratchet "${ratchet_base_args[@]}"
++              else
++                run_check test-lines node --import ./scripts/tsx.mjs scripts/ci-release-test-line-updates.mjs check
++              fi
+             fi
+             run_check config-docs pnpm config:docs:check
+             run_check plugin-inventory pnpm plugins:inventory:check
+diff --git a/docs/ci/local-proof.md b/docs/ci/local-proof.md
+index d2fc052e81d588a21affc097967aff0314f7b80f..cf72e3f38cc1f8e6265102f895731631311f3b25 100644
+--- a/docs/ci/local-proof.md
++++ b/docs/ci/local-proof.md
+@@ -378,7 +378,11 @@ The checker counts literal newline bytes, like `wc -l`, in
+ merge base with `origin/main`; `--staged` compares the index with `HEAD`. Pull
+ request CI compares the merge tree with its first parent; a `main` push compares
+ with the previous tip, so one push of several squash commits counts their sum.
+-Release branches skip the check.
++Release branches skip the check. Full validation of a private standing fork
++reports its net change from the pinned upstream tag and checks each recorded
++update to that branch. A push containing several commits has one allowance.
++The comparison requires a complete sequence of fast-forward updates from the
++tag to the selected commit.
+ 
+ The max-lines suppression inventory and the environment-variable count budget
+ must describe the tree, and that check blocks in GitHub Actions as well as
+diff --git a/scripts/check-test-lines-ratchet.mts b/scripts/check-test-lines-ratchet.mts
+index e80c0177fab18f6dc19515faa98f75c9c13bc2c1..a5b85636c122cb6a3326a48dded5e81707802061 100644
+--- a/scripts/check-test-lines-ratchet.mts
++++ b/scripts/check-test-lines-ratchet.mts
+@@ -67,7 +67,7 @@ function countFiles(root: string, files: string[], ref: string | null) {
+   return total;
+ }
+ 
+-function countTestLineDelta(root: string, base: string, staged: boolean) {
++function countTestLineDelta(root: string, base: string, staged: boolean, head?: string) {
+   const entries = execFileSync(
+     "git",
+     [
+@@ -77,6 +77,7 @@ function countTestLineDelta(root: string, base: string, staged: boolean) {
+       "-z",
+       ...(staged ? ["--cached"] : []),
+       base,
++      ...(head ? [head] : []),
+       "--",
+       ...PATTERNS,
+     ],
+@@ -97,7 +98,7 @@ function countTestLineDelta(root: string, base: string, staged: boolean) {
+     }
+   }
+   // Count literal LF bytes, like wc -l; git numstat also counts unterminated lines.
+-  return countFiles(root, after, staged ? "" : null) - countFiles(root, before, base);
++  return countFiles(root, after, head ?? (staged ? "" : null)) - countFiles(root, before, base);
+ }
+ 
+ function parseCount(source: string, file: string) {
+@@ -141,6 +142,60 @@ function loadAllocations(root: string, staged: boolean, ref?: string) {
+   return allocations;
+ }
+ 
++function measureBudget(root: string, base: string, staged: boolean, head?: string) {
++  const delta = countTestLineDelta(root, base, staged, head);
++  // Only records this change adds or raises cover its growth; merged records stay inert.
++  const previous = loadAllocations(root, false, base);
++  let credit = 0;
++  for (const [file, value] of loadAllocations(root, staged, head)) {
++    credit += Math.max(0, value - (previous.get(file) ?? 0));
++  }
++  const details = `Net test lines: ${delta > 0 ? "+" : ""}${delta}; allowance: ${ALLOWANCE}; allocation credit: ${credit}.`;
++  return { delta, credit, details };
++}
++
++function reportBudget({ delta, credit, details }: ReturnType<typeof measureBudget>) {
++  if (delta > ALLOWANCE + credit) {
++    console.error(
++      `${details}\nDelete or consolidate tests to remove ${delta - ALLOWANCE - credit} lines, or add a justified ${ALLOCATIONS}/<change>.txt record of ${delta - ALLOWANCE - credit} and state the reason in the PR.`,
++    );
++    return 1;
++  }
++  console.log(`Test lines OK. ${details}`);
++  return 0;
++}
++
++// CI passes only the authenticated boundaries from its release ref-update step.
++export function checkReleaseTestLineBudget(root: string, base: string, revisions: unknown) {
++  const commit = (ref: string) =>
++    execFileSync("git", ["rev-parse", `${ref}^{commit}`], {
++      cwd: root,
++      encoding: "utf8",
++    }).trim();
++  const first = commit(base);
++  const last = commit("HEAD");
++  if (
++    !Array.isArray(revisions) ||
++    revisions.length === 0 ||
++    !revisions.every((value) => typeof value === "string" && /^[0-9a-f]{40}$/u.test(value)) ||
++    new Set(revisions).size !== revisions.length ||
++    revisions[0] !== first ||
++    revisions.at(-1) !== last
++  ) {
++    throw new Error("Release update boundaries do not match the checked out comparison.");
++  }
++  const total = measureBudget(root, first, false, last);
++  console.log(`Release comparison ${first}..${last}. ${total.details}`);
++  let result = 0;
++  let before = first;
++  for (const after of revisions.slice(1)) {
++    console.log(`Ref update ${before}..${after}`);
++    result = Math.max(result, reportBudget(measureBudget(root, before, false, after)));
++    before = after;
++  }
++  return result;
++}
++
+ export function main(root = process.cwd(), argv = process.argv.slice(2)) {
+   try {
+     const args = parseRatchetArgs(argv);
+@@ -155,22 +210,7 @@ export function main(root = process.cwd(), argv = process.argv.slice(2)) {
+     if (!base) {
+       throw new Error("The test-line budget needs a comparison base; pass --base <ref>.");
+     }
+-    const delta = countTestLineDelta(root, base, args.staged);
+-    // Only records this change adds or raises cover its growth; merged records stay inert.
+-    const previous = loadAllocations(root, false, base);
+-    let credit = 0;
+-    for (const [file, value] of loadAllocations(root, args.staged)) {
+-      credit += Math.max(0, value - (previous.get(file) ?? 0));
+-    }
+-    const details = `Net test lines: ${delta > 0 ? "+" : ""}${delta}; allowance: ${ALLOWANCE}; allocation credit: ${credit}.`;
+-    if (delta > ALLOWANCE + credit) {
+-      console.error(
+-        `${details}\nDelete or consolidate tests to remove ${delta - ALLOWANCE - credit} lines, or add a justified ${ALLOCATIONS}/<change>.txt record of ${delta - ALLOWANCE} and state the reason in the PR.`,
+-      );
+-      return 1;
+-    }
+-    console.log(`Test lines OK. ${details}`);
+-    return 0;
++    return reportBudget(measureBudget(root, base, args.staged));
+   } catch (error) {
+     console.error(error instanceof Error ? error.message : String(error));
+     return 1;
+diff --git a/scripts/ci-release-test-line-updates.mjs b/scripts/ci-release-test-line-updates.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0536295b83a8f2905007be0ce17373fb96dbca8
+--- /dev/null
++++ b/scripts/ci-release-test-line-updates.mjs
+@@ -0,0 +1,88 @@
++import { execFileSync } from "node:child_process";
++import { appendFileSync } from "node:fs";
++import { pathToFileURL } from "node:url";
++
++const commitId = /^[0-9a-f]{40}$/u;
++
++function descendsFrom(head, base, parents) {
++  const pending = [head];
++  const visited = new Set();
++  while (pending.length) {
++    const commit = pending.pop();
++    if (commit === base) {
++      return true;
++    }
++    if (!visited.has(commit)) {
++      visited.add(commit);
++      pending.push(...(parents.get(commit) ?? []));
++    }
++  }
++  return false;
++}
++
++// GitHub records one before/after pair for a push even when it lands several commits.
++export function releaseTestLineRevisions({ ref, base, head, activity, commits }) {
++  if (!commitId.test(base) || !commitId.test(head) || !ref.startsWith("refs/heads/")) {
++    throw new Error("Invalid release ref or comparison commits.");
++  }
++  if (head === base) {
++    return [base];
++  }
++  const start = activity.findIndex((update) => update.after === head);
++  const parents = new Map(commits.map((commit) => [commit.sha, commit.parents]));
++  const revisions = [head];
++  const seen = new Set(revisions);
++  for (const update of start < 0 ? [] : activity.slice(start)) {
++    if (
++      update.ref !== ref ||
++      !["pr_merge", "merge_queue_merge", "push"].includes(update.activity_type) ||
++      update.after !== revisions.at(-1) ||
++      !commitId.test(update.before) ||
++      seen.has(update.before) ||
++      !descendsFrom(update.after, update.before, parents)
++    ) {
++      throw new Error("Release ref update does not match the pinned fast-forward history.");
++    }
++    revisions.push(update.before);
++    seen.add(update.before);
++    if (update.before === base) {
++      return revisions.toReversed();
++    }
++  }
++  throw new Error("Incomplete release ref updates for the pinned comparison.");
++}
++
++function pages(endpoint, query) {
++  const output = execFileSync("gh", ["api", "--paginate", endpoint, "--jq", query], {
++    encoding: "utf8",
++    maxBuffer: 16 * 1024 * 1024,
++  }).trim();
++  return output ? output.split("\n").map((line) => JSON.parse(line)) : [];
++}
++
++if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
++  if (process.argv[2] === "check") {
++    const { checkReleaseTestLineBudget } = await import("./check-test-lines-ratchet.mts");
++    process.exitCode = checkReleaseTestLineBudget(
++      process.cwd(),
++      process.env.CHECKOUT_BASE_SHA,
++      JSON.parse(process.env.CHECKOUT_GIT_COMMITS_JSON),
++    );
++  } else {
++    const { GITHUB_REPOSITORY: repository, GITHUB_REF: ref, GITHUB_OUTPUT: output } = process.env;
++    const [base, head] = process.argv.slice(2);
++    if (!commitId.test(base) || !commitId.test(head)) {
++      throw new Error("Release comparison requires two immutable commits.");
++    }
++    const activity = pages(
++      `repos/${repository}/activity?ref=${encodeURIComponent(ref)}&per_page=100`,
++      ".[] | {ref,activity_type,before,after} | @json",
++    );
++    const commits = pages(
++      `repos/${repository}/compare/${base}...${head}?per_page=100`,
++      ".commits[] | {sha,parents:[.parents[].sha]} | @json",
++    );
++    const revisions = releaseTestLineRevisions({ ref, base, head, activity, commits });
++    appendFileSync(output, `revisions=${JSON.stringify(revisions)}\n`);
++  }
++}
+diff --git a/test/scripts/check-test-lines-ratchet.test.ts b/test/scripts/check-test-lines-ratchet.test.ts
+index e6be9514b372d0d70fb925eac37ad47d6ab1f7ba..e4cc6a9cb435a9e8aa5ae7b4bf8577c2c880fb84 100644
+--- a/test/scripts/check-test-lines-ratchet.test.ts
++++ b/test/scripts/check-test-lines-ratchet.test.ts
+@@ -1,7 +1,8 @@
+ import { execFileSync } from "node:child_process";
+ import { devNull } from "node:os";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+-import { main } from "../../scripts/check-test-lines-ratchet.mts";
++import { checkReleaseTestLineBudget, main } from "../../scripts/check-test-lines-ratchet.mts";
++import { releaseTestLineRevisions } from "../../scripts/ci-release-test-line-updates.mjs";
+ import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
+ import { createNestedGitEnv } from "../helpers/temp-repo.js";
+ import { fixtureFiles } from "./script-fixture-files.test-support.js";
+@@ -55,6 +56,10 @@ it("allows 400 net test lines and requires a record for the excess", () => {
+   );
+   f.add(record, "# Required regression\n1\n");
+   expect(f.check()).toBe(0);
++  f.add("new.test.ts", "x\n".repeat(402));
++  expect(f.check()).toBe(1);
++  expect(console.error).toHaveBeenLastCalledWith(expect.stringContaining("record of 1 "));
++  f.add("new.test.ts", "x\n".repeat(401));
+   // Merged growth and records never charge or credit a later change.
+   const merged = f.commit();
+   f.add("next.test.ts", "x\n".repeat(400));
+@@ -75,3 +80,65 @@ it("skips the budget on release branches", () => {
+   f.git("branch", "-m", "main");
+   expect(f.check()).toBe(1);
+ });
++
++it("checks each observed ref update, keeping a multi-commit push together", () => {
++  const f = fixture();
++  const base = f.git("rev-parse", "HEAD");
++  const ref = "refs/heads/release/private";
++  const grow = (lines: number) => {
++    f.add("changes.test.ts", "x\n".repeat(lines));
++    return f.commit();
++  };
++  const merged = grow(300);
++  const intermediate = grow(520);
++  const pushed = grow(701);
++  const head = grow(350);
++  const update = (before: string, after: string, activity_type: string) => ({
++    before,
++    after,
++    activity_type,
++    ref,
++  });
++  const activity = [
++    update(pushed, head, "pr_merge"),
++    update(merged, pushed, "push"),
++    update(base, merged, "pr_merge"),
++  ];
++  const commits = [base, merged, intermediate, pushed, head].slice(1).map((sha) => ({
++    sha,
++    parents: f.git("show", "-s", "--format=%P", sha).split(" "),
++  }));
++  const select = (events = activity, history = commits) =>
++    releaseTestLineRevisions({ ref, base, head, activity: events, commits: history });
++  const revisions = select();
++  expect(revisions).toEqual([base, merged, pushed, head]);
++  const run = (boundaries: string[]) => checkReleaseTestLineBudget(f.root, base, boundaries);
++  expect(run(revisions)).toBe(1);
++  // The subsequent removal makes the raw endpoint change only +350. The push itself added 401.
++  expect(console.log).toHaveBeenCalledWith(expect.stringContaining("Net test lines: +350;"));
++  expect(console.error).toHaveBeenCalledWith(expect.stringContaining("Net test lines: +401;"));
++  expect(() => run([intermediate, head])).toThrow("do not match");
++  expect(() => select([activity[0]!, activity[2]!])).toThrow("does not match");
++  expect(() => select(activity.slice(0, 2))).toThrow("Incomplete");
++  expect(() =>
++    select([activity[0]!, { ...activity[1]!, activity_type: "force_push" }, activity[2]!]),
++  ).toThrow("does not match");
++  expect(() =>
++    select([activity[0]!, { ...activity[1]!, ref: "refs/heads/other" }, activity[2]!]),
++  ).toThrow("does not match");
++  expect(() =>
++    select(
++      activity,
++      commits.map((entry) => (entry.sha === pushed ? { ...entry, parents: [base] } : entry)),
++    ),
++  ).toThrow("does not match");
++  expect(() => select(activity.slice(1))).toThrow("Incomplete");
++  const splitPush = [
++    activity[0]!,
++    update(intermediate, pushed, "push"),
++    update(merged, intermediate, "push"),
++    activity[2]!,
++  ];
++  expect(run(select(splitPush))).toBe(0);
++  expect(f.check(base)).toBe(0);
++});

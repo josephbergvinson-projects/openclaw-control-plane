@@ -1,0 +1,561 @@
+diff --git a/extensions/cua-computer/src/driver-client.ts b/extensions/cua-computer/src/driver-client.ts
+index eb4a833f89a27efc2fd9e17f7f7da2fe3ecd81f6..7724f94f90bed7cd69b9450be7c8b02cfe02f85d 100644
+--- a/extensions/cua-computer/src/driver-client.ts
++++ b/extensions/cua-computer/src/driver-client.ts
+@@ -21,6 +21,8 @@ type CuaDriverSdk = Pick<
+ 
+ export type CuaToolResult = import("@trycua/cua-driver").ToolResult & {
+   structuredContent?: Record<string, unknown>;
++  /** Dispatch generation recorded by the host. */
++  sessionGeneration?: string;
+ };
+ 
+ export type CuaSessionState = Pick<
+diff --git a/extensions/cua-computer/src/driver-result.ts b/extensions/cua-computer/src/driver-result.ts
+index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..58e6c779903c4bcc8028a267270fc0220193f4ef 100644
+--- a/extensions/cua-computer/src/driver-result.ts
++++ b/extensions/cua-computer/src/driver-result.ts
+@@ -7,6 +7,7 @@ import { canonicalizeBase64 } from "openclaw/plugin-sdk/media-runtime";
+ import { asOptionalRecord, isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import { z } from "zod";
+ import type { CuaDriverSession, CuaToolResult } from "./driver-client.js";
++import { isCuaGlobalDiscovery } from "./driver-session-recovery.js";
+ import {
+   adoptGeneration,
+   invalidateBrowserReferences,
+@@ -203,7 +204,11 @@ export async function callWindowTool(
+   const callGeneration = driver.generation;
+   const stateWasCurrent = state.generation === callGeneration;
+   const result = await driver.callTool(name, args, signal);
+-  if (stateWasCurrent && driver.generation !== callGeneration) {
++  if (
++    stateWasCurrent &&
++    driver.generation !== callGeneration &&
++    (!isCuaGlobalDiscovery(name, args) || result.sessionGeneration !== driver.generation)
++  ) {
+     adoptGeneration(state, driver.generation);
+     throw new Error("COMPUTER_STALE_OBSERVATION: computer driver generation changed during action");
+   }
+diff --git a/extensions/cua-computer/src/driver-session-recovery.ts b/extensions/cua-computer/src/driver-session-recovery.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0891c630d2204a057219ba787b4dbf49b6dc14d
+--- /dev/null
++++ b/extensions/cua-computer/src/driver-session-recovery.ts
+@@ -0,0 +1,15 @@
++// Only global discovery can be repeated after native session revival without
++// carrying a frame, window, element, browser, or recording reference forward.
++const GLOBAL_DISCOVERY_TOOLS = new Set([
++  "list_apps",
++  "list_windows",
++  "get_accessibility_tree",
++  "get_cursor_position",
++  "get_desktop_state",
++  "get_screen_size",
++  "get_session_state",
++]);
++
++export function isCuaGlobalDiscovery(name: string, args: Record<string, unknown>): boolean {
++  return GLOBAL_DISCOVERY_TOOLS.has(name) && Object.keys(args).length === 0;
++}
+diff --git a/extensions/cua-computer/src/mcp-driver-client.test.ts b/extensions/cua-computer/src/mcp-driver-client.test.ts
+index 1ed89fe1614eadc35caf4200c88b9f5adf6ed7f9..6279556e6b835cbb6e0f160b962c2ca43446b69f 100644
+--- a/extensions/cua-computer/src/mcp-driver-client.test.ts
++++ b/extensions/cua-computer/src/mcp-driver-client.test.ts
+@@ -516,3 +516,401 @@ describe.runIf(process.platform !== "win32")("CUA MCP proxy transport", () => {
+     await driver.dispose();
+   });
+ });
++
++function endedSessionResult(request: RpcRequest): {
++  content: [{ type: "text"; text: string }];
++  isError: boolean;
++  structuredContent: { code: string; exit_code: number };
++} {
++  const session = request.params?.arguments?.session;
++  const tool = request.params?.name;
++  if (typeof session !== "string" || typeof tool !== "string") {
++    throw new Error("fixture tool/session binding is missing");
++  }
++  return {
++    content: [
++      {
++        type: "text",
++        text: `session has ended; tool call '${tool}' was rejected. Call start_session with session '${session}' to start it again, or use a new session label.`,
++      },
++    ],
++    isError: true,
++    structuredContent: { code: "tool_invocation_failed", exit_code: 1 },
++  };
++}
++
++describe.runIf(process.platform !== "win32")("CUA MCP ended-session recovery", () => {
++  it("recovers an ended session through the existing computer discovery flow", async () => {
++    let ended = false;
++    let starts = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        ended = false;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "list_windows") {
++        request.reply(
++          ended
++            ? endedSessionResult(request)
++            : toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows),
++        );
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    const computer = await execution(driver, "darwin");
++    onTestFinished(async () => {
++      await computer.close("completion");
++      await driver.dispose();
++    });
++    const before = JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" })));
++    const generation = driver.generation;
++    ended = true;
++    const after = JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" })));
++    expect(after.ok).toBe(true);
++    expect(after.details.windows).toHaveLength(before.details.windows.length);
++    expect(after.details.windows[0].windowRef).not.toBe(before.details.windows[0].windowRef);
++    expect(driver.generation).not.toBe(generation);
++    expect(starts).toBe(2);
++    const sessions = endpoint.requests
++      .filter((request) => request.method === "tools/call")
++      .map((request) => request.params?.arguments?.session);
++    expect(new Set(sessions).size).toBe(1);
++  });
++
++  it("restores an ended session without replaying an input with stale references", async () => {
++    let ended = false;
++    let inputs = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        ended = false;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "list_windows") {
++        request.reply(toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows));
++      } else if (request.params?.name === "bring_to_front") {
++        if (ended) {
++          request.reply(endedSessionResult(request));
++        } else {
++          inputs += 1;
++          request.reply(
++            toolResult({
++              status: "activated",
++              code: "bring_to_front_exact_window_verified",
++              activated: true,
++            }),
++          );
++        }
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    const computer = await execution(driver, "darwin");
++    onTestFinished(async () => {
++      await computer.close("completion");
++      await driver.dispose();
++    });
++    const before = JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" })));
++    const input = { action: "bring_to_front", windowRef: before.details.windows[0].windowRef };
++    ended = true;
++    await expect(computer.act(JSON.stringify(input))).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    expect(inputs).toBe(0);
++    await expect(computer.act(JSON.stringify(input))).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    expect(inputs).toBe(0);
++    const after = JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" })));
++    await expect(
++      computer.act(JSON.stringify({ ...input, windowRef: after.details.windows[0].windowRef })),
++    ).resolves.toBeDefined();
++    expect(inputs).toBe(1);
++  });
++  it.each([
++    "wrong session",
++    "wrong tool",
++    "extra text",
++    "other refusal",
++    "wrong exit",
++    "not an error",
++  ])("preserves %s instead of treating it as a pre-dispatch ended session", async (variant) => {
++    let starts = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "list_windows") {
++        const result = endedSessionResult(request);
++        if (variant === "wrong session") {
++          result.content[0].text = result.content[0].text.replace(
++            String(request.params.arguments?.session),
++            "another-session",
++          );
++        }
++        if (variant === "wrong tool") {
++          result.content[0].text = result.content[0].text.replace("'list_windows'", "'click'");
++        }
++        if (variant === "extra text") {
++          result.content[0].text += " Additional provider text.";
++        }
++        if (variant === "other refusal") {
++          result.structuredContent.code = "permission_denied";
++        }
++        if (variant === "wrong exit") {
++          result.structuredContent.exit_code = 0;
++        }
++        if (variant === "not an error") {
++          result.isError = false;
++        }
++        request.reply(result);
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    const generation = driver.generation;
++    const result = await driver.callTool("list_windows", {});
++    expect(result.isError).toBe(variant !== "not an error");
++    expect(starts).toBe(1);
++    expect(driver.generation).toBe(generation);
++  });
++
++  it("does not replay targeted observations after restoring the session", async () => {
++    let starts = 0;
++    let reads = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "get_accessibility_tree") {
++        reads += 1;
++        request.reply(endedSessionResult(request));
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    await expect(driver.callTool("get_accessibility_tree", { window_id: 99 })).rejects.toThrow(
++      "COMPUTER_STALE_OBSERVATION",
++    );
++    expect(starts).toBe(2);
++    expect(reads).toBe(1);
++  });
++
++  it("bounds repeated expiry to one revival and one discovery retry", async () => {
++    let starts = 0;
++    let reads = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "get_desktop_state") {
++        reads += 1;
++        request.reply(endedSessionResult(request));
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    expect((await driver.getDesktopState()).isError).toBe(true);
++    expect(starts).toBe(2);
++    expect(reads).toBe(2);
++    await driver.dispose();
++    expect(endpoint.requests.filter((r) => r.params?.name === "end_session")).toHaveLength(1);
++  });
++
++  it("coalesces concurrent and late refusals into the same replacement", async () => {
++    let starts = 0;
++    const held: RpcRequest[] = [];
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      } else if (request.method === "tools/call") {
++        if (starts === 1) {
++          held.push(request);
++        } else {
++          request.reply(toolResult({ width: 100, height: 100 }));
++        }
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    const before = driver.generation;
++    const first = driver.getScreenSize();
++    const second = driver.getDesktopState();
++    await vi.waitFor(() => expect(held).toHaveLength(2));
++    const [firstRequest, secondRequest] = held;
++    if (!firstRequest || !secondRequest) {
++      throw new Error("fixture requests were not captured");
++    }
++    firstRequest.reply(endedSessionResult(firstRequest));
++    const one = await first;
++    secondRequest.reply(endedSessionResult(secondRequest));
++    const two = await second;
++    expect(starts).toBe(2);
++    expect(driver.generation).not.toBe(before);
++    expect(one.sessionGeneration).toBe(driver.generation);
++    expect(two.sessionGeneration).toBe(driver.generation);
++  });
++
++  it.each(["window", "desktop"] as const)(
++    "rejects a late old discovery result after a sibling revives the session (%s)",
++    async (entry) => {
++      let starts = 0;
++      let hold = false;
++      let held: RpcRequest | undefined;
++      const endpoint = await createFakeEndpoint((request) => {
++        if (request.method === "initialize") {
++          request.reply({ protocolVersion: "2025-06-18" });
++        } else if (request.params?.name === "start_session") {
++          starts += 1;
++          request.reply(sessionState("desktop"));
++        } else if (request.params?.name === "list_windows") {
++          if (hold && entry === "window") {
++            held = request;
++          } else {
++            request.reply(toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows));
++          }
++        } else if (request.params?.name === "get_desktop_state") {
++          held = request;
++        } else if (request.params?.name === "get_screen_size") {
++          request.reply(
++            starts === 1 ? endedSessionResult(request) : toolResult({ width: 100, height: 100 }),
++          );
++        } else if (request.params?.name === "end_session") {
++          request.reply(toolResult({ active: false }));
++        }
++      });
++      const driver = createCuaMcpDriver(endpoint);
++      const computer = await execution(driver, "darwin");
++      onTestFinished(() => computer.close("completion"));
++      await computer.act(JSON.stringify({ action: "list_windows" }));
++      hold = true;
++      const late =
++        entry === "desktop"
++          ? driver.getDesktopState()
++          : computer.act(JSON.stringify({ action: "list_windows" }));
++      const rejected = expect(late).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++      await vi.waitFor(() => expect(held).toBeDefined());
++      await driver.getScreenSize();
++      held!.reply(
++        toolResult(
++          entry === "desktop" ? { windows: [] } : CUA_DRIVER_CONTRACT_FIXTURES.listWindows,
++        ),
++      );
++      await rejected;
++      hold = false;
++      expect(JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" }))).ok).toBe(
++        true,
++      );
++      expect(starts).toBe(2);
++    },
++  );
++
++  it("does not dispatch a discovery retry while disposal joins a delayed revival", async () => {
++    let starts = 0;
++    let reads = 0;
++    let revival: RpcRequest | undefined;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        if (starts === 1) {
++          request.reply(sessionState("desktop"));
++        } else {
++          revival = request;
++        }
++      } else if (request.params?.name === "get_desktop_state") {
++        reads += 1;
++        request.reply(starts === 1 ? endedSessionResult(request) : toolResult({ width: 100 }));
++      } else if (request.params?.name === "get_screen_size") {
++        request.reply(toolResult({ width: 100, height: 100 }));
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    await driver.getScreenSize();
++    const pending = driver.getDesktopState();
++    const settled = Promise.allSettled([pending]);
++    await vi.waitFor(() => expect(revival).toBeDefined());
++    const disposal = driver.dispose();
++    revival!.reply(sessionState("desktop"));
++    await disposal;
++    expect(await settled).toEqual([
++      {
++        status: "rejected",
++        reason: expect.objectContaining({
++          message: expect.stringContaining("cua-computer is stopping"),
++        }),
++      },
++    ]);
++    expect(reads).toBe(1);
++    expect(endpoint.requests.filter((r) => r.params?.name === "end_session")).toHaveLength(1);
++    expect(driver.isAvailable()).toBe(false);
++  });
++
++  it.each(["refused", "cancelled"])(
++    "preserves a %s revival without retrying discovery",
++    async (outcome) => {
++      let starts = 0;
++      let reads = 0;
++      let revival: RpcRequest | undefined;
++      const controller = new AbortController();
++      const endpoint = await createFakeEndpoint((request) => {
++        if (request.method === "initialize") {
++          request.reply({ protocolVersion: "2025-06-18" });
++        } else if (request.params?.name === "start_session") {
++          starts += 1;
++          if (starts === 1) {
++            request.reply(sessionState("desktop"));
++          } else if (outcome === "refused") {
++            request.reply({
++              content: [{ type: "text", text: "session revival refused" }],
++              isError: true,
++              structuredContent: { code: "session_ended", exit_code: 1 },
++            });
++          } else {
++            revival = request;
++          }
++        } else if (request.params?.name === "get_desktop_state") {
++          reads += 1;
++          request.reply(endedSessionResult(request));
++        } else if (request.params?.name === "end_session") {
++          request.reply(toolResult({ active: false }));
++        }
++      });
++      const driver = createCuaMcpDriver(endpoint);
++      onTestFinished(() => driver.dispose());
++      const pending = driver.getDesktopState(controller.signal);
++      const rejected = expect(pending).rejects.toThrow(
++        outcome === "refused" ? "session revival refused" : "request was cancelled",
++      );
++      if (outcome === "cancelled") {
++        await vi.waitFor(() => expect(revival).toBeDefined());
++        controller.abort(new Error("fixture revival cancellation"));
++      }
++      await rejected;
++      expect(starts).toBe(2);
++      expect(reads).toBe(1);
++    },
++  );
++});
+diff --git a/extensions/cua-computer/src/mcp-driver-client.ts b/extensions/cua-computer/src/mcp-driver-client.ts
+index 8e5b071789903b75ef89309481f96c1f8638016c..66f5d28d422aa483c03aad7443582399e3d1d08c 100644
+--- a/extensions/cua-computer/src/mcp-driver-client.ts
++++ b/extensions/cua-computer/src/mcp-driver-client.ts
+@@ -11,6 +11,7 @@ import {
+   type CuaSessionState,
+   type CuaToolResult,
+ } from "./driver-client.js";
++import { isCuaGlobalDiscovery } from "./driver-session-recovery.js";
+ 
+ const MCP_PROTOCOL_VERSION = "2025-06-18";
+ const MCP_STARTUP_TIMEOUT_MS = 10_000;
+@@ -222,7 +223,10 @@ function sessionState(value: CuaToolResult): CuaSessionState {
+ }
+ 
+ class McpCuaDriverSession implements CuaDriverSession {
+-  readonly generation = randomUUID();
++  private generationValue = randomUUID();
++  get generation() {
++    return this.generationValue;
++  }
+   private readonly publicSession = `openclaw-${randomUUID()}`;
+   private startPromise: Promise<void> | undefined;
+   private started = false;
+@@ -370,7 +374,50 @@ class McpCuaDriverSession implements CuaDriverSession {
+     signal?: AbortSignal,
+   ): Promise<CuaToolResult> {
+     await this.ensureStarted(signal);
+-    return await this.tool(name, args, signal);
++    const start = this.startPromise;
++    const generation = this.generation;
++    const globalDiscovery = isCuaGlobalDiscovery(name, args);
++    const stampResult = (result: CuaToolResult, observedGeneration: string) => {
++      if (globalDiscovery && observedGeneration !== this.generation) {
++        throw new Error(
++          "COMPUTER_STALE_OBSERVATION: computer generation changed during observation",
++        );
++      }
++      return { ...result, sessionGeneration: observedGeneration };
++    };
++    const result = await this.tool(name, args, signal);
++    if (!this.endedBeforeDispatch(name, result)) {
++      return stampResult(result, generation);
++    }
++    // Siblings join one replacement. A late refusal cannot retire its successor.
++    if (this.startPromise === start) {
++      this.startPromise = undefined;
++    }
++    await this.ensureStarted(signal);
++    if (!globalDiscovery) {
++      throw new Error(
++        "COMPUTER_STALE_OBSERVATION: computer session restored; take a fresh observation and retry",
++      );
++    }
++    const replacement = this.startPromise;
++    const replacementGeneration = this.generation;
++    const repeated = await this.tool(name, args, signal);
++    if (this.endedBeforeDispatch(name, repeated) && this.startPromise === replacement) {
++      this.startPromise = undefined;
++    }
++    return stampResult(repeated, replacementGeneration);
++  }
++
++  private endedBeforeDispatch(name: string, result: CuaToolResult): boolean {
++    // The pinned daemon sends this session-bound refusal before dispatching the action.
++    if (!result.isError || result.errorCode !== "tool_invocation_failed") {
++      return false;
++    }
++    return (
++      result.structuredContent?.exit_code === 1 &&
++      result.text ===
++        `session has ended; tool call '${name}' was rejected. Call start_session with session '${this.publicSession}' to start it again, or use a new session label.`
++    );
+   }
+ 
+   private async tool(
+@@ -379,6 +426,9 @@ class McpCuaDriverSession implements CuaDriverSession {
+     signal?: AbortSignal,
+   ): Promise<CuaToolResult> {
+     const client = await this.client;
++    if (this.disposed && name !== "end_session") {
++      throw driverUnavailable("cua-computer is stopping");
++    }
+     return normalizeMcpToolResult(
+       name,
+       await client.request(
+@@ -401,6 +451,9 @@ class McpCuaDriverSession implements CuaDriverSession {
+         if (result.isError) {
+           throw driverProtocolError(result.text || "CUA MCP start_session failed");
+         }
++        if (this.started) {
++          this.generationValue = randomUUID();
++        }
+         this.started = true;
+       })
+       .catch((error: unknown) => {

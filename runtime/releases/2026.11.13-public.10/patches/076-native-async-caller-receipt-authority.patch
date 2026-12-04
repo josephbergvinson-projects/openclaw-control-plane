@@ -1,0 +1,132 @@
+diff --git a/src/agents/tools/gateway-caller-context.test.ts b/src/agents/tools/gateway-caller-context.test.ts
+index c1cdcbdcb6fb3583492000823ada40a85fc59d21..af5242fcd5d74ddea130ba73c205890f8769f796 100644
+--- a/src/agents/tools/gateway-caller-context.test.ts
++++ b/src/agents/tools/gateway-caller-context.test.ts
+@@ -1,3 +1,4 @@
++import { createRequire } from "node:module";
+ import { expectDefined } from "@openclaw/normalization-core";
+ import { Type } from "typebox";
+ import { describe, expect, it, vi } from "vitest";
+@@ -90,6 +91,42 @@ function makeTool(): AnyAgentTool {
+ }
+ 
+ describe("gateway caller context wrapper", () => {
++  it("retains one host caller and its receipt checks across a native SDK module reload", async () => {
++    // The plugin loader resolves the native SDK graph while the host runs its
++    // transformed graph. Require the same physical module through that loader.
++    const sdk = createRequire(import.meta.url)(
++      "./gateway-caller-context.ts",
++    ) as typeof import("./gateway-caller-context.js");
++    expect(sdk.getGatewayToolCallerIdentity).not.toBe(getGatewayToolCallerIdentity);
++    const current = { sources: [], assertCurrent: () => {} };
++    let active = true;
++    const admission = { prepare: async () => ({ current, isCurrent: () => active }) };
++    const receiptAuthority = () =>
++      sdk.evaluateGatewayToolCallerReceiptAdmission(admission, () => true);
++    await withCaller(
++      {
++        operationalRunInstance: runInstance("dual-loader"),
++        receiptAuthority,
++        receiptAdmissions: [admission],
++      },
++      async () => {
++        expect(sdk.getGatewayToolCallerIdentity()).toBe(getGatewayToolCallerIdentity());
++        const prepared = await sdk.prepareGatewayToolCallerAssertion();
++        try {
++          prepared.assertCurrent?.();
++          active = false;
++          expect(() => prepared.assertCurrent?.()).toThrow("no longer active");
++          expect(
++            sdk.withoutGatewayToolCallerIdentity(() => getGatewayToolCallerIdentity()),
++          ).toBeUndefined();
++        } finally {
++          prepared.release();
++        }
++      },
++    );
++    expect(sdk.getGatewayToolCallerIdentity()).toBeUndefined();
++  });
++
+   it("carries prepared command authority through nested caller receipts without losing revocation", async () => {
+     let active = true;
+     const synchronousSource = vi.fn();
+diff --git a/src/agents/tools/gateway-caller-context.ts b/src/agents/tools/gateway-caller-context.ts
+index 9bdfe7bc86604500605cdb453a338a6dab7f2e8e..2c9cafbcba43ab320f6adddff7525033975924e6 100644
+--- a/src/agents/tools/gateway-caller-context.ts
++++ b/src/agents/tools/gateway-caller-context.ts
+@@ -27,7 +27,6 @@ import {
+ import type { ReplyTurnParticipants } from "../../sessions/session-controller.contracts.js";
+ import type { SessionControllerWatchdogAttempt } from "../../sessions/session-controller.watchdog.js";
+ // Ambient trusted caller context for model-mediated Gateway tool calls.
+-import { AsyncContext } from "../../shared/async-context.js";
+ import { runWithAsyncStore } from "../../shared/async-store.js";
+ import {
+   captureAdmittedRunActiveAssertion,
+@@ -50,11 +49,13 @@ import {
+ import { readToolStringParam, type AnyAgentTool } from "./common.js";
+ import type { GatewayToolCallerSource } from "./gateway-caller-context.types.js";
+ import type { GatewayToolCallerReceiptAdmission } from "./gateway-caller-receipt.types.js";
++import { gatewayToolCallerStorage, receiptAdmissionStorage } from "./gateway-caller-scopes.js";
++export { evaluateGatewayToolCallerReceiptAdmission } from "./gateway-caller-scopes.js";
+ 
+ type ReceiptAuthority = (() => boolean | void) &
+   Pick<SessionSourceAssertion, keyof SessionSourceAssertion>;
+ 
+-type GatewayToolCallerIdentity = {
++export type GatewayToolCallerIdentity = {
+   watchdogAttempt?: SessionControllerWatchdogAttempt;
+   personalToolParticipants?: ReplyTurnParticipants;
+   personalToolUser?: string;
+@@ -135,21 +136,6 @@ type GatewayToolCallerIdentity = {
+   turnSourceThreadId?: string | number;
+ };
+ 
+-const gatewayToolCallerStorage = new AsyncContext<GatewayToolCallerIdentity>(
+-  Symbol("gatewayToolCaller"),
+-);
+-
+-const receiptAdmissionStorage = new AsyncContext<
+-  ReadonlyMap<GatewayToolCallerReceiptAdmission, () => boolean>
+->(Symbol("gatewayToolReceiptAdmission"));
+-
+-export function evaluateGatewayToolCallerReceiptAdmission(
+-  admission: GatewayToolCallerReceiptAdmission,
+-  otherwise: () => boolean,
+-): boolean {
+-  return (receiptAdmissionStorage.getStore()?.get(admission) ?? otherwise)();
+-}
+-
+ export type GatewayToolOperatorSelection = Readonly<{
+   /** Raw host-issued source; custody transfers must not retain the turn-bound assertion. */
+   operatorAuthority?: AdmittedRunOperatorAuthority;
+diff --git a/src/agents/tools/gateway-caller-scopes.ts b/src/agents/tools/gateway-caller-scopes.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2181cd4e01977066003617cbc079b31d0e2e6b7
+--- /dev/null
++++ b/src/agents/tools/gateway-caller-scopes.ts
+@@ -0,0 +1,25 @@
++import { AsyncContext } from "../../shared/async-context.js";
++import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
++import type { GatewayToolCallerIdentity } from "./gateway-caller-context.js";
++import type { GatewayToolCallerReceiptAdmission } from "./gateway-caller-receipt.types.js";
++
++// A dynamically loaded harness and its host run in the same async frame.
++// Both must read the exact caller and the receipt predicates admitted for that frame.
++export const { gatewayToolCallerStorage, receiptAdmissionStorage } = resolveGlobalSingleton(
++  Symbol.for("openclaw.gatewayToolCallerScopes"),
++  () => ({
++    gatewayToolCallerStorage: new AsyncContext<GatewayToolCallerIdentity>(
++      Symbol("gatewayToolCaller"),
++    ),
++    receiptAdmissionStorage: new AsyncContext<
++      ReadonlyMap<GatewayToolCallerReceiptAdmission, () => boolean>
++    >(Symbol("gatewayToolReceiptAdmission")),
++  }),
++);
++
++export function evaluateGatewayToolCallerReceiptAdmission(
++  admission: GatewayToolCallerReceiptAdmission,
++  otherwise: () => boolean,
++): boolean {
++  return (receiptAdmissionStorage.getStore()?.get(admission) ?? otherwise)();
++}
