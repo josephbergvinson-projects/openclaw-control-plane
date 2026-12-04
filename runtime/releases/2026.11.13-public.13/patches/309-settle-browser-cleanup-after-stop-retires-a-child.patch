@@ -1,0 +1,104 @@
+diff --git a/src/agents/subagents/registry/subagent-registry-lifecycle-persistence.ts b/src/agents/subagents/registry/subagent-registry-lifecycle-persistence.ts
+index 41dcc5f37c14b644204a18d24691c64a811d178e..4b00e0f38825d1cc995bf1d7831a1f0ce39335de 100644
+--- a/src/agents/subagents/registry/subagent-registry-lifecycle-persistence.ts
++++ b/src/agents/subagents/registry/subagent-registry-lifecycle-persistence.ts
+@@ -14,23 +14,27 @@ export async function commitSubagentLifecycleMutation(
+   args: {
+     entry: SubagentRunRecord;
+     stateContext: OpenClawStateWorkerContext;
++    retiredOwnerError?: Error;
+     assertCurrent: (current: SubagentRunRecord) => void;
+     mutate: (draft: SubagentRunRecord, current: SubagentRunRecord) => void | false;
+     retire?: boolean | ((entry: SubagentRunRecord) => boolean);
+     onPublished?: (entry: SubagentRunRecord) => void;
+   },
+ ): Promise<SubagentRunRecord> {
+-  const admittedEntry = getCurrentSubagentRunOwner(context.options.runs, args.entry);
+-  if (!admittedEntry) {
+-    throw new SubagentRegistryMutationRejectedError("Subagent cleanup execution changed.");
+-  }
+-  const runId = admittedEntry.runId;
+-  const assertCurrent = () => {
+-    assertSubagentRegistryWriteSourceCurrent(args.stateContext);
++  const requireCurrentOwner = () => {
+     const current = getCurrentSubagentRunOwner(context.options.runs, args.entry);
+     if (!current) {
+-      throw new SubagentRegistryMutationRejectedError("Subagent cleanup execution changed.");
++      throw (
++        args.retiredOwnerError ??
++        new SubagentRegistryMutationRejectedError("Subagent cleanup execution changed.")
++      );
+     }
++    return current;
++  };
++  const { runId } = requireCurrentOwner();
++  const assertCurrent = () => {
++    assertSubagentRegistryWriteSourceCurrent(args.stateContext);
++    const current = requireCurrentOwner();
+     if (current.runId !== runId) {
+       throw new SubagentRegistryMutationRejectedError(
+         "Subagent cleanup address changed before persistence.",
+diff --git a/src/agents/subagents/registry/subagent-registry-terminal-effects.test.ts b/src/agents/subagents/registry/subagent-registry-terminal-effects.test.ts
+index 713ec99bedc0d0e5249c45ebdbc79393a8386f97..2e77e819a03180c09ffecd4463c0d026f1795b68 100644
+--- a/src/agents/subagents/registry/subagent-registry-terminal-effects.test.ts
++++ b/src/agents/subagents/registry/subagent-registry-terminal-effects.test.ts
+@@ -24,6 +24,7 @@ import {
+ } from "./subagent-registry-lifecycle-controller.test-support.js";
+ import * as lifecyclePersistence from "./subagent-registry-lifecycle-persistence.js";
+ import {
++  mutateSubagentRuns,
+   restoreSubagentRunsFromDisk,
+   SubagentRegistryMutationRejectedError,
+ } from "./subagent-registry-persistence.js";
+@@ -292,6 +293,39 @@ it.for(["queued", "pre-commit"] as const)(
+     }
+   },
+ );
++it("leaves a retired run alone when its deletion precedes the queued browser claim", async () => {
++  const entry = createRunEntry({ expectsCompletionMessage: false });
++  const { controller, cleanupBrowser, complete } = fixture({ entry });
++  const announce = vi.spyOn(controller, "startSubagentAnnounceCleanupFlow").mockReturnValue(false);
++  const commit = lifecyclePersistence.commitSubagentLifecycleMutation;
++  let retirement: Promise<void> | undefined;
++  vi.spyOn(lifecyclePersistence, "commitSubagentLifecycleMutation").mockImplementation(
++    (context, args) => {
++      if (args.onPublished) {
++        // Stop's retirement wins the same row's write queue before the browser claim.
++        retirement = mutateSubagentRuns(
++          [entry.runId],
++          () => ({ value: undefined, postimages: new Map([[entry.runId, null]]) }),
++          { context: args.stateContext, runs: context.options.runs },
++        );
++      }
++      return commit(context, args);
++    },
++  );
++
++  try {
++    await expect(complete()).resolves.toBeUndefined();
++    expect(retirement).toBeDefined();
++    await retirement;
++    expect(controller.options.runs.has(entry.runId)).toBe(false);
++    expect(cleanupBrowser).not.toHaveBeenCalled();
++    expect(announce).not.toHaveBeenCalled();
++    expect(getActiveGatewayRootWorkCount()).toBe(0);
++  } finally {
++    await retirement;
++  }
++});
++
+ afterEach(() => {
+   vi.restoreAllMocks();
+   clearRuntimeConfigSnapshot();
+diff --git a/src/agents/subagents/registry/subagent-registry-terminal-effects.ts b/src/agents/subagents/registry/subagent-registry-terminal-effects.ts
+index 6891e5706dcf2e0b46150424d7773433e68390a1..cad6891bfbec0972cb80ca40ac02fc7dc0ef30b8 100644
+--- a/src/agents/subagents/registry/subagent-registry-terminal-effects.ts
++++ b/src/agents/subagents/registry/subagent-registry-terminal-effects.ts
+@@ -282,6 +282,7 @@ export async function completeTerminalEffects(
+           entry = await commitSubagentLifecycleMutation(context, {
+             entry,
+             stateContext: args.stateContext,
++            retiredOwnerError: retiredOwner,
+             assertCurrent: () => {
+               if (!isSessionEffectsOwnerCurrent()) {
+                 throw retiredOwner;

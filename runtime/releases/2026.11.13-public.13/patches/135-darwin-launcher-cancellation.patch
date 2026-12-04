@@ -1,0 +1,107 @@
+diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
+index e5782e432591c496153e9fc71529a69d2217c6f7..461d7b08cdc80af0bd1991bf9a125fcd16f7851e 100644
+--- a/scripts/lib/managed-darwin-session.mts
++++ b/scripts/lib/managed-darwin-session.mts
+@@ -1,4 +1,4 @@
+-import { execFileSync, spawnSync } from "node:child_process";
++import { spawnSync } from "node:child_process";
+ import { createRequire } from "node:module";
+ import { isAbsolute } from "node:path";
+ import type { listProcesses, ProcessSnapshot } from "@openclaw/proc-safe/inspect";
+@@ -205,6 +205,34 @@ for word in sys.stdin.buffer.read().split():
+     except ProcessLookupError:
+         print(0)`;
+ 
++// A launcher forwards SIGTERM to its own process group while the parent
++// still has to observe and join the managed child. Keep the short-lived
++// observer in its own group and synchronously join it under the same deadline.
++const observerOptions = {
++  detached: true,
++  encoding: "utf8" as const,
++  killSignal: "SIGKILL" as const,
++  env: { LC_ALL: "C", PATH: "/usr/bin:/bin" },
++};
++function runObservation(
++  executable: string,
++  args: string[],
++  timeout: number,
++  maxBuffer: number,
++  input?: string,
++) {
++  const child = spawnSync(executable, args, { ...observerOptions, timeout, maxBuffer, input });
++  if (child.error || child.status !== 0 || !child.pid) {
++    throw (
++      child.error ??
++      new Error(
++        `Darwin process observation failed (status=${child.status}, signal=${child.signal})`,
++      )
++    );
++  }
++  return child;
++}
++
+ type SessionReader = (pids: number[], timeoutMs: number) => number[];
+ let systemSessionReader: SessionReader | undefined;
+ 
+@@ -215,17 +243,12 @@ function resolveSystemSessionReader(): SessionReader {
+   // Apple's /usr/bin/python3 is a developer-tools launcher. Resolve it before
+   // spawning the managed child so cold tool selection cannot consume its
+   // birth observation or the termination deadline.
+-  const env = { PATH: "/usr/bin:/bin" };
+-  const python = execFileSync(
++  const python = runObservation(
+     "/usr/bin/python3",
+     ["-I", "-S", "-B", "-c", "import sys; print(sys.executable)"],
+-    {
+-      env,
+-      encoding: "utf8",
+-      timeout: 10_000,
+-      maxBuffer: 4096,
+-    },
+-  ).trim();
++    10_000,
++    4096,
++  ).stdout.trim();
+   if (!isAbsolute(python) || /[\r\n\0]/u.test(python)) {
+     throw new Error("System Python did not return its interpreter path");
+   }
+@@ -233,14 +256,13 @@ function resolveSystemSessionReader(): SessionReader {
+     if (pids.length === 0) {
+       return [];
+     }
+-    const text = execFileSync(python, ["-I", "-S", "-B", "-c", readSessionIdsProgram], {
+-      input: pids.join(" "),
+-      encoding: "utf8",
+-      timeout: timeoutMs,
+-      killSignal: "SIGKILL",
+-      maxBuffer: pids.length * 12 + 4096,
+-      env,
+-    });
++    const text = runObservation(
++      python,
++      ["-I", "-S", "-B", "-c", readSessionIdsProgram],
++      timeoutMs,
++      pids.length * 12 + 4096,
++      pids.join(" "),
++    ).stdout;
+     const lines = text.split("\n");
+     if (
+       lines.pop() !== "" ||
+@@ -258,16 +280,7 @@ function resolveSystemSessionReader(): SessionReader {
+ // OS enumeration first so a disappearing parent forces another scan before
+ // an empty session can release admission. Exclude only this short-lived ps.
+ function listProcessIds(timeoutMs: number): number[] {
+-  const ps = spawnSync("/bin/ps", ["-axo", "pid="], {
+-    encoding: "utf8",
+-    env: { LC_ALL: "C", PATH: "/usr/bin:/bin" },
+-    timeout: timeoutMs,
+-    maxBuffer: 1024 * 1024,
+-    killSignal: "SIGKILL",
+-  });
+-  if (ps.error || ps.status !== 0 || !ps.pid) {
+-    throw ps.error ?? new Error("Darwin PID enumeration unavailable");
+-  }
++  const ps = runObservation("/bin/ps", ["-axo", "pid="], timeoutMs, 1024 * 1024);
+   const pids: number[] = [];
+   const lines = ps.stdout.trim().split("\n");
+   for (const row of lines) {

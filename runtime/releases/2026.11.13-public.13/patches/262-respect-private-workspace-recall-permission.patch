@@ -1,0 +1,285 @@
+diff --git a/extensions/active-memory/index.memory-provider.test-support.ts b/extensions/active-memory/index.memory-provider.test-support.ts
+index 4e4fd3d44443f90f5169042cb5c64930e8d987c5..263df2b46d6a33157dcc6bb479f418ed3b408bcb 100644
+--- a/extensions/active-memory/index.memory-provider.test-support.ts
++++ b/extensions/active-memory/index.memory-provider.test-support.ts
+@@ -70,6 +70,76 @@ export function registerActiveMemoryProviderTests(params: MemoryProviderTestPara
+     expect(params.getActiveMemoryProvider).not.toHaveBeenCalled();
+   });
+ 
++  it.each([
++    { name: "private channel", allowed: ["channel"], before: true, after: true, lookups: 1 },
++    { name: "shared channel", allowed: ["channel"], before: false, after: false, lookups: 0 },
++    {
++      name: "audience lost during lookup",
++      allowed: ["channel"],
++      before: true,
++      after: false,
++      lookups: 1,
++    },
++    {
++      name: "channel disabled by configuration",
++      allowed: ["direct"],
++      before: true,
++      after: true,
++      lookups: 0,
++    },
++  ])(
++    "uses the current private audience for trigger recall: $name",
++    async ({ allowed, before, after, lookups }) => {
++      params.registerPluginConfig({
++        agents: ["main"],
++        mode: "escalate",
++        allowedChatTypes: allowed,
++      });
++      let admitted = before;
++      const listTriggerCandidates = vi.fn(async () => {
++        admitted = after;
++        return [
++          {
++            path: "MEMORY.md",
++            startLine: 1,
++            endLine: 1,
++            score: 1,
++            snippet: "Reserve an aisle seat.",
++            source: "memory" as const,
++            provenance: {
++              originClass: "owner" as const,
++              sessionKind: "interactive" as const,
++              observedAt: 1,
++            },
++            triggers: "booking a flight",
++          },
++        ];
++      });
++      params.getActiveMemorySearchManager.mockResolvedValueOnce({
++        manager: { search: async () => [], listTriggerCandidates },
++      } as never);
++      const result = await params.runPromptBuild(
++        { prompt: "Booking a flight this evening" },
++        {
++          sessionKey: "agent:main:discord:channel:12345",
++          messageProvider: "discord",
++          channelId: "12345",
++          canRecallWorkspaceMemory: () => admitted,
++        },
++      );
++      expect(listTriggerCandidates).toHaveBeenCalledTimes(lookups);
++      const recalled = expect.objectContaining({
++        prependContext: expect.stringContaining("Reserve an aisle seat."),
++      });
++      if (lookups && after) {
++        expect(result).toEqual(recalled);
++      } else {
++        expect(result).not.toEqual(recalled);
++      }
++      expect(params.runEmbeddedAgent).not.toHaveBeenCalled();
++    },
++  );
++
+   it("keeps native and deep recall scoped to the live audience", async () => {
+     const search = nativeProvider({ mode: "always", cacheTtlMs: 1_000 }, [
+       {
+diff --git a/extensions/active-memory/index.ts b/extensions/active-memory/index.ts
+index 2f1a0676c2c7955175efe95fab8dad6cc37a5670..2975a84458887789774b0c90391a1f2299aedbca 100644
+--- a/extensions/active-memory/index.ts
++++ b/extensions/active-memory/index.ts
+@@ -399,6 +399,13 @@ export default definePluginEntry({
+             const deterministicRecallToolName = memoryCapability?.deterministicRecallToolName;
+             const chatType = resolveChatType(destinationContext);
+             const privateDestination = chatType === "direct" || chatType === "explicit";
++            // A host-attested channel may receive trusted workspace triggers under its
++            // configured chat policy. Private transcript recall retains its own scope.
++            const canRecallWorkspaceTriggers = () =>
++              privateDestination ||
++              ((chatType === "channel" || chatType === "group") &&
++                invocationConfig.allowedChatTypes.includes(chatType) &&
++                ctx.canRecallWorkspaceMemory?.() === true);
+             const chatIdAllowed = isAllowedChatId(invocationConfig, destinationContext);
+             const activeMemoryConfigured = isEnabledForAgent(invocationConfig, effectiveAgentId);
+             let laneOne: { context?: string; hasStrongHit: boolean; injectedCount: number } = {
+@@ -442,7 +449,7 @@ export default definePluginEntry({
+               activeMemoryConfigured &&
+               effectiveAgentId &&
+               laneOneSource &&
+-              privateDestination &&
++              canRecallWorkspaceTriggers() &&
+               chatIdAllowed
+             ) {
+               toolAuthority.assertActive();
+@@ -471,6 +478,9 @@ export default definePluginEntry({
+                   return { hasStrongHit: false, injectedCount: 0 };
+                 });
+                 toolAuthority.assertActive();
++                if (laneOne.context && !canRecallWorkspaceTriggers()) {
++                  laneOne = { hasStrongHit: false, injectedCount: 0 };
++                }
+                 if (laneOne.context && laneOne.injectedCount > 0 && invocationConfig.logging) {
+                   api.logger.info?.(
+                     `active-memory: lane-1 injected ${laneOne.injectedCount} trigger-matched entries`,
+@@ -496,7 +506,7 @@ export default definePluginEntry({
+                           )
+                         ? "no-recall-tools"
+                         : "recall-tool-not-allowed"
+-                    : !privateDestination
++                    : !canRecallWorkspaceTriggers()
+                       ? "not-private-destination"
+                       : "chat-id-not-allowed";
+               const line = `active-memory: lane-1 skipped reason=${reason}`;
+@@ -505,6 +515,12 @@ export default definePluginEntry({
+                 api.logger.info?.(line);
+               }
+             }
++            // The helper can run after trigger lookup. Recheck the recipient at publication.
++            const publishRecall = (helperContext?: string) =>
++              publishPrependContext([
++                laneOne.context && canRecallWorkspaceTriggers() ? laneOne.context : undefined,
++                helperContext,
++              ]);
+             const activeMemoryAllowed =
+               activeMemoryConfigured &&
+               chatType !== undefined &&
+@@ -539,7 +555,7 @@ export default definePluginEntry({
+             }
+             if (!activeMemoryAllowed && !productRecallAllowed) {
+               logRecallSkipped("destination-not-allowed");
+-              return publishPrependContext([laneOne.context]);
++              return publishRecall();
+             }
+             const escalationDecision = resolveRecallEscalationDecision({
+               mode: invocationConfig.mode,
+@@ -553,7 +569,7 @@ export default definePluginEntry({
+                 escalationDecision === "no-recall-intent"
+                   ? buildRecallOutcomePrefix("skipped-no-recall-intent")
+                   : undefined;
+-              return publishPrependContext([laneOne.context, outcomeContext]);
++              return publishRecall(outcomeContext);
+             }
+             const conversationRecall: ConversationRecallContext | undefined =
+               productRecallAllowed && resolvedSessionKey
+@@ -608,7 +624,7 @@ export default definePluginEntry({
+               : result.status === "unavailable"
+                 ? buildRecallOutcomePrefix(result.status)
+                 : undefined;
+-            return publishPrependContext([laneOne.context, recallContext]);
++            return publishRecall(recallContext);
+           } catch (error) {
+             rethrowIncognitoSessionError(error);
+             if (deadlineController.signal.aborted) {
+diff --git a/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts
+index 126d0344ca1cfb02b0a90e74a4534793138beeb6..cacc73610b0bf9190fca3911d18998497a2a24dc 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-bootstrap-prepare.ts
+@@ -10,6 +10,7 @@ import {
+   isPrimaryBootstrapRun,
+   resolveWorkspaceBootstrapRouting,
+ } from "../../bootstrap-routing.js";
++import { hasCuratedMemoryAccess } from "../../curated-memory-access.js";
+ import { resolveCuratedMemoryAccess } from "../../curated-memory-admission.js";
+ import { buildBootstrapContextForFiles } from "../../embedded-agent-helpers/bootstrap.js";
+ import type { EmbeddedContextFile } from "../../embedded-agent-helpers/context-file.js";
+@@ -190,7 +191,13 @@ export async function prepareEmbeddedAttemptBootstrap(params: {
+ 
+   return {
+     ...bootstrapBudget,
+-    ...(curatedMemoryAccess ? { curatedMemoryAudience: true as const } : {}),
++    ...(curatedMemoryAccess
++      ? {
++          curatedMemoryAudience: true as const,
++          canRecallWorkspaceMemory: () =>
++            hasCuratedMemoryAccess(curatedMemoryAccess, attempt.sessionKey, bootstrapWorkspaceDir),
++        }
++      : {}),
+     bootstrapMode,
+     bootstrapCompleted: bootstrapRouting.bootstrapCompleted,
+     contextFiles,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-prompt-build.provenance.test.ts b/src/agents/embedded-agent-runner/run/attempt-prompt-build.provenance.test.ts
+index 750223a41bdc8f63a3c24ab2373a647b462dd1ab..f39953505345d7b1e5baa961d4f55e816961c024 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-prompt-build.provenance.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-prompt-build.provenance.test.ts
+@@ -44,6 +44,7 @@ async function assembleWithCapturedHookCtx({
+   applyPromptBuildToolsAllow?: PromptAssemblyInput["applyPromptBuildToolsAllow"];
+   prepareSystemPrompt?: PromptAssemblyInput["prepareSystemPrompt"];
+   requiresToolAuthority?: true;
++  canRecallWorkspaceMemory?: () => boolean;
+ } = {}) {
+   const runId = "provenance-hook-test";
+   const config = attemptOverrides.config ?? {};
+@@ -103,6 +104,7 @@ async function assembleWithCapturedHookCtx({
+     sessionManager,
+     hookRunner,
+     hookAgentId: "main",
++    canRecallWorkspaceMemory: promptPolicy.canRecallWorkspaceMemory,
+     diagnosticTrace: { traceId: "11111111111111111111111111111111" },
+     isRawModelRun: false,
+     sessionAgentId: "main",
+@@ -195,6 +197,22 @@ describe("prompt-build hook context input provenance", () => {
+     },
+   );
+ 
++  it.each([true, false])(
++    "exposes live workspace recall only to authorized prompt hooks: %s",
++    async (authorized) => {
++      let current = true;
++      const { captured } = await assembleWithCapturedHookCtx({
++        attempt: { toolAuthorityFingerprint: "authority-test" },
++        requiresToolAuthority: authorized ? true : undefined,
++        canRecallWorkspaceMemory: () => current,
++      });
++      expect(captured).toHaveLength(1);
++      expect(captured[0]?.canRecallWorkspaceMemory?.()).toBe(authorized ? true : undefined);
++      current = false;
++      expect(captured[0]?.canRecallWorkspaceMemory?.()).toBe(authorized ? false : undefined);
++    },
++  );
++
+   it("reports a fresh embedded session to authorized prompt enrichment", async () => {
+     const { continuities } = await assembleWithCapturedHookCtx({
+       attempt: { toolAuthorityFingerprint: "authority-test" },
+diff --git a/src/agents/embedded-agent-runner/run/attempt-prompt-build.ts b/src/agents/embedded-agent-runner/run/attempt-prompt-build.ts
+index daeeb22c82bb9fc195ea3b8eb29282b5d27e4934..4168cc0abdf1ad3d525bbc71f35ff6981a483c6b 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-prompt-build.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-prompt-build.ts
+@@ -90,6 +90,7 @@ export async function prepareEmbeddedAttemptPromptAssembly(input: {
+   isRawModelRun: boolean;
+   orphanRepair?: OrphanRepairPlan;
+   sessionAgentId: string;
++  canRecallWorkspaceMemory?: () => boolean;
+   /** Absent for a blind child, whose prompt never names its own model. */
+   runtimeModel?: string;
+   systemPromptText: string;
+@@ -251,7 +252,9 @@ export async function prepareEmbeddedAttemptPromptAssembly(input: {
+                 ? { state: "resumed", history: "included" }
+                 : { state: "fresh", history: "none" },
+           },
+-          hookCtx,
++          input.canRecallWorkspaceMemory
++            ? { ...hookCtx, canRecallWorkspaceMemory: input.canRecallWorkspaceMemory }
++            : hookCtx,
+           {
+             toolAuthorityFingerprint: attempt.toolAuthorityFingerprint,
+             activeToolNames: callableToolNames,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-prompt-phase.ts b/src/agents/embedded-agent-runner/run/attempt-prompt-phase.ts
+index c0d3b2c205c037a9c01d4e2e2108dc71b7b1ef68..8ab546395b905e6b88bb36a273d812a652182966 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-prompt-phase.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-prompt-phase.ts
+@@ -187,6 +187,7 @@ export async function runEmbeddedAttemptPromptPhase(
+     }
+     const promptAssembly = await prepareEmbeddedAttemptPromptAssembly({
+       attempt,
++      canRecallWorkspaceMemory: prepared.bootstrap?.canRecallWorkspaceMemory,
+       activeSession,
+       sessionManager,
+       hookRunner,
+diff --git a/src/plugins/hook-agent-context.types.ts b/src/plugins/hook-agent-context.types.ts
+index f8ff53fa7363578e42e0f3b385ff1813d2fe8a48..cde03865303ad5548d314e63fc3ba24369e67739 100644
+--- a/src/plugins/hook-agent-context.types.ts
++++ b/src/plugins/hook-agent-context.types.ts
+@@ -30,6 +30,8 @@ export type PluginHookAgentContext = PluginHookContextWindow & {
+   agentId?: string;
+   sessionKey?: string;
+   sessionId?: string;
++  /** Checks the live owner-only channel audience for curated workspace facts on this turn. */
++  readonly canRecallWorkspaceMemory?: () => boolean;
+   /** Host-resolved memory partition for this turn. */
+   memoryAudience?: MemoryAudience;
+   /** Rejects the audience after any captured session incarnation changes. */

@@ -1,0 +1,314 @@
+diff --git a/extensions/agentsapi/agentsapi-tools.test.ts b/extensions/agentsapi/agentsapi-tools.test.ts
+index ea812cb47c693c82e0fa246e1c31a403a3417356..ed8df44346cd4bd61d124dca72e805621579b56a 100644
+--- a/extensions/agentsapi/agentsapi-tools.test.ts
++++ b/extensions/agentsapi/agentsapi-tools.test.ts
+@@ -103,6 +103,35 @@ it("serializes mixed tool output and supplies the empty-output fallback", async
+   });
+ });
+ 
++it("preserves the host's no-start receipt while returning refusal guidance", async () => {
++  const tool: AnyAgentTool = {
++    name: "fixture_guidance",
++    label: "Guidance",
++    description: "Return the host guidance",
++    parameters: Type.Object({}),
++    execute: async () => ({ content: [{ type: "text", text: "Request denied." }], details: {} }),
++  };
++  await withFixtureTool(
++    tool,
++    async (surface) => {
++      expect(await execute(surface, tool.name, "refused", {})).toEqual({
++        success: true,
++        output: "Request denied.",
++      });
++      expect(surface.toolMetas).toMatchObject([
++        { toolName: tool.name, isError: false, effectReceipt: { state: "not_started" } },
++      ]);
++    },
++    {
++      observeToolTerminal: () => ({
++        executionStarted: false,
++        sideEffectEvidence: false,
++        effectReceipt: { state: "not_started" },
++      }),
++    },
++  );
++});
++
+ it("bounds the serialized image-plus-page result without opening the page frame", async () => {
+   const wrapped = wrapExternalContent("HEAD\n" + "page-body\n".repeat(5_000) + "TAIL", {
+     source: "web_fetch",
+@@ -177,7 +206,7 @@ describe("a delivered send to a configured delivery target", () => {
+           // Delivery facts do not depend on whether the turn ends.
+           expect(surface.delivery.sourceReplyDelivered).toBe(true);
+         },
+-        finalByDefault,
++        { messageToolFinalByDefault: finalByDefault },
+       );
+     },
+   );
+@@ -186,7 +215,10 @@ describe("a delivered send to a configured delivery target", () => {
+ async function withFixtureTool(
+   tool: AnyAgentTool,
+   run: (surface: Awaited<ReturnType<typeof buildAgentsApiToolSurface>>) => Promise<void>,
+-  messageToolFinalByDefault?: boolean,
++  overrides: Pick<
++    AgentHarnessAttemptParamsV2,
++    "messageToolFinalByDefault" | "observeToolTerminal"
++  > = {},
+ ) {
+   await withOpenClawTestState({ label: "agentsapi-tool-results" }, async (state) => {
+     const attempt = createAttemptParams({
+@@ -194,7 +226,7 @@ async function withFixtureTool(
+       agentDir: state.agentDir(),
+       sessionFile: state.statePath("fixture-session.jsonl"),
+       config: { plugins: { allow: [] } },
+-      ...(messageToolFinalByDefault === undefined ? {} : { messageToolFinalByDefault }),
++      ...overrides,
+     });
+     await withSurface(attempt, new AbortController(), run, tool);
+   });
+diff --git a/extensions/agentsapi/agentsapi-tools.ts b/extensions/agentsapi/agentsapi-tools.ts
+index f1e5c611a0c5e863ff2428b17d0395c1a6a4572f..59d98c75d830c6be2067902a8bd0a61d592022e3 100644
+--- a/extensions/agentsapi/agentsapi-tools.ts
++++ b/extensions/agentsapi/agentsapi-tools.ts
+@@ -272,6 +272,7 @@ export async function buildAgentsApiToolSurface(
+       let resultObserved = false;
+       let afterHookDispatched = false;
+       let replaySafe = false;
++      let effectReceipt: AgentHarnessAttemptResult["toolMetas"][number]["effectReceipt"];
+       let asyncStarted = false;
+       let asyncTaskIds: ReturnType<typeof readAsyncStartedTaskIds> = {};
+       let sourceReplyDelivered = false;
+@@ -304,6 +305,7 @@ export async function buildAgentsApiToolSurface(
+           if (resolution.executedArguments) {
+             executedArgs = resolution.executedArguments;
+           }
++          effectReceipt = resolution.effectReceipt;
+           replaySafe = ["not_started", "read_completed", "failed_no_effect"].includes(
+             resolution.effectReceipt.state,
+           );
+@@ -322,6 +324,7 @@ export async function buildAgentsApiToolSurface(
+           toolCallId: call.call_id,
+           isError,
+           replaySafe,
++          ...(effectReceipt?.state === "not_started" ? { effectReceipt } : {}),
+           ...(asyncStarted ? { asyncStarted: true, ...asyncTaskIds } : {}),
+           ...(terminate ? { terminate: true } : {}),
+         });
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-search-executor.commit.test.ts b/src/agents/embedded-agent-runner/run/attempt-tool-search-executor.commit.test.ts
+index 6cc82ed5146ec0e1c8eb5992728cc3f27e70c6f4..889afba7c6699ac92c45e621bb72f7d0101f0f5b 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-search-executor.commit.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-search-executor.commit.test.ts
+@@ -1,12 +1,18 @@
+ import { Type } from "typebox";
+ import { afterEach, expect, it, vi } from "vitest";
+ import { readNestedToolActivity } from "../../../sessions/nested-tool-activity.js";
+-import { createSubscribedSessionHarness } from "../../embedded-agent-subscribe.e2e-harness.js";
++import { gateAgentToolExecution } from "../../agent-tool-availability.js";
++import {
++  createSubscribedSessionHarness,
++  emitToolRun,
++} from "../../embedded-agent-subscribe.e2e-harness.js";
+ import { SessionManager } from "../../sessions/index.js";
+ import { createStubTool } from "../../test-helpers/agent-tool-stubs.js";
+ import type { AnyAgentTool } from "../../tools/common.js";
+ import { readAttemptNestedToolActivity } from "./attempt-nested-tool-activity.js";
+ import { createSubscribedToolSearchExecutor } from "./attempt-tool-search-executor.js";
++import { resolveSuccessfulToolNames } from "./run-attempt-result.js";
++import { readSubscriptionCompletionEvidence } from "./subscription-completion-evidence.js";
+ 
+ afterEach(() => vi.restoreAllMocks());
+ 
+@@ -152,3 +158,79 @@ it("reads back nested activity that a hidden coordination turn stored without di
+     subscription.unsubscribe();
+   }
+ });
++
++it.each(["direct", "nested"] as const)(
++  "records successful execution independently from refusal guidance on the %s path",
++  async (path) => {
++    const runId = `receipt-${path}`;
++    const recordEvent = vi.fn();
++    const { emit, subscription } = createSubscribedSessionHarness({
++      runId,
++      trajectoryRecorder: { recordEvent, flush: async () => {} },
++    });
++    const nestedToolActivityState = { scopeId: "scope", successfulToolNames: new Set<string>() };
++    const executor = createSubscribedToolSearchExecutor({
++      attempt: { runId },
++      runSignal: new AbortController().signal,
++      sessionManager: SessionManager.inMemory(),
++      subscription,
++      isCurrent: () => true,
++      isReplaySafeTool: () => true,
++      nestedToolActivityState,
++    });
++    const execute = vi.fn(async () => ({
++      content: [{ type: "text" as const, text: "accepted" }],
++      // Tool-authored details cannot forge a host refusal.
++      details: { gated: true },
++    }));
++    const allowed = { ...createStubTool("nodes"), execute };
++    const reason = "This turn does not have owner authority.";
++    const refused = gateAgentToolExecution(allowed, reason);
++    const input = { action: "status" };
++    const call = async (tool: AnyAgentTool, toolCallId: string) => {
++      if (path === "nested") {
++        return await executor({
++          tool,
++          toolName: tool.name,
++          toolId: "openclaw:core:nodes",
++          source: "openclaw",
++          sourceName: "core",
++          toolCallId,
++          parentToolCallId: "catalog",
++          input,
++          acceptResultBeforeProjection: async (result) => result,
++        });
++      }
++      const result = await tool.execute(toolCallId, input);
++      emitToolRun({ emit, toolName: tool.name, toolCallId, args: input, isError: false, result });
++      await subscription.waitForPendingEvents();
++      return result;
++    };
++    const successes = () =>
++      resolveSuccessfulToolNames({
++        ...readSubscriptionCompletionEvidence(subscription),
++        successfulNestedToolNames: [...nestedToolActivityState.successfulToolNames],
++      });
++    try {
++      expect(await call(refused, "denied")).toMatchObject({
++        content: [{ type: "text", text: reason }],
++        details: { gated: true },
++      });
++      expect(execute).not.toHaveBeenCalled();
++      expect(successes()).toEqual([]);
++      expect(recordEvent).toHaveBeenCalledWith(
++        "tool.result",
++        expect.objectContaining({ toolCallId: "denied", success: false }),
++      );
++      expect(await call(allowed, "allowed")).toMatchObject({ content: [{ text: "accepted" }] });
++      expect(execute).toHaveBeenCalledOnce();
++      expect(successes()).toEqual(["nodes"]);
++      expect(recordEvent).toHaveBeenCalledWith(
++        "tool.result",
++        expect.objectContaining({ toolCallId: "allowed", success: true }),
++      );
++    } finally {
++      subscription.unsubscribe();
++    }
++  },
++);
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-search-executor.ts b/src/agents/embedded-agent-runner/run/attempt-tool-search-executor.ts
+index 1cd3a885e72155c6e4105b8b7104f36f92a0a6c6..1a4916666aed605c1449b99d6aac0c0a529bcc57 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-search-executor.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-search-executor.ts
+@@ -12,6 +12,7 @@ import { isCodeModeControlTool } from "../../code-mode-control-tools.js";
+ import type { subscribeEmbeddedAgentSession } from "../../embedded-agent-subscribe.js";
+ import type { AgentSession } from "../../sessions/index.js";
+ import { withSessionManagerAppend } from "../../sessions/session-manager-append-admission.js";
++import { isSuccessfulToolExecution } from "../../tool-effect-receipt.js";
+ import { retainToolSearchImplementation } from "../../tool-search-scheduling.js";
+ import type { ToolSearchCatalogToolExecutor } from "../../tool-search.js";
+ import { isToolUsageWrapper } from "../../tool-usage.js";
+@@ -109,7 +110,7 @@ export function createSubscribedToolSearchExecutor(params: {
+                 const entryId = await manager.appendMessageAsync(message);
+                 // Committed activity still belongs to settlement after presentation loses authority.
+                 const activity = params.nestedToolActivityState;
+-                if (!terminal.isError) {
++                if (isSuccessfulToolExecution(terminal)) {
+                   activity.successfulToolNames.add(toolParams.toolName);
+                 }
+                 if (entryId) {
+diff --git a/src/agents/embedded-agent-runner/run/run-attempt-result.ts b/src/agents/embedded-agent-runner/run/run-attempt-result.ts
+index fa082994a69ff0d8f17c77a8ee3fcffa7a6d60f7..912d68511879b257d697a8f85313c8ac0f26667d 100644
+--- a/src/agents/embedded-agent-runner/run/run-attempt-result.ts
++++ b/src/agents/embedded-agent-runner/run/run-attempt-result.ts
+@@ -3,6 +3,7 @@ import type {
+   CompletedAssistantAnswer,
+   EmbeddedAgentSubscribeState,
+ } from "../../embedded-agent-subscribe.run-state.js";
++import { isSuccessfulToolExecution } from "../../tool-effect-receipt.js";
+ import { copyCoreTtsAttemptResultProvenance } from "../../tools/tts-tool-result-provenance.js";
+ import { hasOutboundDeliveryEvidence } from "../delivery-evidence.js";
+ import type { ToolSummaryTrace } from "../types.js";
+@@ -81,7 +82,7 @@ export function resolveSuccessfulToolNames(
+   attempt: Pick<EmbeddedRunAttemptWithReceiptEvidence, "toolMetas" | "successfulNestedToolNames">,
+ ): string[] {
+   return normalizeUniqueTrimmedStringList([
+-    ...attempt.toolMetas.filter((entry) => entry.isError === false).map((entry) => entry.toolName),
++    ...attempt.toolMetas.filter(isSuccessfulToolExecution).map((entry) => entry.toolName),
+     ...normalizeUniqueTrimmedStringList(attempt.successfulNestedToolNames).toSorted(),
+   ]);
+ }
+diff --git a/src/agents/embedded-agent-runner/run/types.ts b/src/agents/embedded-agent-runner/run/types.ts
+index 32c852b46ba3fa225573a10616c6a38e1a5dfb66..fecee328ec76573eabe3d640a38a98607b920c0e 100644
+--- a/src/agents/embedded-agent-runner/run/types.ts
++++ b/src/agents/embedded-agent-runner/run/types.ts
+@@ -420,6 +420,8 @@ export type EmbeddedRunAttemptResult = {
+     meta?: string;
+     replaySafe?: boolean;
+     isError?: boolean;
++    /** Host proof when a tool returned guidance without starting the requested operation. */
++    effectReceipt?: ToolEffectReceipt;
+     terminate?: boolean;
+     asyncStarted?: boolean;
+     asyncTaskRunId?: string;
+diff --git a/src/agents/embedded-agent-subscribe.handlers.tools.completion.ts b/src/agents/embedded-agent-subscribe.handlers.tools.completion.ts
+index f345d20edd21550f17e301da8e02fe0d97460a44..e692ed3f9186db762de8fcf9277efb5952bc38db 100644
+--- a/src/agents/embedded-agent-subscribe.handlers.tools.completion.ts
++++ b/src/agents/embedded-agent-subscribe.handlers.tools.completion.ts
+@@ -241,6 +241,9 @@ export async function prepareToolExecutionEnd(
+         }
+       : {}),
+   });
++  if (terminal.effectReceipt.state === "not_started") {
++    terminalMeta.effectReceipt = terminal.effectReceipt;
++  }
+   const toolUsageId = nestedToolUsageId === undefined ? startData?.toolUsageId : nestedToolUsageId;
+   if (
+     ctx.params.toolUsageRecorder &&
+diff --git a/src/agents/embedded-agent-subscribe.trajectory.ts b/src/agents/embedded-agent-subscribe.trajectory.ts
+index 7d31f69865e8735d2afb91a1ec2215b6397367be..50c02735a250d9419bf90a953f2577c7843197d2 100644
+--- a/src/agents/embedded-agent-subscribe.trajectory.ts
++++ b/src/agents/embedded-agent-subscribe.trajectory.ts
+@@ -2,6 +2,7 @@ import { isExecToolName } from "./embedded-agent-subscribe.handlers.tools.start.
+ import type { EmbeddedAgentSubscribeContext } from "./embedded-agent-subscribe.handlers.types.js";
+ import { capLiveExecResult } from "./embedded-agent-tool-results.js";
+ import type { AgentSessionEvent } from "./sessions/index.js";
++import { isSuccessfulToolExecution, readToolEffectReceipt } from "./tool-effect-receipt.js";
+ import { normalizeToolPolicyName } from "./tool-policy.js";
+ import { isToolResultError } from "./tool-result-error.js";
+ 
+@@ -27,7 +28,10 @@ export function recordEmbeddedToolTrajectoryEvent(
+       recorder.recordEvent("tool.result", {
+         toolCallId: event.toolCallId,
+         name,
+-        success: !(event.isError || isToolResultError(event.result)),
++        success: isSuccessfulToolExecution({
++          isError: event.isError || isToolResultError(event.result),
++          effectReceipt: readToolEffectReceipt(event.result),
++        }),
+         result: isExecToolName(name) ? capLiveExecResult(result) : result,
+       });
+     }
+diff --git a/src/agents/tool-effect-receipt.ts b/src/agents/tool-effect-receipt.ts
+index 79f683cb92cd315c934cde4a29397240183e4dc1..4ec5ad0921e0fd06121164db2144ae8e2c042bd6 100644
+--- a/src/agents/tool-effect-receipt.ts
++++ b/src/agents/tool-effect-receipt.ts
+@@ -8,6 +8,14 @@ export type ToolEffectReceipt = Readonly<{
+   state: "not_started" | "read_completed" | "failed_no_effect" | "mutation_committed" | "uncertain";
+ }>;
+ 
++/** A guidance response can complete normally even though the host refused execution. */
++export function isSuccessfulToolExecution(terminal: {
++  isError?: boolean;
++  effectReceipt?: ToolEffectReceipt;
++}): boolean {
++  return terminal.isError === false && terminal.effectReceipt?.state !== "not_started";
++}
++
+ const NO_START_RECEIPT: ToolEffectReceipt = Object.freeze({ state: "not_started" });
+ type ToolExecutionRefusal = Readonly<{ kind: "gated" | "blocked"; reason: string }>;
+ const executionRefusals = new WeakMap<object, ToolExecutionRefusal>();

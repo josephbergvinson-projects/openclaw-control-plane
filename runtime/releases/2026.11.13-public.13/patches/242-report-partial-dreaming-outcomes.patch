@@ -1,0 +1,140 @@
+diff --git a/docs/concepts/dreaming.md b/docs/concepts/dreaming.md
+index 197d8d461f8009bab6d1294d099cccdcbb36f08c..75df4802ab4c8ef9db8e7f8aa61edc2f539eb489 100644
+--- a/docs/concepts/dreaming.md
++++ b/docs/concepts/dreaming.md
+@@ -71,6 +71,8 @@ supersedes them.
+ 
+ Dreaming runs three cooperative phases per sweep, in order: light -> REM -> deep. These are internal implementation phases, not separate user-configured modes.
+ 
++A scheduled sweep continues across independent workspaces when one fails. Its cron receipt records an error if a workspace failed or a narrative already returned a degraded outcome. The summary counts completed promotions and pending narratives. The managed job uses silent delivery and returns to its ordinary schedule after a partial sweep.
++
+ | Phase | Purpose                                   | Durable write     |
+ | ----- | ----------------------------------------- | ----------------- |
+ | Light | Sort and stage recent short-term material | No                |
+diff --git a/extensions/memory-core/src/dreaming-sweep-narrative.test.ts b/extensions/memory-core/src/dreaming-sweep-narrative.test.ts
+index 09541494d6a71f389fd332a84e8633b387ba1c5c..a1ce1c825f10f6af24b761df58a6ae60afe3e400 100644
+--- a/extensions/memory-core/src/dreaming-sweep-narrative.test.ts
++++ b/extensions/memory-core/src/dreaming-sweep-narrative.test.ts
+@@ -72,6 +72,7 @@ async function createSweep(
+     promote?: boolean;
+     empty?: boolean;
+     narrativeError?: Error;
++    peerWorkspace?: string;
+     failDeepReport?: boolean;
+     failRemReport?: boolean;
+     narrativeGate?: Promise<void>;
+@@ -107,7 +108,10 @@ async function createSweep(
+           ? {}
+           : { timeoutSeconds: options.timeoutSeconds ?? 180 }),
+       },
+-      entries: { main: { workspace: workspaceDir } },
++      entries: {
++        main: { workspace: workspaceDir },
++        ...(options.peerWorkspace ? { peer: { workspace: options.peerWorkspace } } : {}),
++      },
+     },
+     plugins: {
+       entries: {
+@@ -351,6 +355,41 @@ describe("dreaming sweep diary publication", () => {
+     expect(logText(sweep.logger.warn)).toContain("failed=0, degraded=1, narrativesPending=0");
+   });
+ 
++  it.each([false, true])(
++    "reports the scheduled two-workspace outcome with failed phase=%s",
++    async (failRemReport) => {
++      const peerWorkspace = await createTempWorkspace("openclaw-dreaming-sweep-peer-");
++      await fs.mkdir(path.join(peerWorkspace, "memory"), { recursive: true });
++      await fs.writeFile(path.join(peerWorkspace, "memory", `${DAY}.md`), FRAGMENT);
++      const sweep = await createSweep({ failRemReport, peerWorkspace, managedBackground: true });
++      await sweep.service.start(sweep.serviceContext);
++      try {
++        const result = await sweep.run("cron");
++        const peerReport = await fs.readFile(
++          path.join(peerWorkspace, "memory", "dreaming", "light", `${DAY}.md`),
++          "utf8",
++        );
++        expect(peerReport).toContain(FRAGMENT);
++        if (failRemReport) {
++          expect(result).toMatchObject({
++            handled: true,
++            reply: {
++              isError: true,
++              text: expect.stringMatching(/workspaces=2.*failed=1.*degraded=0/),
++            },
++          });
++        } else {
++          expectHandled(result);
++        }
++      } finally {
++        await sweep.service.stop?.(sweep.serviceContext);
++      }
++      expect(
++        diaryEntryCount(await fs.readFile(path.join(peerWorkspace, "DREAMS.md"), "utf8")),
++      ).toBe(1);
++    },
++  );
++
+   it("still publishes the prepared Light/REM entry when the deep report fails", async () => {
+     const sweep = await createSweep({ promote: true, failDeepReport: true });
+     await sweep.run();
+diff --git a/extensions/memory-core/src/dreaming.ts b/extensions/memory-core/src/dreaming.ts
+index bb1220436f97bee3fef8af66f1139e3df907a324..d8bcf409cf5861a3b87b4b1ce7d22ac9859d4492 100644
+--- a/extensions/memory-core/src/dreaming.ts
++++ b/extensions/memory-core/src/dreaming.ts
+@@ -9,6 +9,7 @@ import {
+   resolveMemoryDreamingWorkspaces,
+ } from "openclaw/plugin-sdk/memory-core-host-status";
+ import type { OpenClawPluginApi, PluginServiceSchedulerV1 } from "openclaw/plugin-sdk/plugin-entry";
++import type { ReplyPayload } from "openclaw/plugin-sdk/reply-payload";
+ import {
+   normalizeLowercaseStringOrEmpty,
+   normalizeOptionalString,
+@@ -58,6 +59,7 @@ function formatRepairSummary(repair: {
+ }
+ 
+ async function runShortTermDreamingPromotion(params: {
++  trigger: "heartbeat" | "cron";
+   runInBackground?: DreamNarrativeRequest["runInBackground"];
+   /** Agent whose heartbeat/cron turn triggered the sweep. */
+   agentId?: string;
+@@ -68,7 +70,7 @@ async function runShortTermDreamingPromotion(params: {
+   subagent?: OpenClawPluginApi["runtime"]["subagent"];
+   narrativeTimeoutMs: number;
+   consolidationTimeoutMs?: number;
+-}): Promise<{ handled: true; reason: string } | undefined> {
++}): Promise<{ handled: true; reason: string; reply?: ReplyPayload } | undefined> {
+   const recencyHalfLifeDays = params.config.recencyHalfLifeDays;
+   const fallbackWorkspaceDir = normalizeOptionalString(params.workspaceDir);
+   // Each completion uses its workspace owner's model and credentials. The triggering
+@@ -357,11 +359,19 @@ async function runShortTermDreamingPromotion(params: {
+       }
+     }
+   }
+-  // A summary that reads identically whether the sweep worked or failed everywhere is how
+-  // a broken pipeline stays unnoticed; escalate when no workspace produced anything.
+-  const summary = `memory-core: dreaming promotion complete (workspaces=${workspaces.length}, candidates=${totalCandidates}, applied=${totalApplied}, failed=${failedWorkspaces}, degraded=${degradedNarratives}, narrativesPending=${pendingNarratives}).`;
+-  if (failedWorkspaces === workspaces.length || degradedNarratives > 0) {
++  const incomplete = failedWorkspaces > 0 || degradedNarratives > 0;
++  const summary = `memory-core: dreaming promotion ${incomplete ? "incomplete" : "complete"} (workspaces=${workspaces.length}, candidates=${totalCandidates}, applied=${totalApplied}, failed=${failedWorkspaces}, degraded=${degradedNarratives}, narrativesPending=${pendingNarratives}).`;
++  if (incomplete) {
+     params.logger.warn(summary);
++    if (params.trigger === "cron") {
++      // Finish all workspaces before reporting the outcome. Underlying errors belong to
++      // each workspace's log; their wording must not schedule a replay of completed work.
++      return {
++        handled: true,
++        reason: "memory-core: short-term dreaming incomplete",
++        reply: { text: summary, isError: true },
++      };
++    }
+   } else {
+     params.logger.info(summary);
+   }
+@@ -639,6 +649,7 @@ export function registerShortTermPromotionDreaming(api: OpenClawPluginApi): void
+             : undefined;
+         }
+         return await runShortTermDreamingPromotion({
++          trigger: ctx.trigger,
+           runInBackground: ctx.trigger === "cron" ? trackDreamingTask : undefined,
+           agentId: ctx.agentId,
+           workspaceDir: ctx.workspaceDir,
