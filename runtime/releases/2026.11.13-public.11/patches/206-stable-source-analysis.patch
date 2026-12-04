@@ -1,0 +1,862 @@
+diff --git a/scripts/opengrep-github-sarif.mjs b/scripts/opengrep-github-sarif.mjs
+index 12e8f7bd680e222f5e4adaed39fe2a93839a0688..966038ca446ea4a59bf1e426b4500135c4da1caa 100644
+--- a/scripts/opengrep-github-sarif.mjs
++++ b/scripts/opengrep-github-sarif.mjs
+@@ -1,4 +1,4 @@
+-import { readFileSync } from "node:fs";
++import { appendFileSync, readFileSync } from "node:fs";
+ 
+ try {
+   const [inputPath, ...extraArgs] = process.argv.slice(2);
+@@ -6,9 +6,21 @@ try {
+     throw new Error("Usage: node scripts/opengrep-github-sarif.mjs <raw.sarif>");
+   }
+   const report = JSON.parse(readFileSync(inputPath, "utf8"));
+-  if (report.version !== "2.1.0" || !Array.isArray(report.runs)) {
++  if (report.version !== "2.1.0" || !Array.isArray(report.runs) || report.runs.length === 0) {
+     throw new Error("Expected a SARIF 2.1.0 report with runs");
+   }
++  const privateRuntime = process.env.PRIVATE_RUNTIME === "true";
++  if (
++    privateRuntime &&
++    report.runs.some(
++      (run) =>
++        typeof run?.tool?.driver?.name !== "string" ||
++        !run.tool.driver.name.trim() ||
++        !Array.isArray(run.results),
++    )
++  ) {
++    throw new Error("Private OpenGrep report is missing the scanner identity or results");
++  }
+   let omitted = 0;
+   for (const run of report.runs) {
+     if (run.results == null) {
+@@ -34,6 +46,50 @@ try {
+   console.error(
+     `[opengrep-github-sarif] Omitted ${omitted} accepted in-source suppression(s); raw audit: ${inputPath}`,
+   );
++  const incomplete = report.runs.some((run) =>
++    run.invocations?.some(
++      (entry) =>
++        entry.executionSuccessful === false ||
++        entry.toolExecutionNotifications?.some((notice) => notice.level === "error"),
++    ),
++  );
++  if (process.env.GITHUB_STEP_SUMMARY) {
++    const findings = report.runs.flatMap((run) => run.results ?? []);
++    const code = (value) =>
++      String(value)
++        .slice(0, 300)
++        .replaceAll("&", "&amp;")
++        .replaceAll("<", "&lt;")
++        .replaceAll(">", "&gt;")
++        .replace(/[\r\n\t]/gu, " ");
++    const lines = [
++      "### OpenGrep",
++      "",
++      `${findings.length} reported finding(s). ${omitted} accepted in-source suppression(s).`,
++      "",
++    ];
++    if (incomplete) {
++      lines.push(
++        "The scanner reported an incomplete invocation. See the scan step for diagnostics.",
++        "",
++      );
++    }
++    for (const result of findings.slice(0, 50)) {
++      const location = result.locations?.[0]?.physicalLocation;
++      const path = location?.artifactLocation?.uri ?? "location unavailable";
++      const line = location?.region?.startLine;
++      lines.push(
++        `- <code>${code(result.ruleId ?? "unknown rule")}</code> at <code>${code(path)}${Number.isInteger(line) ? `:${line}` : ""}</code>`,
++      );
++    }
++    if (findings.length > 50) {
++      lines.push("", "The scan step log contains the remaining findings.");
++    }
++    appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
++  }
++  if (privateRuntime && incomplete) {
++    throw new Error("OpenGrep did not complete the private source scan");
++  }
+   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+ } catch (error) {
+   console.error(error instanceof Error ? error.message : String(error));
+diff --git a/scripts/private-code-scanning/analyze.rb b/scripts/private-code-scanning/analyze.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..85a5a728230499bc20521235464c268f868bd211
+--- /dev/null
++++ b/scripts/private-code-scanning/analyze.rb
+@@ -0,0 +1,177 @@
++# The CodeQL profiles own the included and excluded source paths for both engines.
++require "json"
++require "open3"
++require "set"
++require "tmpdir"
++require "yaml"
++
++def git(*args)
++  out, err, status = Open3.capture3("git", *args)
++  abort err unless status.success?
++  out
++end
++
++def includes_path?(patterns, path)
++  flags = File::FNM_PATHNAME | File::FNM_DOTMATCH | File::FNM_EXTGLOB
++  components = path.split("/")
++  candidates = (1..components.size).map { |n| components.first(n).join("/") }
++  patterns.any? { |glob| candidates.any? { |p| File.fnmatch?(glob, p, flags) } }
++end
++
++def run!(*args)
++  abort "Source analysis failed: #{args.first}" unless system(*args, exception: false)
++end
++
++def check_partial_native_files(configs, files, dir)
++  files.group_by { |f| File.extname(f) }.each do |ext, targets|
++    lang = {".kt" => "kotlin", ".swift" => "swift", ".java" => "java"}.fetch(ext)
++    # Reuse the native policies verbatim, with the independent token matcher
++    # scanning the entire file when the Swift/Kotlin grammar skips a region.
++    rules = configs.flat_map { |c| YAML.safe_load(File.read(c)).fetch("rules") }
++      .select { |r| r.fetch("languages").include?(lang) }
++      .map { |r| r.merge("languages" => ["generic"]) }
++    abort "No independent #{lang} rules" if rules.empty?
++    config = File.join(dir, "native-#{lang}.json")
++    File.write(config, JSON.generate({"rules" => rules}))
++    opengrep([config], targets)
++  end
++end
++
++def unchanged_partial_sources(errors, scanned, comparison)
++  partial = Set.new
++  errors.each do |error|
++    type, regions = Array(error.fetch("type"))
++    file = error.fetch("path", "")
++    unless comparison && type == "PartialParsing" && error["level"].to_s.downcase == "warn" &&
++      file.match?(/\.(kt|java|swift)\z/) && scanned.include?(file) && regions.is_a?(Array) &&
++      !regions.empty? && regions.all? { |r| r["path"] == file }
++      abort "OpenGrep #{type} at #{file} requires review"
++    end
++    # A new or modified input cannot inherit an earlier grammar limitation.
++    previous, _, status = Open3.capture3("git", "rev-parse", "--verify", "#{comparison}:#{file}")
++    abort "Incomplete analysis of changed native source: #{file}" unless status.success? &&
++      previous.strip == git("hash-object", "--no-filters", "--", file).strip
++    partial.add(file)
++  end
++  partial
++end
++
++def opengrep(configs, files, comparison: nil, retry_timeouts: true)
++  Dir.mktmpdir do |dir|
++    results = File.join(dir, "scan.json")
++    args = configs.flat_map { |path| ["--config", path] }
++    args += ["--timeout", "60"] unless retry_timeouts
++    run!("opengrep", "scan", *args, "--no-strict",
++         "--no-git-ignore", "--x-ignore-semgrepignore-files", "--jobs", "2",
++         "--max-target-bytes", "0", "--json", "--output", results, "--", *files)
++    report = JSON.parse(File.read(results))
++    scanned = report.fetch("paths").fetch("scanned").map { |p| p.delete_prefix("./") }.to_set
++    missing = files.reject { |f| scanned.include?(f) }
++    abort "OpenGrep missed #{missing.size} selected sources: #{missing.first(8).join(', ')}" unless missing.empty?
++    findings = report.fetch("results")
++    findings.each { |f| warn "#{f.fetch('path')}:#{f.fetch('start').fetch('line')} #{f.fetch('check_id')}" }
++    timed_out, errors = report.fetch("errors").partition do |error|
++      retry_timeouts && Array(error.fetch("type")).first == "Timeout" && files.include?(error["path"])
++    end
++    partial = unchanged_partial_sources(errors, scanned, comparison)
++    timed_out.map { |error| error.fetch("path") }.uniq.each do |path|
++      warn "Rescanning #{path} in isolation with all selected rules after a rule timeout"
++      opengrep(configs, [path], comparison: comparison, retry_timeouts: false)
++    end
++    unless partial.empty?
++      warn "Native grammar skipped syntax in #{partial.size} unchanged sources; running every applicable native rule with the independent whole-file token matcher:"
++      partial.sort.each { |f| warn "  #{f}" }
++      check_partial_native_files(configs, partial, dir)
++    end
++    abort "#{findings.size} OpenGrep findings" unless findings.empty?
++  end
++end
++
++def quality_scan(config, files)
++  files.each_slice(250) do |batch|
++    stdout, err, status = Open3.capture3("oxlint", "--config", config, "--threads=2",
++                                        "--format=json", "--no-ignore", "--", *batch)
++    abort err unless status.success? || !stdout.empty?
++    result = JSON.parse(stdout)
++    abort "Oxlint skipped selected sources" unless result.fetch("number_of_files") == batch.size && result.fetch("number_of_rules") > 0
++    result.fetch("diagnostics").each { |d| warn "#{d['filename']}: #{d['code']} #{d['message']}" }
++    abort "Oxlint found source errors" unless status.success? && result.fetch("diagnostics").empty?
++  end
++end
++
++def analyze(scope, profile)
++  abort "Unknown scope" unless %w[security quality android macos].include?(scope)
++  configs = Dir.glob(".github/codeql/codeql-*-critical-#{scope == 'quality' ? 'quality' : 'security'}.yml").sort
++  names = configs.to_h { |c| [File.basename(c).sub(/\Acodeql-/, "").sub(/-critical-(quality|security)\.yml\z/, ""), c] }
++  if %w[android macos].include?(scope)
++    names = { scope => names.fetch(scope) }
++  elsif scope == "security"
++    names.reject! { |n, _| %w[android macos].include?(n) }
++  elsif profile != "all"
++    names = { profile => names.fetch(profile) }
++  end
++  abort "No source profiles" if names.empty?
++  paths = git("ls-files", "-z").split("\0")
++  base = ENV.fetch("PR_BASE", "")
++  comparison = "HEAD^1"
++  changed = unless base.empty?
++    abort "Invalid pull request base" unless /\A[0-9a-f]{40}\z/.match?(base)
++    resolved, error, status = Open3.capture3("node", "scripts/lib/merge-head-diff-base.mjs", "--base", base, "--head", "HEAD", "--prefer-first-parent")
++    abort error unless status.success? && /\A[0-9a-f]{40}\z/.match?(resolved.strip)
++    comparison = resolved.strip
++    git("diff", "--name-only", "--no-renames", "-z", comparison, "HEAD").split("\0")
++  end
++  controls = %r{\A(?:\.github/codeql/|\.github/workflows/(?:codeql[^/]*|private-source-analysis)\.yml\z|\.github/actions/setup-opengrep/|scripts/private-code-scanning/|security/opengrep/)}
++  groups = Hash.new { |h, k| h[k] = Set.new }
++  names.each do |name, config|
++    next if changed && %w[ui-control-plane web-media-runtime-boundary].include?(name)
++    spec = YAML.safe_load(File.read(config))
++    include_patterns, exclude_patterns = spec.fetch("paths"), spec.fetch("paths-ignore", [])
++    engine, extension = case name
++    when "actions" then [:actions, /\.ya?ml\z/]
++    when "macos" then [:swift, /\.swift\z/]
++    when "android" then [:android, /\.(?:kt|java)\z/]
++    else [scope == "quality" ? :quality : :security, /\.[cm]?[jt]sx?\z/]
++    end
++    selected = ->(p) { extension.match?(p) && includes_path?(include_patterns, p) && !includes_path?(exclude_patterns, p) }
++    next if changed && changed.none? { |p| controls.match?(p) || selected.call(p) }
++    files = paths.select(&selected)
++    abort "Empty configured source profile: #{name}" if files.empty?
++    files.each { |p| abort "Missing or indirect source: #{p}" unless File.file?(p) && !File.symlink?(p) }
++    puts "#{name}: #{files.size} tracked sources"
++    groups[engine].merge(files)
++    groups[:network].merge(files) if name == "network-runtime-boundary"
++  end
++  puts "No changed paths in configured #{scope} source profiles" if groups.empty?
++  Dir.mktmpdir do |dir|
++    failed = []
++    groups.each do |engine, selected|
++      files = selected.to_a.sort
++      case engine
++      when :actions
++        run!("zizmor", "--offline", "--config", ".github/zizmor.yml", "--persona=regular", "--min-severity=medium", "--min-confidence=medium", *files)
++      when :quality
++        config = File.join(dir, "oxlint.json")
++        rules = %w[no-duplicate-case no-dupe-keys no-unsafe-finally no-unsafe-negation use-isnan valid-typeof]
++        File.write(config, JSON.generate({"plugins" => [], "categories" => {"correctness" => "off"}, "rules" => rules.to_h { |r| [r, "error"] }}))
++        quality_scan(config, files)
++      when :network
++        run!("node", "scripts/private-code-scanning/network.mjs", *files)
++      else
++        configs = ["security/opengrep/precise.yml", "scripts/private-code-scanning/native-security.yml"]
++        files.each_slice(400) do |batch|
++          opengrep(configs, batch, comparison: comparison)
++        rescue SystemExit => e
++          raise if e.success?
++          failed << engine
++        end
++      end
++    rescue SystemExit => e
++      raise if e.success?
++      failed << engine
++    end
++    abort "Failed source checks: #{failed.uniq.join(', ')}" unless failed.empty?
++  end
++end
++
++analyze(*ARGV) if __FILE__ == $PROGRAM_NAME
+diff --git a/scripts/private-code-scanning/analyze_test.rb b/scripts/private-code-scanning/analyze_test.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..33250e3c3bd954fa5e4ba3f83f17ef9af0f7d9a2
+--- /dev/null
++++ b/scripts/private-code-scanning/analyze_test.rb
+@@ -0,0 +1,135 @@
++require "minitest/autorun"
++require_relative "analyze"
++
++class PrivateSourceAnalysisTest < Minitest::Test
++  def test_rule_timeout_retries_the_whole_file_once_and_requires_a_complete_result
++    timeout = {"type" => "Timeout", "path" => "large.ts"}
++    selection = ["small.ts", "large.ts"]
++    [[], [timeout]].each do |retry_errors|
++      calls = []
++      command = lambda do |*args|
++        files = args.drop(args.index("--") + 1)
++        calls << files
++        assert_equal "rules.yml", args.fetch(args.index("--config") + 1)
++        if calls.size == 2
++          assert_equal "60", args.fetch(args.index("--timeout") + 1)
++        end
++        errors = calls.size == 1 ? [timeout] : retry_errors
++        report = {"errors" => errors, "paths" => {"scanned" => files}, "results" => []}
++        File.write(args.fetch(args.index("--output") + 1), JSON.generate(report))
++      end
++      capture_io do
++        stub(:run!, command) do
++          if retry_errors.empty?
++            opengrep(["rules.yml"], selection)
++          else
++            assert_raises(SystemExit) { opengrep(["rules.yml"], selection) }
++          end
++        end
++      end
++      assert_equal [selection, ["large.ts"]], calls
++    end
++  end
++
++  def test_profile_scope
++    assert includes_path?(["src/agents/**/*auth*.ts"], "src/agents/auth.ts")
++    assert includes_path?(["src/agents/**/*auth*.ts"], "src/agents/nested/auth.ts")
++    refute includes_path?(["src/agents"], "src/agents-other/auth.ts")
++    assert includes_path?(["**/*.test.ts"], "src/net/a.test.ts")
++    assert includes_path?(["**/*test-support*"], "extensions/imessage/src/test-support/runtime.ts")
++  end
++
++  def test_parser_gap_requires_an_unchanged_complete_native_source_and_an_independent_scan
++    name = "Source.kt"
++    scanner = File.expand_path("native-security.yml", __dir__)
++    error = {"type" => ["PartialParsing", [{"path" => name}]], "path" => name, "level" => "warn"}
++    scanned = Set[name]
++    Dir.mktmpdir do |dir|
++      Dir.chdir(dir) do
++        git("init", "-q")
++        File.write(name, "fun enabled() = true")
++        git("add", "--", name)
++        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
++            "-c", "commit.gpgsign=false", "commit", "-qm", "retained source")
++        assert_equal scanned, unchanged_partial_sources([error], scanned, "HEAD")
++        check_partial_native_files([scanner], scanned, dir)
++        File.write(name, "fun policy(view: WebSettings) { view.allowUniversalAccessFromFileURLs = true }")
++        _, log = capture_io do
++          assert_raises(SystemExit) { unchanged_partial_sources([error], scanned, "HEAD") }
++          assert_raises(SystemExit) { check_partial_native_files([scanner], scanned, dir) }
++          assert_raises(SystemExit) { unchanged_partial_sources([error], Set.new, "HEAD") }
++        end
++        assert_includes log, "Incomplete analysis of changed native source"
++        assert_includes log, "android-webview-unrestricted-local-origins"
++      end
++    end
++  end
++
++  def test_shipped_rule_filters
++    pack = File.expand_path("../../security/opengrep/precise.yml", __dir__)
++    Dir.mktmpdir do |dir|
++      Dir.chdir(dir) do
++        File.write("checks.ts", <<~TS)
++          function compare(left: string, right: string) {
++            return left.endsWith(right) || right.endsWith(left);
++          }
++          function compareSelf(value: string) {
++            return value.endsWith(value) || value.endsWith(value);
++          }
++          async function authorizeExample(req: Fixture) {
++            if (isLocalDirectRequest(req)) { return { ok: true }; }
++          }
++          async function inspectExample(req: Fixture) {
++            if (isLocalDirectRequest(req)) { return { ok: true }; }
++          }
++        TS
++        File.write("stage.sh", <<~'SH')
++          git add "$files"
++          git add -- "$files"
++          printf '%s' "$files" | xargs git add
++        SH
++        json, diagnostics, status = Open3.capture3(
++          "opengrep", "scan", "--strict", "--jobs", "1", "--config", pack,
++          "--json", "--", "checks.ts", "stage.sh"
++        )
++        assert status.success?, diagnostics
++        refute_match(/skipping unknown field/i, diagnostics)
++        report = JSON.parse(json)
++        assert_empty report.fetch("errors")
++        hits = report.fetch("results").map do |hit|
++          [hit.fetch("check_id").split(".").last, hit.fetch("path"), hit.fetch("start").fetch("line")]
++        end
++        assert_equal [
++          ["inbound-allowlist-bidirectional-endswith", "checks.ts", 2],
++          ["openclaw-canvas-auth-local-direct-bypass", "checks.ts", 8],
++          ["shell-git-add-paths-must-use-double-dash", "stage.sh", 1],
++          ["shell-git-add-paths-must-use-double-dash", "stage.sh", 3],
++        ], hits.sort
++      end
++    end
++  end
++
++  # These source examples are parsed as data. No application or network request runs.
++  def test_native_rules_identify_bad_and_clean_changes
++    scanner = File.expand_path("native-security.yml", __dir__)
++    examples = {
++      "Source.swift" => ["let protection = kSecAttrAccessibleAlways", "let protection = kSecAttrAccessibleWhenUnlocked"],
++      "Source.kt" => ["fun policy(view: WebSettings) { view.allowUniversalAccessFromFileURLs = true }",
++                      "fun policy(view: WebSettings) { view.allowUniversalAccessFromFileURLs = false }"],
++      "Source.java" => ["class Policy { void set(WebSettings view) { view.setAllowUniversalAccessFromFileURLs(true); } }",
++                        "class Policy { void set(WebSettings view) { view.setAllowUniversalAccessFromFileURLs(false); } }"],
++      "source.ts" => ['process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";', 'process.env.NODE_TLS_REJECT_UNAUTHORIZED = "1";'],
++    }
++    Dir.mktmpdir do |dir|
++      Dir.chdir(dir) do
++        examples.each { |name, (bad, _)| File.write(name, bad) }
++        _, log = capture_io do
++          assert_raises(SystemExit) { opengrep([scanner], examples.keys) }
++        end
++        examples.each_key { |name| assert_includes log, "#{name}:1 " }
++        examples.each { |name, (_, good)| File.write(name, good) }
++        opengrep([scanner], examples.keys)
++      end
++    end
++  end
++end
+diff --git a/scripts/private-code-scanning/native-security.yml b/scripts/private-code-scanning/native-security.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..361b8edac37e848fcb23b30efb20065ac1ab6bc2
+--- /dev/null
++++ b/scripts/private-code-scanning/native-security.yml
+@@ -0,0 +1,27 @@
++rules:
++  - id: process-wide-tls-verification-disabled
++    languages: [javascript, typescript]
++    severity: ERROR
++    message: Keep certificate verification enabled for the process.
++    pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
++  - id: android-webview-unrestricted-local-origins
++    languages: [kotlin, java]
++    severity: ERROR
++    message: Local WebView content must not receive universal access to other origins.
++    pattern-either:
++      - pattern: $SETTINGS.setAllowUniversalAccessFromFileURLs(true)
++      - pattern: $SETTINGS.allowUniversalAccessFromFileURLs = true
++  - id: android-global-hostname-verification-disabled
++    languages: [kotlin]
++    severity: ERROR
++    message: Hostname verification must check the peer identity.
++    pattern-either:
++      - pattern: $CLIENT.hostnameVerifier { $HOST, $SESSION -> true }
++      - pattern: HttpsURLConnection.setDefaultHostnameVerifier { $HOST, $SESSION -> true }
++  - id: macos-keychain-always-accessible
++    languages: [swift]
++    severity: ERROR
++    message: Choose a Keychain accessibility class that protects the item while the device is locked.
++    pattern-either:
++      - pattern: kSecAttrAccessibleAlways
++      - pattern: kSecAttrAccessibleAlwaysThisDeviceOnly
+diff --git a/scripts/private-code-scanning/network.mjs b/scripts/private-code-scanning/network.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..910483f3fbe69caffac20b9c0740c225c010b1b4
+--- /dev/null
++++ b/scripts/private-code-scanning/network.mjs
+@@ -0,0 +1,238 @@
++// Static, intrafile ownership checks for the two custom network policy queries.
++import fs from "node:fs";
++import { createRequire } from "node:module";
++import path from "node:path";
++import { pathToFileURL } from "node:url";
++
++const ts = createRequire(
++  path.join(process.env.PRIVATE_SCAN_TOOLS ?? process.cwd(), "package.json"),
++)("typescript");
++if (typeof ts.createProgram !== "function") {
++  throw new Error("The private scanner needs the pinned TypeScript analysis API");
++}
++const proxyKeys = new Set([
++  "HTTP_PROXY",
++  "HTTPS_PROXY",
++  "NO_PROXY",
++  "http_proxy",
++  "https_proxy",
++  "no_proxy",
++  "GLOBAL_AGENT_HTTP_PROXY",
++  "GLOBAL_AGENT_HTTPS_PROXY",
++  "GLOBAL_AGENT_NO_PROXY",
++  "GLOBAL_AGENT_FORCE_GLOBAL_AGENT",
++  "OPENCLAW_PROXY_ACTIVE",
++  "OPENCLAW_PROXY_LOOPBACK_MODE",
++]);
++const agentKeys = new Set(["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]);
++
++// The checked-in queries own these path/function decisions for both scanners.
++function readOwnerScopes(query, predicate, target) {
++  const text = fs.readFileSync(`.github/codeql/openclaw-boundary/queries/${query}.ql`, "utf8");
++  const owners = new Set();
++  const pattern = new RegExp(
++    `(?:${predicate})\\(\\s*${target}\\s*,\\s*"([^"]+)"\\s*,\\s*"([^"]+)"\\s*\\)`,
++    "gu",
++  );
++  for (const match of text.matchAll(pattern)) {
++    owners.add(`${match[1]}#${match[2]}`);
++  }
++  if (!owners.size) {
++    throw new Error(`Could not read owner scopes in ${query}`);
++  }
++  return owners;
++}
++
++export function analyzeNetwork(files, root = process.cwd()) {
++  const raw = readOwnerScopes("raw-socket-callsite-classification", "allowedOwnerScope", "call");
++  const proxy = readOwnerScopes(
++    "managed-proxy-runtime-mutation",
++    "allowedFunctionOwnerScope|allowedMethodOwnerScope",
++    "mutation",
++  );
++  const selected = files.filter(
++    (f) =>
++      /^(src|extensions|packages\/net-policy\/src)\/.+\.(ts|mts|js|mjs)$/u.test(f) &&
++      !/(?:\.(?:test|spec|test-utils|test-harness|e2e-harness)\.(?:ts|mts|js|mjs)$|\/test-support\/|^extensions\/diffs\/assets\/)/u.test(
++        f,
++      ),
++  );
++  const program = ts.createProgram(
++    selected.map((f) => path.join(root, f)),
++    {
++      allowJs: true,
++      noResolve: true,
++      noLib: true,
++      target: ts.ScriptTarget.Latest,
++    },
++  );
++  const checker = program.getTypeChecker();
++  const findings = [];
++  const declaration = (n) => checker.getSymbolAtLocation(n)?.declarations?.[0];
++
++  function moduleOf(node) {
++    let n = node;
++    while (n && !ts.isImportDeclaration(n)) {
++      n = n.parent;
++    }
++    return n && ts.isStringLiteralLike(n.moduleSpecifier)
++      ? n.moduleSpecifier.text.replace(/^node:/u, "")
++      : "";
++  }
++  function resolved(expr, visited = new Set()) {
++    if (!expr || visited.has(expr) || visited.size > 24) {
++      return [];
++    }
++    const seen = new Set(visited).add(expr);
++    if (ts.isStringLiteralLike(expr)) {
++      return [expr.text];
++    }
++    if (
++      ts.isParenthesizedExpression(expr) ||
++      ts.isAsExpression(expr) ||
++      ts.isNonNullExpression(expr) ||
++      ts.isTypeAssertionExpression(expr)
++    ) {
++      return resolved(expr.expression, seen);
++    }
++    if (ts.isArrayLiteralExpression(expr)) {
++      return expr.elements.flatMap((e) => resolved(ts.isSpreadElement(e) ? e.expression : e, seen));
++    }
++    if (ts.isIdentifier(expr)) {
++      const d = declaration(expr);
++      if (!d) {
++        return ["process", "global", "globalThis", "Object"].includes(expr.text) ? [expr.text] : [];
++      }
++      if (ts.isNamespaceImport(d) || ts.isImportClause(d)) {
++        return [moduleOf(d)];
++      }
++      if (ts.isImportSpecifier(d)) {
++        return [`${moduleOf(d)}.${(d.propertyName ?? d.name).text}`];
++      }
++      if (ts.isVariableDeclaration(d)) {
++        const loop = d.parent.parent;
++        return resolved(ts.isForOfStatement(loop) ? loop.expression : d.initializer, seen);
++      }
++      if (ts.isBindingElement(d) && ts.isVariableDeclaration(d.parent.parent)) {
++        return resolved(d.parent.parent.initializer, seen).map(
++          (s) => `${s}.${(d.propertyName ?? d.name).getText()}`,
++        );
++      }
++    }
++    if (
++      ts.isCallExpression(expr) &&
++      ts.isIdentifier(expr.expression) &&
++      expr.expression.text === "require" &&
++      expr.arguments[0] &&
++      ts.isStringLiteralLike(expr.arguments[0])
++    ) {
++      return [expr.arguments[0].text.replace(/^node:/u, "")];
++    }
++    if (ts.isNewExpression(expr)) {
++      return resolved(expr.expression, seen).map((s) => s + "()");
++    }
++    if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
++      const keys = ts.isPropertyAccessExpression(expr)
++        ? [expr.name.text]
++        : resolved(expr.argumentExpression, seen);
++      return resolved(expr.expression, seen).flatMap((s) => keys.map((k) => `${s}.${k}`));
++    }
++    return [];
++  }
++  function ownerAt(node, file, allowed) {
++    for (let p = node.parent; p; p = p.parent) {
++      if (!ts.isFunctionLike(p) || !p.name) {
++        continue;
++      }
++      const fn =
++        ts.isMethodDeclaration(p) && p.parent.name
++          ? `${p.parent.name.getText()}.${p.name.getText()}`
++          : p.name.getText();
++      if (allowed.has(`${file}#${fn}`)) {
++        return true;
++      }
++    }
++    return false;
++  }
++  function proxyTarget(s) {
++    if (s === "global.GLOBAL_AGENT" || s === "globalThis.GLOBAL_AGENT") {
++      return true;
++    }
++    const dot = s.lastIndexOf(".");
++    const receiver = s.slice(0, dot),
++      key = s.slice(dot + 1);
++    return (
++      (receiver === "process.env" && proxyKeys.has(key)) ||
++      (["global.GLOBAL_AGENT", "globalThis.GLOBAL_AGENT"].includes(receiver) && agentKeys.has(key))
++    );
++  }
++  for (const file of selected) {
++    const src = program.getSourceFile(path.join(root, file));
++    if (!src || src.parseDiagnostics.length) {
++      throw new Error(`Could not parse network source ${file}`);
++    }
++    function report(rule, node, allowed) {
++      if (!ownerAt(node, file, allowed)) {
++        findings.push({
++          rule,
++          file,
++          line: src.getLineAndCharacterOfPosition(node.getStart(src)).line + 1,
++        });
++      }
++    }
++    function visit(node) {
++      let targets = [];
++      if (ts.isCallExpression(node)) {
++        const callee = resolved(node.expression);
++        if (
++          callee.some((s) =>
++            /^(?:(?:net|tls|http2)\.(?:connect|createConnection)|net\.Socket\(\)\.connect)$/u.test(
++              s,
++            ),
++          )
++        ) {
++          report("raw-socket-callsite-classification", node, raw);
++        }
++        const recv = resolved(node.arguments[0]);
++        const value = node.arguments[1];
++        if (value && callee.includes("Object.assign") && ts.isObjectLiteralExpression(value)) {
++          for (const p of value.properties) {
++            if (!p.name) {
++              continue;
++            }
++            const keys = ts.isComputedPropertyName(p.name)
++              ? resolved(p.name.expression)
++              : [p.name.text];
++            targets.push(...recv.flatMap((r) => keys.map((k) => `${r}.${k}`)));
++          }
++        }
++        if (callee.includes("Object.defineProperty")) {
++          targets = recv.flatMap((r) => resolved(value).map((k) => `${r}.${k}`));
++        }
++      } else if (
++        ts.isBinaryExpression(node) &&
++        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
++        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
++      ) {
++        targets = resolved(node.left);
++      } else if (ts.isDeleteExpression(node)) {
++        targets = resolved(node.expression);
++      }
++      if (targets.some(proxyTarget) && !/(?:\/vendor\/|\.min\.js$)/u.test(file)) {
++        report("managed-proxy-runtime-mutation", node, proxy);
++      }
++      ts.forEachChild(node, visit);
++    }
++    visit(src);
++  }
++  return findings;
++}
++if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
++  const results = analyzeNetwork(process.argv.slice(2));
++  for (const r of results) {
++    console.error(`${r.file}:${r.line} ${r.rule}`);
++  }
++  if (results.length) {
++    process.exitCode = 1;
++  }
++}
+diff --git a/scripts/private-code-scanning/test-network.mjs b/scripts/private-code-scanning/test-network.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..675705ffed2677139f7a5e7787acec3be3b39816
+--- /dev/null
++++ b/scripts/private-code-scanning/test-network.mjs
+@@ -0,0 +1,31 @@
++import assert from "node:assert/strict";
++import { execFileSync } from "node:child_process";
++import fs from "node:fs";
++import path from "node:path";
++import test from "node:test";
++import { analyzeNetwork } from "./network.mjs";
++
++await test("private network findings match the checked-in CodeQL fixture locations and clean controls", () => {
++  const root = ".github/codeql/openclaw-boundary/tests/network-runtime";
++  const files = execFileSync("git", ["ls-files", "-z", "--", "."], { cwd: root, encoding: "utf8" })
++    .split("\0")
++    .filter((file) => /\.(?:ts|js|mts|mjs)$/u.test(file));
++  for (const file of files) {
++    assert.ok(fs.lstatSync(path.join(root, file)).isFile(), file);
++  }
++  const expected = [];
++  for (const rule of ["raw-socket-callsite-classification", "managed-proxy-runtime-mutation"]) {
++    for (const row of fs
++      .readFileSync(path.join(root, rule + ".expected"), "utf8")
++      .trim()
++      .split("\n")) {
++      const match = /^\| ([^:]+):(\d+):/u.exec(row);
++      assert.ok(match, row);
++      expected.push(`${match[1]}:${match[2]}:${rule}`);
++    }
++  }
++  const actual = analyzeNetwork(files, path.resolve(root)).map(
++    (r) => `${r.file}:${r.line}:${r.rule}`,
++  );
++  assert.deepEqual(actual.toSorted(), expected.toSorted());
++});
+diff --git a/security/opengrep/compile-rules.mjs b/security/opengrep/compile-rules.mjs
+index 7872efa4d32365a8b0c35a432b0542be6307e1d4..dcfcb55adb5b3bd4e89b50fe28a9f28d8c78b89c 100644
+--- a/security/opengrep/compile-rules.mjs
++++ b/security/opengrep/compile-rules.mjs
+@@ -368,6 +368,17 @@ async function findInvalidRuleSpans(superConfigPath) {
+       ],
+       { timeoutMs: 120_000 },
+     );
++    const skippedField = result.stderr
++      ?.split("\n")
++      .find((line) => /skipping unknown field/i.test(line));
++    if (skippedField) {
++      return {
++        invalidLines: new Set(),
++        errorCount: 1,
++        validatorOk: false,
++        validatorError: skippedField.trim(),
++      };
++    }
+     if (!result.stdout || result.stdout.trim() === "") {
+       const tail = (result.stderr || "").trim().slice(-500);
+       return {
+diff --git a/security/opengrep/precise.yml b/security/opengrep/precise.yml
+index 01e3c94df4ff627f99fe63e14575580546cb5c17..cd92675a5ff75e850de395536433ba21a5274bd3 100644
+--- a/security/opengrep/precise.yml
++++ b/security/opengrep/precise.yml
+@@ -686,9 +686,7 @@ rules:
+               $FROM.endsWith($ALLOW) || $ALLOW.endsWith($FROM)
+           - pattern: |
+               $ALLOW.endsWith($FROM) || $FROM.endsWith($ALLOW)
+-    metavariable-comparison:
+-      metavariable: $FROM
+-      comparison: str($FROM) != str($ALLOW)
++      - pattern-not: $SAME.endsWith($SAME) || $SAME.endsWith($SAME)
+     metadata:
+       category: security
+       confidence: high
+@@ -1018,9 +1016,9 @@ rules:
+               if ($LOCAL) {
+                 return { ok: true };
+               }
+-    metavariable-regex:
+-      metavariable: $F
+-      regex: authorize.*
++      - metavariable-regex:
++          metavariable: $F
++          regex: ^authorize
+     metadata:
+       ghsa: GHSA-6MQC-JQH6-X8FC
+       advisory-url: https://github.com/openclaw/openclaw/security/advisories/GHSA-6MQC-JQH6-X8FC
+@@ -3301,35 +3299,16 @@ rules:
+       - bash
+     severity: ERROR
+     message: Passing filenames into git add without a `--` separator can let option-like paths be interpreted as flags. Use `git add -- ...` and avoid piping path text through xargs.
+-    pattern-either:
+-      - patterns:
+-          - pattern: echo "$FILES" | xargs git add
+-      - patterns:
+-          - pattern: printf ... | xargs git add
+-      - patterns:
++    patterns:
++      - pattern-either:
+           - pattern: ... | xargs git add
+-          - metavariable-regex:
+-              metavariable: $...
+-              regex: .*
+-      - patterns:
+           - pattern: git add $FILES
+-      - patterns:
+           - pattern: git add "$FILES"
+-      - patterns:
+           - pattern: git add ${FILES[@]}
+-      - patterns:
+           - pattern: git add "${FILES[@]}"
+-      - patterns:
+           - pattern: git add ${files[@]}
+-      - patterns:
+           - pattern: git add "${files[@]}"
+-    pattern-not-either:
+-      - pattern: git add -- $FILES
+-      - pattern: git add -- "$FILES"
+-      - pattern: git add -- ${FILES[@]}
+-      - pattern: git add -- "${FILES[@]}"
+-      - pattern: git add -- ${files[@]}
+-      - pattern: git add -- "${files[@]}"
++      - pattern-not: git add -- ...
+     metadata:
+       ghsa: GHSA-MMPF-JWF4-H3QV
+       advisory-url: https://github.com/openclaw/openclaw/security/advisories/GHSA-MMPF-JWF4-H3QV
+diff --git a/test/scripts/compile-opengrep-rules.test.ts b/test/scripts/compile-opengrep-rules.test.ts
+index 9df6e866c6e4d8c827310f14c23dae68fe51e586..48057d89bda722ec635029593a54b54e779aa0dd 100644
+--- a/test/scripts/compile-opengrep-rules.test.ts
++++ b/test/scripts/compile-opengrep-rules.test.ts
+@@ -30,7 +30,7 @@ beforeEach(() => {
+   source([rule("target", "new($VALUE)")]);
+   const validator = files.write(
+     "bin/opengrep",
+-    `#!${process.execPath}\nconst fs = require("node:fs");\nconst args = process.argv.slice(2);\nconst input = fs.readFileSync(args[args.indexOf("--config") + 1], "utf8");\nconst invalid = input.includes("invalid-fixture-pattern");\nconsole.log(JSON.stringify({errors: invalid ? [{rule_id: "test-report.target", type: "PatternParseError"}] : []}));\nprocess.exitCode = invalid ? 2 : 0;\n`,
++    `#!${process.execPath}\nconst fs = require("node:fs");\nconst args = process.argv.slice(2);\nconst input = fs.readFileSync(args[args.indexOf("--config") + 1], "utf8");\nconst invalid = input.includes("invalid-fixture-pattern");\nif (input.includes("ignored-fixture-field")) console.error("warning  Skipping unknown field in candidate");\nconsole.log(JSON.stringify({errors: invalid ? [{rule_id: "test-report.target", type: "PatternParseError"}] : []}));\nprocess.exitCode = invalid ? 2 : 0;\n`,
+   );
+   chmodSync(validator, 0o700);
+ });
+@@ -78,6 +78,7 @@ it.each([
+     () => writeSource(stringify({ rules: [{ ...rule("target"), metadata: {} }] })),
+   ],
+   ["invalid-pattern", () => source([rule("target", "invalid-fixture-pattern")])],
++  ["ignored-validator-field", () => source([rule("target", "ignored-fixture-field")])],
+   ["empty", () => writeSource("rules: []\n")],
+   ["conflicting-flags", () => {}],
+ ] as const)("rejects %s without publishing any changes", (scenario, prepare) => {
+diff --git a/test/scripts/run-opengrep.test.ts b/test/scripts/run-opengrep.test.ts
+index 1fe7407eb405939834c55df9cc6b76a1fcc71244..d726ffee6617009ea0b9050a8b828d3f2c853798 100644
+--- a/test/scripts/run-opengrep.test.ts
++++ b/test/scripts/run-opengrep.test.ts
+@@ -499,7 +499,11 @@ describe("OpenGrep GitHub SARIF uploads", () => {
+           path.join(repo, "scripts/opengrep-github-sarif.mjs"),
+           fs.readFileSync("scripts/opengrep-github-sarif.mjs", "utf8"),
+         );
+-        expect(prepare.if).toBe("always() && hashFiles('.opengrep-out/precise.sarif') != ''");
++        expect(prepare.if).toBe(
++          workflowName === "opengrep-precise.yml"
++            ? "${{ !cancelled() && (env.PRIVATE_RUNTIME == 'true' || hashFiles('.opengrep-out/precise.sarif') != '') }}"
++            : "always() && hashFiles('.opengrep-out/precise.sarif') != ''",
++        );
+         const prepared = spawnSync("bash", ["-euo", "pipefail", "-c", prepare.run!], {
+           cwd: repo,
+           encoding: "utf8",
+@@ -520,7 +524,11 @@ describe("OpenGrep GitHub SARIF uploads", () => {
+         ...report,
+         runs: [{ ...report.runs[0], results: retained }, ...report.runs.slice(1)],
+       });
+-      expect(upload.if).toBe("always() && steps.github-sarif.outcome == 'success'");
++      expect(upload.if).toBe(
++        workflowName === "opengrep-precise.yml"
++          ? "always() && steps.github-sarif.outcome == 'success' && env.PRIVATE_RUNTIME != 'true'"
++          : "always() && steps.github-sarif.outcome == 'success'",
++      );
+       expect(artifact.with?.path).toBe(reportPath);
+       expect(artifact.with?.["if-no-files-found"]).toBe("error");
+       expect(fs.readFileSync(path.join(repo, reportPath), "utf8")).toBe(raw);

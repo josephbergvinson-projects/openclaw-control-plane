@@ -1,0 +1,135 @@
+diff --git a/test/codex-source-preserving-memory.native.integration.test.ts b/test/codex-source-preserving-memory.native.integration.test.ts
+index 1e12dfa6a31eaee4f143eb3bc2ae5aa6475ab4ce..2abe4f48fbbf6f318de0792776a469e6bffa7ad3 100644
+--- a/test/codex-source-preserving-memory.native.integration.test.ts
++++ b/test/codex-source-preserving-memory.native.integration.test.ts
+@@ -8,7 +8,7 @@ import path from "node:path";
+ import { Worker } from "node:worker_threads";
+ import { zstdDecompressSync } from "node:zlib";
+ import { list as listTar } from "tar";
+-import { beforeEach, expect, it, vi, type TestContext } from "vitest";
++import { afterEach, beforeEach, describe, expect, it, vi, type TestContext } from "vitest";
+ import { parse as parseYaml } from "yaml";
+ import { loadCodexNativeMemoryCompositionTestFixture } from "../extensions/codex/test-api.js";
+ import { pnpmLockfileDocuments } from "../scripts/lib/pnpm-lockfile-documents.mjs";
+@@ -35,6 +35,7 @@ import { withPluginRuntimeRegistryScope } from "../src/plugins/runtime/gateway-r
+ import { withEnvAsync } from "../src/test-utils/env.js";
+ import { withOpenClawTestState } from "../src/test-utils/openclaw-test-state.js";
+ import { setupCodexAttemptRuntime } from "./helpers/codex-attempt-runtime.js";
++import { createFixtureLifetime } from "./helpers/fixture-lifetime.js";
+ import { makeUserMessage } from "./helpers/user-message.js";
+ 
+ // These are native-package/host compositions. No run-entry, harness, native RPC,
+@@ -740,7 +741,14 @@ async function startLocalResponses(workspace: string) {
+   };
+ }
+ 
+-async function runComposition(kind: "configured-budget" | "local-writer", context: TestContext) {
++type CompositionKind = "configured-budget" | "local-writer";
++
++async function runComposition(
++  kind: CompositionKind,
++  context: TestContext,
++  lifetime: ReturnType<typeof createFixtureLifetime>,
++  enterTest: () => Promise<void>,
++) {
+   const identity = await requireNativePackage();
+   await withOpenClawTestState({ label: `native2-${kind}` }, async (state) => {
+     const codexHome = path.join(state.agentDir(), "codex-home");
+@@ -1049,6 +1057,7 @@ async function runComposition(kind: "configured-budget" | "local-writer", contex
+           thinkLevel: "low",
+           timeoutMs: 45_000,
+         });
++        await enterTest();
+         const result = await runMemoryFlushIfNeeded({
+           cfg,
+           followupRun: followup,
+@@ -1265,32 +1274,75 @@ async function runComposition(kind: "configured-budget" | "local-writer", contex
+         // Restore only after the native clients and scheduler have physically settled.
+         await settle(async () => process.chdir(previousCwd));
+         if (cleanupErrors.length) {
+-          // oxlint-disable-next-line eslint/no-unsafe-finally -- Preserve bodyError before cleanup failures; unsafe native teardown must fail.
+-          throw new AggregateError(
++          const failure = new AggregateError(
+             bodyError ? [bodyError, ...cleanupErrors] : cleanupErrors,
+             "Native composition cleanup/identity failed",
+           );
++          await lifetime.verifyCleanup(() => Promise.reject(failure));
+         }
+       }
+     });
+   });
+ }
+ 
+-beforeEach(setupCodexAttemptRuntime);
+-const nativeTarget = it.runIf(process.platform === "darwin" && process.arch === "arm64");
++const nativeTarget = describe.runIf(process.platform === "darwin" && process.arch === "arm64");
++const phaseTimeout = 120_000;
++let previousCleanup = Promise.resolve();
++
++function nativeCompositionCase(kind: CompositionKind, title: string) {
++  nativeTarget(kind, () => {
++    let run: () => Promise<void>;
++    let finish: (() => Promise<void>) | undefined;
++
++    beforeEach(async (context) => {
++      await previousCleanup;
++      context.signal.throwIfAborted();
++      setupCodexAttemptRuntime(context);
++      const lifetime = createFixtureLifetime();
++      const ready = Promise.withResolvers<void>();
++      const start = Promise.withResolvers<boolean>();
++      const work = lifetime.run(() =>
++        runComposition(kind, context, lifetime, async () => {
++          ready.resolve();
++          if (!(await start.promise)) {
++            throw new Error("Native composition test ended before its operation began");
++          }
++          context.signal.throwIfAborted();
++        }),
++      );
++      // Keep the native clients inside the original operation's finally. Even
++      // on success they must stop before shared runner teardown resets the registry.
++      run = () => {
++        start.resolve(true);
++        return work;
++      };
++      finish = () => {
++        start.resolve(false);
++        return lifetime.cleanup();
++      };
++      void work.catch(ready.reject);
++      await ready.promise;
++    }, phaseTimeout);
++
++    afterEach(async () => {
++      if (finish) {
++        previousCleanup = finish();
++        finish = undefined;
++      }
++      // Vitest can return from a timed-out body or hook before physical cleanup.
++      await previousCleanup;
++    }, phaseTimeout);
++
++    it(title, () => run(), phaseTimeout);
++  });
++}
+ 
+-nativeTarget(
++nativeCompositionCase(
++  "configured-budget",
+   "joins the pinned native package and the configured native model budget through local426/HTTP fallback without upstream inference",
+-  async (context) => {
+-    await runComposition("configured-budget", context);
+-  },
+-  120_000,
+ );
+ 
+-nativeTarget(
++nativeCompositionCase(
++  "local-writer",
+   "keeps one actual native-requested confined write when a later synthetic-provider segment fails",
+-  async (context) => {
+-    await runComposition("local-writer", context);
+-  },
+-  120_000,
+ );

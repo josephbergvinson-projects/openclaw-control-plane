@@ -1,0 +1,913 @@
+diff --git a/extensions/codex/src/app-server/model-catalog.process.test.ts b/extensions/codex/src/app-server/model-catalog.process.test.ts
+index 06400cfef2e4cecde8e3917aab1e655b84dec5e6..f8f3c943828d987c954126d506daf76adce53b71 100644
+--- a/extensions/codex/src/app-server/model-catalog.process.test.ts
++++ b/extensions/codex/src/app-server/model-catalog.process.test.ts
+@@ -15,6 +15,7 @@ import { createCodexAppServerModelCatalog } from "./model-catalog.js";
+ import {
+   clearSharedCodexAppServerClientAndWait,
+   getLeasedSharedCodexAppServerClient,
++  getSharedCodexAppServerClient,
+   releaseLeasedSharedCodexAppServerClient,
+ } from "./shared-client.js";
+ import * as stdioWorker from "./stdio-worker.js";
+@@ -201,10 +202,7 @@ process.stdin.on("end", () => process.exit(0));
+     }
+   });
+ 
+-  it("retires timed-out discovery without interrupting a sibling lease, then reaps the pair", async ({
+-    signal,
+-  }) => {
+-    const bounded = <T>(operation: Promise<T>) => withinTest(operation, signal);
++  async function setup(respondToList: boolean) {
+     const root = dirs.make();
+     const agentDir = path.join(root, "agent");
+     const workspaceDir = path.join(root, "workspace");
+@@ -227,17 +225,25 @@ if (process.argv.includes("--native")) {
+   fs.writeFileSync(path.join(process.env.CODEX_HOME, "native.pid"), String(process.pid));
+   createInterface({ input: process.stdin }).on("line", (line) => {
+       const message = JSON.parse(line);
+-      const results = {
+-        initialize: {
+-          userAgent: "codex-cli/${CODEX_APP_SERVER_VERSION}", codexHome: process.env.CODEX_HOME,
+-        },
+-        "account/read": { account: null, requiresOpenaiAuth: true },
+-        "config/read": { config: {} },
+-      };
+-      if (message.method === "model/list") {
+-        sendReceipt("discovery", "pending");
+-      } else if (message.method in results) {
+-        process.stdout.write(JSON.stringify({ id: message.id, result: results[message.method] }) + "\\n");
++      const reply = (result) => process.stdout.write(JSON.stringify({ id: message.id, result }) + "\\n");
++      if (message.method === "initialize") {
++        reply({ userAgent: "codex-cli/${CODEX_APP_SERVER_VERSION}", codexHome: process.env.CODEX_HOME });
++      } else if (message.method === "account/login/start") {
++        reply({ type: message.params.type });
++      } else if (message.method === "account/read") {
++        reply({ account: ${respondToList} ? { type: "apiKey" } : null, requiresOpenaiAuth: true });
++      } else if (message.method === "model/list") {
++        if (${respondToList}) {
++          reply({ data: [{
++            id: "catalog-fixture", model: "catalog-fixture", displayName: "Fixture", description: "Fixture",
++            hidden: false, isDefault: true, defaultReasoningEffort: "low", multiAgentVersion: "v2",
++            supportedReasoningEfforts: [], inputModalities: ["text"],
++          }], nextCursor: null });
++        } else {
++          sendReceipt("discovery", "pending");
++        }
++      } else if (message.method === "config/read") {
++        reply({ config: {} });
+       }
+   });
+   process.stdin.on("end", () => process.exit(0));
+@@ -271,6 +277,15 @@ if (process.argv.includes("--native")) {
+       },
+     };
+     const catalog = createCodexAppServerModelCatalog("codex");
++    return { agentDir, workspaceDir, config, pluginConfig, children, catalog, receipts };
++  }
++
++  it("retires timed-out discovery without interrupting a sibling lease, then reaps the pair", async ({
++    signal,
++  }) => {
++    const { agentDir, workspaceDir, config, pluginConfig, children, catalog, receipts } =
++      await setup(false);
++    const bounded = <T>(operation: Promise<T>) => withinTest(operation, signal);
+     const leases: Awaited<ReturnType<typeof getLeasedSharedCodexAppServerClient>>[] = [];
+     let settled: Promise<unknown> | undefined;
+     try {
+@@ -336,4 +351,80 @@ if (process.argv.includes("--native")) {
+       await receipts.close();
+     }
+   });
++  it("reaps only superseded model readers across credential rotation and generation retirement", async ({
++    signal,
++  }) => {
++    const { agentDir, workspaceDir, config, pluginConfig, children, catalog, receipts } =
++      await setup(true);
++    const generation = new AbortController();
++    const scope = {
++      agentId: "main",
++      agentDir,
++      workspaceDir,
++      config,
++      retirementSignal: generation.signal,
++    };
++    const load = async (params = scope) => {
++      const rows = await withinTest(catalog.load(params, pluginConfig), signal);
++      expect(rows.entries.map((row) => row.id)).toEqual(["catalog-fixture"]);
++      expect(
++        catalog.read({ ...params, provider: "openai", modelId: "catalog-fixture" }, pluginConfig),
++      ).toEqual({ accountType: "apiKey", authMode: "api_key" });
++    };
++    const rotate = (key: string) =>
++      upsertAuthProfile({
++        agentDir,
++        profileId: "openai:fixture",
++        credential: { provider: "openai", type: "api_key", key },
++      });
++    const nativePid = async () =>
++      Number(await fs.readFile(path.join(agentDir, "codex-home", "native.pid"), "utf8"));
++    const gone = (pid: number) =>
++      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
++    try {
++      rotate("fixture-a");
++      await load();
++      const firstNative = await nativePid();
++      await load();
++      expect(children).toHaveLength(1);
++      rotate("fixture-b");
++      await load();
++      expect(children).toHaveLength(2);
++      const first = children[0]!;
++      await expect
++        .poll(() => first.child.exitCode ?? first.child.signalCode, { timeout: 3000 })
++        .not.toBeNull();
++      await withinTest(first.closed, signal);
++      gone(firstNative);
++
++      const secondNative = await nativePid();
++      const sibling = new AbortController();
++      const siblingScope = { ...scope, config: { ...config }, retirementSignal: sibling.signal };
++      await load(siblingScope);
++      generation.abort();
++      expect(
++        catalog.read({ ...scope, provider: "openai", modelId: "catalog-fixture" }, pluginConfig),
++      ).toBeUndefined();
++      await load(siblingScope);
++      expect(children).toHaveLength(2);
++      sibling.abort();
++      await withinTest(children[1]!.closed, signal);
++      gone(secondNative);
++
++      const current = new AbortController();
++      await load({ ...scope, retirementSignal: current.signal });
++      const prewarmed = await getSharedCodexAppServerClient({ config, agentDir, pluginConfig });
++      expect(children).toHaveLength(3);
++      expect(prewarmed.getTransportPid()).toBe(children[2]!.child.pid);
++      current.abort();
++      await expect(prewarmed.request("config/read", {})).resolves.toEqual({ config: {} });
++    } finally {
++      catalog.dispose();
++      await clearSharedCodexAppServerClientAndWait();
++      await Promise.all(children.map(({ closed }) => closed));
++      await receipts.close();
++      vi.restoreAllMocks();
++      vi.unstubAllEnvs();
++    }
++  });
+ });
+diff --git a/extensions/codex/src/app-server/model-catalog.ts b/extensions/codex/src/app-server/model-catalog.ts
+index c78b7d5c9ae6d30ec233ece1335d343c07a266b3..8a83c6a247f3c03c0c5ddde2d87c133e37c1afd4 100644
+--- a/extensions/codex/src/app-server/model-catalog.ts
++++ b/extensions/codex/src/app-server/model-catalog.ts
+@@ -19,6 +19,7 @@ import { probeCodexNativeAuth } from "./native-auth.js";
+ import type { CodexGetAccountResponse } from "./protocol.js";
+ import { withCodexAppServerJsonClient } from "./request.js";
+ import { isCodexResponsesOAuthCredential } from "./responses-oauth.js";
++import { createCodexCatalogClientOwner } from "./shared-client-lifecycle.js";
+ import {
+   captureSharedCodexAppServerCatalogLifetime,
+   retireSharedCodexAppServerClientIfCurrent,
+@@ -63,21 +64,22 @@ export function createCodexAppServerModelCatalog(runtime: string) {
+     accountType?: "apiKey" | "chatgpt";
+     authMode?: string;
+     isCurrent?: () => boolean;
++    release?: () => void;
+   };
+   const scopes = new WeakMap<AgentHarnessModelCatalogParams["config"], Map<string, Observation>>();
+   const scopeKey = (params: AgentHarnessModelCatalogParams) =>
+     JSON.stringify([params.agentId, params.agentDir, params.workspaceDir]);
+-  let disposed = false;
++  const lifetime = new AbortController();
+   return {
+     dispose() {
+-      disposed = true;
++      lifetime.abort();
+     },
+     read(
+       params: AgentHarnessModelCatalogParams & { provider: string; modelId: string },
+       pluginConfig: unknown,
+     ) {
+       const observation = scopes.get(params.config)?.get(scopeKey(params));
+-      return !disposed &&
++      return !lifetime.signal.aborted &&
+         params.provider === "openai" &&
+         observation !== undefined &&
+         observation.pluginConfig === pluginConfig &&
+@@ -94,7 +96,7 @@ export function createCodexAppServerModelCatalog(runtime: string) {
+       params: AgentHarnessModelCatalogParams,
+       pluginConfig: unknown,
+     ): Promise<{ entries: ModelCatalogEntry[]; outcomes?: ProviderCatalogOutcome[] }> {
+-      if (disposed) {
++      if (lifetime.signal.aborted || params.retirementSignal?.aborted) {
+         return { entries: [] };
+       }
+       let observations = scopes.get(params.config);
+@@ -103,7 +105,17 @@ export function createCodexAppServerModelCatalog(runtime: string) {
+         scopes.set(params.config, observations);
+       }
+       const key = scopeKey(params);
++      const previous = observations.get(key);
+       const observation: Observation = { pluginConfig };
++      // Retain the previous owner through acquisition so a same-identity refresh can reuse it.
++      using _ = {
++        [Symbol.dispose]() {
++          previous?.release?.();
++          if (!observation.isCurrent) {
++            observation.release?.();
++          }
++        },
++      };
+       // Revoke before any await, including failed/disabled refreshes and superseded reads.
+       observations.set(key, observation);
+       const configured = readCodexPluginConfig(pluginConfig);
+@@ -133,15 +145,27 @@ export function createCodexAppServerModelCatalog(runtime: string) {
+       const native = usesNativeHome
+         ? await probeCodexNativeAuth({ pluginConfig: configured })
+         : undefined;
+-      if ((usesNativeHome && !native) || disposed || observations.get(key) !== observation) {
++      const current = () =>
++        !lifetime.signal.aborted &&
++        !params.retirementSignal?.aborted &&
++        observations.get(key) === observation;
++      if ((usesNativeHome && !native) || !current()) {
+         return { entries: [] };
+       }
++      const catalog =
++        ownsLocalProcess && params.retirementSignal
++          ? createCodexCatalogClientOwner(
++              AbortSignal.any([lifetime.signal, params.retirementSignal]),
++            )
++          : undefined;
++      observation.release = catalog?.release;
+       const { start } = options;
+       const timeoutMs = discovery?.timeoutMs ?? DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS;
+       const result = await withCodexAppServerJsonClient(
+         {
+           startOptions: start,
+           pluginConfig: configured,
++          ...(catalog ? { catalogOwner: catalog.owner } : {}),
+           config: params.config,
+           agentDir: params.agentDir,
+           timeoutMs,
+@@ -192,7 +216,7 @@ export function createCodexAppServerModelCatalog(runtime: string) {
+         },
+       );
+       // Publish only after the bounded operation settles; a late timed-out callback cannot publish.
+-      if (disposed || observations.get(key) !== observation || !result.isCurrent()) {
++      if (!current() || !result.isCurrent()) {
+         return { entries: [] };
+       }
+       observation.models = new Set(result.models.map((model) => model.id));
+@@ -202,7 +226,7 @@ export function createCodexAppServerModelCatalog(runtime: string) {
+         ((native?.mode === "oauth" || native?.mode === "token") && result.accountType === "chatgpt")
+           ? result.accountType
+           : undefined;
+-      observation.isCurrent = result.isCurrent;
++      observation.isCurrent = () => !params.retirementSignal?.aborted && result.isCurrent();
+       // A remote ChatGPT account does not distinguish OAuth from caller-supplied tokens.
+       // Carry the local mode only after its account type matches this discovery observation.
+       observation.authMode =
+diff --git a/extensions/codex/src/app-server/request.ts b/extensions/codex/src/app-server/request.ts
+index 65c58b09fa1b40f8818f7ccebd888ea10e975fa2..530ba7c8494dc0d10a792b000599ece2682cc836 100644
+--- a/extensions/codex/src/app-server/request.ts
++++ b/extensions/codex/src/app-server/request.ts
+@@ -133,6 +133,7 @@ export async function requestCodexAppServerClientJson<T = JsonValue | undefined>
+ type CodexAppServerJsonClientOptions = Pick<
+   CodexAppServerClientOptions,
+   | "timeoutMs"
++  | "catalogOwner"
+   | "pluginConfig"
+   | "startOptions"
+   | "authProfileId"
+@@ -390,6 +391,8 @@ export async function withCodexAppServerJsonClient<T>(
+           ? createIsolatedCodexAppServerClient
+           : getLeasedSharedCodexAppServerClient;
+         const acquireOptions = {
++          ...(params.catalogOwner ? { catalogOwner: params.catalogOwner } : {}),
++          ...(params.catalogPreview ? { catalogPreview: true as const } : {}),
+           startOptions: params.startOptions,
+           pluginConfig: params.pluginConfig,
+           timeoutMs: remainingTimeoutMs(),
+diff --git a/extensions/codex/src/app-server/shared-client-lifecycle.ts b/extensions/codex/src/app-server/shared-client-lifecycle.ts
+index 4ff28b2b436d5e6a1f658e95eb221d6943c91d17..5ba04c960b7e02ba69cc3f239364532a6bca6a14 100644
+--- a/extensions/codex/src/app-server/shared-client-lifecycle.ts
++++ b/extensions/codex/src/app-server/shared-client-lifecycle.ts
+@@ -1,4 +1,5 @@
+ /** Client ownership and synchronous retirement, independent of startup/auth execution. */
++import { AsyncLocalStorage } from "node:async_hooks";
+ import { racePromiseWithAbortSignal } from "openclaw/plugin-sdk/time-runtime";
+ import { defineCodexBuildState } from "../build-state.js";
+ import type { CodexAppServerClient } from "./client.js";
+@@ -18,6 +19,8 @@ export type SharedCodexAppServerClientEntry = {
+   closeWhenIdle: boolean;
+   idleTimer?: ReturnType<typeof setTimeout>;
+   hasOwnedThreads?: () => boolean;
++  /** Present only while this local child belongs exclusively to passive catalog walks. */
++  catalogWalks?: number;
+   onStartedClientCallbacks: Set<(client: CodexAppServerClient) => void>;
+ };
+ 
+@@ -26,10 +29,65 @@ export type SharedCodexAppServerClientStartup = {
+   ready: Promise<CodexAppServerClient>;
+ };
+ 
++export type CodexCatalogClientOwner = {
++  entries: Set<SharedCodexAppServerClientEntry>;
++  closed: boolean;
++};
++const getCatalogWalkScope = defineCodexBuildState(
++  "openclaw.codexAppServerCatalogWalk",
++  () => new AsyncLocalStorage<CodexCatalogClientOwner>(),
++);
++
++export function preserveObservedCatalogWalkClients(): void {
++  for (const entry of getCatalogWalkScope().getStore()?.entries ?? []) {
++    entry.catalogWalks = undefined;
++  }
++}
++
++function closeCompletedCatalogWalk(entry: SharedCodexAppServerClientEntry): void {
++  if (entry.catalogWalks === 0 && entry.client && !entry.hasOwnedThreads?.()) {
++    closeSharedClientEntryIfUnclaimed(entry);
++  }
++}
++
++export function createCodexCatalogClientOwner(until?: AbortSignal) {
++  const owner: CodexCatalogClientOwner = { entries: new Set(), closed: false };
++  const release = () => {
++    until?.removeEventListener("abort", release);
++    owner.closed = true;
++    for (const entry of owner.entries) {
++      if (entry.catalogWalks !== undefined) {
++        entry.catalogWalks--;
++        closeCompletedCatalogWalk(entry);
++      }
++    }
++    owner.entries.clear();
++  };
++  if (until?.aborted) {
++    release();
++  } else {
++    until?.addEventListener("abort", release, { once: true });
++  }
++  return { owner, release };
++}
++
++/** Keep one physical process across pages, then release only children owned by these walks. */
++export async function withCodexCatalogNativeWalk<T>(run: () => Promise<T>): Promise<T> {
++  const { owner, release } = createCodexCatalogClientOwner();
++  try {
++    return await getCatalogWalkScope().run(owner, run);
++  } finally {
++    release();
++  }
++}
++
+ export function getOrCreateSharedClientEntry(
+   state: SharedCodexAppServerClientState,
+   key: string,
++  catalogRead = false,
++  catalogOwner?: CodexCatalogClientOwner,
+ ): SharedCodexAppServerClientEntry {
++  const walk = catalogOwner ?? (catalogRead ? getCatalogWalkScope().getStore() : undefined);
+   let entry = state.clients.get(key);
+   if (!entry) {
+     entry = {
+@@ -37,12 +95,20 @@ export function getOrCreateSharedClientEntry(
+       ready: false,
+       activeLeases: 0,
+       anonymousLeases: 0,
++      catalogWalks: walk ? 0 : undefined,
+       pendingAcquires: 0,
+       closeWhenIdle: false,
+       onStartedClientCallbacks: new Set(),
+     };
+     state.clients.set(key, entry);
+   }
++  if (!walk) {
++    // An ordinary acquire (including unleased prewarm) permanently adopts this generation.
++    entry.catalogWalks = undefined;
++  } else if (!walk.closed && entry.catalogWalks !== undefined && !walk.entries.has(entry)) {
++    walk.entries.add(entry);
++    entry.catalogWalks++;
++  }
+   return entry;
+ }
+ 
+@@ -371,6 +437,10 @@ export function retainSharedClientEntry(
+   entry: SharedCodexAppServerClientEntry,
+   counter: "activeLeases" | "pendingAcquires" = "activeLeases",
+ ): () => void {
++  if (counter === "activeLeases") {
++    // Explicit retains belong to a real user of the physical client.
++    entry.catalogWalks = undefined;
++  }
+   let released = false;
+   cancelSharedClientIdleRetirement(entry);
+   entry[counter] += 1;
+@@ -390,4 +460,33 @@ export function releaseSharedClientEntry(
+   entry[counter] -= 1;
+   closeRetiredSharedClientEntryIfIdle(entry);
+   scheduleSharedClientIdleRetirement(entry);
++  closeCompletedCatalogWalk(entry);
++}
++
++/** Captures the physical client lifetime for passive catalog reads. */
++export function captureSharedCodexAppServerCatalogLifetime(
++  client: CodexAppServerClient,
++): () => boolean {
++  const isCurrent = captureSharedClientRegistration(client);
++  const revision = client.getModelCatalogRevision();
++  return () => isCurrent() && client.getModelCatalogRevision() === revision;
++}
++
++/** Registration ends on retirement even when sibling leases keep the process alive. */
++export function captureSharedClientRegistration(client: CodexAppServerClient): () => boolean {
++  const state = getSharedCodexAppServerClientState();
++  const entry = getCurrentSharedClientEntry(client);
++  return () =>
++    entry !== undefined &&
++    state.clients.get(entry.key) === entry &&
++    entry.client === client &&
++    !entry.closeWhenIdle &&
++    !client.getCloseError();
++}
++
++export function retainSharedCodexAppServerClientIfCurrent(
++  client: CodexAppServerClient | undefined,
++): (() => void) | undefined {
++  const entry = getCurrentSharedClientEntry(client);
++  return entry ? retainSharedClientEntry(entry) : undefined;
+ }
+diff --git a/extensions/codex/src/app-server/shared-client-lifetime.test-support.ts b/extensions/codex/src/app-server/shared-client-lifetime.test-support.ts
+index 865f4df5f9dd0f7bec84fc67da2784608cb56ede..cd32314914aa96fb80777b7b71bb2e2dd207823f 100644
+--- a/extensions/codex/src/app-server/shared-client-lifetime.test-support.ts
++++ b/extensions/codex/src/app-server/shared-client-lifetime.test-support.ts
+@@ -13,6 +13,7 @@ import { createCodexTestBindingStore } from "./session-binding.test-helpers.js";
+ import { withCodexSessionDescendantCancellation } from "./session-cancellation.js";
+ import { registerSharedClientAuthRefreshTests } from "./shared-client-auth-refresh.test-support.js";
+ import { waitForCodexAppServerClientExit } from "./shared-client-lifecycle.js";
++import { registerPassiveCatalogLifetimeTests } from "./shared-client-passive-catalog.test-support.js";
+ import {
+   captureCodexAppServerClientLifetime,
+   createIsolatedCodexAppServerClient,
+@@ -40,6 +41,8 @@ export function registerSharedClientLifetimeTests(
+ ) {
+   registerSharedClientAuthRefreshTests();
+ 
++  registerPassiveCatalogLifetimeTests(sendInitializeResult);
++
+   it.each(["shared", "isolated"] as const)(
+     "joins %s transport startup and closes a client returned after the startup deadline",
+     async (kind) => {
+diff --git a/extensions/codex/src/app-server/shared-client-passive-catalog.test-support.ts b/extensions/codex/src/app-server/shared-client-passive-catalog.test-support.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0966472d431c20c143e99a18a1768d5ead10573
+--- /dev/null
++++ b/extensions/codex/src/app-server/shared-client-passive-catalog.test-support.ts
+@@ -0,0 +1,133 @@
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
++import { expect, it, vi } from "vitest";
++import {
++  codexCatalogResidentHomeKey,
++  subscribeCodexCatalogEvents,
++} from "../session-catalog-events.js";
++import { CodexAppServerClient } from "./client.js";
++import type { CodexAppServerStartOptions } from "./config.js";
++import {
++  preserveObservedCatalogWalkClients,
++  withCodexCatalogNativeWalk,
++} from "./shared-client-lifecycle.js";
++import {
++  getLeasedSharedCodexAppServerClient,
++  getSharedCodexAppServerClient,
++  releaseLeasedSharedCodexAppServerClient,
++  retainSharedCodexAppServerClientIfCurrent,
++} from "./shared-client.js";
++import { createClientHarness } from "./test-support.js";
++
++export function registerPassiveCatalogLifetimeTests(
++  sendInitializeResult: (
++    harness: ReturnType<typeof createClientHarness>,
++    userAgent: string,
++  ) => Promise<void>,
++) {
++  it("closes a passive catalog child after all overlapping pages and a late lease release", async () => {
++    const harness = createClientHarness();
++    const start = vi.spyOn(CodexAppServerClient, "start").mockResolvedValue(harness.client);
++    const opts = {
++      catalogPreview: true as const,
++      authProfileId: null,
++      startOptions: {
++        transport: "stdio" as const,
++        command: "codex",
++        args: ["app-server"],
++        headers: {},
++      },
++    };
++    const inner = createDeferred<void>();
++    const started = createDeferred<void>();
++    const overlap = withCodexCatalogNativeWalk(async () => {
++      const client = await getLeasedSharedCodexAppServerClient(opts);
++      releaseLeasedSharedCodexAppServerClient(client);
++      started.resolve();
++      await inner.promise;
++    });
++    await sendInitializeResult(harness, "openclaw/0.151.0 (Linux; test)");
++    await started.promise;
++    const late = await withCodexCatalogNativeWalk(() => getLeasedSharedCodexAppServerClient(opts));
++    expect(late).toBe(harness.client);
++    expect(start).toHaveBeenCalledOnce();
++    inner.resolve();
++    await overlap;
++    expect(late.getCloseError()).toBeUndefined();
++    releaseLeasedSharedCodexAppServerClient(late);
++    expect(late.getCloseError()).toBeDefined();
++  });
++
++  it.each([true, false])(
++    "preserves a passive catalog notification only with a listener (%s)",
++    async (listening) => {
++      const harness = createClientHarness();
++      vi.spyOn(CodexAppServerClient, "start").mockResolvedValue(harness.client);
++      const startOptions: CodexAppServerStartOptions = {
++        transport: "stdio",
++        command: "codex",
++        args: ["app-server"],
++        headers: {},
++        codexHome: "/synthetic/catalog-notification-home",
++      };
++      const received = vi.fn();
++      const stop = listening
++        ? subscribeCodexCatalogEvents(await codexCatalogResidentHomeKey({ startOptions }), received)
++        : undefined;
++      try {
++        const walk = withCodexCatalogNativeWalk(async () => {
++          const client = await getLeasedSharedCodexAppServerClient({
++            startOptions,
++            authProfileId: null,
++            catalogPreview: true,
++          });
++          harness.send({ method: "thread/archived", params: { threadId: "catalog-test-thread" } });
++          releaseLeasedSharedCodexAppServerClient(client);
++        });
++        await sendInitializeResult(harness, "openclaw/0.151.0 (Linux; test)");
++        await walk;
++        expect(received).toHaveBeenCalledTimes(listening ? 1 : 0);
++        expect(harness.client.getCloseError() === undefined).toBe(listening);
++      } finally {
++        stop?.();
++      }
++    },
++  );
++
++  it.each([
++    "unleased prewarm",
++    "explicit retain",
++    "live status",
++    "proxy",
++    "unix",
++    "websocket",
++  ] as const)("preserves %s ownership after a passive catalog walk", async (owner) => {
++    const harness = createClientHarness();
++    vi.spyOn(CodexAppServerClient, "start").mockResolvedValue(harness.client);
++    const startOptions: CodexAppServerStartOptions = {
++      transport: owner === "unix" || owner === "websocket" ? owner : "stdio",
++      command: "codex",
++      args: owner === "proxy" ? ["app-server", "proxy"] : ["app-server"],
++      headers: {},
++      ...(owner === "websocket" ? { url: "ws://127.0.0.1:8123" } : {}),
++      ...(owner === "unix" ? { url: "unix:///tmp/synthetic-codex.sock" } : {}),
++    };
++    const opts = { authProfileId: null, startOptions };
++    const walk = withCodexCatalogNativeWalk(async () => {
++      const client = await getLeasedSharedCodexAppServerClient({ ...opts, catalogPreview: true });
++      if (owner === "unleased prewarm") {
++        expect(await getSharedCodexAppServerClient(opts)).toBe(client);
++      } else if (owner === "explicit retain") {
++        const release = retainSharedCodexAppServerClientIfCurrent(client);
++        expect(release).toBeTypeOf("function");
++        release?.();
++      } else if (owner === "live status") {
++        preserveObservedCatalogWalkClients();
++      }
++      releaseLeasedSharedCodexAppServerClient(client);
++    });
++    await sendInitializeResult(harness, "openclaw/0.151.0 (Linux; test)");
++    await walk;
++    expect(harness.client.getCloseError()).toBeUndefined();
++    expect(await getSharedCodexAppServerClient(opts)).toBe(harness.client);
++  });
++}
+diff --git a/extensions/codex/src/app-server/shared-client.ts b/extensions/codex/src/app-server/shared-client.ts
+index c58ea9e6cf1a73569308362aff63a847407bcd96..66f7fb02cd973ad3d3b5323ad4a01ada48a83148 100644
+--- a/extensions/codex/src/app-server/shared-client.ts
++++ b/extensions/codex/src/app-server/shared-client.ts
+@@ -69,6 +69,7 @@ import {
+   SharedCodexFallbackJoinError,
+   isSharedCodexFallbackJoinError,
+   retainSharedClientEntry,
++  captureSharedClientRegistration,
+   releaseSharedClientEntry,
+   refreshSharedClientIdleRetirement,
+   createCodexAppServerStartupLifetime,
+@@ -79,6 +80,7 @@ import {
+   trackIsolatedCodexAppServerClient,
+   rekeySharedClientEntry,
+   retireSharedCodexAppServerClientIfCurrent,
++  type CodexCatalogClientOwner,
+   type CodexAppServerStartupLifetime,
+   type SharedCodexAppServerClientEntry,
+   type SharedCodexAppServerClientStartup,
+@@ -90,6 +92,11 @@ import {
+ } from "./spawn-identity.js";
+ import { CodexAdoptedThreadActiveError } from "./thread-lifecycle-errors.js";
+ 
++export {
++  captureSharedCodexAppServerCatalogLifetime,
++  captureSharedClientRegistration,
++  retainSharedCodexAppServerClientIfCurrent,
++} from "./shared-client-lifecycle.js";
+ export {
+   clearSharedCodexAppServerClientIfCurrentAndUnclaimed,
+   retireSharedCodexAppServerClientIfCurrent,
+@@ -171,6 +178,8 @@ export function readCodexAppServerClientDesktopGeneration(
+ }
+ 
+ export type CodexAppServerClientOptions = {
++  catalogPreview?: true;
++  catalogOwner?: CodexCatalogClientOwner;
+   startOptions?: CodexAppServerStartOptions;
+   pluginConfig?: CodexPluginConfig;
+   timeoutMs?: number;
+@@ -482,7 +491,14 @@ async function acquireSharedCodexAppServerClient(
+     expectedRuntimeArtifact: options?.expectedRuntimeArtifact,
+   });
+   const key = keyFor(startOptions);
+-  const entry = getOrCreateSharedClientEntry(state, key);
++  const localReader =
++    leased && startOptions.transport === "stdio" && !isCodexAppServerProxyLaunch(startOptions.args);
++  const entry = getOrCreateSharedClientEntry(
++    state,
++    key,
++    localReader && options?.catalogPreview === true,
++    localReader ? options?.catalogOwner : undefined,
++  );
+   entry.closeWhenIdle = false;
+   const releasePendingAcquire = retainSharedClientEntry(entry, "pendingAcquires");
+   const startedCallback = options?.onStartedClient;
+@@ -973,34 +989,6 @@ function detachCurrentSharedClient(
+   return Boolean(entry && getSharedCodexAppServerClientState().clients.delete(entry.key));
+ }
+ 
+-/** Captures the physical client lifetime for passive catalog reads. */
+-export function captureSharedCodexAppServerCatalogLifetime(
+-  client: CodexAppServerClient,
+-): () => boolean {
+-  const isCurrent = captureSharedClientRegistration(client);
+-  const revision = client.getModelCatalogRevision();
+-  return () => isCurrent() && client.getModelCatalogRevision() === revision;
+-}
+-
+-/** Registration ends on retirement even when sibling leases keep the process alive. */
+-export function captureSharedClientRegistration(client: CodexAppServerClient): () => boolean {
+-  const state = getSharedCodexAppServerClientState();
+-  const entry = getCurrentSharedClientEntry(client);
+-  return () =>
+-    entry !== undefined &&
+-    state.clients.get(entry.key) === entry &&
+-    entry.client === client &&
+-    !entry.closeWhenIdle &&
+-    !client.getCloseError();
+-}
+-
+-export function retainSharedCodexAppServerClientIfCurrent(
+-  client: CodexAppServerClient | undefined,
+-): (() => void) | undefined {
+-  const entry = getCurrentSharedClientEntry(client);
+-  return entry ? retainSharedClientEntry(entry) : undefined;
+-}
+-
+ /** Captures physical ownership, independently of unrelated thread and reader leases. */
+ export function captureCodexAppServerClientLifetime(
+   client: CodexAppServerClient,
+diff --git a/extensions/codex/src/session-catalog-cold-native.test.ts b/extensions/codex/src/session-catalog-cold-native.test.ts
+index d1f1c7c4a397e603f33341490be729bab6d5ceef..170a3c9ad5e67dbbb4570174c4c23b603383c968 100644
+--- a/extensions/codex/src/session-catalog-cold-native.test.ts
++++ b/extensions/codex/src/session-catalog-cold-native.test.ts
+@@ -13,6 +13,37 @@ import { commandRpcMocks } from "./session-catalog.test-helpers.js";
+ 
+ const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+ 
++it("resumes a native catalog cursor after the listing process exits", async () => {
++  const root = await fs.realpath(tempDirs.make("openclaw-catalog-native-cursor-"));
++  const fixture = await createNativeCatalogPerformanceFixture(root, { count: 3, previewBytes: 64 });
++  const read = async (cursor?: string) => {
++    const client = await startNativeCatalogPerformanceClient(fixture);
++    try {
++      const page = await client.request("thread/list", {
++        archived: false,
++        limit: 2,
++        modelProviders: [],
++        sortDirection: "desc",
++        sortKey: "recency_at",
++        ...(cursor ? { cursor, useStateDbOnly: true } : {}),
++      });
++      return { page, pid: client.getTransportPid() };
++    } finally {
++      expect((await client.closeAndWait()).exited).toBe(true);
++    }
++  };
++  const first = await read();
++  expect(first.page.data).toHaveLength(2);
++  expect(first.page.nextCursor).toBeTruthy();
++  const next = await read(first.page.nextCursor!);
++  expect(first.pid).toBeDefined();
++  expect(next.pid).toBeDefined();
++  expect(next.pid).not.toBe(first.pid);
++  expect(next.page.data).toHaveLength(1);
++  expect(next.page.nextCursor).toBeNull();
++  expect(new Set([...first.page.data, ...next.page.data].map((thread) => thread.id)).size).toBe(3);
++});
++
+ it("hydrates 490 cold native rollouts and restores them without native reads", async () => {
+   const root = await fs.realpath(tempDirs.make("openclaw-cold-native-490-"));
+   const fixture = await createNativeCatalogPerformanceFixture(root, {
+diff --git a/extensions/codex/src/session-catalog-control.ts b/extensions/codex/src/session-catalog-control.ts
+index 499785cca96c82a51c52b1528210efd9463dfd0d..8d955293f4f6acf86348e8d5463aaa002e0c282a 100644
+--- a/extensions/codex/src/session-catalog-control.ts
++++ b/extensions/codex/src/session-catalog-control.ts
+@@ -21,6 +21,7 @@ import { CodexCatalogResponseTooLargeError } from "./app-server/rpc-error.js";
+ import {
+   getSharedCodexAppServerClientState,
+   hasActiveSharedCodexAppServerWork,
++  preserveObservedCatalogWalkClients,
+ } from "./app-server/shared-client-lifecycle.js";
+ import {
+   startCodexCatalogPageDiagnostics,
+@@ -400,6 +401,12 @@ export function createCodexSessionCatalogControl(params: {
+               }
+             }
+             foreground?.assertActive();
++            // A loaded thread can make this connection the only witness of its current status.
++            if (
++              response.data.some((thread) => thread.status && thread.status.type !== "notLoaded")
++            ) {
++              preserveObservedCatalogWalkClients();
++            }
+             const bounded = { ...response, data: response.data.slice(0, remainingRows) };
+             const projection = {
+               localSessionsRoot: root,
+diff --git a/extensions/codex/src/session-catalog-events.ts b/extensions/codex/src/session-catalog-events.ts
+index a09c4410980b6872e3ef9c1eb7c7d889e6d67775..1b0f1ca65d17669677d3e8ef6e9e80ecec81f4a5 100644
+--- a/extensions/codex/src/session-catalog-events.ts
++++ b/extensions/codex/src/session-catalog-events.ts
+@@ -9,6 +9,7 @@ import type { CodexAppServerStartOptions } from "./app-server/config-contracts.j
+ import { inferCodexAppServerConnectionClass } from "./app-server/config-security.js";
+ import { buildCodexAppServerConnectionFingerprint } from "./app-server/plugin-app-cache-key.js";
+ import type { CodexServerNotification, CodexThread } from "./app-server/protocol.js";
++import { getCurrentSharedClientEntry } from "./app-server/shared-client-lifecycle.js";
+ import { defineCodexBuildState } from "./build-state.js";
+ import { codexCatalogHomeIdFromCanonicalPath } from "./session-catalog-home-id.js";
+ import { projectCodexCatalogNativeThread } from "./session-catalog-native-projection.js";
+@@ -164,7 +165,16 @@ export function observeCodexCatalogClient(
+       if (!CATALOG_NOTIFICATION_METHODS.has(event.method)) {
+         return;
+       }
+-      for (const listener of state.listeners.get(homeKey) ?? []) {
++      const listeners = state.listeners.get(homeKey);
++      if (!listeners?.size) {
++        return;
++      }
++      // A live source can own settings, status or a queued metadata read beyond the list walk.
++      const shared = getCurrentSharedClientEntry(client);
++      if (shared) {
++        shared.catalogWalks = undefined;
++      }
++      for (const listener of listeners) {
+         listener.notify(event, readThread, source);
+       }
+     });
+diff --git a/extensions/codex/src/session-catalog-index.ts b/extensions/codex/src/session-catalog-index.ts
+index 634972700bf0145071698e1b4472269266d38c44..35e58857c4b6e752f8a19577a4ed83e64a2e094f 100644
+--- a/extensions/codex/src/session-catalog-index.ts
++++ b/extensions/codex/src/session-catalog-index.ts
+@@ -5,6 +5,7 @@ import { coerceErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+ import { sanitizeTerminalText } from "openclaw/plugin-sdk/text-chunking";
+ import type { CodexThread } from "./app-server/protocol.js";
+ import { CodexCatalogResponseTooLargeError } from "./app-server/rpc-error.js";
++import { withCodexCatalogNativeWalk } from "./app-server/shared-client-lifecycle.js";
+ import {
+   findCodexAppServerSpawnError,
+   reportCodexCatalogSpawnFailure,
+@@ -483,7 +484,7 @@ export class CodexCatalogIndex {
+ 
+   private hydrate(useStateDbOnly = false, incremental = false): Promise<void> {
+     const run = () => this.hydratePages(useStateDbOnly, incremental);
+-    return this.options.runNativeWalk?.(run) ?? run();
++    return withCodexCatalogNativeWalk(() => this.options.runNativeWalk?.(run) ?? run());
+   }
+ 
+   private async hydratePages(useStateDbOnly: boolean, incremental: boolean): Promise<void> {
+diff --git a/extensions/codex/src/session-catalog-list-request.ts b/extensions/codex/src/session-catalog-list-request.ts
+index 312c82878bd64f63e292e39f877aec794e805b7e..fcbfd24398fc4801497d8c18a7f48d7a34b2464d 100644
+--- a/extensions/codex/src/session-catalog-list-request.ts
++++ b/extensions/codex/src/session-catalog-list-request.ts
+@@ -1,4 +1,5 @@
+ import { AsyncLocalStorage } from "node:async_hooks";
++import { withCodexCatalogNativeWalk } from "./app-server/shared-client-lifecycle.js";
+ import {
+   CodexCatalogLoadingError,
+   withCodexCatalogLoadingTimeout,
+@@ -165,7 +166,7 @@ export async function withCodexCatalogListRequest<T>(
+   }
+   const scope = new CodexCatalogListRequest();
+   try {
+-    const result = await scope.run(() => run(scope));
++    const result = await withCodexCatalogNativeWalk(() => scope.run(() => run(scope)));
+     scope.resolved();
+     return result;
+   } catch (error) {
+diff --git a/src/agents/harness/model-catalog.test.ts b/src/agents/harness/model-catalog.test.ts
+index e1eaa9fe39d29ccd3cacd499316e752f1340a26c..d701d08c309ca576131f4d168ca99bd688b603c6 100644
+--- a/src/agents/harness/model-catalog.test.ts
++++ b/src/agents/harness/model-catalog.test.ts
+@@ -168,15 +168,21 @@ describe("agent harness model catalog", () => {
+     const registry = catalogRegistry({ "native-one": successfulLoad, "native-two": failedLoad });
+     const onError = vi.fn();
+     const onDiscoveryCompleted = vi.fn();
++    const generation = new AbortController();
+     const result = await augmentPreparedModelCatalogWithAgentHarness({
++      retirementSignal: generation.signal,
+       input: pickerInput(config),
+       snapshot: initial,
+       pluginRegistry: registry,
+       onError,
+       onDiscoveryCompleted,
+     });
+-    expect(successfulLoad).toHaveBeenCalledOnce();
+-    expect(failedLoad).toHaveBeenCalledOnce();
++    expect(successfulLoad).toHaveBeenCalledExactlyOnceWith(
++      expect.objectContaining({ retirementSignal: generation.signal }),
++    );
++    expect(failedLoad).toHaveBeenCalledExactlyOnceWith(
++      expect.objectContaining({ retirementSignal: generation.signal }),
++    );
+     expect([result.entries, result.routeVariants]).toEqual([[observed], [observed]]);
+     expect(onError).toHaveBeenCalledExactlyOnceWith(failure, ["fixture"]);
+     expect(onDiscoveryCompleted).toHaveBeenCalledExactlyOnceWith([observed]);
+diff --git a/src/agents/harness/model-catalog.ts b/src/agents/harness/model-catalog.ts
+index d183bef69bed69a9dc8a1ee699f37bb5374e4722..f4a779a70a720718357fabc03a54841638f241eb 100644
+--- a/src/agents/harness/model-catalog.ts
++++ b/src/agents/harness/model-catalog.ts
+@@ -79,6 +79,7 @@ export async function augmentModelCatalogWithAgentHarness(params: {
+   includePickerRuntimes?: boolean;
+   pluginRegistry?: PluginRegistry | null;
+   observationConfig?: OpenClawConfig;
++  retirementSignal?: AbortSignal;
+   includesProvider?: (provider: string) => boolean;
+   normalizeProvider?: (provider: string) => string;
+   onDiscoveryStarted?: (provider: string) => void;
+@@ -210,6 +211,7 @@ export async function augmentModelCatalogWithAgentHarness(params: {
+         agentDir: params.agentDir,
+         workspaceDir: params.workspaceDir,
+         configuredModelRefs,
++        ...(params.retirementSignal ? { retirementSignal: params.retirementSignal } : {}),
+       });
+       // v2026.9.5 plugins return plain rows; structured results also own discovery outcomes.
+       if (isCatalogRowList(loaded)) {
+@@ -393,6 +395,7 @@ export function isPreparedNativeModelCatalogReady(params: {
+ 
+ export function augmentPreparedModelCatalogWithAgentHarness(params: {
+   input: PreparedModelRuntimeInput;
++  retirementSignal?: AbortSignal;
+   nativeSelection?: PreparedNativeModelSelection;
+   snapshot: ModelCatalogSnapshot;
+   preparedSnapshot?: ModelCatalogSnapshot;
+diff --git a/src/agents/harness/types.ts b/src/agents/harness/types.ts
+index e7b1775f6b52980536dce05ea41e8e27b89942a7..b4dbcac01465e381f9dadffcf4b5a0a087e219df 100644
+--- a/src/agents/harness/types.ts
++++ b/src/agents/harness/types.ts
+@@ -482,6 +482,8 @@ export type AgentHarnessModelCatalogParams = {
+   agentDir: string;
+   workspaceDir: string;
+   configuredModelRefs?: readonly ModelRef[];
++  /** Ends passive observations owned by this prepared catalog generation. */
++  retirementSignal?: AbortSignal;
+ };
+ 
+ export type AgentHarnessModelCatalogResult =
+diff --git a/src/agents/prepared-model-runtime.catalog-access.ts b/src/agents/prepared-model-runtime.catalog-access.ts
+index 489655937d968eb3232fe93b34310a6b7963b05e..8d311e5504c1beff4009a0b6c13c08501ed033ec 100644
+--- a/src/agents/prepared-model-runtime.catalog-access.ts
++++ b/src/agents/prepared-model-runtime.catalog-access.ts
+@@ -400,6 +400,8 @@ export function createPersistentModelCatalogAccess(
+       const rawCatalog = await augmentPreparedModelCatalogWithAgentHarness({
+         input,
+         nativeSelection: selection,
++        // A borrowed turn owns its admitted snapshot independently of publication retirement.
++        retirementSignal: borrowed ? undefined : params.retirementSignal,
+         snapshot: params.isCurrent()
+           ? (published.inventory?.catalog ?? params.catalogFacts.modelCatalog)
+           : readCatalog(),

@@ -1,0 +1,290 @@
+diff --git a/src/gateway/server-methods.ts b/src/gateway/server-methods.ts
+index 1d1a0039838b85408d701bb83b986d04fd2a8ea5..5fa62ffb5c8138be6ad1d5b7496216d37cc31e7f 100644
+--- a/src/gateway/server-methods.ts
++++ b/src/gateway/server-methods.ts
+@@ -542,6 +542,7 @@ export async function handleGatewayRequest(
+               sessionMutationAuthorization,
+               withSessionTurnAuthority,
+               markSessionSubscribePhase: subscribeDiagnostics?.mark,
++              applyPrSubscription: opts.applyPrSubscription,
+               diffTiming,
+               ...(authorization.sessionAccessAuthority
+                 ? { sessionAccessAuthority: authorization.sessionAccessAuthority }
+diff --git a/src/gateway/server-methods/control-ui.ts b/src/gateway/server-methods/control-ui.ts
+index 789288cd2f96e583675dd53f2b599a16c5f6bbb2..0b9bc35bc4c40a6da4ce7f799d3de36625bda50a 100644
+--- a/src/gateway/server-methods/control-ui.ts
++++ b/src/gateway/server-methods/control-ui.ts
+@@ -564,7 +564,13 @@ export const controlUiHandlers: GatewayRequestHandlers = {
+       preparedSession?.release();
+     }
+   },
+-  "controlUi.sessionPullRequests.subscribe": ({ params, client, context, respond }) => {
++  "controlUi.sessionPullRequests.subscribe": ({
++    params,
++    client,
++    context,
++    respond,
++    applyPrSubscription,
++  }) => {
+     const parsed = parseControlUiSessionPullRequestsSubscribeParams(params);
+     if (!parsed) {
+       respondError(
+@@ -584,23 +590,23 @@ export const controlUiHandlers: GatewayRequestHandlers = {
+       );
+       return;
+     }
+-    // The owner records the replace-set now; preparation and guarded updates settle later.
+-    void subscriptions
+-      .replace(
+-        connId,
+-        parsed.sessionKeys,
+-        parsed.refreshSessionKeys.length > 0 ? new Set(parsed.refreshSessionKeys) : undefined,
+-        parsed.passiveSessionKeys ? new Set(parsed.passiveSessionKeys) : undefined,
+-      )
+-      .catch((error: unknown) => {
+-        context.logGateway.warn(
+-          `Failed to prepare Control UI pull request subscriptions; retry the subscription: ${String(error)}`,
+-        );
+-      });
+-    respond(
+-      true,
+-      { subscribed: parsed.sessionKeys.length > 0 || Boolean(parsed.passiveSessionKeys?.length) },
+-      undefined,
+-    );
++    const replace = () => {
++      // The owner records the replace-set now; preparation and guarded updates settle later.
++      void subscriptions
++        .replace(
++          connId,
++          parsed.sessionKeys,
++          parsed.refreshSessionKeys.length > 0 ? new Set(parsed.refreshSessionKeys) : undefined,
++          parsed.passiveSessionKeys ? new Set(parsed.passiveSessionKeys) : undefined,
++        )
++        .catch((error: unknown) => {
++          context.logGateway.warn(
++            `Failed to prepare Control UI pull request subscriptions; retry the subscription: ${String(error)}`,
++          );
++        });
++      return parsed.sessionKeys.length > 0 || Boolean(parsed.passiveSessionKeys?.length);
++    };
++    const subscribed = applyPrSubscription ? applyPrSubscription(replace) : replace();
++    respond(true, { subscribed }, undefined);
+   },
+ };
+diff --git a/src/gateway/server-methods/shared-types.ts b/src/gateway/server-methods/shared-types.ts
+index ccc6bee82bd3f40a63d8b49d7b20b53ec1efebcb..50cd2a55827e14103f270b5c6c4b26652408f882 100644
+--- a/src/gateway/server-methods/shared-types.ts
++++ b/src/gateway/server-methods/shared-types.ts
+@@ -476,6 +476,8 @@ export type GatewayRequestContext = GatewayKernelContext &
+ 
+ /** Full dispatch context for raw request frames before params are normalized. */
+ export type GatewayRequestOptions = {
++  /** Apply this connection's validated PR watch sets in frame order. Return the latest membership. */
++  applyPrSubscription?: (replace: () => boolean) => boolean;
+   /** Transport can forward trusted worker JSON without materializing it. */
+   acceptsSerializedJson?: boolean;
+   /** Transport can reuse worker-produced raw deflate with the default 15-bit window. */
+diff --git a/src/gateway/server/ws-connection/authenticated-request-dispatch.pr-subscription-order.test.ts b/src/gateway/server/ws-connection/authenticated-request-dispatch.pr-subscription-order.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b7ed426f76a8299047b69427aa74722b1c2b257
+--- /dev/null
++++ b/src/gateway/server/ws-connection/authenticated-request-dispatch.pr-subscription-order.test.ts
+@@ -0,0 +1,153 @@
++import { describe, expect, it, vi } from "vitest";
++import { createDeferredCore } from "../../../shared/deferred.js";
++import { controlUiHandlers } from "../../server-methods/control-ui.js";
++import {
++  createDispatchTestHarness,
++  createOperatorWsClient,
++  requestFrame,
++} from "./authenticated-request-dispatch.test-support.js";
++
++const method = "controlUi.sessionPullRequests.subscribe";
++const parent = "agent:main:parent";
++const selected = "agent:main:selected";
++const addParent = { sessionKeys: [selected], passiveSessionKeys: [parent] };
++const clear = { sessionKeys: [] as string[] };
++
++describe("Control UI task PR watch sets in socket receipt order", () => {
++  function connection(connId: string) {
++    const entered = createDeferredCore();
++    const release = createDeferredCore();
++    let watched: string[] = [];
++    const replace = vi.fn(
++      async (
++        _connId: string,
++        sessionKeys: string[],
++        _refresh?: Set<string>,
++        passive?: Set<string>,
++      ) => {
++        watched = [...sessionKeys, ...(passive ?? [])];
++      },
++    );
++    const harness = createDispatchTestHarness({
++      connId,
++      buildRequestContext: () => ({
++        getRuntimeConfig: () => ({}),
++        controlUiSessionPullRequests: { replace },
++      }),
++      extraHandlers: {
++        [method]: async (options) => {
++          // The incident's older request reached its handler after the newer request.
++          if (options.req.id === "older") {
++            entered.resolve();
++            await release.promise;
++          }
++          await controlUiHandlers[method]!(options);
++        },
++      },
++    });
++    const client = createOperatorWsClient({ connId });
++    const send = (id: string, params: unknown, caller = client) =>
++      harness.dispatcher.dispatch(requestFrame(id, method, params), caller);
++    return { ...harness, entered, release, replace, send, watched: () => watched };
++  }
++
++  it.each([
++    { name: "addition", older: clear, newer: addParent, subscribed: true },
++    { name: "removal", older: addParent, newer: clear, subscribed: false },
++  ])("preserves a newer $name after an older handler resumes", async (scenario) => {
++    const h = connection("first-socket");
++    const older = h.send("older", scenario.older);
++    try {
++      await Promise.race([h.entered.promise, older]);
++      await h.send("newer", scenario.newer);
++      expect(await h.awaitResponseFrame("newer")).toMatchObject({
++        ok: true,
++        payload: { subscribed: scenario.subscribed },
++      });
++    } finally {
++      h.release.resolve();
++      await older;
++    }
++    expect(h.watched()).toEqual(scenario.subscribed ? [selected, parent] : []);
++    expect(await h.awaitResponseFrame("older")).toMatchObject({
++      ok: true,
++      payload: { subscribed: scenario.subscribed },
++    });
++    expect(h.replace).toHaveBeenCalledTimes(1);
++    expect(h.replace).toHaveBeenCalledWith(
++      "first-socket",
++      scenario.newer.sessionKeys,
++      undefined,
++      scenario.subscribed ? new Set([parent]) : undefined,
++    );
++  });
++
++  it("keeps an earlier valid set when a newer request fails validation", async () => {
++    const h = connection("validation-socket");
++    const older = h.send("older", addParent);
++    try {
++      await Promise.race([h.entered.promise, older]);
++      await h.send("invalid", { sessionKeys: 1 });
++      expect(await h.awaitResponseFrame("invalid")).toMatchObject({ ok: false });
++      expect(h.replace).not.toHaveBeenCalled();
++    } finally {
++      h.release.resolve();
++      await older;
++    }
++    expect(await h.awaitResponseFrame("older")).toMatchObject({
++      ok: true,
++      payload: { subscribed: true },
++    });
++    expect(h.replace).toHaveBeenCalledTimes(1);
++  });
++
++  it("checks an older invalid request after a newer watch set has applied", async () => {
++    const h = connection("stale-validation-socket");
++    const older = h.send("older", { sessionKeys: 1 });
++    try {
++      await Promise.race([h.entered.promise, older]);
++      await h.send("newer", addParent);
++      expect(await h.awaitResponseFrame("newer")).toMatchObject({
++        ok: true,
++        payload: { subscribed: true },
++      });
++    } finally {
++      h.release.resolve();
++      await older;
++    }
++    expect(await h.awaitResponseFrame("older")).toMatchObject({
++      ok: false,
++      error: { code: "INVALID_REQUEST" },
++    });
++    expect(h.replace).toHaveBeenCalledTimes(1);
++  });
++
++  it("preserves the last authorized set when a caller lacks the read scope", async () => {
++    const connId = "limited-socket";
++    const h = connection(connId);
++    await h.send("initial", addParent);
++    const limited = createOperatorWsClient({ connId, scopes: [] });
++    await h.send("denied", clear, limited);
++    expect(await h.awaitResponseFrame("denied")).toMatchObject({ ok: false });
++    expect(h.watched()).toEqual([selected, parent]);
++    expect(h.replace).toHaveBeenCalledTimes(1);
++  });
++
++  it("starts a fresh watch history for a reconnected socket", async () => {
++    const first = connection("disconnected-socket");
++    await first.send("initial", addParent);
++    await first.send("remove", clear);
++    const second = connection("reconnected-socket");
++    await second.send("initial", addParent);
++    expect(await second.awaitResponseFrame("initial")).toMatchObject({
++      ok: true,
++      payload: { subscribed: true },
++    });
++    expect(second.replace).toHaveBeenCalledWith(
++      "reconnected-socket",
++      [selected],
++      undefined,
++      new Set([parent]),
++    );
++  });
++});
+diff --git a/src/gateway/server/ws-connection/authenticated-request-dispatch.ts b/src/gateway/server/ws-connection/authenticated-request-dispatch.ts
+index 02b93affcd0972118786910c7b9273c847c727ee..c0486c1fcdd6fa72491f75dbedea8229e75a4587 100644
+--- a/src/gateway/server/ws-connection/authenticated-request-dispatch.ts
++++ b/src/gateway/server/ws-connection/authenticated-request-dispatch.ts
+@@ -89,6 +89,20 @@ export function createGatewayAuthenticatedRequestDispatcher(params: {
+     setCloseCause,
+     logGateway,
+   } = params.handler;
++  let receivedPrSubscription = 0;
++  let appliedPrSubscription = 0;
++  let subscribedToPrs = false;
++  const reservePrSubscription = () => {
++    const order = ++receivedPrSubscription;
++    return (replace: () => boolean) => {
++      if (order > appliedPrSubscription) {
++        subscribedToPrs = replace();
++        appliedPrSubscription = order;
++      }
++      return subscribedToPrs;
++    };
++  };
++
+   let unauthorizedRoleFailures = 0;
+   let deviceCredentialMutationBarrier: Promise<void> | undefined;
+ 
+@@ -138,6 +152,11 @@ export function createGatewayAuthenticatedRequestDispatcher(params: {
+       return;
+     }
+     const req = parsed;
++    // A later watch set can reach its authorized handler before an earlier frame.
++    const applyPrSubscription =
++      req.method === "controlUi.sessionPullRequests.subscribe"
++        ? reservePrSubscription()
++        : undefined;
+     const context = buildRequestContext();
+     const sourceContext = context.resolveGatewayContext?.() ?? context;
+     let committedAuthPolicy = client.authPolicy;
+@@ -602,6 +621,7 @@ export function createGatewayAuthenticatedRequestDispatcher(params: {
+                   req,
+                   respond: respondWithAuthority,
+                   acceptsSerializedJson: true,
++                  applyPrSubscription,
+                   acceptsDeflatedSegments: params.handler.socket.acceptsDeflatedSegments,
+                   client,
+                   isWebchatConnect: params.isWebchatConnect,
