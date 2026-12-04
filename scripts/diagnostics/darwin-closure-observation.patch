@@ -1,5 +1,5 @@
 diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
-index 5f4d4a17fb89..a5c9cd95c94d 100644
+index 5f4d4a17fb89..8a7dbe222826 100644
 --- a/scripts/lib/managed-darwin-session.mts
 +++ b/scripts/lib/managed-darwin-session.mts
 @@ -234,11 +234,11 @@ function runObservation(
@@ -18,7 +18,7 @@ index 5f4d4a17fb89..a5c9cd95c94d 100644
    }
    // Apple's /usr/bin/python3 is a developer-tools launcher. Resolve it before
    // spawning the managed child so cold tool selection cannot consume its
-@@ -252,7 +252,13 @@ function resolveSystemSessionReader(): SessionReader {
+@@ -252,13 +252,23 @@ function resolveSystemSessionReader(): SessionReader {
    if (!isAbsolute(python) || /[\r\n\0]/u.test(python)) {
      throw new Error("System Python did not return its interpreter path");
    }
@@ -28,12 +28,24 @@ index 5f4d4a17fb89..a5c9cd95c94d 100644
 +}
 +
 +function resolveSystemSessionReader(): SessionReader {
-+  const python = systemPython();
++  const ruby = systemRuby();
++  const executable = ruby ?? systemPython();
++  const args = ruby
++    ? [...rubyOptions, rubyReadSessionIds]
++    : ["-I", "-S", "-B", "-c", readSessionIdsProgram];
 +  return (pids, timeoutMs) => {
      if (pids.length === 0) {
        return [];
      }
-@@ -273,12 +279,59 @@ function resolveSystemSessionReader(): SessionReader {
+     const text = runObservation(
+-      python,
+-      ["-I", "-S", "-B", "-c", readSessionIdsProgram],
++      executable,
++      args,
+       timeoutMs,
+       pids.length * 12 + 4096,
+       pids.join(" "),
+@@ -273,12 +283,79 @@ function resolveSystemSessionReader(): SessionReader {
      }
      return lines.map(Number);
    };
@@ -43,42 +55,62 @@ index 5f4d4a17fb89..a5c9cd95c94d 100644
 -// proc-safe omits PIDs proven gone while it collects their rows. Preserve the
 -// OS enumeration first so a disappearing parent forces another scan before
 -// an empty session can release admission. Exclude only this short-lived ps.
-+// Start the observer before ps. The POSIX lookups then follow the same complete
-+// census without an interpreter launch between the two observations.
-+const listProcessSessionsProgram = `import os, subprocess, sys
-+with subprocess.Popen(["/bin/ps", "-axo", "pid="], stdout=subprocess.PIPE) as ps:
-+    data = ps.stdout.read(1024 * 1024 + 1)
-+    ps.stdout.close()
-+    if ps.wait() != 0 or len(data) > 1024 * 1024 or not data.strip():
-+        raise ValueError("Incomplete PID enumeration")
-+seen = set()
-+for row in data.splitlines():
-+    digits = row.strip()
-+    if not digits.isdigit() or len(digits) > 10 or (len(digits) > 1 and digits.startswith(b"0")):
-+        raise ValueError("Invalid Darwin PID")
-+    pid = int(digits)
-+    if pid > 0x7fffffff or pid in seen:
-+        raise ValueError("Inconsistent Darwin PID")
-+    seen.add(pid)
-+    if pid <= 1 or pid == ps.pid:
-+        continue
-+    try:
-+        sid = os.getsid(pid)
-+    except ProcessLookupError:
-+        sid = 0
-+    print(pid, sid)
-+if os.getpid() not in seen or ps.pid not in seen:
-+    raise ValueError("Incomplete PID enumeration")`;
++// Stock macOS Ruby exposes the POSIX read directly and launches without loading
++// gems. Keep the existing Python reader on hosts without the system Ruby.
++const rubyOptions = ["--disable-gems", "--disable-did_you_mean", "-e"];
++const rubyGetSid = `def session_id(pid)
++  Process.getsid(pid)
++rescue Errno::ESRCH
++  0
++end`;
++const rubyReadSessionIds = `${rubyGetSid}
++STDIN.read.split.each { |word| puts session_id(Integer(word, 10)) }`;
++const rubyProcessSessions = `${rubyGetSid}
++ps_pid = nil
++data = IO.popen(["/bin/ps", "-axo", "pid="], "rb") do |pipe|
++  ps_pid = pipe.pid
++  pipe.read(1024 * 1024 + 1)
++end
++abort "Incomplete PID enumeration" unless $?.success? && data && data.bytesize <= 1024 * 1024
++seen = {}
++data.each_line do |row|
++  digits = row.strip
++  abort "Invalid Darwin PID" unless /\\A(0|[1-9][0-9]{0,9})\\z/.match?(digits)
++  pid = digits.to_i
++  abort "Inconsistent Darwin PID" if pid > 0x7fffffff || seen[pid]
++  seen[pid] = true
++  puts "#{pid} #{session_id(pid)}" if pid > 1 && pid != ps_pid
++end
++abort "Incomplete PID enumeration" unless seen[Process.pid] && seen[ps_pid]`;
 +
-+function listProcessSessions(timeoutMs: number) {
-+  const { stdout } = runObservation(
-+    systemPython(),
-+    ["-I", "-S", "-B", "-c", listProcessSessionsProgram],
++let rubyPath: string | null | undefined;
++function systemRuby(): string | null {
++  if (rubyPath !== undefined) {
++    return rubyPath;
++  }
++  try {
++    const ruby = runObservation(
++      "/usr/bin/ruby",
++      [...rubyOptions, 'require "rbconfig"; print RbConfig.ruby if Process.respond_to?(:getsid)'],
++      10_000,
++      4096,
++    ).stdout.trim();
++    rubyPath = isAbsolute(ruby) && !/[\r\n\0]/u.test(ruby) ? ruby : null;
++  } catch {
++    rubyPath = null;
++  }
++  return rubyPath;
++}
++
++function listProcessSessions(ruby: string, timeoutMs: number) {
++  const { stdout, stderr } = runObservation(
++    ruby,
++    [...rubyOptions, rubyProcessSessions],
 +    timeoutMs,
 +    2 * 1024 * 1024,
 +  );
 +  const lines = stdout.split("\n");
-+  if (lines.pop() !== "" || !lines.length) {
++  if (stderr.trim() || lines.pop() !== "" || !lines.length) {
 +    throw new Error("Incomplete Darwin session census");
 +  }
 +  const pids: number[] = [];
@@ -97,7 +129,7 @@ index 5f4d4a17fb89..a5c9cd95c94d 100644
  function listProcessIds(timeoutMs: number): number[] {
    const ps = runObservation("/bin/ps", ["-axo", "pid="], timeoutMs, 1024 * 1024);
    const pids: number[] = [];
-@@ -310,6 +363,11 @@ function timeRemaining(deadlineAt: number) {
+@@ -310,6 +387,11 @@ function timeRemaining(deadlineAt: number) {
    return Math.min(remaining, MAX_QUERY_MS);
  }
  
@@ -109,14 +141,15 @@ index 5f4d4a17fb89..a5c9cd95c94d 100644
  function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
    const birth = row.identity;
    const group = row.processGroupId;
-@@ -341,7 +399,14 @@ function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
+@@ -341,7 +423,15 @@ function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
  
  export function createDarwinProcessApi(source: DarwinObservationSource): DarwinProcessApi {
    const querySessions = source.readSessionIds ?? resolveSystemSessionReader();
 -  const listPids = source.listProcessIds ?? listProcessIds;
 +  const listSessions = (deadline: number) => {
-+    if (!source.listProcessIds && !source.readSessionIds) {
-+      return listProcessSessions(timeRemaining(deadline));
++    const ruby = !source.listProcessIds && !source.readSessionIds ? systemRuby() : null;
++    if (ruby) {
++      return listProcessSessions(ruby, timeRemaining(deadline));
 +    }
 +    const pids = (source.listProcessIds ?? listProcessIds)(timeRemaining(deadline));
 +    const sessions = querySessions(pids, timeRemaining(deadline));
@@ -125,7 +158,7 @@ index 5f4d4a17fb89..a5c9cd95c94d 100644
    const terminalBirths = new Map<number, DarwinTerminalIdentity>();
    const read = (pid: number, deadlineAt: number) => {
      const rows = source.listProcesses({ pids: [pid], timeoutMs: timeRemaining(deadlineAt) });
-@@ -356,13 +421,12 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+@@ -356,13 +446,12 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
      vanished: Set<number>,
    ): number[] | undefined => {
      const previousTerminals = new Map(terminalBirths);
@@ -140,7 +173,7 @@ index 5f4d4a17fb89..a5c9cd95c94d 100644
      if (
        before.length !== pids.length ||
        before.some((sid) => !Number.isSafeInteger(sid) || sid < 0 || sid > MAX_PID)
-@@ -450,7 +514,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+@@ -450,7 +539,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
        terminalBirths.set(pid, birth);
      }
      if (newlyTerminal) {
@@ -149,7 +182,7 @@ index 5f4d4a17fb89..a5c9cd95c94d 100644
      }
      return members;
    };
-@@ -497,7 +561,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+@@ -497,7 +586,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
        const members =
          scan(deadlineAt, sessionId, vanished) ?? scan(deadlineAt, sessionId, vanished);
        if (!members) {

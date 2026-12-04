@@ -7,9 +7,12 @@ const options = { detached: true, encoding: 'utf8', timeout: 1_000, maxBuffer: 2
 const python = execFileSync('/usr/bin/python3', ['-ISB', '-c', 'import sys; print(sys.executable)'], { ...options, timeout: 10_000 }).trim();
 const source = readFileSync('scripts/lib/managed-darwin-session.mts', 'utf8');
 const getsids = /const readSessionIdsProgram = `(.+?)`;/su.exec(source)[1];
-const table = /const listProcessSessionsProgram = `(.+?)`;/su.exec(source)[1];
-const measured = table.replace('seen = set()', 'import time\nstarted = time.monotonic_ns()\nseen = set()') +
-  '\nprint("DURATION", time.monotonic_ns() - started)';
+const ruby = execFileSync('/usr/bin/ruby',['--disable-gems','-rrbconfig','-e','print RbConfig.ruby'],options).trim();
+const helper = /const rubyGetSid = `(.+?)`;/su.exec(source)[1];
+const table = /const rubyProcessSessions = `(.+?)`;/su.exec(source)[1]
+  .replace('${rubyGetSid}',helper).replaceAll('\\\\','\\');
+const measured = table.replace('seen = {}','start = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)\nseen = {}') +
+  '\nputs "DURATION #{Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)-start}"';
 const self = Number(execFileSync(python, ['-ISB','-c','import os,sys; print(os.getsid(int(sys.argv[1])))',String(process.pid)], options));
 const results = { separate: [], combined: [] };
 for (let round = 0; round < 12; round++) {
@@ -24,7 +27,7 @@ for (let round = 0; round < 12; round++) {
       sessions=execFileSync(python,['-ISB','-c',getsids],{...options,input:rows.join(' ')}).trim().split('\n').map(Number);
       windowMs=performance.now()-listed;
     } else {
-      const lines=execFileSync(python,['-ISB','-c',measured],options).trim().split('\n');
+      const lines=execFileSync(ruby,['--disable-gems','--disable-did_you_mean','-e',measured],options).trim().split('\n');
       const last=lines.pop().match(/^DURATION (\d+)$/u);
       assert.ok(last);
       windowMs=Number(last[1])/1e6;
