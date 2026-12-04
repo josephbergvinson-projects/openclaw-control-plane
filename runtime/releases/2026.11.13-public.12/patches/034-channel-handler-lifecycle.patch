@@ -1,0 +1,458 @@
+diff --git a/extensions/openai/realtime-voice-bridge-events.test.ts b/extensions/openai/realtime-voice-bridge-events.test.ts
+index 7cfc54d7f366c23197045b7a2f4a4d3fd580af10..1487563f636a53ae09d4928421d00a8eaff120c9 100644
+--- a/extensions/openai/realtime-voice-bridge-events.test.ts
++++ b/extensions/openai/realtime-voice-bridge-events.test.ts
+@@ -91,6 +91,40 @@ function playbackSink(...items: [string, number][]) {
+ }
+ 
+ describe("OpenAI realtime voice bridge events", () => {
++  it("queues committed noninterrupting microphone turns behind the current response", async () => {
++    const bridge = createNativeBridge({
++      autoRespondToAudio: true,
++      interruptResponseOnInputAudio: false,
++    });
++    const socket = await connectReadyBridge(bridge);
++    const sessionUpdate = parseSent(socket).find((event) => event.type === "session.update");
++    expect(sessionUpdate).toMatchObject({
++      session: { audio: { input: { turn_detection: { create_response: false } } } },
++    });
++    emitServerEvent(socket, { type: "input_audio_buffer.committed", item_id: "first-input" });
++    expect(parseSent(socket).filter((event) => event.type === "response.create")).toHaveLength(1);
++    emitServerEvent(socket, { type: "response.created", response: { id: "active" } });
++    emitServerEvent(socket, { type: "input_audio_buffer.committed", item_id: "second-input" });
++    expect(parseSent(socket).filter((event) => event.type === "response.create")).toHaveLength(1);
++    emitServerEvent(socket, {
++      type: "response.done",
++      response: { id: "active", status: "completed" },
++    });
++    expect(parseSent(socket).filter((event) => event.type === "response.create")).toHaveLength(2);
++    await bridge.close();
++  });
++
++  it("does not create microphone responses when host consultation owns audio turns", async () => {
++    const bridge = createNativeBridge({
++      autoRespondToAudio: false,
++      interruptResponseOnInputAudio: false,
++    });
++    const socket = await connectReadyBridge(bridge);
++    emitServerEvent(socket, { type: "input_audio_buffer.committed", item_id: "input" });
++    expect(parseSent(socket).filter((event) => event.type === "response.create")).toEqual([]);
++    await bridge.close();
++  });
++
+   it("acknowledges A playback after B starts without PCM", async () => {
+     const { bridge, socket, onMark } = await connectBridge({ onMark: vi.fn() });
+     bridge.setMediaTimestamp(1000);
+diff --git a/extensions/openai/realtime-voice-bridge.ts b/extensions/openai/realtime-voice-bridge.ts
+index 1c0cf7ef0ac9045ac68df319ac49e78654ffb743..559f5dd1c566d5596b4c21c3f3750940edd31417 100644
+--- a/extensions/openai/realtime-voice-bridge.ts
++++ b/extensions/openai/realtime-voice-bridge.ts
+@@ -456,6 +456,12 @@ export class OpenAIRealtimeBridge extends OpenAIRealtimeProtocol implements Real
+         return;
+       }
+ 
++      case "input_audio_buffer.committed":
++        if (this.usesQueuedAudioResponses()) {
++          this.requestResponseCreate();
++        }
++        return;
++
+       case "input_audio_buffer.speech_started":
+         if (this.config.interruptResponseOnInputAudio ?? this.config.autoRespondToAudio ?? true) {
+           this.handleBargeIn();
+diff --git a/extensions/openai/realtime-voice-protocol.ts b/extensions/openai/realtime-voice-protocol.ts
+index b4b0ba89687dd22ce6607f15e701d14beb569b57..dbd351c0b8c5bfeacef8d3baf1715d5d0c38891b 100644
+--- a/extensions/openai/realtime-voice-protocol.ts
++++ b/extensions/openai/realtime-voice-protocol.ts
+@@ -123,7 +123,7 @@ export abstract class OpenAIRealtimeProtocol {
+       cfg.gaSessionPolicy ??
+       buildOpenAIRealtimeGaSessionPolicy({
+         audioFormat: this.audioFormat,
+-        autoRespondToAudio: cfg.autoRespondToAudio,
++        autoRespondToAudio: this.usesQueuedAudioResponses() ? false : cfg.autoRespondToAudio,
+         azure: this.azureRealtimeApi === "ga",
+         instructions: cfg.instructions,
+         interruptResponseOnInputAudio: cfg.interruptResponseOnInputAudio,
+@@ -150,6 +150,14 @@ export abstract class OpenAIRealtimeProtocol {
+     this.sendEvent({ type: "session.update", session });
+   }
+ 
++  protected usesQueuedAudioResponses(): boolean {
++    return (
++      this.config.gaSessionPolicy === undefined &&
++      this.config.autoRespondToAudio !== false &&
++      this.config.interruptResponseOnInputAudio === false
++    );
++  }
++
+   protected buildAzurePreviewSessionUpdate() {
+     const cfg = this.config;
+     const format = this.audioFormat.encoding === "pcm16" ? "pcm16" : "g711_ulaw";
+@@ -170,7 +178,10 @@ export abstract class OpenAIRealtimeProtocol {
+           model: cfg.inputTranscriptionModel ?? "whisper-1",
+           ...(cfg.language ? { language: cfg.language } : {}),
+         },
+-        turn_detection: buildOpenAIRealtimeTurnDetectionConfig(cfg),
++        turn_detection: buildOpenAIRealtimeTurnDetectionConfig({
++          ...cfg,
++          ...(this.usesQueuedAudioResponses() ? { createResponse: false } : {}),
++        }),
+         temperature: cfg.temperature ?? 0.8,
+         ...(tools ? { tools, tool_choice: "auto" } : {}),
+       },
+@@ -180,7 +191,7 @@ export abstract class OpenAIRealtimeProtocol {
+   protected sendAutoResponseSessionUpdate(createResponse: boolean): void {
+     const turnDetection = buildOpenAIRealtimeTurnDetectionConfig({
+       ...this.config,
+-      createResponse,
++      createResponse: this.usesQueuedAudioResponses() ? false : createResponse,
+       includeInterruptResponse: !this.azureRealtimeApi,
+     });
+     this.sendEvent({
+@@ -373,7 +384,11 @@ export abstract class OpenAIRealtimeProtocol {
+   }
+ 
+   protected suppressAutoRespondForManualResponse(): void {
+-    if (this.config.autoRespondToAudio === false || this.autoRespondSuppressedForManualResponse) {
++    if (
++      this.usesQueuedAudioResponses() ||
++      this.config.autoRespondToAudio === false ||
++      this.autoRespondSuppressedForManualResponse
++    ) {
+       return;
+     }
+     // Manual response.create owns this turn. Keep VAD events and interruption active,
+diff --git a/extensions/telegram/src/bot-core.ts b/extensions/telegram/src/bot-core.ts
+index f8140e725fd40dbf753ab0d9cb2ec5a2f9710c6e..5c98b0e02a7dfe2e7ec638e45c94218a3b7b433a 100644
+--- a/extensions/telegram/src/bot-core.ts
++++ b/extensions/telegram/src/bot-core.ts
+@@ -39,6 +39,7 @@ import type { TelegramPluginCommandContinuation } from "./bot-handlers.types.js"
+ import { createTelegramMessageProcessor } from "./bot-message.js";
+ import { registerTelegramNativeCommands } from "./bot-native-commands.js";
+ import {
++  createTelegramSpooledReplayDeferredParticipant,
+   ensureTelegramMessageProcessingResult,
+   getTelegramSpooledReplayDeferredParticipant,
+   isTelegramSpooledReplayUpdate,
+@@ -156,16 +157,23 @@ export async function createTelegramBotCore(
+   bot.use(async (ctx, next) => {
+     const begin = updateTracker.beginUpdate(ctx);
+     if (!begin.accepted) {
+-      // Dedupe must distinguish a completed update from an older attempt that
+-      // still owns middleware after its spool claim timed out.
+-      recordTelegramMessageProcessingResult(
+-        begin.reason === "pending"
+-          ? {
+-              kind: "failed-retryable",
+-              error: new Error("Telegram update processing is still pending"),
+-            }
+-          : { kind: "skipped" },
+-      );
++      if (begin.reason === "pending") {
++        const participant = createTelegramSpooledReplayDeferredParticipant("in-flight-update");
++        if (participant) {
++          void begin.completion.then((finish) =>
++            participant.settle(
++              finish.completed
++                ? { kind: "completed" }
++                : {
++                    kind: "failed-retryable",
++                    error: finish.error ?? new Error("Telegram handler did not complete"),
++                  },
++            ),
++          );
++        }
++      } else {
++        recordTelegramMessageProcessingResult({ kind: "skipped" });
++      }
+       return;
+     }
+     try {
+@@ -182,10 +190,13 @@ export async function createTelegramBotCore(
+           .then((deferredResult) => {
+             updateTracker.finishUpdate(begin.update, {
+               completed: deferredResult.kind !== "failed-retryable",
++              ...(deferredResult.kind === "failed-retryable"
++                ? { error: deferredResult.error }
++                : {}),
+             });
+           })
+-          .catch(() => {
+-            updateTracker.finishUpdate(begin.update, { completed: false });
++          .catch((error: unknown) => {
++            updateTracker.finishUpdate(begin.update, { completed: false, error });
+           });
+         return;
+       }
+@@ -194,7 +205,7 @@ export async function createTelegramBotCore(
+       }
+       updateTracker.finishUpdate(begin.update, { completed: true });
+     } catch (error) {
+-      updateTracker.finishUpdate(begin.update, { completed: false });
++      updateTracker.finishUpdate(begin.update, { completed: false, error });
+       throw error;
+     }
+   });
+diff --git a/extensions/telegram/src/bot-update-tracker.test.ts b/extensions/telegram/src/bot-update-tracker.test.ts
+index 1609f4286f9dd0cc1b9338540fe3a1cea66421ac..b6f52adec371f0b9efaef42392a6b4677370fe04 100644
+--- a/extensions/telegram/src/bot-update-tracker.test.ts
++++ b/extensions/telegram/src/bot-update-tracker.test.ts
+@@ -104,7 +104,7 @@ describe("createTelegramUpdateTracker", () => {
+       tracker.finishUpdate(begin(tracker, updateId), { completed: true });
+     }
+ 
+-    expect(tracker.beginUpdate(updateCtx(1))).toEqual({
++    expect(tracker.beginUpdate(updateCtx(1))).toMatchObject({
+       accepted: false,
+       reason: "pending",
+     });
+@@ -158,3 +158,34 @@ describe("createTelegramUpdateTracker", () => {
+     expect(tracker.shouldSkipHandlerDispatch(ctx)).toBe(true);
+   });
+ });
++
++describe("recovered in-flight Telegram ingress", () => {
++  it.each([true, false])(
++    "joins the original terminal result without dispatching twice (success=%s)",
++    async (completed) => {
++      const tracker = createTelegramUpdateTracker({
++        initialUpdateId: 100,
++      });
++      const first = tracker.beginUpdate(updateCtx(101));
++      if (!first.accepted) {
++        throw new Error("first update not admitted");
++      }
++      const duplicate = tracker.beginUpdate(updateCtx(101));
++      expect(duplicate.accepted).toBe(false);
++      if (duplicate.accepted || duplicate.reason !== "pending") {
++        throw new Error("missing in-flight completion");
++      }
++      const terminal = vi.fn();
++      void duplicate.completion.then(terminal);
++      await flushTrackerMicrotasks();
++      expect(terminal).not.toHaveBeenCalled();
++      const error = new Error("original ingress failed");
++      tracker.finishUpdate(first.update, { completed, ...(completed ? {} : { error }) });
++      await expect(duplicate.completion).resolves.toEqual({
++        completed,
++        ...(completed ? {} : { error }),
++      });
++      expect(tracker.beginUpdate(updateCtx(101)).accepted).toBe(!completed);
++    },
++  );
++});
+diff --git a/extensions/telegram/src/bot-update-tracker.ts b/extensions/telegram/src/bot-update-tracker.ts
+index 09cd8881783bc0c8cdd84e665bb13b541e801e92..429928c37e7b7ae06dd156e8fba4b2b884c048d4 100644
+--- a/extensions/telegram/src/bot-update-tracker.ts
++++ b/extensions/telegram/src/bot-update-tracker.ts
+@@ -1,3 +1,4 @@
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+ import {
+   buildTelegramUpdateKey,
+   createTelegramUpdateDedupe,
+@@ -16,6 +17,8 @@ type TelegramUpdateTrackerOptions = {
+ };
+ 
+ type AcceptedTelegramUpdate = {
++  completion: ReturnType<typeof createDeferred<FinishUpdateOptions>>;
++  handled: boolean;
+   key?: string;
+   updateId?: number;
+ };
+@@ -27,11 +30,17 @@ type BeginUpdateResult =
+     }
+   | {
+       accepted: false;
+-      reason: "accepted-watermark" | "semantic-dedupe" | "pending";
++      reason: "accepted-watermark" | "semantic-dedupe";
++    }
++  | {
++      accepted: false;
++      reason: "pending";
++      completion: Promise<FinishUpdateOptions>;
+     };
+ 
+ type FinishUpdateOptions = {
+   completed: boolean;
++  error?: unknown;
+ };
+ 
+ // Bound for per-id numeric dedupe when the persisted Bot API offset does not
+@@ -48,8 +57,8 @@ export function createTelegramUpdateTracker(options: TelegramUpdateTrackerOption
+       ? options.persistenceFloorUpdateId
+       : initialUpdateId;
+   const recentUpdates = createTelegramUpdateDedupe();
+-  const activeHandledUpdateKeys = new Map<string, boolean>();
+-  const pendingUpdateIds = new Set<number>();
++  const pendingUpdateKeys = new Map<string, AcceptedTelegramUpdate>();
++  const pendingUpdateIds = new Map<number, AcceptedTelegramUpdate>();
+   const failedUpdateIds = new Set<number>();
+   // Per-id acceptance, not a global high-water mark: multi-lane spool drains can
+   // finish newer update IDs before an older delayed id from another chat replays.
+@@ -114,7 +123,7 @@ export function createTelegramUpdateTracker(options: TelegramUpdateTrackerOption
+       return null;
+     }
+     let safeCompletedUpdateId = highestCompletedUpdateId;
+-    for (const ids of [pendingUpdateIds, failedUpdateIds]) {
++    for (const ids of [pendingUpdateIds.keys(), failedUpdateIds]) {
+       for (const updateId of ids) {
+         if (persistenceFloorUpdateId !== null && updateId <= persistenceFloorUpdateId) {
+           continue;
+@@ -130,51 +139,57 @@ export function createTelegramUpdateTracker(options: TelegramUpdateTrackerOption
+   const beginUpdate = (ctx: TelegramUpdateKeyContext): BeginUpdateResult => {
+     const updateId = resolveTelegramUpdateId(ctx);
+     const updateKey = buildTelegramUpdateKey(ctx);
++    const pending =
++      (typeof updateId === "number" ? pendingUpdateIds.get(updateId) : undefined) ??
++      (updateKey ? pendingUpdateKeys.get(updateKey) : undefined);
++    if (pending) {
++      options.onSkip?.(updateKey ?? `update:${updateId}`);
++      return { accepted: false, reason: "pending", completion: pending.completion.promise };
++    }
+     if (typeof updateId === "number") {
+       if (
+         !failedUpdateIds.delete(updateId) &&
+         ((initialUpdateId !== null && updateId <= initialUpdateId) ||
+           acceptedUpdateIds.has(updateId))
+       ) {
+-        // Pending middleware is not a terminal processing fact for a spool retry.
+         options.onSkip?.(`update:${updateId}`);
+-        return {
+-          accepted: false,
+-          reason: pendingUpdateIds.has(updateId) ? "pending" : "accepted-watermark",
+-        };
++        return { accepted: false, reason: "accepted-watermark" };
+       }
+     }
++    if (updateKey && recentUpdates.peek(updateKey)) {
++      options.onSkip?.(updateKey);
++      return { accepted: false, reason: "semantic-dedupe" };
++    }
++    const update: AcceptedTelegramUpdate = {
++      completion: createDeferred<FinishUpdateOptions>(),
++      handled: false,
++      ...(updateKey ? { key: updateKey } : {}),
++      ...(typeof updateId === "number" ? { updateId } : {}),
++    };
+     if (updateKey) {
+-      if (activeHandledUpdateKeys.has(updateKey)) {
+-        options.onSkip?.(updateKey);
+-        return { accepted: false, reason: "pending" };
+-      }
+-      if (recentUpdates.peek(updateKey)) {
+-        options.onSkip?.(updateKey);
+-        return { accepted: false, reason: "semantic-dedupe" };
+-      }
+-      activeHandledUpdateKeys.set(updateKey, false);
++      pendingUpdateKeys.set(updateKey, update);
+     }
+     if (typeof updateId === "number") {
+-      pendingUpdateIds.add(updateId);
++      pendingUpdateIds.set(updateId, update);
+       acceptedUpdateIds.add(updateId);
+       if (highestAcceptedUpdateId === null || updateId > highestAcceptedUpdateId) {
+         highestAcceptedUpdateId = updateId;
+       }
+       pruneAcceptedUpdateIds();
+     }
+-    return {
+-      accepted: true,
+-      update: {
+-        ...(updateKey ? { key: updateKey } : {}),
+-        ...(typeof updateId === "number" ? { updateId } : {}),
+-      },
+-    };
++    return { accepted: true, update };
+   };
+ 
+   const finishUpdate = (update: AcceptedTelegramUpdate, finish: FinishUpdateOptions) => {
++    if (
++      (update.key && pendingUpdateKeys.get(update.key) !== update) ||
++      (typeof update.updateId === "number" && pendingUpdateIds.get(update.updateId) !== update)
++    ) {
++      return;
++    }
++    update.completion.resolve(finish);
+     if (update.key) {
+-      activeHandledUpdateKeys.delete(update.key);
++      pendingUpdateKeys.delete(update.key);
+       if (finish.completed) {
+         recentUpdates.check(update.key);
+       }
+@@ -216,13 +231,13 @@ export function createTelegramUpdateTracker(options: TelegramUpdateTrackerOption
+     if (!key) {
+       return false;
+     }
+-    const handled = activeHandledUpdateKeys.get(key);
+-    if (handled != null) {
+-      if (handled) {
++    const active = pendingUpdateKeys.get(key);
++    if (active) {
++      if (active.handled) {
+         options.onSkip?.(key);
+         return true;
+       }
+-      activeHandledUpdateKeys.set(key, true);
++      active.handled = true;
+       return false;
+     }
+     const skipped = recentUpdates.peek(key);
+diff --git a/extensions/telegram/src/bot.create-telegram-bot.reclaimed-ingress.test.ts b/extensions/telegram/src/bot.create-telegram-bot.reclaimed-ingress.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dee40068a779fea4ea7b933191205fad5bbe40c5
+--- /dev/null
++++ b/extensions/telegram/src/bot.create-telegram-bot.reclaimed-ingress.test.ts
+@@ -0,0 +1,53 @@
++import { expectDefined as requireValue } from "openclaw/plugin-sdk/expect-runtime";
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
++import { describe, expect, it, vi } from "vitest";
++import { telegramBotInfoForTest } from "./bot.create-telegram-bot.test-support.js";
++import { runTelegramTestMiddlewareChain } from "./bot.test-helpers.js";
++
++const { middlewareUseSpy } = await import("./bot.create-telegram-bot.test-harness.js");
++const { createTelegramBotCore } = await import("./bot-core.js");
++const { runWithTelegramSpooledReplayUpdate } = await import("./bot-processing-outcome.js");
++
++describe("Telegram spool claim recovery", () => {
++  it.each([true, false])(
++    "reclaimed spooled ingress shares its first dispatch outcome (success=%s)",
++    async (succeeds) => {
++      const onUpdateId = vi.fn<(id: number) => void>();
++      await createTelegramBotCore({
++        token: "test-bot",
++        botInfo: telegramBotInfoForTest,
++        updateOffset: { lastUpdateId: 500, onUpdateId },
++      });
++      const update = { update_id: 501 };
++      const entered = createDeferred<void>();
++      const release = createDeferred<void>();
++      const failure = new Error("first dispatch failed");
++      const dispatch = vi.fn(async () => {
++        entered.resolve();
++        await release.promise;
++        if (!succeeds) {
++          throw failure;
++        }
++      });
++      const replay = () =>
++        runWithTelegramSpooledReplayUpdate(update, () =>
++          runTelegramTestMiddlewareChain(middlewareUseSpy, { update }, dispatch),
++        );
++      const first = replay();
++      await entered.promise;
++      const duplicate = await replay();
++      release.resolve();
++      if (succeeds) {
++        await first;
++      } else {
++        await expect(first).rejects.toThrow(failure);
++      }
++      const recovered = requireValue(duplicate.deferredWork, "reclaimed ingress participant");
++      await expect(recovered.task).resolves.toEqual(
++        succeeds ? { kind: "completed" } : { kind: "failed-retryable", error: failure },
++      );
++      expect(dispatch).toHaveBeenCalledTimes(1);
++      expect(onUpdateId.mock.calls.map(([id]) => id)).toEqual(succeeds ? [501] : []);
++    },
++  );
++});
