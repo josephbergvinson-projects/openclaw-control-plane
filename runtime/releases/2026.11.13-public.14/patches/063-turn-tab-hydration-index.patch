@@ -1,0 +1,251 @@
+diff --git a/extensions/browser/src/browser-runtime-state.ts b/extensions/browser/src/browser-runtime-state.ts
+index 8ac644ab6ec49d2e78ef7d94d160e27230076a3f..20a2a665a42350d08ad7d2c94bd3fd2f48a8ccda 100644
+--- a/extensions/browser/src/browser-runtime-state.ts
++++ b/extensions/browser/src/browser-runtime-state.ts
+@@ -26,6 +26,8 @@ export type BrowserSessionTabAuthority = {
+ export type BrowserStateRuntime = {
+   sessionTabs: PluginStateKeyedStore<unknown>;
+   sessionTabInitialization?: Promise<void>;
++  /** Hydrated from durable state and advanced by successful tab writes. */
++  sessionTabKeysByRun?: Map<string, Set<string>>;
+   sessionTabOperations: Map<BrowserSessionTabOperationKey, Promise<void>>;
+   gateway?: PluginRuntime["gateway"];
+   dashboardOperations: Map<string, Promise<void>>;
+diff --git a/extensions/browser/src/browser-tool.schema.ts b/extensions/browser/src/browser-tool.schema.ts
+index c97066e4cbcfc1fa71c4ba3e09745655d7003fe0..fd775e20d05f5c4e5212979a05a9255e3915200a 100644
+--- a/extensions/browser/src/browser-tool.schema.ts
++++ b/extensions/browser/src/browser-tool.schema.ts
+@@ -87,7 +87,7 @@ function createBrowserActProperties(capabilities: BrowserToolCapabilities) {
+     stopOnError: Type.Optional(
+       Type.Boolean(supportsBatch ? { description: "Stop on error; default true." } : {}),
+     ),
+-    doubleClick: Type.Optional(Type.Boolean({ description: "Double-click/clickCoords." })),
++    doubleClick: Type.Optional(Type.Boolean()),
+     button: Type.Optional(Type.String()),
+     modifiers: Type.Optional(Type.Array(Type.String())),
+     ...(capabilities.actKinds.includes("clickCoords")
+@@ -170,9 +170,7 @@ function buildBrowserToolSchema(capabilities: BrowserToolCapabilities) {
+     into: Type.Optional(Type.String()),
+     domains: Type.Optional(Type.Array(Type.String())),
+     targetUrl: Type.Optional(Type.String()),
+-    keepOpen: Type.Optional(
+-      Type.Boolean({ description: "Keep a task tab for follow-up (open or retain)." }),
+-    ),
++    keepOpen: Type.Optional(Type.Boolean()),
+     label: Type.Optional(Type.String()),
+     limit: optionalPositiveIntegerSchema(),
+     maxChars: optionalNonNegativeIntegerSchema(),
+diff --git a/extensions/browser/src/browser/session-tab-registry.sqlite.test.ts b/extensions/browser/src/browser/session-tab-registry.sqlite.test.ts
+index 7a7661e4e3663790a5942c4708d43a283dba291a..8080e3ff55753084dc958940d3428b5ee5654707 100644
+--- a/extensions/browser/src/browser/session-tab-registry.sqlite.test.ts
++++ b/extensions/browser/src/browser/session-tab-registry.sqlite.test.ts
+@@ -112,6 +112,10 @@ describe("durable session tab registry", () => {
+       );
+     }
+     await registry.trackSessionBrowserTab(owned("sibling", "sibling", { runId: "other" }));
++    const enumerate = vi.spyOn(getBrowserStateRuntime().sessionTabs, "entries");
++    await expect(close(registry, { completedRunId: "unrelated" })).resolves.toBe(0);
++    expect(enumerate).not.toHaveBeenCalled();
++    enumerate.mockRestore();
+     await expect(tabs.touch("already-open-user-tab", true)).rejects.toThrow("tracked session tab");
+     clearProcessLocalTabState();
+     const reopened = await freshRegistry("run-owned-tabs-restart");
+diff --git a/extensions/browser/src/browser/session-tab-registry.ts b/extensions/browser/src/browser/session-tab-registry.ts
+index 2d55199282e0a258668cf3438ce2f3bdece23624..a49073d37d6e16a8735c7661425ed5cf21df4566 100644
+--- a/extensions/browser/src/browser/session-tab-registry.ts
++++ b/extensions/browser/src/browser/session-tab-registry.ts
+@@ -300,7 +300,10 @@ async function prepareTrackedTabCleanup(
+   if (params.completedRunId !== undefined) {
+     return {
+       dashboardClosed,
+-      durable: await readDurableTabs(params.onWarn, params.authority, { readOnly: true }),
++      durable: await readDurableTabs(params.onWarn, params.authority, {
++        readOnly: true,
++        completedRunId: params.completedRunId,
++      }),
+     };
+   }
+   let durable = await readDurableTabs(params.onWarn, params.authority);
+diff --git a/extensions/browser/src/browser/session-tab-store.ts b/extensions/browser/src/browser/session-tab-store.ts
+index 62445f5f04dd0386dff0c4a94c767720a95715a0..a353a62f8ad232537c6e1e6700e8da407c0fd6e2 100644
+--- a/extensions/browser/src/browser/session-tab-store.ts
++++ b/extensions/browser/src/browser/session-tab-store.ts
+@@ -222,11 +222,13 @@ export async function ensureBrowserSessionTabStoreReady(
+   const initialization = (runtime.sessionTabInitialization ??= (async () => {
+     const entries = await getBrowserSessionTabStore({ runtime }).entries();
+     assertBrowserSessionTabAuthority({ runtime });
++    const keysByRun = new Map<string, Set<string>>();
+     for (const entry of entries) {
+       const record = parseBrowserSessionTabRecord(entry.value);
+       if (!record || browserSessionTabStorageKey(record) !== entry.key) {
+         continue;
+       }
++      indexTabRun(keysByRun, entry.key, undefined, record.runId);
+       rememberDurableTabAliases(
+         {
+           sessionKey: record.sessionKey,
+@@ -238,6 +240,7 @@ export async function ensureBrowserSessionTabStoreReady(
+         record.profileAliases,
+       );
+     }
++    runtime.sessionTabKeysByRun = keysByRun;
+   })());
+   try {
+     await initialization;
+@@ -250,6 +253,25 @@ export async function ensureBrowserSessionTabStoreReady(
+   assertBrowserSessionTabAuthority({ runtime });
+ }
+ 
++function indexTabRun(
++  index: Map<string, Set<string>>,
++  key: string,
++  previous?: string,
++  next?: string,
++): void {
++  if (previous === next) return;
++  if (previous) {
++    const keys = index.get(previous);
++    keys?.delete(key);
++    if (keys?.size === 0) index.delete(previous);
++  }
++  if (next) {
++    const keys = index.get(next) ?? new Set<string>();
++    keys.add(key);
++    index.set(next, keys);
++  }
++}
++
+ export async function drainBrowserSessionTabStore(runtime: BrowserStateRuntime): Promise<void> {
+   await runtime.sessionTabInitialization?.catch(() => {});
+   while (runtime.sessionTabOperations.size > 0 || runtime.dashboardOperations.size > 0) {
+@@ -664,6 +686,9 @@ async function mutateBrowserSessionTabInOperation(
+         ) {
+           return result;
+         }
++        if (authority.runtime?.sessionTabKeysByRun) {
++          indexTabRun(authority.runtime.sessionTabKeysByRun, key, previous?.runId, next?.runId);
++        }
+         if (next) {
+           authority.onCommitted?.(next);
+         } else {
+diff --git a/extensions/browser/src/browser/session-tab-tracking.ts b/extensions/browser/src/browser/session-tab-tracking.ts
+index d22a8a8d7c9d30ce1f474aa8e28750c6cb58b148..f8e0e45eba2ebebe9d6265e005d2531334dff8cb 100644
+--- a/extensions/browser/src/browser/session-tab-tracking.ts
++++ b/extensions/browser/src/browser/session-tab-tracking.ts
+@@ -138,7 +138,7 @@ async function deleteInvalidRecord(
+ export async function readDurableTabs(
+   onWarn?: (message: string) => void,
+   suppliedAuthority: BrowserSessionTabAuthority = {},
+-  options: { readOnly?: boolean } = {},
++  options: { readOnly?: boolean; completedRunId?: string } = {},
+ ): Promise<DurableTab[]> {
+   const authority = captureBrowserSessionTabAuthority(suppliedAuthority);
+   const store = getOptionalBrowserSessionTabStore(authority);
+@@ -152,7 +152,16 @@ export async function readDurableTabs(
+   if (options.readOnly) {
+     assertBrowserSessionTabAuthority(authority);
+   }
+-  const entries = await store.entries();
++  const runIndex = authority.runtime?.sessionTabKeysByRun;
++  const entries =
++    options.completedRunId !== undefined && runIndex
++      ? await Promise.all(
++          [...(runIndex.get(options.completedRunId) ?? [])].map(async (key) => ({
++            key,
++            value: await store.lookup(key),
++          })),
++        )
++      : await store.entries();
+   if (options.readOnly) {
+     assertBrowserSessionTabAuthority(authority);
+   }
+diff --git a/src/agents/command/post-run.ts b/src/agents/command/post-run.ts
+index 47d35ac9f1eb9a5997126ec971357bd1418fb6aa..4a2ffd508e3a830ac6c4e68728000327ea18beb6 100644
+--- a/src/agents/command/post-run.ts
++++ b/src/agents/command/post-run.ts
+@@ -615,7 +615,7 @@ export async function finalizeEmbeddedAgentCommand(params: {
+     sessionKey &&
+     runId &&
+     deliveredSuccessfully &&
+-    params.opts.bootstrapContextRunKind !== "heartbeat" &&
++    params.opts.bootstrapContextRunKind !== "cron" &&
+     !params.suppressVisibleSessionEffects &&
+     !params.preserveUserFacingSessionModelState &&
+     !sessionReboundDuringRun &&
+diff --git a/src/auto-reply/reply/agent-runner-result.ts b/src/auto-reply/reply/agent-runner-result.ts
+index 863057e09e3c1e6b4a7227714cdd7774d9c610ef..17e24af4b8e10c4111b123cdd31f7ac81823b81d 100644
+--- a/src/auto-reply/reply/agent-runner-result.ts
++++ b/src/auto-reply/reply/agent-runner-result.ts
+@@ -450,7 +450,7 @@ export async function finalizeReplyAgentRun(
+     sessionKey &&
+     context.runId &&
+     replyOperation.ownerSettlement &&
+-    !context.isHeartbeat &&
++    !context.followupRun.run.scheduledAutomation &&
+     context.execution.status === "ok" &&
+     !completedAccounting.preserveUserFacingSessionState &&
+     !completedAccounting.fallbackExhausted &&
+@@ -459,9 +459,9 @@ export async function finalizeReplyAgentRun(
+     const isCurrent = () =>
+       replyOperation.result?.kind === "completed" && !replyOperation.abortSignal.aborted;
+     void replyOperation.ownerSettlement
+-      .then(() => {
++      .then(async () => {
+         if (isCurrent()) {
+-          return runWithGatewayDetachedWorkContinuation(
++          await runWithGatewayDetachedWorkContinuation(
+             () =>
+               cleanupBrowserSessionsForLifecycleEnd({
+                 cfg: context.cfg,
+diff --git a/src/auto-reply/reply/agent-runner-result.usage-diagnostics.test.ts b/src/auto-reply/reply/agent-runner-result.usage-diagnostics.test.ts
+index 80b35b6abefcf102bda42d171aecd098409addba..0f726871dc0d376ea429b92e068750773a9b02ed 100644
+--- a/src/auto-reply/reply/agent-runner-result.usage-diagnostics.test.ts
++++ b/src/auto-reply/reply/agent-runner-result.usage-diagnostics.test.ts
+@@ -1,8 +1,10 @@
+-import { expect, it, vi } from "vitest";
++import { expect, it, onTestFinished, vi } from "vitest";
++import { hasCompletedBrowserTask } from "../../browser-lifecycle-cleanup.js";
+ import {
+   onInternalDiagnosticEvent,
+   type DiagnosticEventPayload,
+ } from "../../infra/diagnostic-events.js";
++import * as browserMaintenance from "../../plugin-sdk/browser-maintenance.js";
+ import { createReplyOperation } from "../../sessions/session-controller.js";
+ import { captureSessionTarget } from "../../sessions/session-controller.lifecycle.js";
+ import { createTestFinalizationContext } from "./agent-runner-result-accounting.persistence.test-support.js";
+@@ -10,12 +12,11 @@ import { finalizeReplyAgentRun } from "./agent-runner-result.js";
+ import { createMockFollowupRun, createMockTypingController } from "./test-helpers.js";
+ import { createTypingSignaler } from "./typing-mode.js";
+ 
+-const browserClose = vi.hoisted(() => vi.fn(async () => 0));
+-vi.mock("../../plugin-sdk/browser-maintenance.js", () => ({
+-  closeTrackedBrowserTabsForSessions: browserClose,
+-}));
+-
+ it("emits usage diagnostics for a deliberate silent reply", async () => {
++  const browserClose = vi
++    .spyOn(browserMaintenance, "closeTrackedBrowserTabsForSessions")
++    .mockResolvedValue(0);
++  onTestFinished(() => browserClose.mockRestore());
+   const sessionKey = "agent:main:silent-usage";
+   const sessionId = "silent-usage-session";
+   const followupRun = createMockFollowupRun({
+@@ -61,6 +62,8 @@ it("emits usage diagnostics for a deliberate silent reply", async () => {
+   };
+ 
+   try {
++    expect(context.sessionKey).toBe(sessionKey);
++    expect(hasCompletedBrowserTask(context.execution.result)).toBe(true);
+     expect(await finalizeReplyAgentRun(context)).toBeUndefined();
+     expect(diagnostics.find((event) => event.type === "model.usage")).toMatchObject({
+       type: "model.usage",
+@@ -71,6 +74,9 @@ it("emits usage diagnostics for a deliberate silent reply", async () => {
+     unsubscribe();
+     replyOperation.complete();
+   }
++  await replyOperation.ownerSettlement;
++  expect(replyOperation.result?.kind).toBe("completed");
++  expect(replyOperation.abortSignal.aborted).toBe(false);
+   await vi.waitFor(() =>
+     expect(browserClose).toHaveBeenCalledExactlyOnceWith(
+       expect.objectContaining({

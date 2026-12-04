@@ -1,0 +1,703 @@
+diff --git a/extensions/discord/src/active-turn-thread-route.ts b/extensions/discord/src/active-turn-thread-route.ts
+index ff1bc701f018c0fbd91a2faaff39f7addfcdc2c8..ade556187a8d8e7e590ece9b0561d159277a2cde 100644
+--- a/extensions/discord/src/active-turn-thread-route.ts
++++ b/extensions/discord/src/active-turn-thread-route.ts
+@@ -1,6 +1,11 @@
+ import { normalizeOptionalString as normalizeId } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import { getChannelMessage } from "./internal/api.messages.js";
+ import type { Client, GatewayDispatchEvents, ListenerDataByEvent } from "./internal/discord.js";
++type DiscordSourceEdit = Pick<
++  ListenerDataByEvent[GatewayDispatchEvents.MessageUpdate],
++  "content" | "attachments"
++>;
++
+ type DiscordSourceRevisionRoute = {
+   readonly client: Client;
+   readonly guildId?: string | null;
+@@ -8,7 +13,7 @@ type DiscordSourceRevisionRoute = {
+   contains: (id: string) => boolean;
+   receive: (
+     id: string,
+-    content: string,
++    edit: DiscordSourceEdit,
+     editedAt: number,
+     ownsRoute: () => boolean,
+   ) => Promise<void>;
+@@ -56,14 +61,12 @@ export async function notifyDiscordSourceMessageUpdated(
+     update.author?.bot ||
+     update.author?.system ||
+     update.webhook_id ||
+-    typeof update.content !== "string" ||
+-    !update.content.trim() ||
+-    !update.edited_timestamp
++    (typeof update.content !== "string" && !Array.isArray(update.attachments))
+   ) {
+     return;
+   }
+-  const editedAt = Date.parse(update.edited_timestamp);
+-  if (!Number.isFinite(editedAt)) {
++  let editedAt = Date.parse(update.edited_timestamp ?? "");
++  if (update.edited_timestamp !== undefined && !Number.isFinite(editedAt)) {
+     return;
+   }
+   for (const routes of activeRoutes.values()) {
+@@ -78,7 +81,8 @@ export async function notifyDiscordSourceMessageUpdated(
+         (!update.author || revisions.authorId === update.author.id) &&
+         (!update.guild_id || revisions.guildId === update.guild_id)
+       ) {
+-        if (!update.author) {
++        let edit: DiscordSourceEdit = update;
++        if (!update.author || update.edited_timestamp === undefined) {
+           // Discord may omit unchanged fields. Authenticate the same current revision before use.
+           const current = await getChannelMessage(client.rest, update.channel_id, update.id);
+           if (
+@@ -88,14 +92,20 @@ export async function notifyDiscordSourceMessageUpdated(
+             current.author.bot ||
+             current.author.system ||
+             current.webhook_id ||
+-            current.content !== update.content ||
+-            current.edited_timestamp !== update.edited_timestamp ||
++            (update.content !== undefined && current.content !== update.content) ||
++            (update.edited_timestamp !== undefined &&
++              current.edited_timestamp !== update.edited_timestamp) ||
+             !routes.has(route)
+           ) {
+             return;
+           }
++          editedAt = Date.parse(current.edited_timestamp ?? "");
++          if (!Number.isFinite(editedAt)) {
++            return;
++          }
++          edit = current;
+         }
+-        await revisions.receive(update.id, update.content, editedAt, () => routes.has(route));
++        await revisions.receive(update.id, edit, editedAt, () => routes.has(route));
+         return;
+       }
+     }
+diff --git a/extensions/discord/src/monitor/source-message-revisions.test.ts b/extensions/discord/src/monitor/source-message-revisions.test.ts
+index b4ab98db55fcc2adc49060084f9f3ff38a7e6966..bc8ed8749eb79c997faffcfe7dce1cc400440fc4 100644
+--- a/extensions/discord/src/monitor/source-message-revisions.test.ts
++++ b/extensions/discord/src/monitor/source-message-revisions.test.ts
+@@ -1,9 +1,11 @@
++import type { APIAttachment } from "discord-api-types/v10";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { notifyDiscordSourceMessageUpdated } from "../active-turn-thread-route.js";
+ import { getChannelMessage } from "../internal/api.messages.js";
+ import type { GatewayDispatchEvents, ListenerDataByEvent } from "../internal/discord.js";
+ import { canViewDiscordGuildChannel } from "../send.permissions.js";
+ import { createBaseDiscordMessageContext } from "./message-handler.test-harness.js";
++import { resolveMediaList } from "./message-media.js";
+ import { bindDiscordActiveMessageRoute } from "./source-message-revisions.js";
+ vi.mock("../internal/api.messages.js", async (original) => ({
+   ...(await original<typeof import("../internal/api.messages.js")>()),
+@@ -14,9 +16,26 @@ vi.mock("../send.permissions.js", async (importOriginal) => ({
+   canViewDiscordGuildChannel: vi.fn(),
+ }));
+ 
++vi.mock("./message-media.js", async (original) => ({
++  ...(await original<typeof import("./message-media.js")>()),
++  resolveMediaList: vi.fn(),
++}));
++
++function attachment(id: string): APIAttachment {
++  return {
++    id,
++    filename: id + ".txt",
++    size: 8,
++    url: "https://example.invalid/" + id,
++    proxy_url: "https://example.invalid/proxy/" + id,
++  };
++}
++
+ const cleanup: Array<() => void> = [];
+ afterEach(() => {
+   cleanup.splice(0).forEach((close) => close());
++  vi.mocked(getChannelMessage).mockReset();
++  vi.mocked(resolveMediaList).mockReset();
+   vi.clearAllMocks();
+ });
+ type Update = ListenerDataByEvent[GatewayDispatchEvents.MessageUpdate];
+@@ -112,6 +131,75 @@ describe("Discord MESSAGE_UPDATE for the active original", () => {
+     seen.push("final");
+     expect(seen).toEqual(["I need transaction IDs", "final"]);
+   });
++  it("preserves an omitted caption, replaces attachments and admits clearing each field once", async () => {
++    const { edit, bindRevision, finish } = await open();
++    const revise = vi.fn(async () => true);
++    bindRevision(revise);
++    const file = attachment("replacement");
++    const local = {
++      path: "inbound://fixture/replacement.txt",
++      kind: "document" as const,
++      fileName: file.filename,
++      contentType: "text/plain",
++    };
++    vi.mocked(resolveMediaList).mockResolvedValueOnce([local]).mockResolvedValueOnce([]);
++    await edit({ content: undefined, attachments: [file] });
++    expect(revise).toHaveBeenLastCalledWith(
++      expect.objectContaining({
++        text: "I need on-chain hashes",
++        attachments: { media: [expect.objectContaining({ path: local.path })], unavailable: 0 },
++      }),
++    );
++    await edit({ content: "", edited_timestamp: "2026-11-29T22:43:27Z" });
++    expect(revise).toHaveBeenLastCalledWith(expect.objectContaining({ text: "" }));
++    await edit({ content: "", attachments: [], edited_timestamp: "2026-11-29T22:43:28Z" });
++    expect(revise).toHaveBeenLastCalledWith(
++      expect.objectContaining({ text: "", attachments: { media: [], unavailable: 0 } }),
++    );
++    await edit({ content: "", attachments: [], edited_timestamp: "2026-11-29T22:43:29Z" });
++    finish();
++    await edit({ content: "", attachments: [file], edited_timestamp: "2026-11-29T22:43:30Z" });
++    expect(revise).toHaveBeenCalledTimes(3);
++    expect(resolveMediaList).toHaveBeenCalledTimes(2);
++    expect(JSON.stringify(revise.mock.calls)).not.toContain(file.url);
++  });
++
++  it.each(["author", "edit clock"] as const)(
++    "uses the matching canonical files for an attachments-only event missing its %s",
++    async (missing) => {
++      const { edit, bindRevision } = await open();
++      const handler = vi.fn(async () => true);
++      bindRevision(handler);
++      const canonical = attachment("canonical");
++      vi.mocked(getChannelMessage).mockResolvedValueOnce({
++        id: "message",
++        channel_id: "channel",
++        author: { id: "human" },
++        content: "I need on-chain hashes",
++        attachments: [canonical],
++        edited_timestamp: "2026-11-29T22:43:26.275Z",
++      } as Awaited<ReturnType<typeof getChannelMessage>>);
++      vi.mocked(resolveMediaList).mockResolvedValueOnce([]);
++      await edit({
++        ...(missing === "author" ? { author: undefined } : { edited_timestamp: undefined }),
++        content: undefined,
++        attachments: [attachment("unverified")],
++      });
++      expect(vi.mocked(resolveMediaList).mock.calls[0]?.[0].attachments).toEqual([canonical]);
++      expect(handler).toHaveBeenCalledTimes(1);
++    },
++  );
++
++  it("rechecks access before materializing edited attachments", async () => {
++    const { edit, bindRevision } = await open();
++    const revise = vi.fn(async () => true);
++    bindRevision(revise);
++    vi.mocked(canViewDiscordGuildChannel).mockResolvedValueOnce(false);
++    await edit({ attachments: [attachment("hidden")] });
++    expect(resolveMediaList).not.toHaveBeenCalled();
++    expect(revise).not.toHaveBeenCalled();
++  });
++
+   it("retains each edited member of the same debounced request while waiting for the backend", async () => {
+     const { edit, bindRevision } = await open(true);
+     await edit({ id: "first", content: "First revision" });
+diff --git a/extensions/discord/src/monitor/source-message-revisions.ts b/extensions/discord/src/monitor/source-message-revisions.ts
+index 35a581d5f930142c88ec721f7a285bffe32f4a3b..3244cb21d564657470ebebaa77b1a92e77723f5d 100644
+--- a/extensions/discord/src/monitor/source-message-revisions.ts
++++ b/extensions/discord/src/monitor/source-message-revisions.ts
+@@ -1,12 +1,29 @@
++import type { APIAttachment } from "discord-api-types/v10";
++import { toInboundMediaFactsWithMetadata } from "openclaw/plugin-sdk/channel-inbound";
+ import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
+ import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
+ import { beginDiscordActiveTurnThreadRoute } from "../active-turn-thread-route.js";
+ import { canViewDiscordGuildChannel } from "../send.permissions.js";
+ import type { DiscordMessagePreflightContext } from "./message-handler.preflight.types.js";
++import { resolveMediaList } from "./message-media.js";
+ import { resolveDiscordWebhookId } from "./sender-identity.js";
++import {
++  DISCORD_ATTACHMENT_IDLE_TIMEOUT_MS,
++  DISCORD_ATTACHMENT_TOTAL_TIMEOUT_MS,
++} from "./timeouts.js";
+ 
+ type Ready = NonNullable<GetReplyOptions["onSourceMessageRevisionReady"]>;
+ 
++// IDs identify uploaded files. Discord can refresh a signed CDN URL for the same file.
++function sameAttachments(left: APIAttachment[], right: APIAttachment[]) {
++  return (
++    left.length === right.length &&
++    left.every(
++      (item, index) => item.id === right[index]?.id && item.filename === right[index]?.filename,
++    )
++  );
++}
++
+ function createDiscordSourceMessageRevisions(
+   ctx: DiscordMessagePreflightContext,
+   beforeFinal: () => boolean,
+@@ -42,9 +59,11 @@ function createDiscordSourceMessageRevisions(
+         ) || 0;
+       const component = {
+         content: source.content,
++        attachments: source.attachments ?? [],
++        admittedAttachments: source.attachments ?? [],
+         admittedText: source.content,
+         lastEditAt: editedAt,
+-        currentTextEditAt: editedAt,
++        currentEditAt: editedAt,
+       };
+       return [[source.id, component] as const];
+     }),
+@@ -72,7 +91,12 @@ function createDiscordSourceMessageRevisions(
+       revise = handler;
+       void flush();
+     },
+-    receive(id: string, content: string, editedAt: number, ownsRoute: () => boolean) {
++    receive(
++      id: string,
++      edit: { content?: string; attachments?: APIAttachment[] },
++      editedAt: number,
++      ownsRoute: () => boolean,
++    ) {
+       const source = sources.get(id);
+       if (
+         !source ||
+@@ -85,18 +109,21 @@ function createDiscordSourceMessageRevisions(
+         return Promise.resolve();
+       }
+       source.lastEditAt = editedAt;
+-      if (content === source.content) {
++      const content = edit.content ?? source.content;
++      const attachments = edit.attachments ?? source.attachments;
++      if (content === source.content && sameAttachments(attachments, source.attachments)) {
+         return Promise.resolve();
+       }
+       source.content = content;
+-      source.currentTextEditAt = editedAt;
++      source.attachments = attachments;
++      source.currentEditAt = editedAt;
+       const assertCurrent = () => {
+         if (
+           !ownsRoute() ||
+           !beforeFinal() ||
+           ctx.abortSignal?.aborted ||
+           ctx.isPolicyCurrent?.() === false ||
+-          source.currentTextEditAt !== editedAt
++          source.currentEditAt !== editedAt
+         ) {
+           throw new Error("Discord source revision is no longer current");
+         }
+@@ -121,7 +148,27 @@ function createDiscordSourceMessageRevisions(
+           }
+         }
+         assertCurrent();
++        let revisedAttachments;
++        if (!sameAttachments(attachments, source.admittedAttachments)) {
++          const items = await resolveMediaList({ attachments }, ctx.mediaMaxBytes, {
++            fetchImpl: ctx.discordRestFetch,
++            ssrfPolicy: ctx.cfg.browser?.ssrfPolicy,
++            readIdleTimeoutMs: DISCORD_ATTACHMENT_IDLE_TIMEOUT_MS,
++            totalTimeoutMs: DISCORD_ATTACHMENT_TOTAL_TIMEOUT_MS,
++            abortSignal: ctx.abortSignal,
++          });
++          assertCurrent();
++          revisedAttachments = {
++            media: await toInboundMediaFactsWithMetadata(items),
++            unavailable: items.filter((item) => !item.path).length,
++          };
++          assertCurrent();
++        }
++        if (content === source.admittedText && !revisedAttachments) {
++          return;
++        }
+         const accepted = await revise?.({
++          ...(revisedAttachments ? { attachments: revisedAttachments } : {}),
+           messageId: id,
+           text: content,
+           previousText: ctx.batchedSourceMessages ? source.admittedText : undefined,
+@@ -130,8 +177,8 @@ function createDiscordSourceMessageRevisions(
+         });
+         if (accepted) {
+           source.admittedText = content;
+-        }
+-        if (!accepted) {
++          source.admittedAttachments = attachments;
++        } else {
+           logVerbose("discord: the active turn could not accept the source edit");
+         }
+       });
+diff --git a/src/auto-reply/get-reply-options.types.ts b/src/auto-reply/get-reply-options.types.ts
+index 9cefa754a3e27515d5b84c16c10ecd5fd89d229a..917b14171ae3bc594c024c945e1db63a9a6329c1 100644
+--- a/src/auto-reply/get-reply-options.types.ts
++++ b/src/auto-reply/get-reply-options.types.ts
+@@ -199,6 +199,16 @@ export type ReasoningStreamPayload = Pick<
+ /** Return false until the channel has accepted operator-visible progress. */
+ type ProgressCallbackResult = boolean | void;
+ 
++export type SourceMessageRevision = {
++  messageId: string;
++  text: string;
++  previousText?: string;
++  /** A supplied list replaces the original attachments. An empty list removes them all. */
++  attachments?: { media: MediaFact[]; unavailable: number };
++  editedAt: number;
++  assertCurrent: () => void;
++};
++
+ /** Reply generation options shared by auto-reply, webchat, channels, and tests. */
+ export type GetReplyOptions = {
+   /** Host-issued capability for the exact findings acknowledged by the current operator. */
+@@ -225,15 +235,9 @@ export type GetReplyOptions = {
+   /** Return "reply-dispatch" synchronously to accept the offered completion ownership. */
+   onPreparedAgentRunStart?: (start: PreparedAgentRunStart) => unknown;
+   onRestartResumeSaved?: RestartResumeNotice;
+-  /** The ingress owner can revise its authenticated original text while this operation accepts input. */
++  /** The ingress owner can revise its authenticated original message while this operation accepts input. */
+   onSourceMessageRevisionReady?: (
+-    revise: (revision: {
+-      messageId: string;
+-      text: string;
+-      previousText?: string;
+-      editedAt: number;
+-      assertCurrent: () => void;
+-    }) => Promise<boolean>,
++    revise: (revision: SourceMessageRevision) => Promise<boolean>,
+   ) => void;
+   /**
+    * @deprecated Use onPreparedAgentRunStart with a prepared transcript boundary. Supported through 2026-12-31. Removal in the first January 2027 stable release.
+diff --git a/src/auto-reply/reply/get-reply-run-execute.ts b/src/auto-reply/reply/get-reply-run-execute.ts
+index c14d9ce24ada9a667088f6314fe7e5eced923a6f..17a078880d07ef76c14a877df1a788bd3e935b4c 100644
+--- a/src/auto-reply/reply/get-reply-run-execute.ts
++++ b/src/auto-reply/reply/get-reply-run-execute.ts
+@@ -436,7 +436,7 @@ export async function executePreparedReplyRun(
+     currentInboundAudio: hasInboundAudio(sessionCtx),
+     gatewayLocalUserIngress: getGatewayLocalUserIngress(ctx),
+     verifiedDiscordParticipant,
+-    bindSourceMessageRevision: prepareSourceMessageRevision({
++    bindSourceMessageRevision: prepareSourceMessageRevision(params, {
+       ready: opts?.onSourceMessageRevisionReady,
+       componentIds: sessionCtx.MessageSids,
+       participant: verifiedDiscordParticipant,
+diff --git a/src/auto-reply/reply/source-message-revision.test.ts b/src/auto-reply/reply/source-message-revision.test.ts
+index d39491195ba11b1440ca2304e91aae1868a90282..232f23dddb6a35ecde2f94109184ba0040d55f6c 100644
+--- a/src/auto-reply/reply/source-message-revision.test.ts
++++ b/src/auto-reply/reply/source-message-revision.test.ts
+@@ -1,4 +1,7 @@
++import { writeFile } from "node:fs/promises";
++import path from "node:path";
+ import { afterEach, describe, expect, it, vi } from "vitest";
++import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+ import { VerifiedDiscordParticipant } from "../../channels/message-access/verified-discord-participant.js";
+ import type { GatewayRequestContext } from "../../gateway/server-methods/types.js";
+ import { createReplyOperation } from "../../sessions/session-controller.operation.js";
+@@ -10,10 +13,15 @@ import { prepareSourceMessageRevision } from "./source-message-revision.js";
+ type Revise = Parameters<NonNullable<GetReplyOptions["onSourceMessageRevisionReady"]>>[0];
+ const sessionKey = "agent:main:discord:channel:revision";
+ const sourceTurnId = "discord:acct:channel:revision:source";
++const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+ const cleanup: Array<() => void> = [];
+ afterEach(() => cleanup.splice(0).forEach((close) => close()));
+ 
+-async function start(boundSource = sourceTurnId, componentIds?: readonly string[]) {
++async function start(
++  boundSource = sourceTurnId,
++  componentIds?: readonly string[],
++  supportsQueueMessageImages = false,
++) {
+   const operation = createReplyOperation({
+     sessionKey,
+     sessionId: "revision",
+@@ -22,7 +30,11 @@ async function start(boundSource = sourceTurnId, componentIds?: readonly string[
+   cleanup.push(() => operation.complete());
+   operation.setPhase("running");
+   bindSessionControllerSourceTurnId(operation, boundSource);
+-  const received: { prompt: string; message?: PersistedUserTurnMessage }[] = [];
++  const received: {
++    prompt: string;
++    message?: PersistedUserTurnMessage;
++    images?: { data: string; mimeType: string }[];
++  }[] = [];
+   await operation.bindToolAuthoritySnapshotAsync({
+     fingerprint: () => "same-owner",
+     fingerprintAsync: async () => "same-owner",
+@@ -33,6 +45,7 @@ async function start(boundSource = sourceTurnId, componentIds?: readonly string[
+   operation.attachBackend({
+     kind: "embedded",
+     runId: "physical-edit-run",
++    supportsQueueMessageImages,
+     cancel() {},
+     messageInjectionV2: {
+       version: 2,
+@@ -43,6 +56,7 @@ async function start(boundSource = sourceTurnId, componentIds?: readonly string[
+         expect(options?.allowPendingUserInputAnswer).toBe(false);
+         received.push({
+           prompt,
++          ...(options?.images?.length ? { images: [...options.images] } : {}),
+           message: await options?.userTurnTranscriptRecorder?.resolveMessage(),
+         });
+         options?.onQueueAccepted?.(true);
+@@ -72,29 +86,32 @@ async function start(boundSource = sourceTurnId, componentIds?: readonly string[
+     verifiedPrincipal: { channelId: "discord", accountId: "acct", senderId: "human" },
+   });
+   const ready = vi.fn<(revise: Revise) => void>();
+-  prepareSourceMessageRevision({
+-    ready,
+-    participant: VerifiedDiscordParticipant.read(ctx)!,
+-    sourceTurnId,
+-    componentIds,
+-    input: {
+-      text: "old",
+-      sender: { id: "human" },
+-      transport: { channel: "discord", messageId: "source" },
++  prepareSourceMessageRevision(
++    { cfg: {}, ctx },
++    {
++      ready,
++      participant: VerifiedDiscordParticipant.read(ctx)!,
++      sourceTurnId,
++      componentIds,
++      input: {
++        text: "old",
++        sender: { id: "human" },
++        transport: { channel: "discord", messageId: "source" },
++      },
++      transcriptTarget: () => ({
++        sessionKey,
++        sessionId: "revision",
++        sessionEntry: undefined,
++        agentId: "main",
++      }),
++      resolveCaller: () => ({
++        senderId: "human",
++        senderIsOwner: false,
++        disableTools: false,
++        traceAuthorized: false,
++      }),
+     },
+-    transcriptTarget: () => ({
+-      sessionKey,
+-      sessionId: "revision",
+-      sessionEntry: undefined,
+-      agentId: "main",
+-    }),
+-    resolveCaller: () => ({
+-      senderId: "human",
+-      senderIsOwner: false,
+-      disableTools: false,
+-      traceAuthorized: false,
+-    }),
+-  })!(operation, () => {});
++  )!(operation, () => {});
+   return {
+     operation,
+     received,
+@@ -124,6 +141,65 @@ describe("a revision of the in-flight source", () => {
+       timestamp: revision.editedAt,
+     });
+   });
++  it("steers replacement documents and an explicit removal into the same original operation", async () => {
++    const { revise, received } = await start();
++    const workspaceDir = tempDirs.make("source-document-revision-");
++    const text = "Replacement document has checksum G4W8.";
++    const document = {
++      path: path.join(workspaceDir, "edited-diagram.txt"),
++      workspaceDir,
++      fileName: "edited-diagram.txt",
++      contentType: "text/plain",
++    };
++    await writeFile(document.path, text);
++    expect(
++      await revise!({ ...revision, text: "", attachments: { media: [document], unavailable: 0 } }),
++    ).toBe(true);
++    expect(received[0]?.prompt).toContain("edited-diagram.txt");
++    expect(received[0]?.prompt).toContain(text);
++    expect(received[0]?.message).toMatchObject({
++      __openclaw: { media: [{ path: document.path }] },
++    });
++    expect(
++      await revise!({
++        ...revision,
++        editedAt: revision.editedAt + 1,
++        text: "",
++        attachments: { media: [], unavailable: 0 },
++      }),
++    ).toBe(true);
++    expect(received[1]?.prompt).toContain("removed all attachments");
++    expect(received[1]?.prompt).not.toContain(document.fileName);
++    expect(received[1]?.prompt).not.toContain(text);
++    expect(received).toHaveLength(2);
++  });
++  it.each([true, false])(
++    "honors the bound backend image capability (%s) for a staged replacement image",
++    async (supportsImages) => {
++      const { revise, received } = await start(sourceTurnId, undefined, supportsImages);
++      const workspaceDir = tempDirs.make("source-image-revision-");
++      const filePath = path.join(workspaceDir, "diagram.png");
++      const bytes = Buffer.from(
++        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1VsAAAAASUVORK5CYII=",
++        "base64",
++      );
++      await writeFile(filePath, bytes);
++      const media = [{ path: filePath, workspaceDir, contentType: "image/png" }];
++      expect(await revise!({ ...revision, attachments: { media, unavailable: 0 } })).toBe(
++        supportsImages,
++      );
++      if (!supportsImages) {
++        expect(received).toHaveLength(0);
++        return;
++      }
++      expect(received[0]?.images).toEqual([
++        { type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
++      ]);
++      expect(received[0]?.message).toMatchObject({
++        __openclaw: { mediaImageLayout: { slots: [{ kind: "inline", factIndex: 0 }] } },
++      });
++    },
++  );
+   it.each(["finished", "answered", "replaced ingress"] as const)(
+     "discards the edit when the turn is %s",
+     async (state) => {
+diff --git a/src/auto-reply/reply/source-message-revision.ts b/src/auto-reply/reply/source-message-revision.ts
+index 648e2c812ee56786f2443b3bd47959fac22c6429..a239958869a4ce5acf548a1eaadb8a603d2bcd09 100644
+--- a/src/auto-reply/reply/source-message-revision.ts
++++ b/src/auto-reply/reply/source-message-revision.ts
+@@ -1,4 +1,5 @@
+ import type { VerifiedDiscordParticipant } from "../../channels/message-access/verified-discord-participant.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import type {
+   ReplyOperation,
+   ReplyToolAuthorityOverlay,
+@@ -12,19 +13,92 @@ import type {
+   UserTurnInput,
+   UserTurnTranscriptTarget,
+ } from "../../sessions/user-turn-transcript.types.js";
+-import type { GetReplyOptions } from "../get-reply-options.types.js";
++import type { GetReplyOptions, SourceMessageRevision } from "../get-reply-options.types.js";
++import { buildInboundMediaNoteProjection } from "../media-note.js";
++import type { MsgContext } from "../templating.js";
++import { type CurrentTurnImages, resolveCurrentTurnImages } from "./current-turn-images.js";
++import {
++  buildPersistedMediaImageLayout,
++  suppressUnresolvedPromptMedia,
++} from "./get-reply-run-helpers.js";
++import { hasInboundAudio } from "./inbound-media.js";
+ import { createChannelUserTurnTranscriptRecorder } from "./queue/discord-attachment-review.js";
+ 
++type RevisionMediaContext = {
++  cfg: OpenClawConfig;
++  ctx: Pick<MsgContext, "AccountId" | "Provider" | "Surface">;
++};
++
++async function prepareEditedAttachments(
++  attachments: NonNullable<SourceMessageRevision["attachments"]>,
++  { cfg, ctx: { AccountId, Provider, Surface } }: RevisionMediaContext,
++  assertCurrent: () => void,
++  signal: AbortSignal,
++) {
++  const { media, unavailable } = attachments;
++  const ctx = { media, AccountId, Provider, Surface };
++  const projected = buildInboundMediaNoteProjection(ctx);
++  // Share the document extraction limits and local path policy used by native chat steering.
++  const documents = media.length
++    ? await import("../../media-understanding/file-context.js")
++        .then(({ renderInboundDocumentContext }) =>
++          renderInboundDocumentContext({ ctx, cfg, assertCurrent, signal }),
++        )
++        .catch(() => {
++          assertCurrent();
++          signal.throwIfAborted();
++          return { text: "[Attachment contents unavailable]", images: [] };
++        })
++    : undefined;
++  const images: CurrentTurnImages = media.length
++    ? await resolveCurrentTurnImages({ ctx, cfg, extractedFileImages: documents?.images })
++    : {};
++  const mediaImageLayout = buildPersistedMediaImageLayout({
++    ctx,
++    media,
++    ctxMediaCount: media.length,
++    imageOrder: images.imageOrder,
++    imageSourceIndexes: images.imageSourceIndexes,
++  });
++  const note = [
++    media.length || unavailable
++      ? "The following attachments replace those previously supplied on this message."
++      : "The user removed all attachments from this message.",
++    projected.text,
++    documents?.text,
++    unavailable ? `[Discord attachments unavailable: ${unavailable}]` : undefined,
++  ]
++    .filter(Boolean)
++    .join("\n");
++  return {
++    note,
++    transcript: { media, mediaImageLayout },
++    injection: {
++      images: images.images,
++      imageOrder: images.imageOrder,
++      media: suppressUnresolvedPromptMedia({
++        promptMedia: projected.media,
++        inboundMediaIndexes: projected.mediaIndexes,
++        unresolvedSourceIndexes: new Set(images.unresolvedSourceIndexes),
++      }),
++      ...(hasInboundAudio(ctx) ? { inboundAudio: true } : {}),
++    },
++  };
++}
++
+ /** A transport edit belongs to its admitted source for the lifetime of one physical operation. */
+-export function prepareSourceMessageRevision(params: {
+-  ready?: GetReplyOptions["onSourceMessageRevisionReady"];
+-  participant?: VerifiedDiscordParticipant;
+-  sourceTurnId?: string;
+-  input?: UserTurnInput;
+-  componentIds?: readonly string[];
+-  transcriptTarget: () => UserTurnTranscriptTarget;
+-  resolveCaller: () => ReplyToolAuthorityOverlay;
+-}) {
++export function prepareSourceMessageRevision(
++  mediaContext: RevisionMediaContext,
++  params: {
++    ready?: GetReplyOptions["onSourceMessageRevisionReady"];
++    participant?: VerifiedDiscordParticipant;
++    sourceTurnId?: string;
++    input?: UserTurnInput;
++    componentIds?: readonly string[];
++    transcriptTarget: () => UserTurnTranscriptTarget;
++    resolveCaller: () => ReplyToolAuthorityOverlay;
++  },
++) {
+   const { ready, participant, input, sourceTurnId } = params;
+   if (!ready || !participant || !input || !sourceTurnId) {
+     return undefined;
+@@ -56,9 +130,19 @@ export function prepareSourceMessageRevision(params: {
+       assertCurrent();
+       const id = `${sourceTurnId}:edit:${revision.messageId}:${revision.editedAt}`;
+       const { sender, senderIsOwner, requesterOrigin, transport, provenance } = input;
++      const attachments = revision.attachments
++        ? await prepareEditedAttachments(
++            revision.attachments,
++            mediaContext,
++            assertCurrent,
++            operation.abortSignal,
++          )
++        : undefined;
++      assertCurrent();
+       const recorder = createChannelUserTurnTranscriptRecorder({
+         input: {
+           text: revision.text,
++          ...attachments?.transcript,
+           timestamp: revision.editedAt,
+           idempotencyKey: id,
+           sender,
+@@ -72,11 +156,16 @@ export function prepareSourceMessageRevision(params: {
+       });
+       const result = await steerSessionControllerOperation({
+         operation,
+-        text:
++        text: [
+           revision.previousText === undefined
+             ? `The user edited their original request. Its current text is:\n${revision.text}`
+             : `The user edited one message in their current request. Replace this passage:\n${revision.previousText}\nWith:\n${revision.text}`,
++          attachments?.note,
++        ]
++          .filter(Boolean)
++          .join("\n"),
+         options: {
++          ...attachments?.injection,
+           assertCurrent,
+           abortSignal: operation.abortSignal,
+           toolAuthorityOverlay: params.resolveCaller(),

@@ -1,0 +1,137 @@
+diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
+index cdd167c0a2ea7753f5da69c87143e4f03503972f..681c9bd8495903075d79e7b2ac33ce9100f38e56 100644
+--- a/test/scripts/managed-child-process.darwin.test.ts
++++ b/test/scripts/managed-child-process.darwin.test.ts
+@@ -534,9 +534,16 @@ function fakeNativeProcessApi() {
+ }
+ 
+ describe.runIf(process.platform === "darwin")("Darwin kernel ownership", () => {
+-  it.for([false, true])(
+-    "retires a managed exit with a held zombie (first census unavailable=%s)",
+-    async (denied, { signal }) => {
++  const heldZombieCases = [
++    { name: "first census unavailable=false", kind: "native" },
++    { name: "first census unavailable=true", kind: "bounded" },
++    { name: "first refusal with the default budget", kind: "default" },
++    { name: "eligible first refusal within one second", kind: "eligible" },
++    { name: "uncertified at the one-second deadline", kind: "expired" },
++  ] as const;
++  it.for(heldZombieCases)(
++    "checks managed command custody with a held zombie ($name) under the selected cleanup budget",
++    async ({ kind }, { signal }) => {
+       const directory = createTempDir("darwin-held-zombie-");
+       const ready = path.join(directory, "ready.json");
+       const admission = path.join(directory, "admission");
+@@ -621,7 +628,8 @@ finally:
+           ),
+         ).toEqual(expectedPublic);
+         let deniedQueries = 0;
+-        if (denied) {
++        const controlled = kind === "eligible" || kind === "expired";
++        if (kind === "bounded" || kind === "default") {
+           api = createDarwinProcessApi({
+             listProcesses: (options) => {
+               if (options.pids?.includes(fixture!.zombiePid) && deniedQueries++ === 0) {
+@@ -631,6 +639,41 @@ finally:
+             },
+           });
+         }
++        let completeEmpty = 0;
++        let firstDeadline: number | undefined;
++        let lastDeadline = 0;
++        let nativeTimeout: Error | undefined;
++        const rejected = new Error("Transient native census refusal");
++        const incomplete = new Error("Second complete census unavailable");
++        const observe: typeof api.census = (deadline, sid, mode) => {
++          expect(mode).toBe("complete");
++          firstDeadline ??= deadline;
++          lastDeadline = Math.max(lastDeadline, deadline);
++          if (controlled) {
++            if (deniedQueries++ === 0) {
++              throw rejected;
++            }
++            if (kind === "expired" && completeEmpty > 0) {
++              throw incomplete;
++            }
++            expect(Date.now()).toBeLessThan(deadline);
++            completeEmpty++;
++            return [];
++          }
++          try {
++            const members = api.census(deadline, sid, mode);
++            if (!members.length) {
++              completeEmpty++;
++            }
++            return members;
++          } catch (error) {
++            if (error instanceof Error && "code" in error && error.code === "ETIMEDOUT") {
++              nativeTimeout = error;
++            }
++            throw error;
++          }
++        };
++        const sendSignal = vi.fn(api.signal);
+         const outcome = await runManagedCommand({
+           bin: process.execPath,
+           args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
+@@ -638,13 +681,14 @@ finally:
+           localCheckAdmission: admission,
+           env: { ...process.env, TMPDIR: directory },
+           requireProcessTreeExit: true,
+-          darwinProcessApi: api,
+-          cleanupDrainTimeoutMs: 1000,
++          darwinProcessApi: { ...api, census: observe, signal: sendSignal },
++          ...(kind === "default" ? {} : { cleanupDrainTimeoutMs: 1000 }),
+           onReady: (child) => {
+             managedPid = child.pid;
+             child.stdin?.end();
+           },
+         }).catch((error: unknown) => error);
++        const returnedAt = Date.now();
+         expect(managedPid).not.toBe(fixture!.sid);
+         expect(queryKernel(managedPid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
+         const readCompleteCensus = (sessionId: number) =>
+@@ -667,18 +711,37 @@ finally:
+             }),
+           ),
+         ).toEqual(expectedPublic);
+-        expect(deniedQueries > 0).toBe(denied);
+-        if (outcome instanceof Error) {
++        expect(deniedQueries > 0).toBe(kind !== "native");
++        expect(sendSignal).not.toHaveBeenCalled();
++        if (kind === "expired" || (kind === "bounded" && outcome instanceof Error)) {
+           expect(outcome).toMatchObject({
+             code: "EPROCESSGROUP_CLEANUP_FAILED",
+             processTreeState: "indeterminate",
++            cause: expect.any(AggregateError),
+           });
++          expect(lastDeadline).toBeGreaterThan(firstDeadline!);
++          expect(returnedAt).toBeGreaterThanOrEqual(lastDeadline);
++          if (kind === "bounded") {
++            // The caller must have actually timed out in a complete native read.
++            // A later physical observation cannot change its original admission.
++            expect(nativeTimeout).toBeInstanceOf(Error);
++            expect(completeEmpty).toBeGreaterThanOrEqual(1);
++            const failure = outcome as { termination: { error: unknown } };
++            expect(failure.termination.error).toBe(nativeTimeout);
++          } else {
++            expect(completeEmpty).toBe(1);
++          }
+           await expectRetainedAdmission(admission, owner);
+-          throw outcome;
++        } else {
++          expect(outcome).toBe(0);
++          if (kind === "eligible") {
++            expect(completeEmpty).toBe(2);
++          } else {
++            expect(completeEmpty).toBeGreaterThanOrEqual(2);
++          }
++          owner.assertReleased();
++          expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
+         }
+-        expect(outcome).toBe(0);
+-        owner.assertReleased();
+-        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
+       } finally {
+         parent.stdin.end("reap\n");
+         expect(await closed).toEqual([0, null]);

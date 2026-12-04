@@ -1,0 +1,179 @@
+diff --git a/src/commands/doctor/shared/session-entry-queued-finals.test.ts b/src/commands/doctor/shared/session-entry-queued-finals.test.ts
+index eed48c84c3e4f3d35962d8271cc8ba0ed4b32611..001e36ab151aba0ce4488032f0d827c195abbed9 100644
+--- a/src/commands/doctor/shared/session-entry-queued-finals.test.ts
++++ b/src/commands/doctor/shared/session-entry-queued-finals.test.ts
+@@ -68,3 +68,61 @@ it("preserves an intent when the native run and retained sender identify differe
+   expect(migrated.pendingFinalDelivery).toEqual(source);
+   expect(migrated.pendingDeliveryNotice).toBeUndefined();
+ });
++
++it.each([true, false])(
++  "carries only the matching legacy Stop into notice custody, tombstone present %s",
++  (retire) => {
++    const context = { channel: "discord", to: "original" };
++    const final = (id: string) => ({
++      kind: "replayable",
++      text: id,
++      createdAt: 5,
++      intentId: id,
++      sourceRunId: id,
++      context,
++    });
++    const notice = (id: string) => ({ createdAt: 5, intentId: id, state: "owed", context });
++    const sessionId = "session";
++    const lifecycleRevision = "generation";
++    const input = {
++      sessionId,
++      lifecycleRevision,
++      updatedAt: 10,
++      ...(retire
++        ? {
++            mainRestartRecovery: {
++              executionIdentity: { runId: "first" },
++              tombstone: { reason: "exhausted" },
++            },
++            pendingFinalDelivery: final("first"),
++          }
++        : {}),
++      pendingDeliveryNotice: {
++        ...notice("first"),
++        additional: [notice("second"), notice("third")],
++      },
++      restartRecoveryTerminalDeliveryEvidence: [
++        { runId: "first", operatorStop: { sessionId, lifecycleRevision, final: final("first") } },
++        {
++          runId: "first",
++          operatorStop: { sessionId, lifecycleRevision: "old", final: final("second") },
++        },
++        {
++          runId: "first",
++          operatorStop: { sessionId: "different", lifecycleRevision, final: final("third") },
++        },
++      ],
++    };
++    const result = migrateLegacySessionRunOutcome(input);
++    expect(result.pendingDeliveryNotice).toEqual({
++      ...input.pendingDeliveryNotice,
++      state: "stopped",
++    });
++    expect(migrateLegacySessionRunOutcome(result)).toEqual(result);
++    if (retire) {
++      expect(result.restartRecoveryTerminalDeliveryEvidence).toBeUndefined();
++      expect(result.pendingFinalDelivery).toBeUndefined();
++      expect(result.lastRunError).toBeUndefined();
++    }
++  },
++);
+diff --git a/src/commands/doctor/shared/session-entry-shape.ts b/src/commands/doctor/shared/session-entry-shape.ts
+index 1734539ab0ec9d3e4724706e6821614bf6efb46d..5a0e62080b3fc786ba11b694658c03d6aee2fb56 100644
+--- a/src/commands/doctor/shared/session-entry-shape.ts
++++ b/src/commands/doctor/shared/session-entry-shape.ts
+@@ -9,8 +9,10 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
+ import { validateSessionId } from "../../../config/sessions/paths.js";
+ import {
+   appendPendingDeliveryNotice,
++  getPendingDeliveryNotice,
+   listPendingFinalDeliveries,
+   removeObservedPendingFinal,
++  updatePendingDeliveryNotice,
+ } from "../../../config/sessions/pending-final-delivery.js";
+ import { admitCanonicalSessionEntry } from "../../../config/sessions/session-entry-json.js";
+ import {
+@@ -207,12 +209,51 @@ export function inspectLegacyRestartTombstone(
+   };
+ }
+ 
++function legacyStoppedFinalIds(entry: Record<string, unknown>): Set<string> {
++  const ids = new Set<string>();
++  if (
++    typeof entry.sessionId !== "string" ||
++    !Array.isArray(entry.restartRecoveryTerminalDeliveryEvidence)
++  ) {
++    return ids;
++  }
++  for (const evidence of entry.restartRecoveryTerminalDeliveryEvidence) {
++    const stop =
++      isRecord(evidence) && isRecord(evidence.operatorStop) ? evidence.operatorStop : undefined;
++    if (stop?.sessionId !== entry.sessionId || stop.lifecycleRevision !== entry.lifecycleRevision) {
++      continue;
++    }
++    for (const record of listPendingFinalDeliveries(normalizePendingFinalDelivery(stop.final))) {
++      const id = record.intentId ?? record.legacyNoticeId;
++      if (id) {
++        ids.add(id);
++      }
++    }
++  }
++  return ids;
++}
++
+ /** Retire file-era activity metadata without reconstructing an execution. */
+ export function migrateLegacySessionRunOutcome(
+-  value: Record<string, unknown>,
+-  updatedAt: unknown = value.updatedAt,
++  input: Record<string, unknown>,
++  updatedAt: unknown = input.updatedAt,
+   options: { preserveTerminalRestartCustody?: boolean } = {},
+ ): Record<string, unknown> {
++  let value = input;
++  const stopped = legacyStoppedFinalIds(input);
++  if (stopped.size && value.pendingDeliveryNotice) {
++    const observed = normalizePendingDeliveryNotice(input.pendingDeliveryNotice);
++    let notices = observed;
++    for (const id of stopped) {
++      const notice = getPendingDeliveryNotice(notices, id);
++      if (notice?.state === "owed") {
++        notices = updatePendingDeliveryNotice(notices, { ...notice, state: "stopped" });
++      }
++    }
++    if (notices !== observed) {
++      value = { ...input, pendingDeliveryNotice: notices };
++    }
++  }
+   const tombstone = inspectLegacyRestartTombstone(value);
+   if (
+     tombstone &&
+@@ -250,27 +291,36 @@ export function migrateLegacySessionRunOutcome(
+     let retained = pending;
+     const unknownMessage =
+       "Legacy restart recovery retired pending final delivery with an unknown outcome; the original is preserved in the pre-startup migration backup.";
+-    if (next.pendingFinalDelivery === true) next.lastRunError = unknownMessage;
++    if (next.pendingFinalDelivery === true) {
++      next.lastRunError = unknownMessage;
++    }
+     for (const record of retired) {
+       retained = removeObservedPendingFinal(retained, record);
++      const intentId =
++        record.intentId ?? record.legacyNoticeId ?? `legacy-restart:${String(next.sessionId)}`;
+       if (
+-        record.deliveries?.length &&
+-        record.deliveries.every(({ state }) => state === "delivered" || state === "suppressed")
+-      )
++        stopped.has(intentId) ||
++        (record.deliveries?.length &&
++          record.deliveries.every(({ state }) => state === "delivered" || state === "suppressed"))
++      ) {
+         continue;
++      }
+       next.lastRunError = unknownMessage;
+       if (!tombstone.doctorOnly && record.context) {
+         const notices = normalizePendingDeliveryNotice(next.pendingDeliveryNotice);
+         next.pendingDeliveryNotice = appendPendingDeliveryNotice(notices, {
+           createdAt: record.createdAt,
+           context: record.context,
+-          intentId: record.intentId ?? `legacy-restart:${String(next.sessionId)}`,
++          intentId,
+           state: "owed",
+         });
+       }
+     }
+-    if (retained) next.pendingFinalDelivery = retained;
+-    else delete next.pendingFinalDelivery;
++    if (retained) {
++      next.pendingFinalDelivery = retained;
++    } else {
++      delete next.pendingFinalDelivery;
++    }
+     for (const key of LEGACY_SESSION_ENTRY_STATE_FIELDS) {
+       if (key.startsWith("pendingFinalDelivery")) {
+         delete next[key];

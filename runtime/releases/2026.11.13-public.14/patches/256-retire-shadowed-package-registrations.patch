@@ -1,0 +1,588 @@
+diff --git a/docs/cli/plugins.md b/docs/cli/plugins.md
+index 04843dea676fde0370958066edfff56a2e8ecc9b..a6c35beac45b9abfb3bd1c52b86048e14063d909 100644
+--- a/docs/cli/plugins.md
++++ b/docs/cli/plugins.md
+@@ -71,7 +71,7 @@ openclaw plugins disable <ids...>
+ openclaw plugins reload <ids...> [--wait] [--accept-capabilities] [--json]
+ openclaw plugins uninstall <ids...> [--dry-run] [--keep-files] [--force]
+ openclaw plugins update <ids-or-npm-specs...> | --all [--dry-run]
+-openclaw plugins registry [--refresh] [--json]
++openclaw plugins registry [--refresh | --retire-shadowed-npm <id>] [--json]
+ openclaw plugins doctor [--json]
+ openclaw plugins init <id> [--name <name>] [--type tool|provider|feature] [--directory <path>]
+ openclaw plugins build [--root <path>] [--entry <path>] [--check]
+diff --git a/docs/cli/plugins/inspect-and-diagnose.md b/docs/cli/plugins/inspect-and-diagnose.md
+index b063884dabf14b2ad197bb19923109753d04a5fa..795b2a1d89ff47bbc8f848b7a768685a7e14735f 100644
+--- a/docs/cli/plugins/inspect-and-diagnose.md
++++ b/docs/cli/plugins/inspect-and-diagnose.md
+@@ -112,6 +112,8 @@ health check.
+ 
+ ## Registry
+ 
++With the gateway stopped, `openclaw plugins registry --retire-shadowed-npm <id>` retires an inactive npm registration when the installed runtime's bundled package is selected. The enabled plugin and its channel settings remain available. Ordinary lifecycle cleanup can reclaim the retired npm project after the gateway closes. An interrupted command can be repeated. Restore the registry and corresponding npm project from the same stopped-state backup for rollback.
++
+ ```bash
+ openclaw plugins registry
+ openclaw plugins registry --refresh
+diff --git a/src/cli/plugins-cli.ts b/src/cli/plugins-cli.ts
+index f47fbc5c01204a4419d1c97b57219af27c5203dd..8b47410c2bb63a8d8feecc79fb1f55ad745788dc 100644
+--- a/src/cli/plugins-cli.ts
++++ b/src/cli/plugins-cli.ts
+@@ -1,4 +1,4 @@
+-import type { Command } from "commander";
++import { Option, type Command } from "commander";
+ import { formatDocsLink } from "../../packages/terminal-core/src/links.js";
+ import { theme } from "../../packages/terminal-core/src/theme.js";
+ import { createLazyRuntimeMethodBinder } from "../shared/lazy-runtime.js";
+@@ -29,6 +29,7 @@ export type PluginMarketplaceRefreshOptions = PluginMarketplaceListOptions & {
+ 
+ export type PluginRegistryOptions = PluginMarketplaceListOptions & {
+   refresh?: boolean;
++  retireShadowedNpm?: string;
+ };
+ 
+ export type PluginDoctorOptions = PluginMarketplaceListOptions;
+@@ -199,7 +200,21 @@ export function registerPluginsCli(program: Command) {
+     .description("Inspect or rebuild the persisted plugin registry")
+     .option("--json", "Print JSON")
+     .option("--refresh", "Rebuild the persisted registry from current plugin manifests", false)
+-    .action(pluginAction((runtime) => runtime.runPluginsRegistryCommand));
++    .addOption(
++      new Option(
++        "--retire-shadowed-npm <id>",
++        "Retire the inactive npm installation while preserving the selected bundled plugin",
++      ).conflicts("refresh"),
++    )
++    .action(async (opts: PluginRegistryOptions) => {
++      if (opts.retireShadowedNpm) {
++        const { runRegistryRetirementCommand } =
++          await import("./plugins-registry-retirement-command.js");
++        return await runRegistryRetirementCommand(opts.retireShadowedNpm, opts.json);
++      }
++      const { runPluginsRegistryCommand } = await import("./plugins-cli.runtime.js");
++      return await runPluginsRegistryCommand(opts);
++    });
+ 
+   plugins
+     .command("doctor")
+diff --git a/src/cli/plugins-registry-retirement-command.ts b/src/cli/plugins-registry-retirement-command.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d675fca8abeaf8083aae0e49e2f80122ff0a0bd
+--- /dev/null
++++ b/src/cli/plugins-registry-retirement-command.ts
+@@ -0,0 +1,26 @@
++import { terminalText } from "../../packages/terminal-core/src/safe-text.js";
++import { captureRuntimeConfigAsyncReader } from "../config/config.js";
++import { retireShadowedPluginNpmSource } from "../plugins/registry-retire-npm.js";
++import { defaultRuntime } from "../runtime.js";
++import { runWithLocalPluginState } from "./plugins-local-state.js";
++
++export async function runRegistryRetirementCommand(pluginId: string, json?: boolean) {
++  const result = await runWithLocalPluginState(
++    "registry --retire-shadowed-npm",
++    async (assertCurrent) =>
++      retireShadowedPluginNpmSource({
++        pluginId,
++        config: await captureRuntimeConfigAsyncReader()(),
++        assertCurrent,
++      }),
++  );
++  if (json) {
++    defaultRuntime.writeJson(result);
++    return;
++  }
++  defaultRuntime.log(
++    result.retired
++      ? terminalText`Retired the shadowed npm source for ${pluginId}. Files are eligible for normal lifecycle cleanup.`
++      : terminalText`No registered npm source to retire for ${pluginId}.`,
++  );
++}
+diff --git a/src/commands/doctor/shared/missing-configured-plugin-install.dependency-health.test.ts b/src/commands/doctor/shared/missing-configured-plugin-install.dependency-health.test.ts
+index dff7b4a83cc1b9512cf7310cf7fecc3831bff63c..645b56a9eb2715ef8365e681f277b920dcbccf34 100644
+--- a/src/commands/doctor/shared/missing-configured-plugin-install.dependency-health.test.ts
++++ b/src/commands/doctor/shared/missing-configured-plugin-install.dependency-health.test.ts
+@@ -6,6 +6,7 @@ import { expectDefined } from "@openclaw/normalization-core";
+ import { expect, it, vi } from "vitest";
+ import { PLUGIN_CAPABILITY_CONSENT_REQUIRED } from "../../../../packages/gateway-protocol/src/capability-consent-error-details.js";
+ import type { OpenClawConfig } from "../../../config/types.js";
++import * as jsonFiles from "../../../infra/json-files.js";
+ import type { PluginCapabilityConsentHandler } from "../../../plugins/capability-consent.js";
+ import { requestDeferredPluginInstall } from "../../../plugins/install-transaction.js";
+ import { PLUGIN_INSTALL_ERROR_CODE } from "../../../plugins/install-types.js";
+@@ -364,13 +365,21 @@ it.each<[string, boolean?]>([
+   ]).get(scenario);
+   if (scenario === "partial-marker-write") {
+     const second = expectDefined(fixtures[1], "second dependency fixture");
+-    const writeFile = fs.promises.writeFile.bind(fs.promises);
+-    vi.spyOn(fs.promises, "writeFile").mockImplementation(async (file, data, options) => {
+-      if (file === second.markerPath) {
+-        await writeFile(file, '{"partial":', options);
+-        throw failure;
++    const writeMarker = jsonFiles.writeTextAtomic;
++    vi.spyOn(jsonFiles, "writeTextAtomic").mockImplementation((file, contents, options) => {
++      if (file !== second.markerPath) {
++        return writeMarker(file, contents, options);
+       }
+-      return writeFile(file, data, options);
++      const partial = '{"partial":';
++      return writeMarker(file, partial, {
++        ...options,
++        beforeRename: async (staged) => {
++          await options?.beforeRename?.(staged);
++          expect(await fs.promises.readFile(staged.tempPath, "utf8")).toBe(partial);
++          expect(second.isRetained()).toBe(false);
++          throw failure;
++        },
++      });
+     });
+   }
+   if (scenario === "cleanup-throw" || scenario === "cleanup-error") {
+diff --git a/src/plugins/managed-npm-retention.ts b/src/plugins/managed-npm-retention.ts
+index 574c8284ce2cc2444537b02ec628a4ce9028bbe3..b5945cd0e6109e412899266a08b619f5f52b2650 100644
+--- a/src/plugins/managed-npm-retention.ts
++++ b/src/plugins/managed-npm-retention.ts
+@@ -5,6 +5,7 @@ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import type { PluginInstallRecord } from "../config/types.plugins.js";
+ import { ignoreMissingPath } from "../infra/errno.js";
+ import { safePathSegmentHashed } from "../infra/install-safe-path.js";
++import { writeTextAtomic } from "../infra/json-files.js";
+ import { statIfExists } from "../infra/path-existence.js";
+ import { isPathInside } from "../infra/path-guards.js";
+ import {
+@@ -143,7 +144,10 @@ export async function markRetainedManagedNpmInstall(params: {
+   )}\n`;
+   await params.beforeWrite?.(contents);
+   await params.assertCurrent?.();
+-  await fs.promises.writeFile(info.markerPath, contents, "utf8");
++  await writeTextAtomic(info.markerPath, contents, {
++    durable: true,
++    beforeRename: async () => params.assertCurrent?.(),
++  });
+   return true;
+ }
+ 
+diff --git a/src/plugins/registry-retire-npm.test.ts b/src/plugins/registry-retire-npm.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d906b3b8a697d3a993025b01ec4ffd09218a201
+--- /dev/null
++++ b/src/plugins/registry-retire-npm.test.ts
+@@ -0,0 +1,259 @@
++import fs from "node:fs";
++import path from "node:path";
++import { Command } from "commander";
++import { afterEach, expect, it, vi } from "vitest";
++import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
++import { registerPluginsCli } from "../cli/plugins-cli.js";
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import type { PluginInstallRecord } from "../config/types.plugins.js";
++import { closeStateDatabaseForTest } from "../test-utils/database-cleanup.js";
++import {
++  clearLoadInstalledPluginIndexInstallRecordsCache,
++  readPersistedInstalledPluginIndexInstallRecordsAsync,
++} from "./installed-plugin-index-record-reader.js";
++import { loadInstalledPluginIndexWithDiscovery } from "./installed-plugin-index.js";
++import {
++  cleanupRetainedManagedNpmInstallGenerations,
++  hasRetainedManagedNpmInstallMarker,
++  markRetainedManagedNpmInstall,
++} from "./managed-npm-retention.js";
++import { retireShadowedPluginNpmSource } from "./registry-retire-npm.js";
++import { seedInstalledPluginIndex } from "./test-helpers/installed-plugin-index.js";
++import { writeManagedNpmPlugin } from "./test-helpers/managed-npm-plugin.js";
++
++const host = vi.hoisted(() => ({ root: "" }));
++vi.mock("../infra/openclaw-root.js", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("../infra/openclaw-root.js")>()),
++  resolveOpenClawPackageRootSync: () => host.root,
++}));
++
++const tempDirs = useAutoCleanupTempDirTracker((cleanup) => afterEach(cleanup));
++afterEach(closeStateDatabaseForTest);
++afterEach(() => vi.unstubAllEnvs());
++
++async function fixture() {
++  const root = tempDirs.make("shadowed-npm-retirement-");
++  const stateDir = path.join(root, "state");
++  host.root = path.join(root, "host");
++  const bundled = path.join(host.root, "dist", "extensions");
++  const pluginId = "whatsapp",
++    packageName = "@openclaw/whatsapp";
++  const installed = writeManagedNpmPlugin({ stateDir, pluginId, packageName, version: "1.0.0" });
++  const other = writeManagedNpmPlugin({
++    stateDir,
++    pluginId: "unrelated",
++    packageName: "unrelated",
++    version: "1.0.0",
++  });
++  fs.mkdirSync(bundled, { recursive: true });
++  const commit = "a".repeat(40);
++  fs.writeFileSync(
++    path.join(host.root, "package.json"),
++    JSON.stringify({ name: "openclaw", version: "2.0.0" }),
++  );
++  fs.writeFileSync(
++    path.join(host.root, "dist", "build-info.json"),
++    JSON.stringify({
++      commit,
++      stagedOfficialPlugins: { commit, pluginIds: [pluginId] },
++    }),
++  );
++  const selected = path.join(bundled, pluginId);
++  fs.cpSync(installed, selected, { recursive: true });
++  const pkg = JSON.parse(fs.readFileSync(path.join(selected, "package.json"), "utf8"));
++  fs.writeFileSync(
++    path.join(selected, "package.json"),
++    JSON.stringify({
++      ...pkg,
++      version: "2.0.0",
++      openclaw: { ...pkg.openclaw, build: { bundledDist: false } },
++    }),
++  );
++  const authDir = path.join(stateDir, "credentials", "whatsapp", "default");
++  const link = path.join(authDir, "creds.json");
++  fs.mkdirSync(authDir, { recursive: true });
++  fs.writeFileSync(
++    link,
++    JSON.stringify({ me: { id: "15550100000@s.whatsapp.net" }, registered: true }),
++    { mode: 0o600 },
++  );
++  const config: OpenClawConfig = {
++    plugins: { entries: { whatsapp: { enabled: true } } },
++    channels: {
++      whatsapp: {
++        enabled: true,
++        dmPolicy: "allowlist",
++        allowFrom: ["+15550100000"],
++        accounts: { default: { enabled: true, authDir } },
++      },
++    },
++  };
++  const configPath = path.join(stateDir, "openclaw.json");
++  fs.writeFileSync(configPath, JSON.stringify(config));
++  const env = {
++    ...process.env,
++    OPENCLAW_STATE_DIR: stateDir,
++    OPENCLAW_CONFIG_PATH: configPath,
++    OPENCLAW_BUNDLED_PLUGINS_DIR: bundled,
++  };
++  const records: Record<string, PluginInstallRecord> = {
++    whatsapp: {
++      source: "npm",
++      installPath: installed,
++      resolvedName: packageName,
++      resolvedVersion: "1.0.0",
++    },
++    unrelated: {
++      source: "npm",
++      installPath: other,
++      resolvedName: "unrelated",
++      resolvedVersion: "1.0.0",
++    },
++  };
++  await seedInstalledPluginIndex(records, { stateDir, config, env });
++  const read = () => readPersistedInstalledPluginIndexInstallRecordsAsync({ stateDir, env });
++  const retire = (effectiveConfig = config) =>
++    retireShadowedPluginNpmSource({
++      config: effectiveConfig,
++      env,
++      pluginId,
++      assertCurrent: () => {},
++    });
++  const cleanup = async () =>
++    cleanupRetainedManagedNpmInstallGenerations({
++      env,
++      activeInstallPaths: Object.values((await read()) ?? {}).flatMap((row) =>
++        row.installPath ? [row.installPath] : [],
++      ),
++    });
++  return {
++    stateDir,
++    config,
++    records,
++    env,
++    installed,
++    other,
++    link,
++    configPath,
++    read,
++    retire,
++    cleanup,
++    pluginId,
++  };
++}
++
++it("retires only the shadow, keeps the configured link, and cleans only the retired project", async () => {
++  const f = await fixture();
++  const config = fs.readFileSync(f.configPath),
++    link = fs.readFileSync(f.link);
++  const selected = () =>
++    loadInstalledPluginIndexWithDiscovery({ config: f.config, env: f.env }).index.plugins.find(
++      (p) => p.pluginId === f.pluginId,
++    );
++  expect(selected()).toMatchObject({ origin: "bundled", enabled: true });
++  expect(await f.retire()).toEqual({ pluginId: f.pluginId, retired: true });
++  expect(await f.read()).toEqual({ unrelated: f.records.unrelated });
++  expect(await f.retire()).toEqual({ pluginId: f.pluginId, retired: false });
++  expect(await f.cleanup()).toBe(1);
++  expect(fs.existsSync(f.installed)).toBe(false);
++  expect(fs.existsSync(f.other)).toBe(true);
++  expect(selected()).toMatchObject({ origin: "bundled", enabled: true });
++  expect(fs.readFileSync(f.configPath)).toEqual(config);
++  expect(fs.readFileSync(f.link)).toEqual(link);
++});
++it("resumes after interruption before the record commit without pruning an active registration", async () => {
++  const f = await fixture();
++  await markRetainedManagedNpmInstall({
++    packageDir: f.installed,
++    pluginId: f.pluginId,
++    reason: "explicitly-retired-shadowed-npm-source",
++  });
++  expect(await f.cleanup()).toBe(0);
++  expect(await f.read()).toEqual(f.records);
++  expect(await f.retire()).toEqual({ pluginId: f.pluginId, retired: true });
++  expect(await f.cleanup()).toBe(1);
++});
++it("refuses a configured source, linked-account storage inside the project, and another lifecycle marker", async () => {
++  const f = await fixture();
++  await expect(
++    f.retire({ ...f.config, plugins: { load: { paths: [f.installed] } } }),
++  ).rejects.toThrow();
++  await expect(
++    f.retire({
++      ...f.config,
++      channels: { whatsapp: { accounts: { default: { authDir: f.installed } } } },
++    }),
++  ).rejects.toThrow();
++  expect(hasRetainedManagedNpmInstallMarker(f.installed)).toBe(false);
++  await markRetainedManagedNpmInstall({
++    packageDir: f.installed,
++    pluginId: f.pluginId,
++    reason: "uninstall-kept-files",
++  });
++  await expect(f.retire()).rejects.toThrow("Another lifecycle operation");
++  expect(await f.read()).toEqual(f.records);
++});
++
++it.each(["OPENCLAW_CONFIG_PATH", "OPENCLAW_OAUTH_DIR"] as const)(
++  "preserves operator data when %s points inside the managed project",
++  async (selector) => {
++    const f = await fixture();
++    const env = { ...f.env, [selector]: path.join(f.installed, "operator-data") };
++    await expect(
++      retireShadowedPluginNpmSource({
++        pluginId: f.pluginId,
++        config: f.config,
++        env,
++        assertCurrent: () => {},
++      }),
++    ).rejects.toThrow("would be affected");
++    expect(hasRetainedManagedNpmInstallMarker(f.installed)).toBe(false);
++    expect(await f.read()).toEqual(f.records);
++  },
++);
++
++it("restores the stopped registry, source and link from the same pre-retirement backup after cleanup", async () => {
++  const f = await fixture();
++  const backup = path.join(path.dirname(f.stateDir), "stopped-backup");
++  await closeStateDatabaseForTest();
++  fs.cpSync(f.stateDir, backup, { recursive: true });
++  expect(await f.retire()).toMatchObject({ retired: true });
++  expect(await f.cleanup()).toBe(1);
++  await closeStateDatabaseForTest();
++  fs.renameSync(f.stateDir, path.join(path.dirname(f.stateDir), "retired-state"));
++  fs.cpSync(backup, f.stateDir, { recursive: true });
++  clearLoadInstalledPluginIndexInstallRecordsCache();
++  expect(await f.read()).toEqual(f.records);
++  expect(hasRetainedManagedNpmInstallMarker(f.installed)).toBe(false);
++  expect(fs.existsSync(f.other)).toBe(true);
++  expect(fs.existsSync(f.link)).toBe(true);
++  expect(
++    loadInstalledPluginIndexWithDiscovery({ config: f.config, env: f.env }).index.plugins.find(
++      (p) => p.pluginId === f.pluginId,
++    ),
++  ).toMatchObject({ origin: "bundled", enabled: true });
++});
++
++it("admits the explicit CLI command through stopped local state ownership and preserves unrelated records", async () => {
++  const f = await fixture();
++  vi.stubEnv("OPENCLAW_STATE_DIR", f.stateDir);
++  vi.stubEnv("OPENCLAW_CONFIG_PATH", f.configPath);
++  vi.stubEnv("OPENCLAW_BUNDLED_PLUGINS_DIR", f.env.OPENCLAW_BUNDLED_PLUGINS_DIR);
++  const cli = new Command();
++  registerPluginsCli(cli);
++  await cli.parseAsync(["plugins", "registry", "--retire-shadowed-npm", "whatsapp", "--json"], {
++    from: "user",
++  });
++  expect(await f.read()).toEqual({ unrelated: f.records.unrelated });
++  expect(fs.existsSync(f.link)).toBe(true);
++});
++it("leaves an active npm plugin in place when the packaged source has no selection precedence", async () => {
++  const f = await fixture();
++  fs.writeFileSync(
++    path.join(host.root, "dist", "build-info.json"),
++    JSON.stringify({ commit: "a".repeat(40) }),
++  );
++  await expect(f.retire()).rejects.toThrow("selected plugin source");
++  expect(await f.read()).toEqual(f.records);
++  expect(hasRetainedManagedNpmInstallMarker(f.installed)).toBe(false);
++});
+diff --git a/src/plugins/registry-retire-npm.ts b/src/plugins/registry-retire-npm.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1eeca8614d2b0aa525611c4c9cba22b9979648bc
+--- /dev/null
++++ b/src/plugins/registry-retire-npm.ts
+@@ -0,0 +1,154 @@
++import { isDeepStrictEqual } from "node:util";
++import { resolveConfigPath, resolveOAuthDir } from "../config/paths.js";
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import { tryReadJsonObjectSync } from "../infra/json-files.js";
++import {
++  isPluginNpmManagedPath,
++  isPluginNpmProjectDir,
++  resolveDefaultPluginNpmDir,
++} from "./install-paths.js";
++import {
++  readPersistedInstalledPluginIndexInstallRecordsAsync,
++  listRecoveredManagedNpmInstallCandidates,
++} from "./installed-plugin-index-record-reader.js";
++import {
++  removePluginInstallRecordFromRecords,
++  writePersistedInstalledPluginIndexInstallRecordsWithLease,
++} from "./installed-plugin-index-records.js";
++import { loadInstalledPluginIndexWithDiscovery } from "./installed-plugin-index.js";
++import { isPluginSourcePathInUse } from "./installed-plugin-package-ownership.js";
++import {
++  hasRetainedManagedNpmInstallMarker,
++  markRetainedManagedNpmInstall,
++  resolveRetainedManagedNpmInstallPackageInfo,
++} from "./managed-npm-retention.js";
++import { loadPluginManifest } from "./manifest.js";
++import { withPluginLifecycleLeaseAsync } from "./plugin-lifecycle-lease.js";
++import { resolveControlPlaneRegistryParams } from "./plugin-registry-snapshot.js";
++
++const RETIREMENT_REASON = "explicitly-retired-shadowed-npm-source";
++
++/** Retire only an inactive npm generation. The selected runtime and its channel policy stay intact. */
++export async function retireShadowedPluginNpmSource(params: {
++  pluginId: string;
++  config: OpenClawConfig;
++  env?: NodeJS.ProcessEnv;
++  assertCurrent: () => void;
++}) {
++  const env = params.env ?? process.env;
++  return await withPluginLifecycleLeaseAsync(
++    { env, assertCurrent: params.assertCurrent },
++    async (lease) => {
++      const store = { env, filePath: lease.databasePath };
++      const records = await readPersistedInstalledPluginIndexInstallRecordsAsync(store);
++      if (!records) {
++        throw new Error("A valid persisted plugin registry is required for npm source retirement.");
++      }
++      if (Object.hasOwn(params.config.plugins?.installs ?? {}, params.pluginId)) {
++        throw new Error(
++          "Migrate the legacy configuration install record before retiring this npm source.",
++        );
++      }
++      const options = resolveControlPlaneRegistryParams({ ...store, config: params.config });
++      const { index, discovery } = loadInstalledPluginIndexWithDiscovery({
++        ...options,
++        installRecords: records,
++      });
++      const target = index.plugins.find((entry) => entry.pluginId === params.pluginId);
++      if (target?.origin !== "bundled" || !target.packageName) {
++        throw new Error(
++          "The selected plugin source must be the installed runtime's bundled package.",
++        );
++      }
++      const inventory = listRecoveredManagedNpmInstallCandidates(store);
++      const recovered = inventory.filter((entry) => entry.pluginId === params.pluginId);
++      const record = Object.hasOwn(records, params.pluginId) ? records[params.pluginId] : undefined;
++      if (!record && recovered.length === 0) {
++        return { pluginId: params.pluginId, retired: false };
++      }
++      const npmDir = resolveDefaultPluginNpmDir(env);
++      const dir = record?.installPath;
++      const info = dir && resolveRetainedManagedNpmInstallPackageInfo(dir);
++      const peer = discovery?.candidates.filter((candidate) => candidate.rootDir === dir);
++      const manifest = dir ? loadPluginManifest(dir) : undefined;
++      if (
++        record?.source !== "npm" ||
++        !dir ||
++        !info ||
++        record.resolvedName !== target.packageName ||
++        peer?.length !== 1 ||
++        peer[0]?.origin !== "global" ||
++        peer[0].packageName !== target.packageName ||
++        !manifest?.ok ||
++        manifest.manifest.id !== params.pluginId ||
++        !record.resolvedVersion ||
++        peer[0].packageVersion !== record.resolvedVersion ||
++        info.packageName !== target.packageName ||
++        !isPluginNpmProjectDir({
++          npmDir,
++          packageName: info.packageName,
++          projectDir: info.projectRoot,
++        }) ||
++        !isPluginNpmManagedPath({ npmDir, managedPath: info.markerPath, allowMissing: true })
++      ) {
++        throw new Error(
++          "Cannot establish one registered, inactive npm package in its owned project.",
++        );
++      }
++      const others = removePluginInstallRecordFromRecords(records, params.pluginId);
++      const paths = [
++        resolveConfigPath(env),
++        resolveOAuthDir(env),
++        ...Object.values(others).flatMap((entry) => [entry.installPath, entry.sourcePath]),
++        ...index.plugins.map((entry) => entry.rootDir),
++        ...inventory
++          .filter((entry) => entry.pluginId !== params.pluginId)
++          .map((entry) => entry.installRecord.installPath),
++        ...Object.values(params.config.channels?.whatsapp?.accounts ?? {}).map(
++          (account) => account?.authDir,
++        ),
++        ...(params.config.plugins?.load?.paths ?? []),
++      ];
++      if (
++        recovered.some((candidate) => candidate.installRecord.installPath !== dir) ||
++        isPluginSourcePathInUse(info.projectRoot, paths, env)
++      ) {
++        throw new Error("Another plugin generation or configured source would be affected.");
++      }
++      // Keep a pre-commit marker on interruption. The durable record protects its files until
++      // retirement commits; a retry verifies the same package before continuing.
++      if (hasRetainedManagedNpmInstallMarker(dir)) {
++        const marker = tryReadJsonObjectSync(info.markerPath);
++        if (marker?.reason !== RETIREMENT_REASON || marker.pluginId !== params.pluginId) {
++          throw new Error("Another lifecycle operation already owns this retained npm generation.");
++        }
++      } else if (
++        !(await markRetainedManagedNpmInstall({
++          packageDir: dir,
++          pluginId: params.pluginId,
++          reason: RETIREMENT_REASON,
++          assertCurrent: lease.assertOwned,
++        }))
++      ) {
++        throw new Error("The managed npm package directory is unavailable for retention.");
++      }
++      await lease.assertOwned();
++      if (
++        !isDeepStrictEqual(
++          records,
++          await readPersistedInstalledPluginIndexInstallRecordsAsync(store),
++        )
++      ) {
++        throw new Error(
++          "The registry has concurrent edits. Retry npm retirement with its current records.",
++        );
++      }
++      await writePersistedInstalledPluginIndexInstallRecordsWithLease(others, {
++        ...store,
++        config: params.config,
++        lease,
++      });
++      return { pluginId: params.pluginId, retired: true };
++    },
++  );
++}

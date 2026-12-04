@@ -1,0 +1,155 @@
+diff --git a/extensions/memory-core/src/chunking-upgrade-real-transport.test.ts b/extensions/memory-core/src/chunking-upgrade-real-transport.test.ts
+index 2b8f40685ad76268ce8f61c6192fd6da67f391ba..5a69dcddbb4c06083a81a197ba5e159f4ba32b41 100644
+--- a/extensions/memory-core/src/chunking-upgrade-real-transport.test.ts
++++ b/extensions/memory-core/src/chunking-upgrade-real-transport.test.ts
+@@ -38,7 +38,7 @@ function errorBody(mode: Exclude<ServerMode, "ok">): Record<string, unknown> {
+   };
+ }
+ 
+-async function startEmbeddingServer() {
++async function startEmbeddingServer(beforeResponse?: () => Promise<void>) {
+   const requests: Array<{ status: number; body: Record<string, unknown> }> = [];
+   let mode: ServerMode = "ok";
+   const respond = (res: ServerResponse, status: number, body: Record<string, unknown>) => {
+@@ -49,6 +49,7 @@ async function startEmbeddingServer() {
+     void (async () => {
+       try {
+         const body = (await json(req)) as Record<string, unknown>;
++        await beforeResponse?.();
+         if (mode !== "ok") {
+           const status = mode === "quota" ? 429 : 401;
+           requests.push({ status, body });
+@@ -262,6 +263,56 @@ it.each([
+   }
+ });
+ 
++it("serves the published keyword index during a slow format upgrade, then publishes the rebuild", async () => {
++  const release = Promise.withResolvers<void>();
++  let holdRebuild = false;
++  let waitingRequests = 0;
++  const server = await startEmbeddingServer(async () => {
++    if (holdRebuild) {
++      waitingRequests++;
++      await release.promise;
++    }
++  });
++  const cfg = createConfig({ baseUrl: server.baseUrl });
++  const marker = "UpgradeDuringSearch";
++  const dbPath = await prepareUpgrade(cfg, marker);
++  const tool = createMemorySearchTool({
++    config: cfg,
++    agentId: "main",
++    runInBackgroundContext: runInMemoryTestBackgroundContext,
++  });
++  if (!tool) {
++    throw new Error("memory_search tool missing");
++  }
++  const publishedVersion = () => {
++    using db = new DatabaseSync(dbPath, { readOnly: true });
++    return db
++      .prepare(
++        "SELECT json_extract(value, '$.chunkingVersion') AS version FROM memory_index_meta WHERE key = 'memory_index_meta_v1'",
++      )
++      .get()?.version;
++  };
++  holdRebuild = true;
++  try {
++    for (const label of ["first", "during repair"]) {
++      const reply = await tool.execute(label, { query: marker, corpus: "memory" });
++      expect(reply.details).toMatchObject({
++        mode: "keyword-only",
++        debug: { effectiveMode: "keyword-only" },
++        results: [expect.objectContaining({ path: `memory/${marker}.md` })],
++      });
++      await vi.waitFor(() => expect(waitingRequests).toBe(1));
++      expect(publishedVersion()).toBe(MEMORY_CHUNKING_VERSION - 1);
++    }
++  } finally {
++    holdRebuild = false;
++    release.resolve();
++  }
++  await vi.waitFor(() => expect(publishedVersion()).toBe(MEMORY_CHUNKING_VERSION), {
++    timeout: 10_000,
++  });
++});
++
+ it("keeps keyword results readable when a real quota-exhausted server rate-limits the rebuild", async () => {
+   const server = await startEmbeddingServer();
+   const cfg = createConfig({ baseUrl: server.baseUrl });
+diff --git a/extensions/memory-core/src/memory-search-tool-query.ts b/extensions/memory-core/src/memory-search-tool-query.ts
+index 1d43879406f6e0057c1678b6a148c597a337df01..bb69abe57e602ab6be1e511c9e03729c38b90a70 100644
+--- a/extensions/memory-core/src/memory-search-tool-query.ts
++++ b/extensions/memory-core/src/memory-search-tool-query.ts
+@@ -217,16 +217,17 @@ async function finalizeMemorySearchToolQuery(params: {
+ 
+   const rawResults = filtered.slice(0, query.resultLimit);
+   const latestDebug = runtimeDebug.at(-1);
++  const searchMode = params.effectiveMode ?? latestDebug?.effectiveMode;
+   return {
+     searchStartedAt: startedAt,
+     status,
+     rawResults,
+     pausedIndexIdentity: undefined,
+-    searchMode: params.effectiveMode ?? latestDebug?.effectiveMode,
++    searchMode,
+     debug: {
+       backend: status.backend,
+       configuredMode: latestDebug?.configuredMode,
+-      effectiveMode: params.effectiveMode ?? "n/a",
++      effectiveMode: searchMode ?? "n/a",
+       fallback: latestDebug?.fallback,
+       managerMs: active.managerMs,
+       searchMs: Math.max(0, Date.now() - startedAt),
+diff --git a/extensions/memory-core/src/memory/manager-search-orchestration.ts b/extensions/memory-core/src/memory/manager-search-orchestration.ts
+index f2df270823f760846ea990a4bb82a06327adec08..f6d93b747dab8437d85fb2d217815353a0404c26 100644
+--- a/extensions/memory-core/src/memory/manager-search-orchestration.ts
++++ b/extensions/memory-core/src/memory/manager-search-orchestration.ts
+@@ -310,6 +310,15 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
+           refreshSearchIdentity();
+         }
+       }
++      // Format upgrades retain keyword rows only when the identity owner confirms
++      // that every corpus constraint still matches; source/scope changes fail closed.
++      const formatUpgradePendingKeywordOnly = (state: MemoryIndexIdentityState): boolean =>
++        state.status === "mismatched" &&
++        state.owner === "openclaw" &&
++        state.versionOrder === "older" &&
++        (state.chunkingVersionOnly === true || state.lexicalCompatible === true) &&
++        this.fts.enabled &&
++        this.fts.available;
+       const indexIdentity = refreshSearchIdentity();
+       const shouldRepairConfiguredScope =
+         searchSyncEnabled &&
+@@ -331,7 +340,15 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
+         indexState.meta.providerKey &&
+         indexState.meta.providerKey !== this.providerKey &&
+         searchSyncEnabled;
+-      if (shouldRepairIdentity || shouldUpgradeProviderKey) {
++      if (
++        this.purpose === "default" &&
++        opts?.[MEMORY_SEARCH_DEADLINE_CONTROL] &&
++        formatUpgradePendingKeywordOnly(indexIdentity)
++      ) {
++        // The published lexical rows are usable while the sync owner builds the next generation.
++        // A bounded foreground lookup must not spend its deadline waiting for that publication.
++        this.syncInBackground({ reason: "search" }, "search-identity-repair");
++      } else if (shouldRepairIdentity || shouldUpgradeProviderKey) {
+         await releaseReadGeneration();
+         if (shouldRepairIdentity) {
+           this.recordAutomaticRebuild();
+@@ -357,15 +374,6 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
+       ) {
+         repairedIndexIdentity = refreshSearchIdentity();
+       }
+-      // Format upgrades retain keyword rows only when the identity owner confirms
+-      // that every corpus constraint still matches; source/scope changes fail closed.
+-      const formatUpgradePendingKeywordOnly = (state: MemoryIndexIdentityState): boolean =>
+-        state.status === "mismatched" &&
+-        state.owner === "openclaw" &&
+-        state.versionOrder === "older" &&
+-        (state.chunkingVersionOnly === true || state.lexicalCompatible === true) &&
+-        this.fts.enabled &&
+-        this.fts.available;
+       if (repairedIndexIdentity.status !== "valid") {
+         if (!formatUpgradePendingKeywordOnly(repairedIndexIdentity)) {
+           return [];
