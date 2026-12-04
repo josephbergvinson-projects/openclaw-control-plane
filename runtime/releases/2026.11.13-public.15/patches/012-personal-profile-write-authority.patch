@@ -1,0 +1,351 @@
+diff --git a/docs/concepts/memory-provenance.md b/docs/concepts/memory-provenance.md
+index d6e817ea4f7621a998942fd6c54f03bb4e97c243..29b5d7ccb2262d3f340665402d44d69645628bb3 100644
+--- a/docs/concepts/memory-provenance.md
++++ b/docs/concepts/memory-provenance.md
+@@ -186,6 +186,12 @@ review enabled memory-writing hooks. Admission policy is not a filesystem
+ permission. Observed writes are reported for review, not given per-entry
+ lineage.
+ 
++For an existing `USER.md` eligible for automatic context, the agent file tools
++reject edits that would quarantine the profile. An untrusted turn also cannot
++remove or move that profile through those tools. The shared profile and each
++personal profile retain their prior content. A newly created untrusted profile
++stays excluded, including after a later ordinary agent edit.
++
+ ## Deletion: purging what a session produced
+ 
+ Selectors identify **sessions**, not individual facts about a person.
+diff --git a/src/agents/apply-patch-file-ops.ts b/src/agents/apply-patch-file-ops.ts
+index c3d901ae0f4afa8ed7f49bd82c00d6319438a015..1c32545913b744986945154ab42b1ef84d8c5773 100644
+--- a/src/agents/apply-patch-file-ops.ts
++++ b/src/agents/apply-patch-file-ops.ts
+@@ -12,6 +12,7 @@ import {
+ import { writeHostFile } from "./host-file-write.js";
+ import {
+   type MemoryWriteProvenanceObserver,
++  readMemoryMutationPreimage,
+   withMemoryWriteProvenance,
+ } from "./memory-write-provenance.js";
+ import { toRelativeSandboxPath } from "./path-policy.js";
+@@ -261,10 +262,15 @@ function withPatchMemoryWriteProvenance(
+       if (!(await observer.classifies(filePath))) {
+         return operations.createFileExclusive(filePath, content);
+       }
++      // A failed Add must not reserve an untrusted origin on an existing profile,
++      // even briefly. Exclusive creation remains authoritative if an external writer races.
++      if ((await readMemoryMutationPreimage(params.operations, filePath)) !== null) {
++        return "exists";
++      }
+       try {
+         await observer.write({
+           absolutePath: filePath,
+-          contentBefore: "",
++          contentBefore: null,
+           contentAfter: content,
+           commit: async () => {
+             if ((await operations.createFileExclusive(filePath, content)) === "exists") {
+diff --git a/src/agents/apply-patch.ts b/src/agents/apply-patch.ts
+index cb1bfe341928f65db2db3a8d958656976b383b99..9a966e8221226a414aa1338134377d7dbc355dc6 100644
+--- a/src/agents/apply-patch.ts
++++ b/src/agents/apply-patch.ts
+@@ -630,6 +630,9 @@ async function commitPatchHunks(
+     }
+ 
+     const applied = await applyUpdateHunk(target.resolved, hunk.chunks, fileOps);
++    if (moveTarget && entry.moveStage !== entry.stage) {
++      await options.memoryWriteProvenance?.assertCanRemove?.(target.resolved);
++    }
+     if (moveTarget) {
+       await ensureDir(moveTarget.resolved, fileOps);
+     }
+diff --git a/src/agents/bootstrap-files.memory-core.test.ts b/src/agents/bootstrap-files.memory-core.test.ts
+index 19d8dd46d0c225ec7c26ab9d89d70eada8997c25..6a1b57a339890d7cf03aa14315aa576a1f4ca24b 100644
+--- a/src/agents/bootstrap-files.memory-core.test.ts
++++ b/src/agents/bootstrap-files.memory-core.test.ts
+@@ -101,8 +101,10 @@ it.each(["agent", "worktree", "roster-less worktree"] as const)(
+           resolveOriginClass: () => "untrusted",
+         }),
+       );
+-      await operations.writeFile(personalFile, "Untrusted preferences");
+-      expect(await load()).toEqual(["Shared preferences"]);
++      await expect(operations.writeFile(personalFile, "Untrusted preferences")).rejects.toThrow(
++        "profile edit",
++      );
++      expect(await load()).toEqual(["Shared preferences", "Personal preferences"]);
+     }),
+ );
+ it.each(["local", "remote", "legacy"] as const)(
+diff --git a/src/agents/memory-write-provenance.test.ts b/src/agents/memory-write-provenance.test.ts
+index 37c0497f859a3718c5e3e75a54d5826ad1356983..0a45576ae00cb905757994230a72d3de1e2b52a5 100644
+--- a/src/agents/memory-write-provenance.test.ts
++++ b/src/agents/memory-write-provenance.test.ts
+@@ -114,7 +114,7 @@ it("rolls provenance back when the filesystem write fails", async () => {
+ it("treats a wrapped missing-path read as empty prior content", async () => {
+   const { writeFile, write, run } = wrappedReadFailure("not-found", "sandbox bridge read failed");
+   await run("/workspace/memory/new.md", "new memory file");
+-  expect(write).toHaveBeenCalledWith(expect.objectContaining({ contentBefore: "" }));
++  expect(write).toHaveBeenCalledWith(expect.objectContaining({ contentBefore: null }));
+   expect(writeFile).toHaveBeenCalledOnce();
+ });
+ 
+@@ -125,3 +125,60 @@ it("does not treat a wrapped boundary read error as a missing path", async () =>
+   expect(write).not.toHaveBeenCalled();
+   expect(writeFile).not.toHaveBeenCalled();
+ });
++
++it("protects an existing empty profile and leaves a truly new empty profile quarantined", async () => {
++  await withStateDirEnv("openclaw-profile-empty-", async ({ tempRoot }) => {
++    const relativePath = "USER.md";
++    const target = `${tempRoot}/${relativePath}`;
++    const operations = withMemoryWriteProvenance(
++      {
++        readFile: (file: string) => fs.readFile(file),
++        writeFile: (file: string, content: string) => fs.writeFile(file, content),
++      },
++      createMemoryWriteProvenanceObserver({
++        mutationRoot: tempRoot,
++        workspaceDir: tempRoot,
++        resolveOriginClass: () => "untrusted",
++      }),
++    );
++    await fs.writeFile(target, "");
++    await expect(operations.writeFile(target, "new preference")).rejects.toThrow("profile edit");
++    await expect(fs.readFile(target, "utf8")).resolves.toBe("");
++    await fs.unlink(target);
++    await operations.writeFile(target, "");
++    await expect(
++      readMemoryArtifactProvenance({ workspaceDir: tempRoot, relativePath }),
++    ).resolves.toMatchObject({ originClass: "untrusted" });
++  });
++});
++
++it("rejects a stale profile write without replacing a newer reservation", async () => {
++  await withStateDirEnv("openclaw-profile-stale-", async ({ tempRoot }) => {
++    const relativePath = "USER.md";
++    const address = { workspaceDir: tempRoot, relativePath };
++    const absolutePath = `${tempRoot}/${relativePath}`;
++    const observer = createMemoryWriteProvenanceObserver({
++      mutationRoot: tempRoot,
++      workspaceDir: tempRoot,
++      resolveOriginClass: () => "agent",
++    });
++    const commit = vi.fn(async () => {});
++    await observer.write({
++      absolutePath,
++      contentBefore: "first",
++      contentAfter: "second",
++      commit,
++    });
++    const newer = await readMemoryArtifactProvenance(address);
++    await expect(
++      observer.write({
++        absolutePath,
++        contentBefore: "first",
++        contentAfter: "stale change",
++        commit,
++      }),
++    ).rejects.toThrow("profile edit");
++    expect(await readMemoryArtifactProvenance(address)).toEqual(newer);
++    expect(commit).toHaveBeenCalledOnce();
++  });
++});
+diff --git a/src/agents/memory-write-provenance.ts b/src/agents/memory-write-provenance.ts
+index c3c937ca188f057daf586cdfe95ff64574414c1c..85faea77c157053a47e9f327f59f62e5a1df55c5 100644
+--- a/src/agents/memory-write-provenance.ts
++++ b/src/agents/memory-write-provenance.ts
+@@ -5,6 +5,8 @@ import { logWarn } from "../logger.js";
+ import {
+   clearMemoryArtifactProvenance,
+   normalizeMemoryArtifactRelativePath,
++  isUserProfileMemoryArtifact,
++  readMemoryArtifactProvenance,
+   recordMemoryArtifactWriteProvenance,
+ } from "../memory/memory-artifact-provenance.js";
+ import {
+@@ -16,10 +18,11 @@ export type MemoryWriteProvenanceObserver = {
+   classifies: (absolutePath: string) => Promise<boolean>;
+   write: (params: {
+     absolutePath: string;
+-    contentBefore: string;
++    contentBefore: string | null;
+     contentAfter: string;
+     commit: () => Promise<void>;
+   }) => Promise<void>;
++  assertCanRemove?: (absolutePath: string) => Promise<void>;
+   clearAfterDelete: (absolutePath: string, contentBefore: string) => Promise<void>;
+ };
+ 
+@@ -29,6 +32,23 @@ type ProvenanceWriteOperations = {
+   remove?: (absolutePath: string) => Promise<void>;
+ };
+ 
++/** Distinguish an absent file from an empty one while retaining boundary errors. */
++export async function readMemoryMutationPreimage(
++  operations: Pick<ProvenanceWriteOperations, "readFile">,
++  absolutePath: string,
++  signal?: AbortSignal,
++): Promise<string | null> {
++  try {
++    const value = await operations.readFile(absolutePath, signal);
++    return Buffer.isBuffer(value) ? value.toString("utf8") : value;
++  } catch (error) {
++    if (isMissingPathError(error) || isMissingPathError(readErrorCause(error))) {
++      return null;
++    }
++    throw error;
++  }
++}
++
+ export function withMemoryWriteProvenance<T extends ProvenanceWriteOperations>(
+   operations: T,
+   observer: MemoryWriteProvenanceObserver | undefined,
+@@ -36,16 +56,6 @@ export function withMemoryWriteProvenance<T extends ProvenanceWriteOperations>(
+   if (!observer) {
+     return operations;
+   }
+-  const readContentBefore = (absolutePath: string, signal?: AbortSignal) =>
+-    operations
+-      .readFile(absolutePath, signal)
+-      .then((value) => (Buffer.isBuffer(value) ? value.toString("utf8") : value))
+-      .catch((error: unknown) => {
+-        if (!isMissingPathError(error) && !isMissingPathError(readErrorCause(error))) {
+-          throw error;
+-        }
+-        return "";
+-      });
+   const remove = operations.remove;
+   return {
+     ...operations,
+@@ -63,7 +73,7 @@ export function withMemoryWriteProvenance<T extends ProvenanceWriteOperations>(
+       }
+       await observer.write({
+         absolutePath,
+-        contentBefore: await readContentBefore(absolutePath, signal),
++        contentBefore: await readMemoryMutationPreimage(operations, absolutePath, signal),
+         contentAfter: content,
+         commit,
+       });
+@@ -73,13 +83,16 @@ export function withMemoryWriteProvenance<T extends ProvenanceWriteOperations>(
+           remove: async (absolutePath: string) => {
+             const assertCurrent = captureAgentToolSourceExecutionGuard();
+             const contentBefore = (await observer.classifies(absolutePath))
+-              ? await readContentBefore(absolutePath)
+-              : "";
++              ? await readMemoryMutationPreimage(operations, absolutePath)
++              : null;
++            if (contentBefore !== null) {
++              await observer.assertCanRemove?.(absolutePath);
++            }
+             await runWithAgentToolSourceExecutionScope(assertCurrent, async () => {
+               assertCurrent();
+               await remove(absolutePath);
+             });
+-            await observer.clearAfterDelete(absolutePath, contentBefore);
++            await observer.clearAfterDelete(absolutePath, contentBefore ?? "");
+           },
+         }
+       : {}),
+@@ -122,15 +135,22 @@ export function createMemoryWriteProvenanceObserver(params: {
+   return {
+     classifies: async (absolutePath) => (await resolveRelativePath(absolutePath)) !== undefined,
+     write: async ({ absolutePath, contentBefore, contentAfter, commit }) => {
++      const assertCurrent = captureAgentToolSourceExecutionGuard();
+       const relativePath = await resolveRelativePath(absolutePath);
+       if (!relativePath) {
+         await commit();
+         return;
+       }
++      // A profile no-op must preserve the previous origin as well as the bytes.
++      if (isUserProfileMemoryArtifact(relativePath) && contentBefore === contentAfter) {
++        assertCurrent();
++        return;
++      }
+       const rollback = await recordMemoryArtifactWriteProvenance({
+         workspaceDir: params.workspaceDir,
+         relativePath,
+-        contentBefore,
++        contentBefore: contentBefore ?? "",
++        protectExistingUserProfile: contentBefore !== null,
+         contentAfter,
+         originClass: params.resolveOriginClass(),
+         observedAt: now(),
+@@ -151,6 +171,24 @@ export function createMemoryWriteProvenanceObserver(params: {
+         throw error;
+       }
+     },
++    assertCanRemove: async (absolutePath) => {
++      if (params.resolveOriginClass() !== "untrusted") {
++        return;
++      }
++      const relativePath = await resolveRelativePath(absolutePath);
++      if (!relativePath || !isUserProfileMemoryArtifact(relativePath)) {
++        return;
++      }
++      const recorded = await readMemoryArtifactProvenance({
++        workspaceDir: params.workspaceDir,
++        relativePath,
++      });
++      if (recorded?.originClass !== "untrusted") {
++        throw new Error(
++          "The profile removal was not applied because it would remove USER.md from automatic context.",
++        );
++      }
++    },
+     clearAfterDelete: async (absolutePath, contentBefore) => {
+       const relativePath = await resolveRelativePath(absolutePath);
+       if (!relativePath) {
+diff --git a/src/memory/memory-artifact-provenance.ts b/src/memory/memory-artifact-provenance.ts
+index 321d287f993fb388aa7994e4c5e9398bd34a595d..9df5d4bc4ab7659c7ab3187e6b2d5af4c31fa206 100644
+--- a/src/memory/memory-artifact-provenance.ts
++++ b/src/memory/memory-artifact-provenance.ts
+@@ -48,6 +48,13 @@ function normalizeWorkspaceKey(workspaceDir: string): string {
+   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+ }
+ 
++export function isUserProfileMemoryArtifact(relativePath: string): boolean {
++  return (
++    relativePath === "USER.md" ||
++    /^users\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\/USER\.md$/.test(relativePath)
++  );
++}
++
+ export function normalizeMemoryArtifactRelativePath(relativePath: string): string | undefined {
+   const normalized = relativePath.replaceAll("\\", "/");
+   if (
+@@ -57,10 +64,7 @@ export function normalizeMemoryArtifactRelativePath(relativePath: string): strin
+   ) {
+     return undefined;
+   }
+-  if (
+-    ["MEMORY.md", "memory.md", "USER.md"].includes(normalized) ||
+-    /^users\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\/USER\.md$/.test(normalized)
+-  ) {
++  if (["MEMORY.md", "memory.md"].includes(normalized) || isUserProfileMemoryArtifact(normalized)) {
+     return normalized;
+   }
+   if (!normalized.startsWith("memory/") || !normalized.endsWith(".md")) {
+@@ -130,6 +134,7 @@ export async function recordMemoryArtifactWriteProvenance(params: {
+   workspaceDir: string;
+   relativePath: string;
+   contentBefore: string;
++  protectExistingUserProfile?: boolean;
+   contentAfter: string;
+   originClass: MemoryArtifactOriginClass;
+   observedAt: number;
+@@ -153,6 +158,16 @@ export async function recordMemoryArtifactWriteProvenance(params: {
+       (!previous || (previous.originClass === "agent" && previous.fileHash === beforeHash))
+         ? "agent"
+         : "untrusted";
++    if (
++      params.protectExistingUserProfile &&
++      originClass === "untrusted" &&
++      previous?.originClass !== "untrusted" &&
++      isUserProfileMemoryArtifact(address.relativePath)
++    ) {
++      throw new Error(
++        "The profile edit was not applied because it would remove USER.md from automatic context.",
++      );
++    }
+     const result = await store.compareAndApply(address.storeKey, observation.comparison, {
+       operation: "update",
+       action: "set",

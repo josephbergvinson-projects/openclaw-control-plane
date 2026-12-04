@@ -1,0 +1,218 @@
+diff --git a/docs/reference/session-management-compaction/schema.md b/docs/reference/session-management-compaction/schema.md
+index f787d50788a8b425ebc1e35148800c0842ed202d..57d60d83dab024f94e7ebc4d3bb9e951a3e4d0b9 100644
+--- a/docs/reference/session-management-compaction/schema.md
++++ b/docs/reference/session-management-compaction/schema.md
+@@ -29,7 +29,7 @@ Each `sessionKey` points at a current `sessionId` (the SQLite transcript identit
+ - **Control UI reconnect resume** preserves the currently visible session for one reconnect send when the Gateway receives the matching `sessionId` from an operator UI client. This is a one-shot signal; ordinary stale sends still create a new `sessionId`.
+ - **System events** (heartbeat, cron wakeups, exec notifications, gateway bookkeeping) may mutate the session row but never extend daily/idle reset freshness. A visible automation result newly committed to its destination conversation refreshes that conversation's idle timestamp; silent runs and replayed results do not. Reset rollover discards queued system-event notices for the previous session before the fresh prompt is built.
+ - **Automatic parent fork policy** uses OpenClaw's active branch when creating a thread or subagent fork. If that branch is too large (over a fixed internal cap, currently 100K tokens), OpenClaw starts the child with isolated context instead of failing or inheriting unusable history. Sizing is automatic and not configurable; legacy `session.parentForkMaxTokens` config is removed by `openclaw doctor --fix`.
+-- **Operator forks**: `sessions.create { parentSessionKey, fork: true }` branches from the parent's current state. Admission uses the selected child model's effective usable input capacity, falling back to the 100K safety cap when model capacity is unavailable. A normal fork is refused while the parent has an active run; adding `forkFrom: "last-completed"` copies only through the last completed assistant message in the current reset window, or through the reset boundary if no response has completed there, excluding the in-progress tail. Unlike automatic parent forks, an operator fork over its capacity limit is rejected rather than accepted with isolated context. The child inherits the parent's model selection unless one is passed explicitly. The response marks it `forkedFromParent`, and token counters start fresh.
++- **Operator forks**: `sessions.create { parentSessionKey, fork: true }` branches from the parent's current state. Admission uses the selected child model's effective usable input capacity, falling back to the 100K safety cap when model capacity is unavailable. A normal fork is refused while the parent has an active run; with `forkFrom: "last-completed"` the child inherits the last completed reply and any checkpoints committed for that completed history. A background result placed during an open turn stays with that turn until it completes. The reset boundary supplies the starting point when no reply has completed in the current window. Unlike automatic parent forks, an operator fork over its capacity limit is rejected rather than accepted with isolated context. The child inherits the parent's model selection unless one is passed explicitly. The response marks it `forkedFromParent`, and token counters start fresh.
+ - **Message forks**: `sessions.fork { sessionKey, entryId }` creates a child from the active-path prefix before the selected user message and returns that message to the composer for editing. The parent remains unchanged. Incognito forks retain the parent's in-memory storage class; restarting the Gateway removes both sessions. Codex fork verification compares complete attested submitted prompts, including whitespace; the bounded display-import projection is not a substitute for that evidence. See [Control UI](/web/control-ui) for fork and rewind actions.
+ 
+ ## Session store schema
+diff --git a/src/config/sessions/session-accessor.sqlite-parent-fork.test.ts b/src/config/sessions/session-accessor.sqlite-parent-fork.test.ts
+index 98164b9ca784ba4f1724dd772ce5a8018419c3d5..ec19bd35ccbd97b99b659ed744afa84f3f7f39b1 100644
+--- a/src/config/sessions/session-accessor.sqlite-parent-fork.test.ts
++++ b/src/config/sessions/session-accessor.sqlite-parent-fork.test.ts
+@@ -186,6 +186,117 @@ it.each(["command", "delivery-mirror"])(
+   },
+ );
+ 
++it("uses the last completed turn's compacted context for both admission and copying", () => {
++  const history = createHistory();
++  history.turn("old");
++  const timestamp = "2026-10-07T00:00:01.000Z";
++  const answer = createExactAssistantMessage({ text: "Keep this answer" });
++  history.events.push(
++    timedMessageEvent("answer", "old-assistant", timestamp, {
++      ...answer,
++      usage: { ...answer.usage, input: 160_000 },
++    }),
++    {
++      type: "compaction",
++      id: "first-checkpoint",
++      parentId: "answer",
++      timestamp,
++      firstKeptEntryId: "answer",
++      summary: "First summary",
++      tokensBefore: 160_000,
++    },
++    { type: "session_info", id: "name", parentId: "first-checkpoint", timestamp, name: "Renamed" },
++    {
++      type: "compaction",
++      id: "completed-checkpoint",
++      parentId: "name",
++      timestamp,
++      firstKeptEntryId: "answer",
++      summary: "Summary of the earlier conversation",
++      tokensBefore: 160_000,
++    },
++  );
++  const completed = resolveParentForkSourceTranscript(history.events);
++  assert(completed);
++  const expectedTokens = estimateParentForkPromptTokens(completed);
++  assert(expectedTokens !== undefined && expectedTokens < 100_000);
++  history.turn("active", true);
++  history.events.push({
++    type: "compaction",
++    id: "in-flight-checkpoint",
++    parentId: "active-assistant",
++    timestamp,
++    firstKeptEntryId: "active-user",
++    summary: "Includes the unanswered request",
++    tokensBefore: 200_000,
++  });
++  const source = resolveParentForkSourceTranscript(history.events, "last-completed");
++  assert(source);
++  expect(source.leafId).toBe("completed-checkpoint");
++  expect(source.appendParentId).toBe(source.leafId);
++  expect(estimateParentForkPromptTokens(source)).toBe(expectedTokens);
++  const child = buildForkedChildTranscriptEvents({
++    source,
++    parentSessionFile: "parent",
++    targetSessionId: "child",
++  });
++  expect(buildSessionContext(child.filter(isIndexedSessionEntry)).messages).toEqual([
++    expect.objectContaining({
++      role: "compactionSummary",
++      summary: "Summary of the earlier conversation",
++    }),
++    expect.objectContaining({ role: "assistant", content: answer.content }),
++  ]);
++});
++
++it.each(["user", "tool"])("keeps a placed background result with its open %s turn", (stage) => {
++  const history = createHistory();
++  history.turn("completed");
++  const timestamp = "2026-10-07T00:00:01.000Z";
++  if (stage === "tool") {
++    history.turn("active", true);
++  } else {
++    history.events.push(
++      timedMessageEvent("active-user", "completed-assistant", timestamp, {
++        role: "user",
++        content: "Still waiting",
++      }),
++    );
++  }
++  const pending = timedMessageEvent("pending", history.events.at(-1)?.id, timestamp, {
++    ...createExactAssistantMessage({
++      text: "Background answer",
++      provider: "openclaw",
++      model: "automation-result",
++    }),
++    excludeFromContext: true,
++    openclawModelPlacement: "pending",
++  });
++  history.events.push(pending, {
++    type: "custom",
++    id: "placed",
++    parentId: pending.id,
++    timestamp,
++    customType: BACKGROUND_RESULT_PLACEMENT_CUSTOM_TYPE,
++    data: { afterEntryId: pending.id, resultEntryIds: [pending.id] },
++  });
++  expectForkContext(history.events, ["completed"]);
++  history.events.push({
++    type: "compaction",
++    id: "working",
++    parentId: "placed",
++    timestamp,
++    firstKeptEntryId: "active-user",
++    summary: "Current work",
++    tokensBefore: 1000,
++  });
++  expectForkContext(history.events, ["completed"]);
++  history.events.push(
++    timedMessageEvent("final", "working", timestamp, createExactAssistantMessage({ text: "Done" })),
++  );
++  expect(resolveParentForkSourceTranscript(history.events, "last-completed")?.leafId).toBe("final");
++});
++
+ it("does not count retained unanswered input against an empty fork", () => {
+   const history = createHistory();
+   history.events.push(
+diff --git a/src/config/sessions/session-accessor.sqlite-parent-fork.ts b/src/config/sessions/session-accessor.sqlite-parent-fork.ts
+index e85f1dc7b723fce52ee6b83dce52594b86bd58c9..a321b5a5f33411b1a2318d001cfab86da98fae9d 100644
+--- a/src/config/sessions/session-accessor.sqlite-parent-fork.ts
++++ b/src/config/sessions/session-accessor.sqlite-parent-fork.ts
+@@ -21,6 +21,7 @@ import type {
+ } from "./session-accessor.sqlite-contract.js";
+ import { findSessionTranscriptHeader, isIndexedSessionEntry } from "./session-entry-codec.js";
+ import { normalizeSessionContextEntryBoundaries } from "./session-entry-navigation.js";
++import { isSessionTranscriptReplayMetadataType } from "./session-transcript-replay.types.js";
+ import { createSessionTranscriptHeader } from "./transcript-header.js";
+ import {
+   isSessionTranscriptLeafControl,
+@@ -329,25 +330,52 @@ export function resolveParentForkSourceTranscript(
+ }
+ 
+ function findLastCompletedForkIndex(entries: readonly TranscriptEvent[]): number {
+-  return entries.findLastIndex((entry) => {
+-    if (!isRecord(entry)) {
+-      return false;
+-    }
+-    // A reset is stable even before the next assistant response completes.
+-    if (entry.type === "reset" || readBackgroundResultPlacement(entry)) {
+-      return true;
++  // Scan the selected branch backwards. A checkpoint can follow a completed
++  // reply, and a placed background result can arrive during an unfinished turn.
++  let checkpoint = -1;
++  let placement = -1;
++  for (let index = entries.length - 1; index >= 0; index--) {
++    const entry = entries[index];
++    if (isRecord(entry)) {
++      // A reset is a stable cut. Its retained tail may still contain unanswered input.
++      if (entry.type === "reset") {
++        return Math.max(index, placement);
++      }
++      const message = isRecord(entry.message) ? entry.message : undefined;
++      if (
++        message?.role === "assistant" &&
++        message.provider !== OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER &&
++        !isPendingBackgroundResultMessage(message) &&
++        message.stopReason !== "toolUse"
++      ) {
++        return Math.max(index, checkpoint, placement);
++      }
++      if (readBackgroundResultPlacement(entry)) {
++        placement = Math.max(placement, index);
++        continue;
++      }
++      if (isIndexedSessionEntry(entry)) {
++        if (entry.type === "compaction") {
++          checkpoint = Math.max(checkpoint, index);
++          continue;
++        }
++        if (
++          isSessionTranscriptReplayMetadataType(
++            entry.type,
++            entry.type === "custom" ? entry.customType : undefined,
++          ) ||
++          isPendingBackgroundResultMessage(message)
++        ) {
++          continue;
++        }
++      }
+     }
+-    const message = isRecord(entry.message) ? entry.message : undefined;
+-    // Commands and delivery notices can commit while a model turn is still
+-    // running; they must not make its unfinished tail a completed fork prefix.
+-    // Legacy model responses without a reason remain stable boundaries.
+-    return (
+-      message?.role === "assistant" &&
+-      message.provider !== OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER &&
+-      !isPendingBackgroundResultMessage(message) &&
+-      message.stopReason !== "toolUse"
+-    );
+-  });
++    // Anything else could belong to the next turn. No later checkpoint or
++    // placement can be used to carry that unfinished work into this child.
++    checkpoint = -1;
++    placement = -1;
++  }
++  return placement;
+ }
+ 
+ function hasForkHistory(entries: readonly TranscriptEvent[], mode: "current" | "last-completed") {
