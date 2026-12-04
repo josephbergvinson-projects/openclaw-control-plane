@@ -1,57 +1,232 @@
+diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
+index b6b2d6161d96..3f8ddb7010a9 100644
 --- a/test/scripts/managed-child-process.darwin.test.ts
 +++ b/test/scripts/managed-child-process.darwin.test.ts
-@@ -1076,6 +1076,31 @@
-       let leaf: DarwinProcessIdentity | undefined;
-       const api = loadDarwinProcessApi();
-       let firstCensus = true;
-+      const observations: Record<string, unknown>[] = [];
-+      const capture = darwinSession.captureManagedDarwinSession;
-+      const recorded = vi.spyOn(darwinSession, "captureManagedDarwinSession").mockImplementation(
-+        (source, pid, parentPid) => {
-+          const session = capture(source, pid, parentPid);
-+          const observe = (kind: string, deadline: number, read: () => ReturnType<typeof session.inspect>) => {
-+            const at = Date.now();
-+            const result = read();
-+            observations.push({
-+              kind,
-+              remaining: deadline - at,
-+              elapsed: Date.now() - at,
-+              state: result.state,
-+              error: result.error?.message,
-+              delivered: result.signaledPids?.length ?? 0,
-+              surviving: result.survivingPids?.length,
-+            });
-+            return result;
-+          };
-+          return {
-+            inspect: (deadline) => observe("inspect", deadline, () => session.inspect(deadline)),
-+            signal: (signal, deadline) => observe(signal, deadline, () => session.signal(signal, deadline)),
-+          };
-+        },
-+      );
-       const loader =
-         mode === "uncertain normal exit"
-           ? vi.spyOn(darwinSession, "loadDarwinProcessApi").mockReturnValue({
-@@ -1136,6 +1161,14 @@
+@@ -348,6 +348,21 @@ print(json.dumps({'bytes':n,'errno':e,**({'pid':int.from_bytes(b.raw[12:16],'lit
+   );
+ }
+ 
++async function expectRetainedAdmission(
++  admission: string,
++  owner: ReturnType<typeof createVitestResourceOwner>,
++) {
++  expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
++  expect(() => owner.assertReleased()).toThrow("Unreleased Vitest resource claim");
++  await expect(
++    runManagedCommand({
++      bin: process.execPath,
++      args: ["-e", "throw new Error('competitor must not start')"],
++      localCheckAdmission: admission,
++    }),
++  ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
++}
++
+ async function retireOwnedFixture(leaf: DarwinProcessIdentity) {
+   const api = loadDarwinProcessApi();
+   const current = api.identity(leaf.pid);
+@@ -404,25 +419,10 @@ function compilePublicTerminalProbe(directory: string) {
+   const source = path.join(directory, "public-terminal.c");
+   const binary = path.join(directory, "public-terminal");
+   fs.writeFileSync(source, publicTerminalProbe);
+-  const sdk = execFileSync("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"], {
+-    encoding: "utf8",
+-    timeout: 2000,
+-  }).trim();
++  // xcrun supplies the selected SDKROOT to clang, including on a cold host.
+   execFileSync(
+     "/usr/bin/xcrun",
+-    [
+-      "--sdk",
+-      "macosx",
+-      "clang",
+-      "-isysroot",
+-      sdk,
+-      "-Wall",
+-      "-Wextra",
+-      "-Werror",
+-      source,
+-      "-o",
+-      binary,
+-    ],
++    ["--sdk", "macosx", "clang", "-Wall", "-Wextra", "-Werror", source, "-o", binary],
+     { timeout: 10000 },
+   );
+   expect(JSON.parse(execFileSync(binary, { encoding: "utf8", timeout: 2000 }))).toEqual({
+@@ -902,10 +902,16 @@ print(listed)`;
+     }
+   });
+ 
+-  it.each(["transient uncertainty", "vanished member", "delivered cleanup"])(
++  it.each(["transient uncertainty", "vanished member", "delivered cleanup", "unverified delivery"])(
+     "reconciles normal exit after %s through the admission owner",
+     async (scenario) => {
+       const directory = createTempDir("darwin-normal-exit-");
++      const owner = createVitestResourceOwner(directory);
++      const delivery = scenario === "delivered cleanup" || scenario === "unverified delivery";
++      const unavailable = {
++        state: "indeterminate" as const,
++        error: new Error("Observation unavailable"),
++      };
+       const admission = path.join(directory, "admission");
+       const capture = darwinSession.captureManagedDarwinSession;
+       let child: ChildProcess | undefined;
+@@ -918,30 +924,33 @@ print(listed)`;
+         .mockImplementation((api, pid, parentPid) => {
+           actual = capture(api, pid, parentPid);
+           return {
+-            inspect: (deadline) => {
++            inspect: () => {
+               // Stable gives natural exits a half-budget to drain. Keep the simulated
+               // live member visible until this case actually attempts its cleanup.
+-              if (scenario === "delivered cleanup" && !cleanupAttempted) {
++              if (delivery && !cleanupAttempted) {
+                 return { state: "live", survivingPids: [pid] };
+               }
+-              if (++inspections === 1 && scenario !== "delivered cleanup") {
++              if (scenario === "unverified delivery") {
++                return unavailable;
++              }
++              if (++inspections === 1 && !delivery) {
+                 return scenario === "vanished member"
+                   ? { state: "live", survivingPids: [pid] }
+                   : { state: "indeterminate", error: firstError };
+               }
+-              return actual!.inspect(deadline);
++              // Script the recovered observation. The physical session is checked
++              // separately below, outside the simulated caller's short budget.
++              return { state: "dead" };
+             },
+-            signal: (signal, deadline) => {
++            signal: () => {
+               cleanupAttempted = true;
+               if (scenario === "transient uncertainty") {
+                 return { state: "indeterminate", error: firstError };
+               }
+-              const observed = actual!.signal(signal, deadline);
+-              // Controlled native delivery evidence exercises the finalizer's
+-              // policy; the physical orphan test below verifies real signaling.
+-              return scenario === "delivered cleanup"
+-                ? { ...observed, signaledPids: [pid] }
+-                : observed;
++              if (scenario === "unverified delivery") {
++                return { ...unavailable, signaledPids: [pid] };
++              }
++              return delivery ? { state: "dead", signaledPids: [pid] } : { state: "dead" };
+             },
+           };
+         });
+@@ -951,16 +960,17 @@ print(listed)`;
+           args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
+           stdio: ["pipe", "pipe", "pipe"],
+           localCheckAdmission: admission,
++          env: { ...process.env, TMPDIR: directory },
+           cleanupDrainTimeoutMs: 1000,
+           onReady: (owned) => {
+             child = owned;
+             owned.stdin?.end();
+           },
+         }).catch((error: unknown) => error);
+-        if (scenario === "delivered cleanup") {
++        if (delivery) {
+           expect(outcome).toMatchObject({
+             code: "EPROCESSGROUP_CLEANUP_FAILED",
+-            processTreeState: "terminated",
++            processTreeState: scenario === "unverified delivery" ? "indeterminate" : "terminated",
+             signaledPids: [child!.pid],
+           });
+         } else {
+@@ -968,7 +978,12 @@ print(listed)`;
+         }
+         expect(actual!.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
+         expect(queryKernel(child!.pid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
+-        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++        if (scenario === "unverified delivery") {
++          await expectRetainedAdmission(admission, owner);
++        } else {
++          owner.assertReleased();
++          expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++        }
+       } finally {
+         mockedCapture.mockRestore();
+         if (child?.pid) {
+@@ -1010,14 +1025,7 @@ print(listed)`;
+         processTreeState: "indeterminate",
+       });
+       expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
+-      expect(() => owner.assertReleased()).toThrow("Unreleased Vitest resource claim");
+-      await expect(
+-        runManagedCommand({
+-          bin: process.execPath,
+-          args: ["-e", "throw new Error('competitor must not start')"],
+-          localCheckAdmission: admission,
+-        }),
+-      ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
++      await expectRetainedAdmission(admission, owner);
+       expect(queryKernel(child!.pid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
+     } finally {
+       loader.mockRestore();
+@@ -1050,6 +1058,7 @@ print(listed)`;
+     "joins independent-output children in another owned PGID after %s",
+     async (mode, { signal }) => {
+       const directory = createTempDir("darwin-session-child-");
++      const owner = createVitestResourceOwner(directory);
+       const admission = path.join(directory, "admission");
+       const ready = path.join(directory, "ready.json");
+       const script = path.join(directory, "fork.py");
+@@ -1092,6 +1101,7 @@ else:
+       const command = runManagedCommand({
+         bin: "/usr/bin/python3",
+         args: ["-I", "-S", "-B", script, ready],
++        env: { ...process.env, TMPDIR: directory },
+         stdio: ["pipe", "pipe", "pipe"],
+         localCheckAdmission: admission,
+         requireProcessTreeExit: true,
+@@ -1118,6 +1128,7 @@ else:
+         }
+         leaf = observed.identity;
+         expect(leaf.sid).toBe(child?.pid);
++        const physicalSession = captureManagedDarwinSession(api, leaf.sid, process.pid);
+         expect(leaf.pgid).toBe(leaf.pid);
+         expect(leaf.pgid).not.toBe(child?.pid);
+         if (mode === "abort") {
+@@ -1136,16 +1147,34 @@ else:
            child?.stdin?.end("exit\n");
          }
          const outcome = await command;
-+        console.log("Fixture closure observation", JSON.stringify({
-+          mode, observations,
-+          childClosed: child?.exitCode !== null || child?.signalCode !== null,
-+          inspectedChildAbsent: queryKernel(leaf.pid).missing === true,
-+          claimRetained: fs.existsSync(path.join(admission, "owner.json")),
-+          state: outcome instanceof Error ? Reflect.get(outcome, "processTreeState") : undefined,
-+          receiptIncludesChild: outcome instanceof Error && Reflect.get(outcome, "signaledPids")?.includes(leaf.pid),
-+        }));
-         expect(outcome).toMatchObject(
-           mode === "abort"
-             ? { code: "ABORT_ERR" }
-@@ -1150,6 +1183,7 @@
+-        expect(outcome).toMatchObject(
+-          mode === "abort"
+-            ? { code: "ABORT_ERR" }
+-            : { code: "EPROCESSGROUP_CLEANUP_FAILED", processTreeState: "terminated" },
+-        );
++        const retained =
++          mode === "uncertain normal exit" &&
++          outcome instanceof Error &&
++          "processTreeState" in outcome &&
++          outcome.processTreeState === "indeterminate";
++        if (retained) {
++          // A bounded observer can expire after delivery. A later kernel check
++          // cannot retrospectively authorize releasing the caller's admission.
++          expect(outcome).toMatchObject({ code: "EPROCESSGROUP_CLEANUP_FAILED" });
++          expect(outcome.cause).toBeInstanceOf(AggregateError);
++          const errors = (outcome.cause as AggregateError).errors as Error[];
++          expect(errors.at(-1)?.message).toMatch(/cleanup deadline|ETIMEDOUT/u);
++          await expectRetainedAdmission(admission, owner);
++        } else {
++          expect(outcome).toMatchObject(
++            mode === "abort"
++              ? { code: "ABORT_ERR" }
++              : { code: "EPROCESSGROUP_CLEANUP_FAILED", processTreeState: "terminated" },
++          );
++          owner.assertReleased();
++        }
+         if (mode === "uncertain normal exit") {
+           expect(outcome).toMatchObject({ signaledPids: [leaf.pid] });
+         }
+         expect(queryKernel(leaf.pid)).toEqual({ missing: true, bytes: 0, errno: 3 });
+-        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++        expect(queryKernel(leaf.sid)).toEqual({ missing: true, bytes: 0, errno: 3 });
++        expect(physicalSession.inspect(Date.now() + 2000)).toEqual({ state: "dead" });
++        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(retained);
+       } finally {
          abort.abort();
          await command;
-         loader?.mockRestore();
-+        recorded.mockRestore();
-         if (leaf) {
-           await retireOwnedFixture(leaf);
-         }
