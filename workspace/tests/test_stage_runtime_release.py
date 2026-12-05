@@ -12,6 +12,9 @@ import pytest
 from scripts import stage_runtime_release as staging
 
 
+CANDIDATE_DIR = 'candidate release'
+
+
 def git(root: Path, *args: str) -> str:
     return subprocess.run(
         ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
@@ -52,8 +55,22 @@ def built_source(tmp_path: Path):
     (source / '.cache/not-shipped').write_text('cache only')
     (source / 'ignored.tsbuildinfo').write_text('incremental cache')
     yield source, commit
-    # Fixture-owned read-only candidates need writable parents for pytest cleanup.
-    for directory, dirs, files in os.walk(tmp_path, followlinks=False):
+    restore_fixture_candidate(tmp_path)
+
+
+def restore_fixture_candidate(tmp_path: Path) -> None:
+    candidate = tmp_path / CANDIDATE_DIR
+    try:
+        mode = candidate.lstat().st_mode
+    except FileNotFoundError:
+        return  # Staging can reject the source before creating a candidate.
+    if not stat.S_ISDIR(mode):
+        return  # An existing file or symlink was never hardened by staging.
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for directory, _, files in os.walk(candidate, followlinks=False, onerror=raise_walk_error):
         path = Path(directory)
         path.chmod(0o700)
         for name in files:
@@ -63,7 +80,43 @@ def built_source(tmp_path: Path):
 
 
 def run_stage(source: Path, commit: str, tmp_path: Path):
-    return staging.stage(source, tmp_path / 'candidate release', commit, tmp_path / 'staging.json')
+    return staging.stage(source, tmp_path / CANDIDATE_DIR, commit, tmp_path / 'staging.json')
+
+
+def test_fixture_cleanup_ignores_changing_source_git_objects(tmp_path: Path, monkeypatch) -> None:
+    bucket = tmp_path / 'source build/.git/objects/87'
+    bucket.mkdir(parents=True)
+    candidate = tmp_path / CANDIDATE_DIR
+    candidate.mkdir()
+    (candidate / 'link-to-source').symlink_to(bucket, target_is_directory=True)
+    payload = candidate / 'payload'
+    payload.touch(mode=0o400)
+    candidate.chmod(0o500)
+    chmod = Path.chmod
+
+    def git_prunes_enumerated_bucket(path, *args, **kwargs):
+        if path == bucket:
+            bucket.rmdir()
+        return chmod(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'chmod', git_prunes_enumerated_bucket)
+    restore_fixture_candidate(tmp_path)
+    assert bucket.is_dir()
+    assert stat.S_IMODE(candidate.stat().st_mode) == 0o700
+    assert stat.S_IMODE(payload.stat().st_mode) == 0o600
+
+
+def test_fixture_cleanup_reports_candidate_permission_error(tmp_path: Path, monkeypatch) -> None:
+    candidate = tmp_path / CANDIDATE_DIR
+    candidate.mkdir()
+
+    def refuse_chmod(path, *args, **kwargs):
+        assert path == candidate
+        raise PermissionError('candidate chmod denied')
+
+    monkeypatch.setattr(Path, 'chmod', refuse_chmod)
+    with pytest.raises(PermissionError, match='candidate chmod denied'):
+        restore_fixture_candidate(tmp_path)
 
 
 def test_relocates_executable_shim_and_preserves_source_and_internal_links(built_source, tmp_path: Path) -> None:
@@ -166,11 +219,11 @@ def test_nonportable_links_fail_before_creating_candidate(built_source, tmp_path
     (source / 'node_modules/bad-link').symlink_to(targets[kind])
     with pytest.raises(staging.StagingError, match='symlink'):
         run_stage(source, commit, tmp_path)
-    assert not (tmp_path / 'candidate release').exists()
+    assert not (tmp_path / CANDIDATE_DIR).exists()
     assert not (tmp_path / 'staging.json').exists()
 
 
-@pytest.mark.parametrize('name', ['candidate release', 'staging.json'])
+@pytest.mark.parametrize('name', [CANDIDATE_DIR, 'staging.json'])
 def test_existing_destinations_are_never_overwritten(built_source, tmp_path: Path, name: str) -> None:
     source, commit = built_source
     existing = tmp_path / name
@@ -193,7 +246,7 @@ def test_requires_the_exact_clean_completed_build(built_source, tmp_path: Path, 
         (source / 'dist/control-ui/index.html').unlink()
     with pytest.raises(staging.StagingError):
         run_stage(source, commit, tmp_path)
-    assert not (tmp_path / 'candidate release').exists()
+    assert not (tmp_path / CANDIDATE_DIR).exists()
 
 
 def test_source_change_during_copy_cannot_publish_success(built_source, tmp_path: Path, monkeypatch) -> None:
@@ -229,9 +282,9 @@ def test_symlinked_path_ancestry_cannot_redirect_staging(built_source, tmp_path:
     alias.symlink_to(source if which == 'source' else tmp_path, target_is_directory=True)
     with pytest.raises(staging.StagingError, match='physical'):
         staging.stage(alias if which == 'source' else source,
-                      alias / 'candidate' if which == 'candidate' else tmp_path / 'candidate',
+                      alias / CANDIDATE_DIR if which == 'candidate' else tmp_path / CANDIDATE_DIR,
                       commit, alias / 'receipt.json' if which == 'receipt' else tmp_path / 'receipt.json')
-    assert not (tmp_path / 'candidate').exists()
+    assert not (tmp_path / CANDIDATE_DIR).exists()
 
 
 def test_explicit_verification_cache_exclusion_is_top_level_and_recorded(built_source, tmp_path: Path) -> None:
@@ -241,11 +294,11 @@ def test_explicit_verification_cache_exclusion_is_top_level_and_recorded(built_s
     (source / '.reference-build/private-cache').write_text('regenerable verification cache')
     (source / 'packages/ai/dist/.reference-build').mkdir()
     (source / 'packages/ai/dist/.reference-build/retained').write_text('nested name is not the selected root')
-    result = staging.stage(source, tmp_path / 'candidate', commit, tmp_path / 'receipt.json',
+    result = staging.stage(source, tmp_path / CANDIDATE_DIR, commit, tmp_path / 'receipt.json',
                            exclude_roots=('.reference-build',))
     assert result['excludedTopLevelRoots'] == ['.reference-build']
-    assert not (tmp_path / 'candidate/.reference-build').exists()
-    assert (tmp_path / 'candidate/packages/ai/dist/.reference-build/retained').is_file()
+    assert not (tmp_path / CANDIDATE_DIR / '.reference-build').exists()
+    assert (tmp_path / CANDIDATE_DIR / 'packages/ai/dist/.reference-build/retained').is_file()
 
 
 @pytest.mark.parametrize('excluded', ['.', '..', '../outside', 'cache/nested', '/absolute',
@@ -253,8 +306,8 @@ def test_explicit_verification_cache_exclusion_is_top_level_and_recorded(built_s
 def test_exclusions_cannot_remove_protected_or_tracked_source(built_source, tmp_path: Path, excluded: str) -> None:
     source, commit = built_source
     with pytest.raises(staging.StagingError, match='exclude|excluded'):
-        staging.stage(source, tmp_path / 'candidate', commit, tmp_path / 'receipt.json', exclude_roots=(excluded,))
-    assert not (tmp_path / 'candidate').exists()
+        staging.stage(source, tmp_path / CANDIDATE_DIR, commit, tmp_path / 'receipt.json', exclude_roots=(excluded,))
+    assert not (tmp_path / CANDIDATE_DIR).exists()
 
 
 def test_source_prefix_does_not_rewrite_another_directory_name(built_source, tmp_path: Path) -> None:
@@ -279,7 +332,7 @@ def test_unreadable_subtree_is_never_silently_omitted(built_source, tmp_path: Pa
     monkeypatch.setattr(staging.os, 'walk', inaccessible)
     with pytest.raises(staging.StagingError, match='could not be enumerated'):
         run_stage(source, commit, tmp_path)
-    assert not (tmp_path / 'candidate release').exists()
+    assert not (tmp_path / CANDIDATE_DIR).exists()
 
 
 def test_swift_cache_exclusion_preserves_required_runtime_artifacts(built_source, tmp_path: Path) -> None:
@@ -315,7 +368,7 @@ def test_tracked_swift_cache_member_cannot_be_silently_excluded(built_source, tm
     (source / 'dist/build-info.json').write_text(json.dumps({'commit': commit}))
     with pytest.raises(staging.StagingError, match='tracked.*build|build.*tracked'):
         run_stage(source, commit, tmp_path)
-    assert not (tmp_path / 'candidate release').exists()
+    assert not (tmp_path / CANDIDATE_DIR).exists()
 
 
 def fixed_import_node(tmp_path: Path, *, outcome: str = 'pass', version: str = 'v24.22.1') -> Path:
@@ -356,7 +409,7 @@ FIXTURE_PINNED_NODE
 def test_preharden_fixed_ai_import_runs_before_readonly_and_is_recorded(built_source, tmp_path: Path) -> None:
     source, commit = built_source
     node = fixed_import_node(tmp_path)
-    result = staging.stage(source, tmp_path / 'candidate release', commit, tmp_path / 'staging.json',
+    result = staging.stage(source, tmp_path / CANDIDATE_DIR, commit, tmp_path / 'staging.json',
                            verify_ai_import_node=node)
     observed = json.loads((tmp_path / 'import observation.json').read_text())
     assert observed['writableBeforeImport'] is True
@@ -377,9 +430,9 @@ def test_preharden_import_failure_or_mutation_cannot_publish_readonly_success(
     source, commit = built_source
     node = fixed_import_node(tmp_path, outcome=outcome)
     with pytest.raises(staging.StagingError, match='SDK import|candidate changed'):
-        staging.stage(source, tmp_path / 'candidate release', commit, tmp_path / 'staging.json',
+        staging.stage(source, tmp_path / CANDIDATE_DIR, commit, tmp_path / 'staging.json',
                       verify_ai_import_node=node)
-    assert (tmp_path / 'candidate release').stat().st_mode & 0o200
+    assert (tmp_path / CANDIDATE_DIR).stat().st_mode & 0o200
     assert not (tmp_path / 'staging.json').exists()
 
 
@@ -393,9 +446,9 @@ def test_preharden_import_cannot_hide_candidate_members_in_source_exclusions(
     (source / 'apps/macos').mkdir(parents=True)
     node = fixed_import_node(tmp_path, outcome=outcome)
     with pytest.raises(staging.StagingError, match='candidate changed'):
-        staging.stage(source, tmp_path / 'candidate release', commit, tmp_path / 'staging.json',
+        staging.stage(source, tmp_path / CANDIDATE_DIR, commit, tmp_path / 'staging.json',
                       verify_ai_import_node=node)
-    assert (tmp_path / 'candidate release').stat().st_mode & 0o200
+    assert (tmp_path / CANDIDATE_DIR).stat().st_mode & 0o200
     assert not (tmp_path / 'staging.json').exists()
 
 
@@ -406,9 +459,9 @@ def test_preharden_import_rejects_a_different_node_version_before_copy(
     source, commit = built_source
     node = fixed_import_node(tmp_path, version=version)
     with pytest.raises(staging.StagingError, match='Node.*24.22.1'):
-        staging.stage(source, tmp_path / 'candidate release', commit, tmp_path / 'staging.json',
+        staging.stage(source, tmp_path / CANDIDATE_DIR, commit, tmp_path / 'staging.json',
                       verify_ai_import_node=node)
-    assert not (tmp_path / 'candidate release').exists()
+    assert not (tmp_path / CANDIDATE_DIR).exists()
     assert not (tmp_path / 'staging.json').exists()
 
 
@@ -425,7 +478,7 @@ def test_preharden_import_timeout_cannot_harden_or_publish(built_source, tmp_pat
 
     monkeypatch.setattr(staging.subprocess, 'run', timed_import)
     with pytest.raises(staging.StagingError, match='SDK import.*30-second'):
-        staging.stage(source, tmp_path / 'candidate release', commit, tmp_path / 'staging.json',
+        staging.stage(source, tmp_path / CANDIDATE_DIR, commit, tmp_path / 'staging.json',
                       verify_ai_import_node=node)
-    assert (tmp_path / 'candidate release').stat().st_mode & 0o200
+    assert (tmp_path / CANDIDATE_DIR).stat().st_mode & 0o200
     assert not (tmp_path / 'staging.json').exists()
