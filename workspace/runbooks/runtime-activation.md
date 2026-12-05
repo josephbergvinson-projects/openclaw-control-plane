@@ -194,10 +194,15 @@ socket and `paths.legacy_exec_approvals` should both be under `state_root`.
 
 The activation config additionally requires `auth` to be an object without
 legacy `cooldowns` or OpenAI profile shadows, `skills.entries.goplaces.enabled`
-to be false without an embedded API key, required bundled plugins enabled, and
-`plugins.load.paths=[]`. The preference profile supplies the reference choices;
-validate the merged native config rather than substituting the profile for all
-installation-specific configuration.
+to be false without an embedded API key, and the required bundled plugins enabled.
+The stopped snapshot records the configured `plugins.load.paths` list in order.
+Omitting `load` or `paths` records an empty list.
+An upgrade can keep the list or change it in the reviewed configuration. When
+there is a reviewed post-Doctor configuration, it determines the expected
+final list. Rollback restores the stopped configuration. A plugin can stay
+registered and disabled. The native plugin loader handles discovery.
+The preference profile supplies the reference choices.
+Validate the merged native config with the installation's own settings.
 
 ## Bind the adopter's auth order without copying credentials
 

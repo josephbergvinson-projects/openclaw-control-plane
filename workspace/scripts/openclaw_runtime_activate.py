@@ -2115,7 +2115,7 @@ def recovered_invariants_content_view(value: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def validate_runtime_config(config: dict[str, Any]) -> None:
+def validate_runtime_config(config: dict[str, Any]) -> list[str]:
     auth = config.get("auth")
     order = auth.get("order") if isinstance(auth, dict) else None
     profiles = auth.get("profiles") if isinstance(auth, dict) else None
@@ -2128,7 +2128,8 @@ def validate_runtime_config(config: dict[str, Any]) -> None:
     goplaces = skill_entries.get("goplaces") if isinstance(skill_entries, dict) else None
     plugins = config.get("plugins")
     plugin_entries = plugins.get("entries") if isinstance(plugins, dict) else None
-    plugin_load = plugins.get("load") if isinstance(plugins, dict) else None
+    plugin_load = plugins.get("load", {}) if isinstance(plugins, dict) else None
+    load_paths = plugin_load.get("paths", []) if isinstance(plugin_load, dict) else None
     if (not isinstance(auth, dict) or "cooldowns" in auth
             or (order is not None and not isinstance(order, dict))
             or (isinstance(order, dict) and "openai" in order)
@@ -2137,8 +2138,9 @@ def validate_runtime_config(config: dict[str, Any]) -> None:
             or not isinstance(goplaces, dict) or goplaces.get("enabled") is not False or "apiKey" in goplaces
             or not isinstance(plugin_entries, dict)
             or any(not isinstance(plugin_entries.get(item), dict) or plugin_entries[item].get("enabled") is not True for item in required_bundled_extensions())
-            or not isinstance(plugin_load, dict) or plugin_load.get("paths") != []):
+            or not isinstance(load_paths, list) or any(not isinstance(path, str) for path in load_paths)):
         raise ActivationError("recovered runtime policy drift")
+    return load_paths
 
 
 def validate_session_reservations(state_root: Path) -> dict[str, Any]:
@@ -2188,14 +2190,14 @@ def validate_recovered_invariants(paths: ActivationPaths) -> dict[str, Any]:
     config, config_payload, config_info = read_json(config_path, "runtime config")
     if stat.S_IMODE(config_info.st_mode) != 0o600:
         raise ActivationError("runtime config mode drift")
-    validate_runtime_config(config)
+    load_paths = validate_runtime_config(config)
     return {
         "stateRoot": {"path": str(paths.candidate_state_dir), "device": state_info.st_dev, "inode": state_info.st_ino},
         "sessionReservations": reservation_binding,
         "config": {"path": str(config_path), "sha256": sha256_bytes(config_payload),
                    "legacyOpenAIOrderAbsent": True,
                    "legacyOpenAIProfilesAbsent": True,
-                   "bundledPluginIds": list(required_bundled_extensions()), "externalLoadPaths": []},
+                   "bundledPluginIds": list(required_bundled_extensions()), "externalLoadPaths": load_paths},
     }
 
 
@@ -2205,8 +2207,11 @@ def reviewed_upgrade_config(path: Path) -> tuple[dict[str, Any], bytes]:
     value, payload, info = read_json(path, "reviewed upgrade config")
     if stat.S_IMODE(info.st_mode) != 0o400:
         raise ActivationError("reviewed upgrade config must be immutable")
-    validate_runtime_config(value)
-    return {"path": str(path), "sha256": sha256_bytes(payload)}, payload
+    load_paths = validate_runtime_config(value)
+    binding: dict[str, Any] = {"path": str(path), "sha256": sha256_bytes(payload)}
+    if load_paths:
+        binding["externalLoadPaths"] = load_paths
+    return binding, payload
 
 
 def install_upgrade_config(paths: ActivationPaths, binding: dict[str, Any]) -> None:
@@ -2237,7 +2242,9 @@ def activation_invariants(snapshot: dict[str, Any], upgrade: dict[str, Any] | No
     if upgrade is None:
         return expected
     final = upgrade.get("afterDoctor", upgrade)
-    return {**expected, "config": {**expected["config"], "sha256": upgrade.get("verifiedConfigSha256", final["sha256"])}}
+    return {**expected, "config": {**expected["config"],
+                                   "sha256": upgrade.get("verifiedConfigSha256", final["sha256"]),
+                                   "externalLoadPaths": final.get("externalLoadPaths", [])}}
 
 
 def resolve_upgrade_config(candidate: dict[str, Any], snapshot: dict[str, Any],

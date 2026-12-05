@@ -2662,7 +2662,10 @@ class UpgradeBackend(FakeBackend):
 
 @pytest.fixture
 def upgrade_fixture(fixture, request):
-    same_package = getattr(request, "param", None) == "schema-only"
+    return prepare_upgrade_fixture(fixture, same_package=getattr(request, "param", None) == "schema-only")
+
+
+def prepare_upgrade_fixture(fixture, *, same_package):
     chmod_tree(fixture.predecessor, True)
     if same_package:
         package = fixture.predecessor / "package.json"
@@ -2711,12 +2714,87 @@ def run_upgrade(fixture, target, backend, *, after_doctor=None):
     )
 
 
+@pytest.fixture
+def plugin_upgrade_fixture(fixture, request):
+    config = json.loads(fixture.config_bytes)
+    setting = getattr(request, "param", "disabled")
+    plugins = config["plugins"]
+    plugins["entries"]["example"] = {"enabled": setting == "enabled"}
+    if setting == "no-load":
+        del plugins["load"]
+    elif setting == "no-paths":
+        del plugins["load"]["paths"]
+    else:
+        plugins["load"]["paths"] = ["./integrations/example", " ", "~/tools/extra.ts", "./integrations/example"]
+    fixture.config_bytes = (json.dumps(config, sort_keys=True) + "\n").encode()
+    (fixture.paths.candidate_state_dir / "openclaw.json").write_bytes(fixture.config_bytes)
+    return prepare_upgrade_fixture(fixture, same_package=True)
+
+
+@pytest.mark.parametrize("plugin_upgrade_fixture", ["enabled", "disabled", "no-load", "no-paths"], indirect=True)
+def test_configured_plugin_paths_survive_upgrade_and_restore(plugin_upgrade_fixture):
+    fixture, target = plugin_upgrade_fixture
+    config_file = fixture.paths.candidate_state_dir / "openclaw.json"
+    plugins = json.loads(fixture.config_bytes)["plugins"]
+    paths = plugins.get("load", {}).get("paths", [])
+    result = run_upgrade(fixture, target, UpgradeBackend(fixture))
+    assert result["outcome"] == "activated"
+    for evidence in (result["snapshot"], result["verification"]):
+        assert evidence["recoveredInvariants"]["config"]["externalLoadPaths"] == paths
+    if not paths:
+        assert result["upgrade"] == {"path": str(target), "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+    assert json.loads(config_file.read_bytes())["plugins"] == plugins
+    restored = activate_module.restore_failed_activation(
+        fixture.paths, fixture.candidate, CANDIDATE_COMMIT, fixture.seal, fixture.snapshot,
+        restore_result_path(fixture), UpgradeBackend(fixture), after_success=True,
+    )
+    assert restored["outcome"] == "restored_stopped"
+    assert config_file.read_bytes() == fixture.config_bytes
+
+
+@pytest.mark.parametrize("paths", [[], ["~/tools/extra.ts", "./relocated/example", "./added"]])
+def test_reviewed_upgrade_can_change_plugin_paths(plugin_upgrade_fixture, paths):
+    fixture, template = plugin_upgrade_fixture
+    config = json.loads(template.read_bytes())
+    config["plugins"]["load"]["paths"] = paths
+    changed = fixture.root / "reviewed-path-changes.json"
+    changed.write_text(json.dumps(config) + "\n")
+    changed.chmod(0o400)
+    result = run_upgrade(fixture, changed, UpgradeBackend(fixture))
+    assert result["outcome"] == "activated"
+    assert result["verification"]["recoveredInvariants"]["config"]["externalLoadPaths"] == paths
+    actual = fixture.paths.candidate_state_dir / "openclaw.json"
+    assert actual.read_bytes() == changed.read_bytes()
+    restored = activate_module.restore_failed_activation(
+        fixture.paths, fixture.candidate, CANDIDATE_COMMIT, fixture.seal, fixture.snapshot,
+        restore_result_path(fixture), UpgradeBackend(fixture), after_success=True,
+    )
+    assert restored["outcome"] == "restored_stopped"
+    assert actual.read_bytes() == fixture.config_bytes
+
+
+@pytest.mark.parametrize("load", [None, [], {"paths": None}, {"paths": "./extra"}, {"paths": [1]}])
+def test_reviewed_upgrade_rejects_malformed_plugin_paths(plugin_upgrade_fixture, load):
+    fixture, target = plugin_upgrade_fixture
+    config = json.loads(target.read_bytes())
+    config["plugins"]["load"] = load
+    changed = fixture.root / "changed-config.json"
+    changed.write_text(json.dumps(config) + "\n")
+    changed.chmod(0o400)
+    backend = UpgradeBackend(fixture)
+    result = run_upgrade(fixture, changed, backend)
+    assert result["outcome"] == "failed_before_apply"
+    assert backend.migrations == backend.gateway_boots == backend.node_boots == 0
+    assert not activate_module._start_fence_path(fixture.paths).exists()
+
+
 @pytest.mark.parametrize("incident", [None, "wrong-input", "unexpected-root", "extra-write", "missing-input"])
 def test_native_config_migration_binds_both_reviewed_files(upgrade_fixture, incident):
     fixture, before = upgrade_fixture
     after = fixture.root / "reviewed-after-doctor.json"
     expected = json.loads(before.read_bytes())
     expected["meta"] = {"lastTouchedVersion": "2026.9.2"}
+    expected["plugins"]["load"]["paths"] = ["./reviewed-migration-output"]
     after.write_bytes((json.dumps(expected, indent=2) + "\n").encode())
     after.chmod(0o400)
     input_hash = hashlib.sha256(before.read_bytes()).hexdigest()
@@ -2752,11 +2830,13 @@ def test_native_config_migration_binds_both_reviewed_files(upgrade_fixture, inci
     else:
         assert result["outcome"] == "activated"
         assert result["verification"]["recoveredInvariants"]["config"]["sha256"] == output_hash
+        assert result["verification"]["recoveredInvariants"]["config"]["externalLoadPaths"] == expected["plugins"]["load"]["paths"]
         repeated = UpgradeBackend(fixture)
         assert run_upgrade(fixture, before, repeated, after_doctor=after) == result
         assert repeated.migrations == repeated.gateway_boots == repeated.node_boots == 0
         after.chmod(0o600)
-        after.write_bytes(after.read_bytes() + b"\n")
+        expected["plugins"]["load"]["paths"].append("./unreviewed")
+        after.write_bytes((json.dumps(expected, indent=2) + "\n").encode())
         after.chmod(0o400)
         with pytest.raises(activate_module.ActivationError, match="upgrade binding drift"):
             run_upgrade(fixture, before, repeated, after_doctor=after)
