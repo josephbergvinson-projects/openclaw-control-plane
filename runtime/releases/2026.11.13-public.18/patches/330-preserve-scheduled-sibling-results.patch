@@ -1,0 +1,192 @@
+diff --git a/config/test-lines-allocations/scheduled-sibling-result.txt b/config/test-lines-allocations/scheduled-sibling-result.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..920a1396648024dd8985b3cafa24d7156e3b2610
+--- /dev/null
++++ b/config/test-lines-allocations/scheduled-sibling-result.txt
+@@ -0,0 +1 @@
++43
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.test.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.test.ts
+index 60b5cfdb97db915a5f8d8d4860e5aabc110d4b4a..805e60afcbb6e3bb55b5c4e56c62cba6348fb2a9 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.test.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.test.ts
+@@ -301,6 +301,7 @@ describe("maybeWakeRequesterAfterAllChildrenSettled", () => {
+       expect(await wake({ signal: stop.signal })).toBe(false);
+       const first = deliveredCallArg();
+       expect(first.triggerMessage).toContain("1 other subagent(s)");
++      expect(child.requesterSettleWake?.privateInput?.pendingMemberRunIds).toEqual([sibling.runId]);
+       expect(child.requesterSettleWake?.status).toBe("dispatching");
+       expect(hasPrivateRequesterInput(child)).toBe(kind === "private");
+ 
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+index a54cd219401691f0bbfbc51ed7d6ed740969c6c6..7586fdb964448dbf770c5132d96f48ed5b6f39bd 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+@@ -459,6 +459,8 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+     const directOrigin = resolveAnnounceOrigin(requesterEntry, requesterSessionOrigin);
+     // The request hash covers raw input, before transcript hooks. Keep those exact bytes
+     // in the wake owner; the accepted transcript may contain only the hook's projection.
++    const retainedInput =
++      state.privateInput?.runId === directIdempotencyKey ? state.privateInput : undefined;
+     const wakeMessage = buildRequesterSettleWakeMessage({
+       findings: preparedFindings.text,
+       requireVisibleReply,
+@@ -469,15 +471,18 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+       pendingMembers,
+       completionChannel: directOrigin?.channel,
+       requesterOrigin: directOrigin,
+-      retainedMessage:
+-        state.privateInput?.runId === directIdempotencyKey ? state.privateInput.message : undefined,
++      retainedMessage: retainedInput?.message,
+       retryMissingResult: !parentOnly && knownNondelivery && state.attemptCount > 0,
+     });
++    const pendingMemberRunIds = retainedInput
++      ? retainedInput.pendingMemberRunIds
++      : pendingMembers.map((entry) => entry.runId);
+     const dispatchState = {
+       ...state,
+       privateInput: {
+         runId: directIdempotencyKey,
+         message: wakeMessage,
++        ...(pendingMemberRunIds?.length ? { pendingMemberRunIds } : {}),
+         ...(!parentOnly ? { privateOnly: false as const } : {}),
+       },
+     };
+diff --git a/src/agents/subagents/registry/subagent-active-context.test.ts b/src/agents/subagents/registry/subagent-active-context.test.ts
+index 392f1b38ad28866e3ba4590b29769a6c3fbe13f0..212eedbb95325d176ec701f2c7c215f50c9e7e98 100644
+--- a/src/agents/subagents/registry/subagent-active-context.test.ts
++++ b/src/agents/subagents/registry/subagent-active-context.test.ts
+@@ -250,3 +250,45 @@ it.each([
+     }
+   },
+ );
++
++it("keeps a later sibling result in its admitted wake while preserving ordinary catch-up", async () => {
++  const firstId = "first-result";
++  const runId = `announce:requester-settle:main:agent:main:main:${firstId}:yield-1`;
++  const deferred = ["armed", "retrying", "failed", "retired-wake", "later-request"];
++  const all = [firstId, "unrelated", ...deferred];
++  for (const id of all) {
++    seedResult({
++      runId: id,
++      completion: { required: true, resultText: `body of ${id}` },
++      delivery: { status: id === "failed" ? "failed" : "pending" },
++      requesterSettleWake:
++        id === "retired-wake"
++          ? undefined
++          : {
++              status: id === firstId ? "dispatching" : "pending",
++              attemptCount: 1,
++              rearmGeneration: id === "later-request" ? 2 : 1,
++              batchRunIds: [id],
++              ...(id === firstId
++                ? {
++                    privateInput: {
++                      runId,
++                      message: "Frozen first input",
++                      pendingMemberRunIds: deferred,
++                    },
++                  }
++                : {}),
++              ...(id === "retrying" ? { nextAttemptAt: retryAt } : {}),
++            },
++    });
++  }
++  const text = (id: string) => `body of ${id}`;
++  const first = await promptFor({ runId, includeSpawnContext: false });
++  expectText(
++    first,
++    ["unrelated", "retrying", "failed", "retired-wake", "later-request"].map(text),
++    [firstId, "armed"].map(text),
++  );
++  const ordinary = await promptFor({ includeSpawnContext: false });
++  expectText(ordinary, all.map(text));
++});
+diff --git a/src/agents/subagents/registry/subagent-active-context.ts b/src/agents/subagents/registry/subagent-active-context.ts
+index 21106789723b6c3aa2f2d7c01298a18af5e6ab2c..c24cae2f976d0843f6e314ddb29b04fe5b47c4f0 100644
+--- a/src/agents/subagents/registry/subagent-active-context.ts
++++ b/src/agents/subagents/registry/subagent-active-context.ts
+@@ -122,26 +122,47 @@ export async function buildActiveSubagentRuntimeContext(params: {
+       const runs = visible.filter(
+         (entry) => latest.get(entry.childSessionKey.trim())?.runId === entry.runId,
+       );
+-      // Read every retained generation through the same visibility policy. A newer
+-      // execution or a recent-history cutoff cannot acknowledge an older result.
++      const currentRunId = params.runId;
++      const reserved = new Set<string>();
++      if (currentRunId) {
++        for (const entry of visible) {
++          const wake = entry.requesterSettleWake;
++          if (
++            wake?.status !== "dispatching" ||
++            wake.nextAttemptAt !== undefined ||
++            !isRequesterSettleWakeForRun({
++              entry,
++              runId: currentRunId,
++              requesterSessionKey: controllerSessionKey,
++              requesterAgentId: agentId,
++              runsById: snapshot,
++            })
++          ) {
++            continue;
++          }
++          reserved.add(entry.runId);
++          if (wake.privateInput?.runId === currentRunId) {
++            for (const id of wake.privateInput.pendingMemberRunIds ?? []) {
++              const sibling = snapshot.get(id);
++              const owner = sibling?.requesterSettleWake;
++              const status = sibling?.delivery?.status ?? "pending";
++              if (
++                owner &&
++                owner.rearmGeneration === wake.rearmGeneration &&
++                owner.nextAttemptAt === undefined &&
++                (status === "pending" || status === "in_progress")
++              ) {
++                reserved.add(id);
++              }
++            }
++          }
++        }
++      }
++      // A frozen partial wake already says which sibling results arrive separately.
++      // Ordinary requester turns and recovery still see their outstanding results.
+       const pending = visible
+         .filter(hasOutstandingCompletion)
+-        // Only the exact dispatching turn already carries this batch as input.
+-        .filter(
+-          (entry) =>
+-            !(
+-              params.runId &&
+-              entry.requesterSettleWake?.status === "dispatching" &&
+-              entry.requesterSettleWake.nextAttemptAt === undefined &&
+-              isRequesterSettleWakeForRun({
+-                entry,
+-                runId: params.runId,
+-                requesterSessionKey: controllerSessionKey,
+-                requesterAgentId: agentId,
+-                runsById: snapshot,
+-              })
+-            ),
+-        )
++        .filter((entry) => !reserved.has(entry.runId))
+         .toSorted(
+           (left, right) =>
+             (left.execution.endedAt ?? 0) - (right.execution.endedAt ?? 0) ||
+diff --git a/src/agents/subagents/registry/subagent-registry.types.ts b/src/agents/subagents/registry/subagent-registry.types.ts
+index cd3a0e6cacd2ccb18a4edd5fed1d063b856c0404..f17a1039b93fce499108da2704c46014ddd9906b 100644
+--- a/src/agents/subagents/registry/subagent-registry.types.ts
++++ b/src/agents/subagents/registry/subagent-registry.types.ts
+@@ -108,7 +108,13 @@ export type RequesterSettleWakeState = {
+   /** Number of delivery attempts already admitted. */
+   attemptCount: number;
+   /** Raw dispatch bytes; the shipped field's absent privateOnly flag means private input. */
+-  privateInput?: { runId: string; message: string; privateOnly?: false };
++  privateInput?: {
++    runId: string;
++    message: string;
++    privateOnly?: false;
++    /** Siblings whose results this exact input says will arrive in a separate wake. */
++    pendingMemberRunIds?: string[];
++  };
+   /** Retained retry receipt from an admitted attempt; mailbox admission owns scheduling. */
+   nextAttemptAt?: number;
+   /** Frozen wave membership after delivery admission or requester-yield re-admission. */

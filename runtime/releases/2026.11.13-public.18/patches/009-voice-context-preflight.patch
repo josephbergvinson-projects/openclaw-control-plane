@@ -1,0 +1,133 @@
+diff --git a/extensions/discord/src/voice/session.ts b/extensions/discord/src/voice/session.ts
+index fd5661437f20c9a96aafc076ed0197ac8b392840..a85293e390d7cc56ad4c2359618dd34dcb88fd5b 100644
+--- a/extensions/discord/src/voice/session.ts
++++ b/extensions/discord/src/voice/session.ts
+@@ -19,6 +19,8 @@ export type VoiceOperationResult = {
+   channelName?: string;
+   guildId?: string;
+   warning?: string;
++  /** Re-entering the same room requires a new visit after a local bootstrap failure. */
++  retryOnNextVisit?: true;
+ };
+ 
+ export type VoiceJoinOptions = {
+diff --git a/extensions/discord/src/voice/voice-following.test.ts b/extensions/discord/src/voice/voice-following.test.ts
+index d0c2e0ce0d4e3584d58fe22c7b90aca6bb88dfd8..c57b95b72bea5c9adc67cbbd5e21290cb10c74b0 100644
+--- a/extensions/discord/src/voice/voice-following.test.ts
++++ b/extensions/discord/src/voice/voice-following.test.ts
+@@ -2,6 +2,32 @@ import { defineDiscordVoiceTests } from "./voice-test-harness.test-support.js";
+ 
+ defineDiscordVoiceTests((h) => {
+   const { expect, it, vi } = h;
++  it("checks required realtime context before joining and retries on the user's next visit", async () => {
++    const client = h.createClient();
++    const manager = h.createFollowManager({ mode: "bidi" }, client, { guilds: { g1: {} } });
++    h.resolveRealtimeVoiceAgentContextInstructionsMock.mockRejectedValueOnce(
++      new Error("Required realtime bootstrap file unavailable"),
++    );
++    try {
++      await h.updateVoiceState(manager, "u-owner", "1001");
++      client.rest.get.mockResolvedValueOnce({
++        guild_id: "g1",
++        user_id: "u-owner",
++        channel_id: "1001",
++      });
++      await manager.autoJoin();
++      await h.updateVoiceState(manager, "u-owner", "1001");
++      expect(h.joinVoiceChannelMock).not.toHaveBeenCalled();
++      expect(h.resolveRealtimeVoiceAgentContextInstructionsMock).toHaveBeenCalledOnce();
++      expect(manager.status()).toEqual([]);
++      await h.updateVoiceState(manager, "u-owner", null);
++      await h.updateVoiceState(manager, "u-owner", "1001");
++      expect(h.joinVoiceChannelMock).toHaveBeenCalledOnce();
++      h.expectConnectedStatus(manager, "1001");
++    } finally {
++      await manager.destroy();
++    }
++  });
+   const voiceState = (
+     userId: string,
+     name: string,
+diff --git a/extensions/discord/src/voice/voice-following.ts b/extensions/discord/src/voice/voice-following.ts
+index 44b4e37a952620d5f58cbb45ee41427f053025fb..d76166c3f04d4cc75d5493a5ed54d16366aa1346 100644
+--- a/extensions/discord/src/voice/voice-following.ts
++++ b/extensions/discord/src/voice/voice-following.ts
+@@ -48,7 +48,7 @@ function normalizeDiscordUserIds(entries: string[] | undefined): Set<string> {
+ 
+ export class DiscordVoiceFollowing {
+   private readonly followUserIds: Set<string>;
+-  readonly followedUserChannels = new Map<string, VoiceChannelResidency>();
++  readonly followedUserChannels = new Map<string, VoiceChannelResidency & { paused?: true }>();
+   private readonly followedVoiceGuilds = new Set<string>();
+   private readonly scheduler: PluginServiceSchedulerV1;
+   private followUsersReconcileTask: Promise<void> | null = null;
+@@ -158,10 +158,14 @@ export class DiscordVoiceFollowing {
+     }
+     const { guildId, channelId, userId } = params;
+     const followKey = `${guildId}:${userId}`;
+-    const previousFollowedChannelId = this.followedUserChannels.get(followKey)?.channelId;
++    const previous = this.followedUserChannels.get(followKey);
++    if (previous?.paused && previous.channelId === channelId) {
++      return;
++    }
++    const previousFollowedChannelId = previous?.channelId;
+     const existing = this.params.sessions.get(guildId);
+     const wasFollowedVoiceSession =
+-      this.followedUserChannels.has(followKey) || this.followedVoiceGuilds.has(guildId);
++      (previous !== undefined && !previous.paused) || this.followedVoiceGuilds.has(guildId);
+     if (!channelId || !this.params.isAllowedVoiceChannel({ guildId, channelId })) {
+       this.followedUserChannels.delete(followKey);
+       if (channelId) {
+@@ -229,6 +233,8 @@ export class DiscordVoiceFollowing {
+       const current = this.params.sessions.get(guildId);
+       if (current?.channelId === channelId) {
+         this.followedVoiceGuilds.add(guildId);
++      } else if (result.retryOnNextVisit) {
++        this.followedUserChannels.set(followKey, { ...followedChannel, paused: true });
+       } else {
+         this.followedUserChannels.delete(followKey);
+       }
+@@ -250,7 +256,9 @@ export class DiscordVoiceFollowing {
+   isFollowOwnedGuild(guildId: string): boolean {
+     return (
+       this.followedVoiceGuilds.has(guildId) ||
+-      Array.from(this.followedUserChannels.values()).some((entry) => entry.guildId === guildId)
++      Array.from(this.followedUserChannels.values()).some(
++        (entry) => !entry.paused && entry.guildId === guildId,
++      )
+     );
+   }
+ 
+@@ -356,7 +364,10 @@ export class DiscordVoiceFollowing {
+ 
+   private hasFollowedUserInChannel(entry: VoiceChannelResidency): boolean {
+     return Array.from(this.followedUserChannels.values()).some(
+-      (candidate) => candidate.guildId === entry.guildId && candidate.channelId === entry.channelId,
++      (candidate) =>
++        !candidate.paused &&
++        candidate.guildId === entry.guildId &&
++        candidate.channelId === entry.channelId,
+     );
+   }
+ 
+@@ -366,6 +377,7 @@ export class DiscordVoiceFollowing {
+   ): VoiceChannelResidency | null {
+     for (const entry of this.followedUserChannels.values()) {
+       if (
++        !entry.paused &&
+         entry.guildId === guildId &&
+         entry.channelId !== currentChannelId &&
+         this.params.isAllowedVoiceChannel(entry)
+@@ -384,7 +396,11 @@ export class DiscordVoiceFollowing {
+       return;
+     }
+     const { guildId, reason } = params;
+-    if (Array.from(this.followedUserChannels.values()).some((entry) => entry.guildId === guildId)) {
++    if (
++      Array.from(this.followedUserChannels.values()).some(
++        (entry) => !entry.paused && entry.guildId === guildId,
++      )
++    ) {
+       return;
+     }
+     const existing = this.params.sessions.get(guildId);

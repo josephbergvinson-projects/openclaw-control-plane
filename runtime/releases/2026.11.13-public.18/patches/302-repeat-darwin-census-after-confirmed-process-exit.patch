@@ -1,0 +1,342 @@
+diff --git a/.github/workflows/pr-tooling-darwin.yml b/.github/workflows/pr-tooling-darwin.yml
+index 7b1724866245619b82e37d773373ef70f69237fc..bfce1f9bf86f7cc0fd5c48d25060f5a4b7c61de0 100644
+--- a/.github/workflows/pr-tooling-darwin.yml
++++ b/.github/workflows/pr-tooling-darwin.yml
+@@ -34,6 +34,7 @@ on:
+       - "test/scripts/pr-wrappers.test.ts"
+       - "test/scripts/pr-materialized-anchor.test.ts"
+       - "test/scripts/pr-operation-lock.test.ts"
++      - "test/scripts/managed-child-process.darwin.test.ts"
+       - "test/scripts/pr-git-invocation.test.ts"
+       - "test/scripts/package-mac-dist.test.ts"
+       - "scripts/package-mac-dist.sh"
+@@ -142,6 +143,7 @@ jobs:
+           test/scripts/pr-wrappers.test.ts
+           test/scripts/pr-materialized-anchor.test.ts
+           test/scripts/pr-operation-lock.test.ts
++          test/scripts/managed-child-process.darwin.test.ts
+           test/scripts/pr-git-invocation.test.ts
+           test/scripts/package-mac-dist.test.ts
+           --maxWorkers=1
+diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
+index 16e73be3637f5df08351a42c12c5cbaa952eef28..5f4d4a17fb892199ce6700ef4348c098386beeb9 100644
+--- a/scripts/lib/managed-darwin-session.mts
++++ b/scripts/lib/managed-darwin-session.mts
+@@ -350,6 +350,110 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+     }
+     return rows[0];
+   };
++  const scan = (
++    deadlineAt: number,
++    sessionId: number,
++    vanished: Set<number>,
++  ): number[] | undefined => {
++    const previousTerminals = new Map(terminalBirths);
++    const pids = listPids(timeRemaining(deadlineAt));
++    if (pids.some((pid) => vanished.has(pid))) {
++      throw new Error(
++        "Darwin process census changed during native observation: a confirmed absent PID was listed again",
++      );
++    }
++    const before = querySessions(pids, timeRemaining(deadlineAt));
++    if (
++      before.length !== pids.length ||
++      before.some((sid) => !Number.isSafeInteger(sid) || sid < 0 || sid > MAX_PID)
++    ) {
++      throw new Error("Incomplete Darwin session census");
++    }
++    // A process in another POSIX session cannot join this one. Keep all
++    // possible members, including ESRCH, which Darwin also returns for zombies.
++    const initialSessions = new Map(pids.map((pid, i) => [pid, before[i]]));
++    const candidates = pids.filter((pid) => {
++      const sid = initialSessions.get(pid);
++      return sid === sessionId || sid === 0;
++    });
++    const rows = candidates.length
++      ? source.listProcesses({ pids: candidates, timeoutMs: timeRemaining(deadlineAt) })
++      : [];
++    const missing = new Set(candidates);
++    for (const row of rows) {
++      if (!missing.delete(row.pid)) {
++        throw new Error("Inconsistent Darwin process identity");
++      }
++    }
++    if (missing.size) {
++      const omitted = [...missing];
++      const after = querySessions(omitted, timeRemaining(deadlineAt));
++      if (
++        after.length !== omitted.length ||
++        after.some((sid) => sid !== 0) ||
++        source.listProcesses({ pids: omitted, timeoutMs: timeRemaining(deadlineAt) }).length
++      ) {
++        throw new Error("Darwin process census changed during native observation");
++      }
++      // Proven gone. Only a fresh enumeration after this point can account for
++      // children forked before exit. Both passes use the original deadline.
++      for (const pid of omitted) {
++        vanished.add(pid);
++      }
++      return undefined;
++    }
++    const sids = querySessions(
++      rows.map((row) => row.pid),
++      timeRemaining(deadlineAt),
++    );
++    const members: number[] = [];
++    const currentTerminals = new Map<number, DarwinTerminalIdentity>();
++    let newlyTerminal = false;
++    for (const [index, row] of rows.entries()) {
++      const sid = sids[index];
++      if (sid === undefined) {
++        throw new Error("Incomplete Darwin session census");
++      }
++      if (sid > 0) {
++        if (initialSessions.get(row.pid) !== sid) {
++          throw new Error("Darwin process incarnation or session changed after enumeration");
++        }
++        if (sid === sessionId) {
++          members.push(row.pid);
++        }
++        continue;
++      }
++      // An enumerated process could have forked and then exited. We may
++      // exclude only an exited incarnation already present before this scan.
++      const final = read(row.pid, deadlineAt);
++      if (!final) {
++        // getsid reported ESRCH and the native identity is now absent.
++        vanished.add(row.pid);
++        return undefined;
++      }
++      if (!final.identity?.exited) {
++        throw new Error(`Darwin process census changed during session query: pid=${row.pid}`);
++      }
++      const birth = birthOf(final);
++      if (row.identity && !sameInstance(birthOf(row), birth)) {
++        throw new Error("Darwin process incarnation changed after enumeration");
++      }
++      const prior = previousTerminals.get(row.pid);
++      currentTerminals.set(row.pid, birth);
++      if (!prior || !sameInstance(prior, birth)) {
++        newlyTerminal = true;
++      }
++    }
++    timeRemaining(deadlineAt);
++    terminalBirths.clear();
++    for (const [pid, birth] of currentTerminals) {
++      terminalBirths.set(pid, birth);
++    }
++    if (newlyTerminal) {
++      throw new Error("Darwin process census contained a newly terminal process");
++    }
++    return members;
++  };
+   return {
+     identity: (pid, deadlineAt = Date.now() + MAX_QUERY_MS) => {
+       try {
+@@ -389,54 +493,12 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+       }
+     },
+     census: (deadlineAt, sessionId) => {
+-      const previousTerminals = new Map(terminalBirths);
+-      const pids = listPids(timeRemaining(deadlineAt));
+-      const rows = source.listProcesses({ pids, timeoutMs: timeRemaining(deadlineAt) });
+-      if (rows.length !== pids.length) {
++      const vanished = new Set<number>();
++      const members =
++        scan(deadlineAt, sessionId, vanished) ?? scan(deadlineAt, sessionId, vanished);
++      if (!members) {
+         throw new Error("Darwin process census changed during native observation");
+       }
+-      const sids = querySessions(
+-        rows.map((row) => row.pid),
+-        timeRemaining(deadlineAt),
+-      );
+-      const members: number[] = [];
+-      const currentTerminals = new Map<number, DarwinTerminalIdentity>();
+-      let newlyTerminal = false;
+-      for (const [index, row] of rows.entries()) {
+-        const sid = sids[index];
+-        if (sid === undefined) {
+-          throw new Error("Incomplete Darwin session census");
+-        }
+-        if (sid > 0) {
+-          if (sid === sessionId) {
+-            members.push(row.pid);
+-          }
+-          continue;
+-        }
+-        // An enumerated process could have forked and then exited. We may
+-        // exclude only an exited incarnation already present before this scan.
+-        const final = read(row.pid, deadlineAt);
+-        if (!final?.identity?.exited) {
+-          throw new Error(`Darwin process census changed during session query: pid=${row.pid}`);
+-        }
+-        const birth = birthOf(final);
+-        if (row.identity && !sameInstance(birthOf(row), birth)) {
+-          throw new Error("Darwin process incarnation changed after enumeration");
+-        }
+-        const prior = previousTerminals.get(row.pid);
+-        currentTerminals.set(row.pid, birth);
+-        if (!prior || !sameInstance(prior, birth)) {
+-          newlyTerminal = true;
+-        }
+-      }
+-      timeRemaining(deadlineAt);
+-      terminalBirths.clear();
+-      for (const [pid, birth] of currentTerminals) {
+-        terminalBirths.set(pid, birth);
+-      }
+-      if (newlyTerminal) {
+-        throw new Error("Darwin process census contained a newly terminal process");
+-      }
+       return members;
+     },
+     signal: (pid, signal) => {
+diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
+index c2c3b2a85bba5664c00617b4756b43a3969c5c06..b6b2d6161d969c23d1b8928e318f36bca1d74b6a 100644
+--- a/test/scripts/managed-child-process.darwin.test.ts
++++ b/test/scripts/managed-child-process.darwin.test.ts
+@@ -577,7 +577,7 @@ finally:
+         if (denied) {
+           api = createDarwinProcessApi({
+             listProcesses: (options) => {
+-              if ((options.pids?.length ?? 0) > 1 && deniedQueries++ === 0) {
++              if (options.pids?.includes(fixture!.zombiePid) && deniedQueries++ === 0) {
+                 throw new Error("Transient native census refusal");
+               }
+               return listProcesses(options);
+@@ -755,6 +755,134 @@ finally:
+     expect(() => api.census(Date.now() + 1000, 200)).toThrow("changed during native observation");
+   });
+ 
++  it("re-enumerates after a real child exits between ps and native observation", () => {
++    let reaped: number | undefined;
++    let scans = 0;
++    const api = createDarwinProcessApi({
++      listProcesses,
++      listProcessIds: () => {
++        scans++;
++        if (reaped !== undefined) {
++          expect(() => process.kill(reaped!, 0)).toThrow(
++            expect.objectContaining({ code: "ESRCH" }),
++          );
++          return [];
++        }
++        // The parent reaps its child only after ps has listed the live PID.
++        const script = `import os, subprocess
++r, w = os.pipe()
++pid = os.fork()
++if pid == 0:
++    os.close(w)
++    os.read(r, 1)
++    os._exit(0)
++os.close(r)
++try:
++    listed = int(subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "pid="]))
++    assert listed == pid
++finally:
++    os.close(w)
++    gone, status = os.waitpid(pid, 0)
++assert gone == pid and status == 0
++print(listed)`;
++        reaped = Number(
++          execFileSync("/usr/bin/python3", ["-ISB", "-c", script], {
++            encoding: "utf8",
++            timeout: 2000,
++          }).trim(),
++        );
++        expect(reaped).toBeGreaterThan(1);
++        return [reaped];
++      },
++    });
++    expect(api.census(Date.now() + 5000, process.pid)).toEqual([]);
++    expect(scans).toBe(2);
++  });
++
++  it("returns a live descendant discovered after its enumerated parent disappears", () => {
++    const { state, api } = fakeNativeProcessApi();
++    state.afterList = () => {
++      state.afterList = undefined;
++      state.rows.delete(200);
++      state.rows.set(300, leafIdentity);
++      state.listed = [300];
++    };
++    expect(api.census(Date.now() + 1000, 200)).toEqual([300]);
++  });
++
++  it("re-enumerates when a member exits after its native row was sampled", () => {
++    const { state, source, api } = fakeNativeProcessApi();
++    source.readSessionIds.mockReturnValueOnce([200]).mockImplementationOnce(() => {
++      state.rows.delete(200);
++      state.rows.set(300, leafIdentity);
++      state.listed = [300];
++      return [0];
++    });
++    expect(api.census(Date.now() + 1000, 200)).toEqual([300]);
++  });
++
++  it.each(["PID reused", "observation denied", "child forks before exit"])(
++    "retains uncertainty when the replacement census sees %s",
++    (scenario) => {
++      const { state, source, api } = fakeNativeProcessApi();
++      state.afterList = () => {
++        state.rows.delete(200);
++        state.listed = scenario === "PID reused" ? [200] : [300];
++        state.afterList = () => {
++          state.afterList = undefined;
++          if (scenario === "PID reused") {
++            state.rows.set(200, { ...rootIdentity, startUsec: 999n });
++          } else if (scenario === "observation denied") {
++            source.readSessionIds.mockImplementationOnce(() => {
++              throw Object.assign(new Error("Session lookup denied"), { code: "EPERM" });
++            });
++          } else {
++            state.listed = [301];
++            state.rows.set(301, { ...leafIdentity, pid: 301 });
++          }
++        };
++      };
++      expect(() => api.census(Date.now() + 1000, 200)).toThrow(
++        scenario === "observation denied" ? "Session lookup denied" : "census changed",
++      );
++      if (scenario === "child forks before exit") {
++        expect(api.census(Date.now() + 1000, 200)).toEqual([301]);
++      }
++    },
++  );
++
++  it("checks the owned session without depending on a positively foreign PID remaining alive", () => {
++    const { state, source, api } = fakeNativeProcessApi();
++    state.rows.set(300, { ...leafIdentity, sid: 300 });
++    state.listed = [200, 300];
++    const readSessions = source.readSessionIds.getMockImplementation()!;
++    source.readSessionIds.mockImplementationOnce((pids) => {
++      const observed = readSessions(pids);
++      state.rows.delete(300);
++      return observed;
++    });
++    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
++    expect(source.listProcesses.mock.calls.flatMap(([options]) => options.pids)).not.toContain(300);
++  });
++
++  it.each(["live replacement", "native row remains", "access denied"])(
++    "keeps an omitted PID indeterminate on %s",
++    (scenario) => {
++      const { source, api } = fakeNativeProcessApi();
++      source.listProcesses.mockReturnValueOnce([]);
++      if (scenario === "native row remains") {
++        source.readSessionIds.mockReturnValue([0]);
++      } else if (scenario === "access denied") {
++        source.readSessionIds.mockReturnValueOnce([200]).mockImplementationOnce(() => {
++          throw Object.assign(new Error("Session lookup denied"), { code: "EPERM" });
++        });
++      }
++      expect(() => api.census(Date.now() + 1000, 200)).toThrow(
++        scenario === "access denied" ? "Session lookup denied" : "census changed",
++      );
++    },
++  );
++
+   it("distinguishes a successful native signal from ESRCH and other signal errors", () => {
+     const api = loadDarwinProcessApi();
+     const signal = vi.spyOn(process, "kill");

@@ -1,0 +1,467 @@
+diff --git a/config/test-lines-allocations/discord-direct-confirmation.txt b/config/test-lines-allocations/discord-direct-confirmation.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a57f6ce7bc2502590ca213a765ead44f2250ff23
+--- /dev/null
++++ b/config/test-lines-allocations/discord-direct-confirmation.txt
+@@ -0,0 +1 @@
++131
+diff --git a/extensions/discord/src/internal/api.users.ts b/extensions/discord/src/internal/api.users.ts
+index ccb9301a402c7372002eb7a836380290b3759176..50cf38744ee477d2eba5e14b25ba0f921e7a5ab2 100644
+--- a/extensions/discord/src/internal/api.users.ts
++++ b/extensions/discord/src/internal/api.users.ts
+@@ -1,4 +1,4 @@
+-import { Routes, type APIChannel, type APIUser } from "discord-api-types/v10";
++import { Routes, type APIDMChannel, type APIUser } from "discord-api-types/v10";
+ import type { RequestClient } from "./rest.js";
+ 
+ export async function getCurrentUser(rest: RequestClient): Promise<APIUser> {
+@@ -12,8 +12,8 @@ export async function getUser(rest: RequestClient, userId: string): Promise<APIU
+ export async function createUserDmChannel(
+   rest: RequestClient,
+   recipientId: string,
+-): Promise<Pick<APIChannel, "id">> {
++): Promise<APIDMChannel> {
+   return (await rest.post(Routes.userChannels(), {
+     body: { recipient_id: recipientId },
+-  })) as Pick<APIChannel, "id">;
++  })) as APIDMChannel;
+ }
+diff --git a/extensions/discord/src/send.components.ts b/extensions/discord/src/send.components.ts
+index accd6812a4af01c440d7b3265ba267e65b4d0b7e..5b27089e17eba40a10f050aa61c6925803b260b2 100644
+--- a/extensions/discord/src/send.components.ts
++++ b/extensions/discord/src/send.components.ts
+@@ -136,7 +136,7 @@ async function writeDiscordComponentMessage(
+     { cfg, accountId: accountInfo.accountId },
+     { defaultKind: "channel" },
+   );
+-  const { channelId } = await resolveChannelId(rest, recipient, request);
++  const { channelId, resolvedTarget } = await resolveChannelId(rest, recipient, request);
+   if (creating) {
+     const channel = await resolveDiscordChannel(rest, channelId);
+     if (channel && DISCORD_FORUM_LIKE_TYPES.has(channel.type)) {
+@@ -245,6 +245,7 @@ async function writeDiscordComponentMessage(
+     createDiscordSendResult({
+       result: creating ? result : { id: result.id ?? messageId, channel_id: result.channel_id },
+       fallbackChannelId: channelId,
++      resolvedTarget,
+       kind: "card",
+       ...(opts.reply ? { reply: opts.reply } : {}),
+     });
+diff --git a/extensions/discord/src/send.dm-receipt.test.ts b/extensions/discord/src/send.dm-receipt.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..35da4dd616858a6d5613ed1df7d0c977c4abc3db
+--- /dev/null
++++ b/extensions/discord/src/send.dm-receipt.test.ts
+@@ -0,0 +1,71 @@
++import { ChannelType } from "discord-api-types/v10";
++import { expect, it, vi } from "vitest";
++import { RequestClient } from "./internal/rest.js";
++import { discordOutbound } from "./outbound-payload.js";
++import { sendMessageDiscord } from "./send.outbound.js";
++
++const user = "111111111111111111";
++const dm = "222222222222222222";
++const elsewhere = "333333333333333333";
++
++function sendDirect({ type = ChannelType.DM, recipient = user, postChannel = dm } = {}) {
++  const posts: string[] = [];
++  const rest = new RequestClient("fixture", {
++    queueRequests: false,
++    fetch: async (input, init) => {
++      const route = new URL(input instanceof Request ? input.url : input).pathname.replace(
++        "/api/v10",
++        "",
++      );
++      if (init?.method === "POST") {
++        posts.push(route);
++        if (route === "/users/@me/channels") {
++          expect(JSON.parse(String(init.body))).toEqual({ recipient_id: user });
++          return Response.json({ id: dm, type, recipients: [{ id: recipient }] });
++        }
++        expect(route).toBe(`/channels/${dm}/messages`);
++        return Response.json({ id: "444444444444444444", channel_id: postChannel });
++      }
++      expect(route).toBe(`/channels/${dm}`);
++      return Response.json({ id: dm, type });
++    },
++  });
++  const onDeliveryResult = vi.fn();
++  const sendDiscord: typeof sendMessageDiscord = (target, text, options) =>
++    sendMessageDiscord(target, text, { ...options, rest, token: "fixture" });
++  const send = () =>
++    discordOutbound.sendPayload!({
++      cfg: {},
++      to: `user:${user}`,
++      text: "answer",
++      payload: { text: "answer" },
++      deps: { discord: sendDiscord },
++      onDeliveryResult,
++    });
++  return { send, posts, onDeliveryResult };
++}
++
++it.each([dm, elsewhere])(
++  "retains the addressed person only on delivery to the resolved DM (%s)",
++  async (postChannel) => {
++    const { send, posts, onDeliveryResult } = sendDirect({ postChannel });
++    const result = await send();
++    expect(posts).toEqual(["/users/@me/channels", `/channels/${dm}/messages`]);
++    expect(onDeliveryResult).toHaveBeenCalledTimes(1);
++    for (const observed of [result, onDeliveryResult.mock.calls[0]![0]]) {
++      expect(observed.target).toEqual({ kind: "channel", id: postChannel });
++      expect(observed.receipt?.resolvedTarget).toEqual(
++        postChannel === dm ? { id: dm, address: `user:${user}` } : undefined,
++      );
++    }
++  },
++);
++
++it.each([{ recipient: elsewhere }, { type: ChannelType.GroupDM }])(
++  "rejects a conflicting DM resolution before posting",
++  async (overrides) => {
++    const { send, posts } = sendDirect(overrides);
++    await expect(send()).rejects.toThrow("different DM recipient");
++    expect(posts).toEqual(["/users/@me/channels"]);
++  },
++);
+diff --git a/extensions/discord/src/send.outbound.ts b/extensions/discord/src/send.outbound.ts
+index c3e920699256d32ba26edbecf30a0df1e4908ede..e165e40dd4fdb8c2ccfa8c154c99ec138f80b4be 100644
+--- a/extensions/discord/src/send.outbound.ts
++++ b/extensions/discord/src/send.outbound.ts
+@@ -117,7 +117,7 @@ export async function sendMessageDiscord(
+       { cfg, accountId: accountInfo.accountId },
+       { defaultKind: "channel" },
+     );
+-    const { channelId } = await resolveChannelId(rest, recipient, request);
++    const { channelId, resolvedTarget } = await resolveChannelId(rest, recipient, request);
+ 
+     // Forum/Media channels reject POST /messages; auto-create a thread post instead.
+     const channel = await resolveDiscordChannel(rest, channelId);
+@@ -127,6 +127,7 @@ export async function sendMessageDiscord(
+       const deliveredResult = createDiscordSendResult({
+         result: progressResult,
+         fallbackChannelId: deliveryThreadId ?? channelId,
++        resolvedTarget,
+         kind,
+         threadId: deliveryThreadId,
+         reply: createReusableDiscordReplyReference(replyToId),
+@@ -293,7 +294,12 @@ export async function sendMessageDiscord(
+       direction: "outbound",
+     });
+     return {
+-      ...createDiscordSendResult({ result, fallbackChannelId: channelId, kind: "text" }),
++      ...createDiscordSendResult({
++        result,
++        fallbackChannelId: channelId,
++        resolvedTarget,
++        kind: "text",
++      }),
+       receipt: createDiscordSendReceiptFromResults({ results: deliveredResults }),
+     };
+   });
+@@ -336,7 +342,7 @@ async function sendDiscordStructuredMessage(
+       { cfg, accountId: account.accountId },
+       { defaultKind: "channel" },
+     );
+-    const { channelId } = await resolveChannelId(rest, recipient, request);
++    const { channelId, resolvedTarget } = await resolveChannelId(rest, recipient, request);
+     const content = opts.content?.trim()
+       ? rewriteDiscordKnownMentions(opts.content, {
+           accountId: account.accountId,
+@@ -373,6 +379,7 @@ async function sendDiscordStructuredMessage(
+     return createDiscordSendResult({
+       result,
+       fallbackChannelId: channelId,
++      resolvedTarget,
+       kind: kind === "poll" ? "poll" : "card",
+       threadId: kind === "poll" ? opts.threadId : undefined,
+     });
+diff --git a/extensions/discord/src/send.receipt.ts b/extensions/discord/src/send.receipt.ts
+index 601250addd8b25df382bf07fb14c6c7c034d05db..ad3b7b78ace81ba22d68e8f9657f329de91c7dce 100644
+--- a/extensions/discord/src/send.receipt.ts
++++ b/extensions/discord/src/send.receipt.ts
+@@ -27,6 +27,17 @@ export function createDiscordSendReceiptFromResults(params: {
+     results: attachChannelToResults("discord", params.results),
+     threadId: params.threadId,
+   });
++  const resolved = params.results[0]?.receipt.resolvedTarget;
++  if (
++    resolved &&
++    params.results.every(
++      ({ receipt }) =>
++        receipt.resolvedTarget?.id === resolved.id &&
++        receipt.resolvedTarget.address === resolved.address,
++    )
++  ) {
++    receipt.resolvedTarget = resolved;
++  }
+   // The SDK returns fresh parts; aggregate indexing belongs to Discord.
+   receipt.parts.forEach((part, index) => {
+     Object.assign(part, {
+@@ -42,6 +53,7 @@ export function createDiscordSendReceiptFromResults(params: {
+ export function createDiscordSendReceipt(params: {
+   platformMessageIds: readonly string[];
+   channelId?: string;
++  resolvedTarget?: MessageReceipt["resolvedTarget"];
+   kind: MessageReceiptPartKind;
+   threadId?: string;
+   reply?: DiscordReplyReference;
+@@ -69,17 +81,22 @@ export function createDiscordSendReceipt(params: {
+     }
+     return result;
+   });
+-  return createMessageReceiptFromOutboundResults({
++  const receipt = createMessageReceiptFromOutboundResults({
+     results,
+     kind: params.kind,
+     threadId: params.threadId,
+     replyToId: params.reply?.scope === "all" ? params.reply.messageId : undefined,
+   });
++  if (params.resolvedTarget) {
++    receipt.resolvedTarget = params.resolvedTarget;
++  }
++  return receipt;
+ }
+ 
+ export function createDiscordSendResult(params: {
+   result: DiscordReceiptResultSource;
+   fallbackChannelId: string;
++  resolvedTarget?: MessageReceipt["resolvedTarget"];
+   kind: MessageReceiptPartKind;
+   threadId?: string | number;
+   reply?: DiscordReplyReference;
+@@ -92,6 +109,7 @@ export function createDiscordSendResult(params: {
+     messageId,
+     channelId,
+     receipt: createDiscordSendReceipt({
++      resolvedTarget: params.resolvedTarget?.id === channelId ? params.resolvedTarget : undefined,
+       platformMessageIds: params.result.platformMessageIds?.length
+         ? params.result.platformMessageIds
+         : [messageId],
+diff --git a/extensions/discord/src/send.shared.ts b/extensions/discord/src/send.shared.ts
+index 5cbca65d562953f817362cc5f473b0e1cc6a33e5..7615501f4898d7a60c98569d58baa0daba8fb99f 100644
+--- a/extensions/discord/src/send.shared.ts
++++ b/extensions/discord/src/send.shared.ts
+@@ -1,6 +1,7 @@
+ import { PollLayoutType } from "discord-api-types/payloads/v10";
+ import type { RESTAPIPoll } from "discord-api-types/rest/v10";
+-import type { APIChannel } from "discord-api-types/v10";
++import { ChannelType, type APIChannel } from "discord-api-types/v10";
++import type { MessageReceipt } from "openclaw/plugin-sdk/channel-outbound";
+ import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+ import {
+   extensionForMime,
+@@ -191,7 +192,7 @@ async function resolveChannelId(
+   rest: RequestClient,
+   recipient: Pick<DiscordTarget, "kind" | "id">,
+   request: DiscordRequest,
+-): Promise<{ channelId: string; dm?: boolean }> {
++): Promise<{ channelId: string; dm?: boolean; resolvedTarget?: MessageReceipt["resolvedTarget"] }> {
+   if (recipient.kind === "channel") {
+     return { channelId: recipient.id };
+   }
+@@ -199,7 +200,18 @@ async function resolveChannelId(
+   if (!dmChannel?.id) {
+     throw new Error("Failed to create Discord DM channel");
+   }
+-  return { channelId: dmChannel.id, dm: true };
++  if (
++    (dmChannel.type !== undefined && dmChannel.type !== ChannelType.DM) ||
++    (dmChannel.recipients !== undefined &&
++      (dmChannel.recipients.length !== 1 || dmChannel.recipients[0]?.id !== recipient.id))
++  ) {
++    throw new Error("Discord returned a channel for a different DM recipient");
++  }
++  return {
++    channelId: dmChannel.id,
++    dm: true,
++    resolvedTarget: { id: dmChannel.id, address: `user:${recipient.id}` },
++  };
+ }
+ 
+ async function resolveDiscordTargetChannelId(
+diff --git a/extensions/discord/src/send.voice.ts b/extensions/discord/src/send.voice.ts
+index 43972511b1a4e5c07267ee7a7232892b61dce0a8..6434d37f8b841484526dedec79794f8c45bdd913 100644
+--- a/extensions/discord/src/send.voice.ts
++++ b/extensions/discord/src/send.voice.ts
+@@ -315,7 +315,11 @@ export async function sendVoiceMessageDiscord(
+             { cfg, accountId: accountInfo.accountId },
+             { defaultKind: "channel" },
+           );
+-          const resolvedChannelId = (await resolveChannelId(rest, recipient, request)).channelId;
++          const { channelId: resolvedChannelId, resolvedTarget } = await resolveChannelId(
++            rest,
++            recipient,
++            request,
++          );
+           channelId = resolvedChannelId;
+ 
+           ogg = await ensureOggOpus(localInputPath);
+@@ -483,6 +487,7 @@ export async function sendVoiceMessageDiscord(
+           return createDiscordSendResult({
+             result,
+             fallbackChannelId: channelId,
++            resolvedTarget,
+             kind: "voice",
+             reply: opts.reply,
+           });
+diff --git a/src/channels/message/types.ts b/src/channels/message/types.ts
+index 7b8dcd005283aa8712202faca6c8b99bcb00f568..f06c2e5cd8154f20b59dd7216391e6e1254245ee 100644
+--- a/src/channels/message/types.ts
++++ b/src/channels/message/types.ts
+@@ -83,6 +83,8 @@ export type MessageReceiptPart = {
+ 
+ /** Normalized receipt for all platform messages that make up a logical send. */
+ export type MessageReceipt = {
++  /** Logical address resolved by the provider to this physical destination for this send. */
++  resolvedTarget?: Readonly<{ address: string; id: string }>;
+   primaryPlatformMessageId?: string;
+   platformMessageIds: string[];
+   parts: MessageReceiptPart[];
+diff --git a/src/infra/outbound/delivery-placement-evidence.test.ts b/src/infra/outbound/delivery-placement-evidence.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fefc8a190f22d44a5ddb259a0cec51f7d3b2677
+--- /dev/null
++++ b/src/infra/outbound/delivery-placement-evidence.test.ts
+@@ -0,0 +1,60 @@
++import { describe, expect, it } from "vitest";
++import type { OutboundDeliveryResult } from "./deliver-types.js";
++import {
++  createDeliveryPlacementEvidenceRecorder,
++  deliveryPlacementMatchesContext,
++  identifiedOutboundResultMatchesContext,
++} from "./delivery-placement-evidence.js";
++
++describe("provider-resolved personal delivery", () => {
++  const address = "user:alice";
++  const id = "dm-channel";
++  const destination = { channel: "discord", to: address };
++  const result: OutboundDeliveryResult = {
++    channel: "discord",
++    messageId: "sent",
++    target: { kind: "channel", id },
++    receipt: {
++      resolvedTarget: { address, id },
++      platformMessageIds: ["sent"],
++      parts: [],
++      raw: [{ channelId: id, messageId: "sent" }],
++      sentAt: 0,
++    },
++  };
++
++  it("accepts the logical or physical route and rejects a different person or channel", () => {
++    for (const [to, matches] of [
++      [address, true],
++      [id, true],
++      ["user:bob", false],
++      ["another-channel", false],
++    ] as const) {
++      expect(identifiedOutboundResultMatchesContext(result, { ...destination, to })).toBe(matches);
++    }
++  });
++
++  it("checks each physical component and thread even with a confirmed DM", () => {
++    const receipt = result.receipt!;
++    expect(
++      identifiedOutboundResultMatchesContext(
++        { ...result, receipt: { ...receipt, raw: [{ channelId: "other" }] } },
++        destination,
++      ),
++    ).toBe(false);
++    expect(
++      identifiedOutboundResultMatchesContext(
++        { ...result, receipt: { ...receipt, threadId: "wrong-thread" } },
++        { ...destination, threadId: "right-thread" },
++      ),
++    ).toBe(false);
++    const observations = createDeliveryPlacementEvidenceRecorder();
++    observations.observe(result);
++    expect(deliveryPlacementMatchesContext(observations.snapshot(), destination)).toBe(true);
++    observations.observe({
++      ...result,
++      receipt: { ...receipt, resolvedTarget: { id, address: "user:bob" } },
++    });
++    expect(deliveryPlacementMatchesContext(observations.snapshot(), destination)).toBe(false);
++  });
++});
+diff --git a/src/infra/outbound/delivery-placement-evidence.ts b/src/infra/outbound/delivery-placement-evidence.ts
+index 593d36a14f75cf3df09bb30b3d15922c07c60239..64e541d79429ca914adedf74ede1210e16c93218 100644
+--- a/src/infra/outbound/delivery-placement-evidence.ts
++++ b/src/infra/outbound/delivery-placement-evidence.ts
+@@ -2,6 +2,7 @@ import {
+   listMessageReceiptSourceTargets,
+   resolveMessageReceiptPrimaryId,
+ } from "../../channels/message/receipt.js";
++import type { MessageReceipt } from "../../channels/message/types.js";
+ import type { OutboundDeliveryResult } from "./deliver-types.js";
+ import type { DeliveryPlacementEvidence } from "./delivery-placement-evidence.types.js";
+ import { normalizeTargetForProvider } from "./target-normalization.js";
+@@ -14,12 +15,16 @@ export function deliveryPlacementMatchesContext(
+   context: { channel: string; to: string; threadId?: string | number | null },
+ ): boolean {
+   const expectedTarget = normalizeTargetForProvider(context.channel, context.to);
++  const matchesTarget = (target: string) =>
++    normalizeTargetForProvider(context.channel, target) === expectedTarget;
+   return (
+     !placement ||
+     (!placement.invalid &&
+       placement.channels.every((channel) => channel === context.channel) &&
+-      placement.targets.every(
+-        (target) => normalizeTargetForProvider(context.channel, target) === expectedTarget,
++      placement.targets.every((target) =>
++        typeof target === "string"
++          ? matchesTarget(target)
++          : matchesTarget(target.id) || matchesTarget(target.address),
+       ) &&
+       placement.threads.every((thread) => thread === String(context.threadId ?? "").trim()))
+   );
+@@ -29,12 +34,24 @@ export function deliveryPlacementMatchesContext(
+ export function createDeliveryPlacementEvidenceRecorder() {
+   const channels = new Set<string>();
+   const targets = new Set<string>();
++  const resolvedTargets: NonNullable<MessageReceipt["resolvedTarget"]>[] = [];
+   const threads = new Set<string>();
+   let invalid = false;
+   return {
+     observe(result: OutboundDeliveryResult) {
++      const resolved = result.receipt?.resolvedTarget;
+       for (const target of listMessageReceiptSourceTargets(result)) {
+-        targets.add(target);
++        if (resolved?.id === target && resolved.address) {
++          if (
++            !resolvedTargets.some(
++              (entry) => entry.id === target && entry.address === resolved.address,
++            )
++          ) {
++            resolvedTargets.push(Object.freeze({ id: target, address: resolved.address }));
++          }
++        } else {
++          targets.add(target);
++        }
+       }
+       const seen = new Set<object>();
+       const pending: unknown[] = [result];
+@@ -88,7 +105,7 @@ export function createDeliveryPlacementEvidenceRecorder() {
+     snapshot(): DeliveryPlacementEvidence {
+       return Object.freeze({
+         channels: Object.freeze([...channels]),
+-        targets: Object.freeze([...targets]),
++        targets: Object.freeze([...targets, ...resolvedTargets]),
+         threads: Object.freeze([...threads]),
+         invalid,
+       });
+diff --git a/src/infra/outbound/delivery-placement-evidence.types.ts b/src/infra/outbound/delivery-placement-evidence.types.ts
+index 2b730c3e78b5d54edc5afbfbbdb0ce1acd999775..548acdaf4407fee50cd45b6734665767700365d0 100644
+--- a/src/infra/outbound/delivery-placement-evidence.types.ts
++++ b/src/infra/outbound/delivery-placement-evidence.types.ts
+@@ -1,7 +1,9 @@
++import type { MessageReceipt } from "../../channels/message/types.js";
++
+ /** Reported placement only: no payload, provider handles, or mutable receipt aliases. */
+ export type DeliveryPlacementEvidence = Readonly<{
+   channels: readonly string[];
+-  targets: readonly string[];
++  targets: readonly (string | NonNullable<MessageReceipt["resolvedTarget"]>)[];
+   threads: readonly string[];
+   invalid: boolean;
+ }>;
