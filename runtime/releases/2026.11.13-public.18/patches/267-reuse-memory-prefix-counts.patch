@@ -1,0 +1,181 @@
+diff --git a/scripts/perf/memory-flush-split-measure.ts b/scripts/perf/memory-flush-split-measure.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c303ca4c1fc4d928d4744c9257b394e045dc9ea4
+--- /dev/null
++++ b/scripts/perf/memory-flush-split-measure.ts
+@@ -0,0 +1,61 @@
++/**
++ * Run from each revision with the same fixture size, e.g.
++ * node --import ./scripts/tsx.mjs scripts/perf/memory-flush-split-measure.ts 800
++ * Measures the unsent-budget refusal, repartition and both accepted segments.
++ * No provider call, external state or persisted transcript is needed.
++ */
++import assert from "node:assert/strict";
++import { performance } from "node:perf_hooks";
++import type { AgentMessage } from "../../src/agents/runtime/index.js";
++import { estimateCompactionHistoryTokens } from "../../src/agents/sessions/context-token-pressure.js";
++import { runMemoryFlushSegments } from "../../src/auto-reply/reply/memory-flush-extraction.js";
++
++const count = Number(process.argv[2] ?? 400);
++assert(Number.isSafeInteger(count) && count >= 2, "Expected at least two messages");
++type UserMessage = Extract<AgentMessage, { role: "user" }>;
++const messages = Array.from({ length: count }, (_, i): UserMessage => ({
++  role: "user",
++  timestamp: i + 1,
++  content: [{ type: "text", text: "A routine synthetic note about the weekly inventory." }],
++}));
++const budget = {
++  contextWindow: estimateCompactionHistoryTokens(messages.slice(0, -1)),
++  reserveTokens: 0,
++  fixedTokens: 0,
++  pendingTokens: 0,
++};
++let messageRoleReads = 0;
++const counted = messages.map((message) => ({
++  ...message,
++  get role() {
++    messageRoleReads++;
++    return message.role;
++  },
++}));
++
++async function run(history: AgentMessage[]) {
++  const chunks: AgentMessage[][] = [];
++  const start = performance.now();
++  await runMemoryFlushSegments({
++    messages: history,
++    workspaceDir: process.cwd(),
++    signal: new AbortController().signal,
++    runSegment: async (session) => {
++      session.prepareCandidate();
++      session.onPreparedBudget(budget);
++      chunks.push(session.sessionManager.buildSessionContext().messages);
++    },
++  });
++  const ms = performance.now() - start;
++  assert.deepEqual(
++    chunks.map((chunk) => chunk.length),
++    [count - 1, 1],
++  );
++  assert.deepEqual(chunks.flat(), messages);
++  return ms;
++}
++
++await run(messages);
++const ms = await run(messages);
++await run(counted);
++console.log(JSON.stringify({ count, ms, messageRoleReads }));
+diff --git a/src/auto-reply/reply/memory-flush-extraction.test.ts b/src/auto-reply/reply/memory-flush-extraction.test.ts
+index 980247ca340fa7d667edf119bc184c60f3cb122e..095b49c15a427f40cbd1e83af772011d0b9fe3d3 100644
+--- a/src/auto-reply/reply/memory-flush-extraction.test.ts
++++ b/src/auto-reply/reply/memory-flush-extraction.test.ts
+@@ -192,6 +192,15 @@ describe("original memory extraction history", () => {
+     expect(chunks.length).toBeGreaterThan(1);
+   });
+ 
++  it("rounds the combined history once at an exact split boundary", async () => {
++    const messages = [user("x"), user("y"), user("z")];
++    const pair = messages.slice(0, 2);
++    const limit = estimateCompactionHistoryTokens(pair);
++    expect(limit).not.toBe(pair.reduce((sum, m) => sum + estimateCompactionHistoryTokens([m]), 0));
++    expect(await extractHistory(messages, limit)).toEqual([pair, messages.slice(2)]);
++    expect(await extractHistory(messages, limit - 1)).toEqual(messages.map((message) => [message]));
++  });
++
+   it("refuses an indivisible oversized tool group without omissions", async () => {
+     const huge: AgentMessage = {
+       ...result,
+diff --git a/src/auto-reply/reply/memory-flush-extraction.ts b/src/auto-reply/reply/memory-flush-extraction.ts
+index b25a9bdabd46d1f8e344c50274089a7cc1d025bd..fa280683f779c9c1f3168375563fcc2ad2737dce 100644
+--- a/src/auto-reply/reply/memory-flush-extraction.ts
++++ b/src/auto-reply/reply/memory-flush-extraction.ts
+@@ -12,7 +12,10 @@ import {
+ } from "../../agents/memory-extraction-budget.js";
+ import type { AgentMessage } from "../../agents/runtime/index.js";
+ import type { CompactionRequestBudget } from "../../agents/sessions/compaction/preparation.types.js";
+-import { estimateCompactionHistoryTokens } from "../../agents/sessions/context-token-pressure.js";
++import {
++  estimateCompactionHistoryTokensFromFacts,
++  estimateMessageTokenPressure,
++} from "../../agents/sessions/context-token-pressure.js";
+ import { SessionManager } from "../../agents/sessions/session-manager.js";
+ 
+ /** Only an exact, pre-dispatch refusal may repartition an unsent original segment. */
+@@ -111,14 +114,14 @@ export async function runMemoryFlushSegments(params: {
+ 
+ /** Prefer whole turns, falling back only to complete tool-call/result groups. No summaries or omissions. */
+ function splitMemoryExtractionHistory(
+-  messages: AgentMessage[],
++  history: AgentMessage[],
+   maxHistoryTokens: number,
+   signal?: AbortSignal,
+ ): AgentMessage[][] {
+   const groups: AgentMessage[][] = [];
+   let start = 0;
+   let pending = createToolCallOccurrenceQueue<true>();
+-  for (const [index, message] of messages.entries()) {
++  for (const [index, message] of history.entries()) {
+     signal?.throwIfAborted();
+     if (message.role === "assistant") {
+       pending = createToolCallOccurrenceQueue<true>();
+@@ -136,12 +139,12 @@ function splitMemoryExtractionHistory(
+       }
+     }
+     if (!pending.size) {
+-      groups.push(messages.slice(start, index + 1));
++      groups.push(history.slice(start, index + 1));
+       start = index + 1;
+     }
+   }
+-  if (start < messages.length) {
+-    groups.push(messages.slice(start));
++  if (start < history.length) {
++    groups.push(history.slice(start));
+   }
+   const turns: AgentMessage[][][] = [];
+   for (const group of groups) {
+@@ -153,24 +156,35 @@ function splitMemoryExtractionHistory(
+   }
+   const chunks: AgentMessage[][] = [];
+   let current: AgentMessage[] = [];
++  let currentTokens = 0;
++  // Message pressure adds before the request estimator rounds the combined history.
++  const fits = (tokens: number) =>
++    estimateCompactionHistoryTokensFromFacts([{ tokens }]) <= maxHistoryTokens;
+   for (const turnGroups of turns) {
+     signal?.throwIfAborted();
+-    const turn = turnGroups.flat();
+-    const units = estimateCompactionHistoryTokens(turn) <= maxHistoryTokens ? [turn] : turnGroups;
+-    for (const unit of units) {
+-      if (estimateCompactionHistoryTokens(unit) > maxHistoryTokens) {
++    const groupsWithTokens = turnGroups.map((messages) => ({
++      messages,
++      tokens: messages.reduce((sum, message) => sum + estimateMessageTokenPressure(message), 0),
++    }));
++    const turnTokens = groupsWithTokens.reduce((sum, group) => sum + group.tokens, 0);
++    const units = fits(turnTokens)
++      ? [{ messages: turnGroups.flat(), tokens: turnTokens }]
++      : groupsWithTokens;
++    for (const { messages, tokens } of units) {
++      if (!fits(tokens)) {
+         throw new Error(
+           "An indivisible memory extraction group cannot fit the prepared request allowance.",
+         );
+       }
+-      if (
+-        current.length > 0 &&
+-        estimateCompactionHistoryTokens([...current, ...unit]) > maxHistoryTokens
+-      ) {
++      if (current.length > 0 && !fits(currentTokens + tokens)) {
+         chunks.push(current);
+         current = [];
++        currentTokens = 0;
++      }
++      for (const message of messages) {
++        current.push(message);
+       }
+-      current.push(...unit);
++      currentTokens += tokens;
+     }
+   }
+   if (current.length > 0) {

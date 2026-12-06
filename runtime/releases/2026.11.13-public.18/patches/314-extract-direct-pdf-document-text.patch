@@ -1,0 +1,338 @@
+diff --git a/docs/tools/web-fetch.md b/docs/tools/web-fetch.md
+index 60509729e71e912d63a9137755997ba88d32a61f..63eaf8abee92b66c3198077896dfd5b6886d1dc4 100644
+--- a/docs/tools/web-fetch.md
++++ b/docs/tools/web-fetch.md
+@@ -15,6 +15,10 @@ login-protected pages, use the [Web Browser](/tools/browser) instead.
+ Basic HTML extraction preserves boundaries around block content such as quotes,
+ figure captions, and collapsible sections.
+ 
++For PDF responses, the configured document extractor reads text from the
++downloaded file. The result flags partial text when a page or text limit is
++reached. Scans and diagrams may need visual inspection with the [PDF tool](/tools/pdf).
++
+ HTML cleanup excludes text hidden by recognized inline styles, including scale
+ transforms that collapse the X or Y axis, such as `scale(0, 0)` and
+ `scale3d(0, 0, 0)`. Nonzero scales and a zero Z axis alone remain visible.
+diff --git a/src/agents/tools/web-fetch-body.ts b/src/agents/tools/web-fetch-body.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d48c25ded1e33d30c3540fad4ce692fa41f80415
+--- /dev/null
++++ b/src/agents/tools/web-fetch-body.ts
+@@ -0,0 +1,76 @@
++import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { resolveInputFileLimits } from "../../media/input-file-limits.js";
++import { isGenericBinaryMediaContentType } from "../../media/media-facts.js";
++import { decodeResponseBytes, readResponseBytes } from "./web-shared.js";
++
++export function looksLikeHtml(value: string): boolean {
++  const head = normalizeLowercaseStringOrEmpty(value.trimStart().slice(0, 256));
++  return head.startsWith("<!doctype html") || head.startsWith("<html");
++}
++
++export function normalizeContentType(value: string | null | undefined): string | undefined {
++  return value?.split(";", 1)[0]?.trim().toLowerCase() || undefined;
++}
++
++/** Keep binary PDFs out of the text decoder. The attachment reader owns PDF extraction. */
++export async function readWebFetchBody(
++  response: Response,
++  options: {
++    maxBytes: number;
++    timeoutMs: number;
++    config?: OpenClawConfig;
++    signal?: AbortSignal;
++  },
++) {
++  const { bytes, bytesRead, truncated } = await readResponseBytes(response, options);
++  options.signal?.throwIfAborted();
++  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
++  const contentType = normalizeContentType(response.headers.get("content-type"));
++  const genericType = !contentType || isGenericBinaryMediaContentType(contentType);
++  const pdf =
++    contentType === "application/pdf" ||
++    (genericType && /^%PDF-\d\.\d/.test(buffer.toString("latin1", 0, 8)));
++  if (!pdf) {
++    const text = decodeResponseBytes(response, bytes, truncated);
++    return {
++      text,
++      contentType: contentType ?? (looksLikeHtml(text) ? "text/html" : "application/octet-stream"),
++      extractor: "raw",
++      truncated,
++      warning: truncated ? `Response body incomplete after ${bytesRead} bytes.` : undefined,
++    };
++  }
++  if (truncated) {
++    throw new Error(`Web fetch received an incomplete PDF after ${bytesRead} bytes.`);
++  }
++  const { extractFileContentFromBuffer } = await import("../../media/input-files.js");
++  const extracted = await extractFileContentFromBuffer({
++    buffer,
++    mimeType: "application/pdf",
++    limits: resolveInputFileLimits({
++      allowedMimes: ["application/pdf"],
++      maxBytes: options.maxBytes,
++      timeoutMs: options.timeoutMs,
++      // This is a text reader. Leave rendering and visual analysis to the document tools.
++      pdf: { minTextChars: 0 },
++    }),
++    config: options.config,
++    signal: options.signal,
++  });
++  if (!extracted.text?.trim()) {
++    throw new Error(
++      "This PDF has no readable text on the inspected pages. Inspect the document visually.",
++    );
++  }
++  const partial = Boolean(
++    extracted.metadata?.pages?.truncated || extracted.metadata?.textTruncated,
++  );
++  return {
++    text: extracted.text,
++    contentType: "application/pdf",
++    extractor: "pdf",
++    truncated: partial,
++    warning: partial ? "Only part of the PDF text was extracted." : undefined,
++  };
++}
+diff --git a/src/agents/tools/web-fetch.provider-fallback.test.ts b/src/agents/tools/web-fetch.provider-fallback.test.ts
+index 7ee708d5ace0aa75d01931a40c6c0903f0727175..b7bd44874cfa0fb8020b12c01c74294700cba74d 100644
+--- a/src/agents/tools/web-fetch.provider-fallback.test.ts
++++ b/src/agents/tools/web-fetch.provider-fallback.test.ts
+@@ -664,6 +664,80 @@ describe("web_fetch", () => {
+       );
+     });
+ 
++    it.each(["application/pdf; version=1.7", "application/octet-stream", "binary/octet-stream"])(
++      "extracts readable PDF text from the original download (%s)",
++      async (contentType) => {
++        const source = "%PDF-1.7\nfixture binary stream";
++        mockHttpResponse(source, { headers: { "content-type": contentType } });
++        const reader = vi
++          .spyOn(await import("../../media/input-files.js"), "extractFileContentFromBuffer")
++          .mockResolvedValue({
++            filename: "file",
++            text: "Travel 38 cm horizontally, 50 cm vertically.",
++            metadata: {
++              pages: { processed: [1], total: 2, selection: "automatic", truncated: true },
++              textTruncated: false,
++              imagesTruncated: false,
++            },
++          });
++        const result = await fetchContract("document");
++        expect(reader).toHaveBeenCalledOnce();
++        expect(reader.mock.calls[0]?.[0]).toMatchObject({
++          buffer: Buffer.from(source),
++          limits: { pdf: { minTextChars: 0 } },
++        });
++        expect(result).toMatchObject({
++          contentType: "application/pdf",
++          extractor: "pdf",
++          truncated: true,
++          text: expect.stringContaining("38 cm horizontally"),
++          warning: expect.stringContaining("Only part"),
++        });
++        expect(result.text).not.toContain("%PDF");
++        expect(fetchWithWebToolsNetworkGuardMock).toHaveBeenCalledOnce();
++      },
++    );
++
++    it("preserves a PDF header quoted in a plain-text file", async () => {
++      mockHttpResponse("%PDF-1.7 is the example header.", {
++        headers: { "content-type": "text/plain" },
++      });
++      expect(await fetchContract("syntax")).toMatchObject({
++        contentType: "text/plain",
++        extractor: "raw",
++        text: expect.stringContaining("%PDF-1.7 is the example"),
++      });
++    });
++
++    it("checks the current caller's document reader before returning PDF text", async () => {
++      mockHttpResponse("%PDF-1.7", { headers: { "content-type": "application/pdf" } });
++      const reader = vi
++        .spyOn(await import("../../media/input-files.js"), "extractFileContentFromBuffer")
++        .mockResolvedValueOnce({ filename: "file", text: "Readable in the first profile." })
++        .mockRejectedValueOnce(new Error("PDF extraction disabled"));
++      const first = await execute(fallbackTool({ cacheTtlMinutes: 5 }), "same-document");
++      expect(requireDetails(first).extractor).toBe("pdf");
++      await expect(execute(fallbackTool({ cacheTtlMinutes: 5 }), "same-document")).rejects.toThrow(
++        "PDF extraction disabled",
++      );
++      expect(reader).toHaveBeenCalledTimes(2);
++    });
++
++    it("keeps unreadable and incomplete PDFs out of text results", async () => {
++      const reader = vi
++        .spyOn(await import("../../media/input-files.js"), "extractFileContentFromBuffer")
++        .mockResolvedValue({ filename: "scan", text: "" });
++      mockHttpResponse("%PDF-1.7", { headers: { "content-type": "application/pdf" } });
++      await expect(fetchContract("scan")).rejects.toThrow("no readable text");
++      mockHttpResponse("%PDF-1.7" + "x".repeat(32_000), {
++        headers: { "content-type": "application/pdf" },
++      });
++      await expect(fetchContract("large", { maxResponseBytes: 32_000 })).rejects.toThrow(
++        "incomplete PDF",
++      );
++      expect(reader).toHaveBeenCalledOnce();
++    });
++
+     it("preserves literal HTML text in HTTP failure diagnostics", async () => {
+       mockHttpResponse("<title># Error</title><p>Use <code>[report](draft)</code>.</p>", {
+         status: 500,
+diff --git a/src/agents/tools/web-fetch.ts b/src/agents/tools/web-fetch.ts
+index c5ecd8c2a2bf142166ce3b8559bc099a0d3604b3..762c0d3d7d36e106db26991a575ac400b1a029f3 100644
+--- a/src/agents/tools/web-fetch.ts
++++ b/src/agents/tools/web-fetch.ts
+@@ -4,10 +4,7 @@ import {
+   resolveIntegerOption,
+   resolveOptionalIntegerOption,
+ } from "@openclaw/normalization-core/number-coercion";
+-import {
+-  normalizeLowercaseStringOrEmpty,
+-  normalizeOptionalLowercaseString,
+-} from "@openclaw/normalization-core/string-coerce";
++import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import { Type, type Static } from "typebox";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+@@ -43,6 +40,7 @@ import {
+   readToolStringParam,
+   scheduleToolProgress,
+ } from "./common.js";
++import { looksLikeHtml, normalizeContentType, readWebFetchBody } from "./web-fetch-body.js";
+ import { resolveWebFetchSource, sanitizeWebFetchUrl } from "./web-fetch-source.js";
+ import {
+   extractBasicHtmlContent,
+@@ -211,11 +209,6 @@ function resolveFetchHeaders(fetch?: WebFetchConfig): Record<string, string> | u
+   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+ }
+ 
+-function looksLikeHtml(value: string): boolean {
+-  const head = normalizeLowercaseStringOrEmpty(value.trimStart().slice(0, 256));
+-  return head.startsWith("<!doctype html") || head.startsWith("<html");
+-}
+-
+ const WEB_FETCH_WRAPPER_WITH_WARNING_OVERHEAD = wrapWebContent("", "web_fetch").length;
+ const WEB_FETCH_WRAPPER_NO_WARNING_OVERHEAD = wrapExternalContent("", {
+   source: "web_fetch",
+@@ -289,10 +282,6 @@ type WebFetchWrappedContent = Pick<
+   "text" | "truncated" | "rawLength" | "length" | "spill"
+ >;
+ 
+-function normalizeContentType(value: string | null | undefined): string | undefined {
+-  return value?.split(";", 1)[0]?.trim().toLowerCase() || undefined;
+-}
+-
+ function throwIfFetchAborted(signal: AbortSignal | undefined): void {
+   if (!signal?.aborted) {
+     return;
+@@ -707,19 +696,19 @@ export function createWebFetchTool(options?: {
+               throw new Error(`Web fetch failed (${res.status}): ${wrappedDetail.text}`);
+             }
+ 
+-            const bodyResult = await readResponseText(res, { maxBytes: maxResponseBytes });
++            const bodyResult = await readWebFetchBody(res, {
++              maxBytes: maxResponseBytes,
++              timeoutMs: timeoutSeconds * 1000,
++              config,
++              signal: extractionSignal,
++            });
+             throwIfFetchAborted(signal);
+             const body = bodyResult.text;
+-            const normalizedContentType =
+-              normalizeContentType(res.headers.get("content-type")) ??
+-              (looksLikeHtml(body) ? "text/html" : "application/octet-stream");
+-            const responseTruncatedWarning = bodyResult.truncated
+-              ? `Response body incomplete after ${bodyResult.bytesRead} bytes.`
+-              : undefined;
++            const normalizedContentType = bodyResult.contentType;
+ 
+             let title: string | undefined;
+             let supplementalText: string | undefined;
+-            let extractor = "raw";
++            let extractor = bodyResult.extractor;
+             let text = body;
+             if (normalizedContentType === "text/markdown") {
+               extractor = "cf-markdown";
+@@ -799,7 +788,7 @@ export function createWebFetchTool(options?: {
+                 title,
+                 extractor,
+                 text,
+-                warning: responseTruncatedWarning,
++                warning: bodyResult.warning,
+                 truncated: bodyResult.truncated,
+               },
+               supplementalText,
+@@ -875,7 +864,11 @@ export function createWebFetchTool(options?: {
+           throwIfFetchAborted(signal);
+           fetchOutput.assertCurrent?.();
+           // Retry a failed sandbox save on the next call; never cache an unavailable spill.
+-          if (!fetchOutput.sandbox || !payload.truncated || payload.spill) {
++          // The PDF extractor is selected for this caller; another caller may have it disabled.
++          if (
++            payload.extractor !== "pdf" &&
++            (!fetchOutput.sandbox || !payload.truncated || payload.spill)
++          ) {
+             writeCache(FETCH_CACHE, cacheKey, payload, cacheTtlMs);
+           }
+           return payload;
+diff --git a/src/agents/tools/web-shared.ts b/src/agents/tools/web-shared.ts
+index 86ab8e63a13bf108b595a40b620121c34f3c0fd7..ab4faf46339c2ebd1f67fbcfeb54de690981e752 100644
+--- a/src/agents/tools/web-shared.ts
++++ b/src/agents/tools/web-shared.ts
+@@ -180,10 +180,10 @@ export function decodeResponseBytes(res: Response, bytes: Uint8Array, truncated
+   }
+ }
+ 
+-export async function readResponseText(
++export async function readResponseBytes(
+   res: Response,
+   options?: { maxBytes?: number },
+-): Promise<ReadResponseTextResult> {
++): Promise<{ bytes: Uint8Array; truncated: boolean; bytesRead: number }> {
+   const maxBytesRaw = asPositiveFiniteNumber(options?.maxBytes);
+   const maxBytes = maxBytesRaw === undefined ? undefined : Math.floor(maxBytesRaw);
+ 
+@@ -227,17 +227,21 @@ export async function readResponseText(
+       parts.length === 1 && parts[0]?.byteLength === bytesRead
+         ? parts[0]
+         : Buffer.concat(parts, bytesRead);
+-    return { text: decodeResponseBytes(res, bytes, truncated), truncated, bytesRead };
++    return { bytes, truncated, bytesRead };
+   }
+ 
+   if (maxBytes) {
+-    return { text: "", truncated: false, bytesRead: 0 };
++    return { bytes: new Uint8Array(), truncated: false, bytesRead: 0 };
+   }
+ 
+   const bytes = new Uint8Array(await res.arrayBuffer());
+-  return {
+-    text: decodeResponseBytes(res, bytes),
+-    truncated: false,
+-    bytesRead: bytes.byteLength,
+-  };
++  return { bytes, truncated: false, bytesRead: bytes.byteLength };
++}
++
++export async function readResponseText(
++  res: Response,
++  options?: { maxBytes?: number },
++): Promise<ReadResponseTextResult> {
++  const { bytes, truncated, bytesRead } = await readResponseBytes(res, options);
++  return { text: decodeResponseBytes(res, bytes, truncated), truncated, bytesRead };
+ }
+diff --git a/src/media/media-facts.ts b/src/media/media-facts.ts
+index ede4629e45fb830477d174e02971bdd54603c603..af56607d5994f432ba7001ab60c37f07e17e3bc5 100644
+--- a/src/media/media-facts.ts
++++ b/src/media/media-facts.ts
+@@ -290,7 +290,7 @@ export function stripLegacyMediaContextFields(ctx: Record<string, unknown>): voi
+ }
+ 
+ /** Returns whether a declared MIME only describes otherwise unclassified binary bytes. */
+-function isGenericBinaryMediaContentType(contentType?: string | null): boolean {
++export function isGenericBinaryMediaContentType(contentType?: string | null): boolean {
+   const normalizedContentType = normalizeMimeType(contentType);
+   return (
+     normalizedContentType === "application/octet-stream" ||

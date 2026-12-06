@@ -1,0 +1,456 @@
+diff --git a/docs/plugins/tool-plugins.md b/docs/plugins/tool-plugins.md
+index 6cf97b29a27c879f08b8403267df4247615893ec..de6d1510319ed420df3a4c1639f796696a3cae0c 100644
+--- a/docs/plugins/tool-plugins.md
++++ b/docs/plugins/tool-plugins.md
+@@ -355,7 +355,10 @@ A v2 factory may also declare `verifiedRequester: true`. During its tool's
+ the subject from the integration's own trusted mapping. The host checks the
+ original verified channel link and the current run before and after `read`.
+ The callback receives a synchronous `assertCurrent` for its final read or
+-delivery boundary. Adapters must handle hosts that omit the method and require
++delivery boundary. Its optional second argument is the original channel space ID
++when the current delivery account, destination, thread and native channel still
++match the admitted request. A plugin can compare this value with a configured
++personal server and verify that its provider routes the reply to the native channel or thread. Adapters must handle hosts that omit the method and require
+ their own audience and provider permissions. A delegated or restored run
+ without the original live link cannot use it. Keep profile IDs out of tool schemas.
+ 
+diff --git a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts
+index 595e13b15536da3675e01d0981480c5ae582e6dc..0f55fa317ee4481a40dc760bb72ca9bccb82d4b3 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts
+@@ -95,6 +95,72 @@ describe("prepareEmbeddedAttemptBundleTools", () => {
+     mocks.materializeBundleMcpToolsForRun.mockResolvedValue({ tools, dispose });
+   }
+ 
++  it.each(["active", "expired", "stopped"] as const)(
++    "binds optional connector tools to the requester while the child is %s",
++    async (state) => {
++      const input = createInput([], [createStubTool("read")]);
++      const owner = new AbortController();
++      const child = new AbortController();
++      const scope = {
++        requesterSenderId: "original",
++        messageChannel: "discord",
++        agentAccountId: "a",
++      };
++      const assertCurrent = () => owner.signal.throwIfAborted();
++      input.attempt.mcpRequester = {
++        mcpRequesterScope: scope,
++        mcpRequesterScopeAssertCurrent: assertCurrent,
++      };
++      input.attempt.senderId = "later-participant";
++      input.attempt.abortSignal = child.signal;
++      if (state !== "active") {
++        owner.abort(new Error("original requester retired"));
++      }
++      if (state === "stopped") {
++        child.abort(new Error("child stopped"));
++        await expect(prepare(input)).rejects.toThrow("child stopped");
++        expect(mocks.acquireSessionMcpRuntime).not.toHaveBeenCalled();
++        return;
++      }
++      mockMcp([createStubTool("shared__lookup")]);
++      const prepared = await prepare(input);
++      const [acquisition] = mocks.acquireSessionMcpRuntime.mock.calls[0]!;
++      const [view] = mocks.materializeBundleMcpToolsForRun.mock.calls[0]!;
++      if (state === "active") {
++        expect(acquisition).toMatchObject(scope);
++        view.assertRequesterCurrent();
++        owner.abort(new Error("access revoked after setup"));
++        expect(() => view.assertRequesterCurrent()).toThrow("access revoked after setup");
++      } else {
++        expect(acquisition).not.toHaveProperty("requesterSenderId");
++        expect(view.assertRequesterCurrent).toBeUndefined();
++      }
++      expect(toolNames(prepared.uncompactedEffectiveTools)).toContain("read");
++      expect(toolNames(prepared.uncompactedEffectiveTools)).toContain("shared__lookup");
++    },
++  );
++
++  it("reacquires only static tools if access retires while the catalog loads", async () => {
++    const input = createInput([], [createStubTool("read")]);
++    const source = new AbortController();
++    input.attempt.senderId = "later-participant";
++    input.attempt.mcpRequester = {
++      mcpRequesterScope: { requesterSenderId: "original" },
++      mcpRequesterScopeAssertCurrent: () => source.signal.throwIfAborted(),
++    };
++    mockMcp([createStubTool("shared__lookup")]);
++    mocks.materializeBundleMcpToolsForRun.mockImplementationOnce(async (params) => {
++      source.abort(new Error("connector access ended"));
++      params.assertRequesterCurrent();
++    });
++    const prepared = await prepare(input);
++    const acquisitions = mocks.acquireSessionMcpRuntime.mock.calls.map(
++      ([params]) => params.requesterSenderId,
++    );
++    expect(acquisitions).toEqual(["original", undefined]);
++    expect(toolNames(prepared.uncompactedEffectiveTools)).toContain("shared__lookup");
++  });
++
+   function setAllow(input: ReturnType<typeof createInput>, allow: string[]) {
+     input.attempt.toolsAllow = allow;
+     input.preparedToolBase.effectiveToolsAllow = allow;
+diff --git a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
+index 57a0b18c9f31603b2e25286d81b25e6dea08eb93..2ce25bc7695f29349940ae0bd45bd54bad54f008 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
+@@ -131,38 +131,71 @@ export async function prepareEmbeddedAttemptBundleTools(params: {
+       });
+     },
+   });
+-  phases.mark("attempt.bundle-tools.mcp-acquire");
+-  const inheritedMcp = params.attempt.trustedInternalHandoff ?? params.attempt.mcpRequester;
+-  const requesterScope = bundleMcpEnabled
+-    ? resolveMcpRequesterScope({
+-        ...inheritedMcp,
+-        senderId: params.attempt.senderId,
+-        agentAccountId: params.attempt.agentAccountId,
+-        messageChannel: params.attempt.messageChannel ?? params.attempt.messageProvider,
+-      })
+-    : undefined;
+-  const bundleMcpAcquisition = bundleMcpEnabled
+-    ? await acquireSessionMcpRuntime({
++  const prepareMcp = async () => {
++    const inherited = params.attempt.trustedInternalHandoff ?? params.attempt.mcpRequester;
++    const requesterGuard = inherited?.mcpRequesterScopeAssertCurrent;
++    let requesterRetired = false;
++    const assertCurrent = requesterGuard
++      ? () => {
++          try {
++            requesterGuard();
++          } catch (error) {
++            requesterRetired = true;
++            throw error;
++          }
++        }
++      : undefined;
++    const acquireTools = async (
++      scope?: ReturnType<typeof resolveMcpRequesterScope>,
++      guard?: () => void,
++    ) => {
++      params.attempt.abortSignal?.throwIfAborted();
++      phases.mark("attempt.bundle-tools.mcp-acquire");
++      const acquisition = await acquireSessionMcpRuntime({
+         ...mcpConfig,
+         sessionId: params.attempt.sessionId,
+         sessionKey: params.attempt.sessionKey,
+         agentId: params.setup.sessionAgentId,
+         agentDir: params.agentDir,
+-        ...requesterScope,
+-      })
+-    : undefined;
+-  phases.mark("attempt.bundle-tools.mcp-materialize");
+-  const bundleMcpRuntime = bundleMcpAcquisition
+-    ? await materializeBundleMcpToolsForRun({
+-        ...bundleMcpAcquisition,
+-        assertRequesterCurrent: inheritedMcp?.mcpRequesterScopeAssertCurrent,
++        ...scope,
++      });
++      phases.mark("attempt.bundle-tools.mcp-materialize");
++      if (!acquisition) {
++        return undefined;
++      }
++      return materializeBundleMcpToolsForRun({
++        ...acquisition,
++        assertRequesterCurrent: guard,
+         agentId: params.setup.sessionAgentId,
+         reservedToolNames: [
+           ...tools.map((tool) => tool.name),
+           ...(clientTools?.map((tool) => tool.function.name) ?? []),
+         ],
+-      })
+-    : undefined;
++      });
++    };
++    try {
++      const scope = resolveMcpRequesterScope(
++        inherited
++          ? { ...inherited, mcpRequesterScopeAssertCurrent: assertCurrent }
++          : {
++              senderId: params.attempt.senderId,
++              agentAccountId: params.attempt.agentAccountId,
++              messageChannel: params.attempt.messageChannel ?? params.attempt.messageProvider,
++            },
++      );
++      return await acquireTools(scope, assertCurrent);
++    } catch (error) {
++      if (!requesterRetired) {
++        throw error;
++      }
++      // An expired account closes its connector view. The child still owns its
++      // ordinary work. An acquisition without a requester can load only static servers.
++      params.attempt.abortSignal?.throwIfAborted();
++      log.debug("Requester-scoped MCP unavailable for this attempt; using static tools.");
++      return await acquireTools();
++    }
++  };
++  const bundleMcpRuntime = bundleMcpEnabled ? await prepareMcp() : undefined;
+   let bundleLspRuntime: Awaited<ReturnType<typeof createBundleLspToolRuntime>> | undefined;
+   try {
+     phases.mark("attempt.bundle-tools.lsp");
+diff --git a/src/auto-reply/requester-profile.ts b/src/auto-reply/requester-profile.ts
+index 7cb62e66335a7fc2e2b341c7915de54e91904c7e..3d46feb542a8e4566adc71dee28af835b8222ff0 100644
+--- a/src/auto-reply/requester-profile.ts
++++ b/src/auto-reply/requester-profile.ts
+@@ -2,6 +2,7 @@ import type {
+   AdmittedRunOperatorAuthority,
+   OperationalRunInstanceRef,
+ } from "../agents/admitted-run-context.js";
++import type { DeliveryContext } from "../utils/delivery-context.types.js";
+ import type { MsgContext } from "./templating.js";
+ 
+ const REQUESTER_PROFILE = Symbol("openclaw.requesterProfile");
+@@ -10,6 +11,11 @@ type AdmittedChannelRequester = {
+   senderId?: string;
+   channel?: string;
+   accountId?: string;
++  deliverySpace?: Readonly<{
++    id: string;
++    nativeChannelId: string;
++    route: Readonly<DeliveryContext>;
++  }>;
+   assertCurrent: () => void;
+ };
+ const channelRuns = new WeakMap<OperationalRunInstanceRef, AdmittedChannelRequester>();
+@@ -38,11 +44,29 @@ type PreparedRequesterIdentity =
+ class RequesterProfile {
+   readonly #profile: PreparedRequesterIdentity;
+   readonly #binding: ReturnType<typeof requesterBinding>;
++  readonly #deliverySpace: AdmittedChannelRequester["deliverySpace"];
+   #run?: OperationalRunInstanceRef;
+ 
+   constructor(context: MsgContext, profile: PreparedRequesterIdentity) {
+     this.#profile = Object.freeze({ ...profile });
+     this.#binding = requesterBinding(context);
++    if (
++      context.GroupSpace &&
++      context.NativeChannelId &&
++      context.OriginatingChannel &&
++      context.OriginatingTo
++    ) {
++      this.#deliverySpace = Object.freeze({
++        id: context.GroupSpace,
++        nativeChannelId: context.NativeChannelId,
++        route: Object.freeze({
++          channel: context.OriginatingChannel,
++          accountId: context.AccountId,
++          to: context.OriginatingTo,
++          threadId: context.MessageThreadId,
++        }),
++      });
++    }
+     Object.setPrototypeOf(this, null);
+     Object.freeze(this);
+   }
+@@ -101,6 +125,7 @@ class RequesterProfile {
+       senderId,
+       accountId,
+       channel,
++      deliverySpace: value.#deliverySpace,
+       assertCurrent() {
+         assertRunCurrent();
+         if (!identity.isCurrent()) {
+diff --git a/src/plugins/registry-types.ts b/src/plugins/registry-types.ts
+index fe3328dc7fd01adf0692720fd754ddcd0aa73a74..124a58ded9d756fa26f7822cbe860ca431d6031f 100644
+--- a/src/plugins/registry-types.ts
++++ b/src/plugins/registry-types.ts
+@@ -59,6 +59,10 @@ import type {
+ import type { PluginRuntime } from "./runtime/types.js";
+ import type { SessionCatalogProvider } from "./session-catalog.js";
+ import type { PluginDependencyStatus } from "./status-dependencies.types.js";
++import type {
++  PluginInteractiveHandlerRegistration,
++  PluginConversationBindingResolvedEvent,
++} from "./types.js";
+ import type { PluginMcpServerConnectionResolverRegistration } from "./types.mcp-connection.js";
+ type AnyChannelPlugin = import("../channels/plugins/types.plugin.js").AnyChannelPlugin;
+ type PluginOrigin = import("./types.js").PluginOrigin;
+@@ -406,7 +410,7 @@ export type PluginRegistry = {
+   gatewayDiscoveryServices: PluginGatewayDiscoveryServiceRegistration[];
+   commands: PluginCommandRegistration[];
+   subagentProfiles: import("./subagent-profile.types.js").RegisteredSubagentProfile[];
+-  interactiveHandlers: (import("./types.js").PluginInteractiveHandlerRegistration & {
++  interactiveHandlers: (PluginInteractiveHandlerRegistration & {
+     pluginId: string;
+     pluginName?: string;
+     pluginRoot?: string;
+@@ -434,9 +438,7 @@ export type PluginRegistry = {
+   sessionActions: PluginSessionActionRegistryRegistration[];
+   conversationBindingResolvedHandlers: (PluginRegistrationOwner & {
+     pluginRoot?: string;
+-    handler: (
+-      event: import("./types.js").PluginConversationBindingResolvedEvent,
+-    ) => void | Promise<void>;
++    handler: (event: PluginConversationBindingResolvedEvent) => void | Promise<void>;
+   })[];
+   diagnostics: PluginDiagnostic[];
+ };
+diff --git a/src/plugins/tool-types.ts b/src/plugins/tool-types.ts
+index 6e943035b7430116fdbfb556828d160fa2b97a76..487d48efa789e9851181c5ba238627e6e5795f12 100644
+--- a/src/plugins/tool-types.ts
++++ b/src/plugins/tool-types.ts
+@@ -176,7 +176,7 @@ export type OpenClawPluginToolContext<Version extends 1 | 2 = 1> = Version exten
+       /** Available only to opted-in factories. Invoke during execute with the adapter's own mapped subject. */
+       withVerifiedRequester?: <T>(
+         expectedProfileId: string,
+-        read: (assertCurrent: () => void) => Promise<T>,
++        read: (assertCurrent: () => void, sourceSpaceId?: string) => Promise<T>,
+       ) => Promise<T>;
+       /** Optional on older hosts and on turns without admitted requester/session authority. */
+       runtimeContext?: { models?: PluginRequesterModels };
+diff --git a/src/plugins/tool-verified-requester.test-support.ts b/src/plugins/tool-verified-requester.test-support.ts
+index 0eaa43a732cc75e1a7f573ff3522c406a04fb32c..154bc9a7dbd474df3bcfb2c7eefa54031189406a 100644
+--- a/src/plugins/tool-verified-requester.test-support.ts
++++ b/src/plugins/tool-verified-requester.test-support.ts
+@@ -16,9 +16,10 @@ import type { OpenClawPluginToolContext } from "./tool-types.js";
+ 
+ export function makeVerifiedRequesterTool(
+   expectedProfileId: string,
+-  read: (assertCurrent: () => void) => Promise<string>,
++  read: (assertCurrent: () => void, sourceSpaceId?: string) => Promise<string>,
+   optIn = true,
+   afterRead?: () => Promise<void>,
++  delivery?: { to: string; nativeChannelId: string; threadId?: string },
+ ) {
+   const b = createTestPluginRegistry(createPluginRuntimeMock());
+   const record = createPluginRecord({
+@@ -63,6 +64,9 @@ export function makeVerifiedRequesterTool(
+         agentChannel: caller.requesterOrigin?.messageProvider ?? undefined,
+         agentAccountId: caller.requesterOrigin?.accountId ?? undefined,
+         requesterSenderId: caller.requesterOrigin?.senderId ?? undefined,
++        agentTo: delivery?.to,
++        agentThreadId: delivery?.threadId,
++        nativeChannelId: delivery?.nativeChannelId,
+       },
+     }).context,
+   });
+@@ -70,5 +74,5 @@ export function makeVerifiedRequesterTool(
+   const { resolved: raw } = resolver.resolve(entry, ctx, ["read_example"]);
+   assert(raw && !Array.isArray(raw));
+   const tool = bindPluginToolCallbacks(entry, b.registry, raw, ctx.assertInvocationCurrent);
+-  return { check, tool };
++  return { check, tool, deliveryContext: ctx.deliveryContext };
+ }
+diff --git a/src/plugins/tool-verified-requester.test.ts b/src/plugins/tool-verified-requester.test.ts
+index d2ac43b28b762ee6a6a173c68478c244e8f73e6b..a8a81760d46bf3c894db32afe2ac1b76b6574f07 100644
+--- a/src/plugins/tool-verified-requester.test.ts
++++ b/src/plugins/tool-verified-requester.test.ts
+@@ -52,6 +52,70 @@ function directTurn(
+   } satisfies GatewayToolCallerIdentity;
+ }
+ 
++it.each([
++  ["room", undefined, "channel:42", "42", "guild-a"],
++  ["slash command", undefined, "channel:42", "42", "guild-a"],
++  ["thread", "42", "channel:42", "42", "guild-a"],
++  ["redirect", undefined, "channel:99", "42", undefined],
++  ["different native channel", undefined, "channel:42", "99", undefined],
++  ["different reply thread", "17", "channel:42", "42", undefined],
++] as const)(
++  "binds the verified delivery space to the admitted %s route",
++  async (kind, threadId, to, nativeChannelId, expected) => {
++    const turn = directTurn({
++      context: {
++        To: kind === "slash command" ? "slash:fixture-sender" : "channel:42",
++        OriginatingTo: "channel:42",
++        NativeChannelId: "42",
++        GroupSpace: "guild-a",
++        MessageThreadId: threadId ? "42" : undefined,
++      },
++    });
++    // The replayable envelope cannot select the audience of the private read.
++    const caller = { ...turn, requesterOrigin: { ...turn.requesterOrigin, groupSpace: "guild-b" } };
++    await withGatewayToolCallerIdentity(caller, async () => {
++      const read = vi.fn(async (_current: () => void, space?: string) => space ?? "absent");
++      const { tool } = makeVerifiedRequesterTool(subject, read, true, undefined, {
++        to,
++        nativeChannelId,
++        threadId,
++      });
++      await tool.execute("lookup", {});
++      expect(read).toHaveBeenCalledWith(expect.any(Function), expected);
++    });
++  },
++);
++
++it("discards a verified-space result if the reply is redirected after the provider returns", async () => {
++  const destination = { nativeChannelId: "42", to: "channel:42" };
++  const turn = directTurn({
++    context: {
++      To: destination.to,
++      OriginatingTo: destination.to,
++      NativeChannelId: "42",
++      GroupSpace: "guild-a",
++    },
++  });
++  await withGatewayToolCallerIdentity(turn, async () => {
++    const read = vi.fn(async (_current: () => void, space?: string) => {
++      expect(space).toBe("guild-a");
++      return "private fixture";
++    });
++    const { tool, deliveryContext } = makeVerifiedRequesterTool(
++      subject,
++      read,
++      true,
++      async () => {
++        assert(deliveryContext);
++        deliveryContext.to = "channel:99";
++      },
++      destination,
++    );
++    await expect(tool.execute("lookup", {})).rejects.toThrow("Verified requester unavailable");
++    expect(read).toHaveBeenCalledOnce();
++  });
++});
++
+ it("keeps the selected subject out of ordinary factory context, tool arguments and errors", async () => {
+   await withGatewayToolCallerIdentity(directTurn(), async () => {
+     const read = vi.fn(async () => "fixture");
+diff --git a/src/plugins/tool-verified-requester.ts b/src/plugins/tool-verified-requester.ts
+index 5924e081687e60fba840738ae9b12071f25ad605..acedd5f94df09b4ad9f7fc2e6ab6786c88a4d640 100644
+--- a/src/plugins/tool-verified-requester.ts
++++ b/src/plugins/tool-verified-requester.ts
+@@ -6,6 +6,7 @@ import {
+   resolveGatewayPersonalToolParticipant,
+ } from "../agents/tools/gateway-caller-context.js";
+ import { readAdmittedChannelRequester } from "../auto-reply/requester-profile.js";
++import { channelRouteTargetsMatchExact } from "../plugin-sdk/channel-route.js";
+ import { DEFAULT_ACCOUNT_ID } from "../routing/account-id.js";
+ import type { OpenClawPluginToolContext } from "./tool-types.js";
+ 
+@@ -80,6 +81,12 @@ export function createVerifiedRequesterCheck(
+       return unavailable();
+     }
+     const assertCaller = captureGatewayToolCallerAssertion();
++    const space = link.deliverySpace;
++    const matchesSpaceRoute = () =>
++      space !== undefined &&
++      context.nativeChannelId === space.nativeChannelId &&
++      channelRouteTargetsMatchExact({ left: context.deliveryContext, right: space.route });
++    const sourceSpaceId = matchesSpaceRoute() ? space?.id : undefined;
+     let reading = true;
+     const assertSubject = (): void => {
+       if (!invocation.active || invocations.getStore() !== invocation) {
+@@ -88,7 +95,11 @@ export function createVerifiedRequesterCheck(
+       try {
+         owner();
+         link.assertCurrent();
+-        if (getGatewayToolCallerIdentity() !== caller || !assertCaller) {
++        if (
++          getGatewayToolCallerIdentity() !== caller ||
++          !assertCaller ||
++          (sourceSpaceId !== undefined && !matchesSpaceRoute())
++        ) {
+           unavailable();
+         }
+         assertCaller();
+@@ -111,7 +122,7 @@ export function createVerifiedRequesterCheck(
+     try {
+       assertCurrent();
+       invocation.checks.push(assertSubject);
+-      const result = await read(assertCurrent);
++      const result = await read(assertCurrent, sourceSpaceId);
+       assertCurrent();
+       return result;
+     } finally {

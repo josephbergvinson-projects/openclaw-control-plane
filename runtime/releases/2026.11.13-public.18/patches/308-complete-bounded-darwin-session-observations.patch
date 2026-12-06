@@ -1,0 +1,693 @@
+diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
+index 5f4d4a17fb892199ce6700ef4348c098386beeb9..84f58657bb5cc49d8bfb8808308ad685b39f5e6f 100644
+--- a/scripts/lib/managed-darwin-session.mts
++++ b/scripts/lib/managed-darwin-session.mts
+@@ -31,7 +31,7 @@ export type ManagedDarwinSession = {
+ };
+ type DarwinProcessApi = {
+   identity: (pid: number, deadlineAt?: number) => IdentityResult;
+-  census: (deadlineAt: number, sessionId: number) => number[];
++  census: (deadlineAt: number, sessionId: number, mode?: "sample" | "complete") => number[];
+   signal: (pid: number, signal: NodeJS.Signals) => boolean;
+ };
+ 
+@@ -98,7 +98,7 @@ export function captureManagedDarwinSession(
+       throw new Error("Managed Darwin terminal leader incarnation changed");
+     }
+     const members: DarwinProcessIdentity[] = [];
+-    for (const memberPid of api.census(deadlineAt, pid)) {
++    for (const memberPid of api.census(deadlineAt, pid, "complete")) {
+       if (Date.now() >= deadlineAt) {
+         throw new Error("Managed Darwin session census exhausted its cleanup deadline");
+       }
+@@ -234,11 +234,11 @@ function runObservation(
+ }
+ 
+ type SessionReader = (pids: number[], timeoutMs: number) => number[];
+-let systemSessionReader: SessionReader | undefined;
++let pythonPath: string | undefined;
+ 
+-function resolveSystemSessionReader(): SessionReader {
+-  if (systemSessionReader) {
+-    return systemSessionReader;
++function systemPython(): string {
++  if (pythonPath) {
++    return pythonPath;
+   }
+   // Apple's /usr/bin/python3 is a developer-tools launcher. Resolve it before
+   // spawning the managed child so cold tool selection cannot consume its
+@@ -252,13 +252,23 @@ function resolveSystemSessionReader(): SessionReader {
+   if (!isAbsolute(python) || /[\r\n\0]/u.test(python)) {
+     throw new Error("System Python did not return its interpreter path");
+   }
+-  systemSessionReader = (pids, timeoutMs) => {
++  pythonPath = python;
++  return python;
++}
++
++function resolveSystemSessionReader(): SessionReader {
++  const ruby = systemRuby();
++  const executable = ruby ?? systemPython();
++  const args = ruby
++    ? [...rubyOptions, rubyReadSessionIds]
++    : ["-I", "-S", "-B", "-c", readSessionIdsProgram];
++  return (pids, timeoutMs) => {
+     if (pids.length === 0) {
+       return [];
+     }
+     const text = runObservation(
+-      python,
+-      ["-I", "-S", "-B", "-c", readSessionIdsProgram],
++      executable,
++      args,
+       timeoutMs,
+       pids.length * 12 + 4096,
+       pids.join(" "),
+@@ -273,12 +283,79 @@ function resolveSystemSessionReader(): SessionReader {
+     }
+     return lines.map(Number);
+   };
+-  return systemSessionReader;
+ }
+ 
+-// proc-safe omits PIDs proven gone while it collects their rows. Preserve the
+-// OS enumeration first so a disappearing parent forces another scan before
+-// an empty session can release admission. Exclude only this short-lived ps.
++// Stock macOS Ruby exposes the POSIX read directly and launches without loading
++// gems. Keep the existing Python reader on hosts without the system Ruby.
++const rubyOptions = ["--disable-gems", "--disable-did_you_mean", "-e"];
++const rubyGetSid = `def session_id(pid)
++  Process.getsid(pid)
++rescue Errno::ESRCH
++  0
++end`;
++const rubyReadSessionIds = `${rubyGetSid}
++STDIN.read.split.each { |word| puts session_id(Integer(word, 10)) }`;
++const rubyProcessSessions = `${rubyGetSid}
++ps_pid = nil
++data = IO.popen(["/bin/ps", "-axo", "pid="], "rb") do |pipe|
++  ps_pid = pipe.pid
++  pipe.read(1024 * 1024 + 1)
++end
++abort "Incomplete PID enumeration" unless $?.success? && data && data.bytesize <= 1024 * 1024
++seen = {}
++data.each_line do |row|
++  digits = row.strip
++  abort "Invalid Darwin PID" unless /\\A(0|[1-9][0-9]{0,9})\\z/.match?(digits)
++  pid = digits.to_i
++  abort "Inconsistent Darwin PID" if pid > 0x7fffffff || seen[pid]
++  seen[pid] = true
++  puts "#{pid} #{session_id(pid)}" if pid > 1 && pid != ps_pid
++end
++abort "Incomplete PID enumeration" unless seen[Process.pid] && seen[ps_pid]`;
++
++let rubyPath: string | null | undefined;
++function systemRuby(): string | null {
++  if (rubyPath !== undefined) {
++    return rubyPath;
++  }
++  try {
++    const ruby = runObservation(
++      "/usr/bin/ruby",
++      [...rubyOptions, 'require "rbconfig"; print RbConfig.ruby if Process.respond_to?(:getsid)'],
++      10_000,
++      4096,
++    ).stdout.trim();
++    rubyPath = isAbsolute(ruby) && !/[\r\n\0]/u.test(ruby) ? ruby : null;
++  } catch {
++    rubyPath = null;
++  }
++  return rubyPath;
++}
++
++function listProcessSessions(ruby: string, timeoutMs: number) {
++  const { stdout, stderr } = runObservation(
++    ruby,
++    [...rubyOptions, rubyProcessSessions],
++    timeoutMs,
++    2 * 1024 * 1024,
++  );
++  const lines = stdout.split("\n");
++  if (stderr.trim() || lines.pop() !== "" || !lines.length) {
++    throw new Error("Incomplete Darwin session census");
++  }
++  const pids: number[] = [];
++  const sessions: number[] = [];
++  for (const line of lines) {
++    const pair = /^([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,9})$/u.exec(line);
++    if (!pair || Number(pair[1]) > MAX_PID || Number(pair[2]) > MAX_PID) {
++      throw new Error("Invalid Darwin process/session pair");
++    }
++    pids.push(Number(pair[1]));
++    sessions.push(Number(pair[2]));
++  }
++  return { pids, sessions };
++}
++
+ function listProcessIds(timeoutMs: number): number[] {
+   const ps = runObservation("/bin/ps", ["-axo", "pid="], timeoutMs, 1024 * 1024);
+   const pids: number[] = [];
+@@ -310,6 +387,11 @@ function timeRemaining(deadlineAt: number) {
+   return Math.min(remaining, MAX_QUERY_MS);
+ }
+ 
++// Only confirmed turnover can be followed by another complete observation.
++function changedCensus(message: string) {
++  return Object.assign(new Error(message), { code: "EDARWIN_CENSUS_CHANGED" });
++}
++
+ function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
+   const birth = row.identity;
+   const group = row.processGroupId;
+@@ -341,7 +423,15 @@ function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
+ 
+ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinProcessApi {
+   const querySessions = source.readSessionIds ?? resolveSystemSessionReader();
+-  const listPids = source.listProcessIds ?? listProcessIds;
++  const listSessions = (deadline: number) => {
++    const ruby = !source.listProcessIds && !source.readSessionIds ? systemRuby() : null;
++    if (ruby) {
++      return listProcessSessions(ruby, timeRemaining(deadline));
++    }
++    const pids = (source.listProcessIds ?? listProcessIds)(timeRemaining(deadline));
++    const sessions = querySessions(pids, timeRemaining(deadline));
++    return { pids, sessions };
++  };
+   const terminalBirths = new Map<number, DarwinTerminalIdentity>();
+   const read = (pid: number, deadlineAt: number) => {
+     const rows = source.listProcesses({ pids: [pid], timeoutMs: timeRemaining(deadlineAt) });
+@@ -354,15 +444,14 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+     deadlineAt: number,
+     sessionId: number,
+     vanished: Set<number>,
+-  ): number[] | undefined => {
++  ): number[] | "vanished" | "newly-terminal" => {
+     const previousTerminals = new Map(terminalBirths);
+-    const pids = listPids(timeRemaining(deadlineAt));
++    const { pids, sessions: before } = listSessions(deadlineAt);
+     if (pids.some((pid) => vanished.has(pid))) {
+       throw new Error(
+         "Darwin process census changed during native observation: a confirmed absent PID was listed again",
+       );
+     }
+-    const before = querySessions(pids, timeRemaining(deadlineAt));
+     if (
+       before.length !== pids.length ||
+       before.some((sid) => !Number.isSafeInteger(sid) || sid < 0 || sid > MAX_PID)
+@@ -400,20 +489,27 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+       for (const pid of omitted) {
+         vanished.add(pid);
+       }
+-      return undefined;
++      return "vanished";
+     }
+-    const sids = querySessions(
+-      rows.map((row) => row.pid),
+-      timeRemaining(deadlineAt),
+-    );
++    // An exited incarnation cannot acquire a session. When POSIX already
++    // returned ESRCH and the kernel confirms exit, verify the same terminal
++    // birth below. All potentially live members need a fresh POSIX read.
++    const toQuery = rows
++      .filter((row) => initialSessions.get(row.pid) !== 0 || !row.identity?.exited)
++      .map((row) => row.pid);
++    const sids = toQuery.length ? querySessions(toQuery, timeRemaining(deadlineAt)) : [];
++    if (
++      sids.length !== toQuery.length ||
++      Array.from(sids).some((sid) => !Number.isSafeInteger(sid) || sid < 0 || sid > MAX_PID)
++    ) {
++      throw new Error("Incomplete Darwin session census");
++    }
++    const after = new Map(toQuery.map((pid, index) => [pid, sids[index]]));
+     const members: number[] = [];
+     const currentTerminals = new Map<number, DarwinTerminalIdentity>();
+     let newlyTerminal = false;
+-    for (const [index, row] of rows.entries()) {
+-      const sid = sids[index];
+-      if (sid === undefined) {
+-        throw new Error("Incomplete Darwin session census");
+-      }
++    for (const row of rows) {
++      const sid = after.get(row.pid) ?? 0;
+       if (sid > 0) {
+         if (initialSessions.get(row.pid) !== sid) {
+           throw new Error("Darwin process incarnation or session changed after enumeration");
+@@ -429,7 +525,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+       if (!final) {
+         // getsid reported ESRCH and the native identity is now absent.
+         vanished.add(row.pid);
+-        return undefined;
++        return "vanished";
+       }
+       if (!final.identity?.exited) {
+         throw new Error(`Darwin process census changed during session query: pid=${row.pid}`);
+@@ -450,7 +546,7 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+       terminalBirths.set(pid, birth);
+     }
+     if (newlyTerminal) {
+-      throw new Error("Darwin process census contained a newly terminal process");
++      return "newly-terminal";
+     }
+     return members;
+   };
+@@ -492,14 +588,28 @@ export function createDarwinProcessApi(source: DarwinObservationSource): DarwinP
+         };
+       }
+     },
+-    census: (deadlineAt, sessionId) => {
++    census: (deadlineAt, sessionId, mode = "sample") => {
+       const vanished = new Set<number>();
+-      const members =
+-        scan(deadlineAt, sessionId, vanished) ?? scan(deadlineAt, sessionId, vanished);
+-      if (!members) {
+-        throw new Error("Darwin process census changed during native observation");
++      let result = scan(deadlineAt, sessionId, vanished);
++      if (result === "vanished") {
++        result = scan(deadlineAt, sessionId, vanished);
++      }
++      // Confirmed turnover invalidates that enumeration. A complete read
++      // carries the disappearance history and original deadline through every
++      // fresh enumeration. Denied or conflicting observations still throw.
++      if (mode === "complete") {
++        while (!Array.isArray(result)) {
++          timeRemaining(deadlineAt);
++          result = scan(deadlineAt, sessionId, vanished);
++        }
++      }
++      if (result === "newly-terminal") {
++        throw changedCensus("Darwin process census contained a newly terminal process");
++      }
++      if (result === "vanished") {
++        throw changedCensus("Darwin process census changed during native observation");
+       }
+-      return members;
++      return result;
+     },
+     signal: (pid, signal) => {
+       try {
+diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
+index b6b2d6161d969c23d1b8928e318f36bca1d74b6a..ad542c547f4459a9f46e0f106dc1633c36292927 100644
+--- a/test/scripts/managed-child-process.darwin.test.ts
++++ b/test/scripts/managed-child-process.darwin.test.ts
+@@ -348,6 +348,28 @@ print(json.dumps({'bytes':n,'errno':e,**({'pid':int.from_bytes(b.raw[12:16],'lit
+   );
+ }
+ 
++function expectPhysicalSessionExit(
++  session: ReturnType<typeof captureManagedDarwinSession>,
++  timeoutMs: number,
++) {
++  expect(session.inspect(Date.now() + timeoutMs)).toEqual({ state: "dead" });
++}
++
++async function expectRetainedAdmission(
++  admission: string,
++  owner: ReturnType<typeof createVitestResourceOwner>,
++) {
++  expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
++  expect(() => owner.assertReleased()).toThrow("Unreleased Vitest resource claim");
++  await expect(
++    runManagedCommand({
++      bin: process.execPath,
++      args: ["-e", "throw new Error('competitor must not start')"],
++      localCheckAdmission: admission,
++    }),
++  ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
++}
++
+ async function retireOwnedFixture(leaf: DarwinProcessIdentity) {
+   const api = loadDarwinProcessApi();
+   const current = api.identity(leaf.pid);
+@@ -404,25 +426,10 @@ function compilePublicTerminalProbe(directory: string) {
+   const source = path.join(directory, "public-terminal.c");
+   const binary = path.join(directory, "public-terminal");
+   fs.writeFileSync(source, publicTerminalProbe);
+-  const sdk = execFileSync("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"], {
+-    encoding: "utf8",
+-    timeout: 2000,
+-  }).trim();
++  // xcrun supplies the selected SDKROOT to clang, including on a cold host.
+   execFileSync(
+     "/usr/bin/xcrun",
+-    [
+-      "--sdk",
+-      "macosx",
+-      "clang",
+-      "-isysroot",
+-      sdk,
+-      "-Wall",
+-      "-Wextra",
+-      "-Werror",
+-      source,
+-      "-o",
+-      binary,
+-    ],
++    ["--sdk", "macosx", "clang", "-Wall", "-Wextra", "-Werror", source, "-o", binary],
+     { timeout: 10000 },
+   );
+   expect(JSON.parse(execFileSync(binary, { encoding: "utf8", timeout: 2000 }))).toEqual({
+@@ -601,10 +608,12 @@ finally:
+         ).toBe(0);
+         expect(managedPid).not.toBe(fixture!.sid);
+         expect(queryKernel(managedPid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
+-        expect(api.census(Date.now() + 1000, managedPid!)).toEqual([]);
+-        expect(api.census(Date.now() + 1000, managedPid!)).toEqual([]);
++        const readCompleteCensus = (sessionId: number) =>
++          api.census(Date.now() + 1000, sessionId, "complete");
++        expect(readCompleteCensus(managedPid!)).toEqual([]);
++        expect(readCompleteCensus(managedPid!)).toEqual([]);
+         expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
+-        expect(api.census(Date.now() + 1000, parent.pid!)).toEqual([parent.pid]);
++        expect(readCompleteCensus(parent.pid!)).toEqual([parent.pid]);
+         // The zombie has not been reaped to make the successful certificate possible.
+         expect(queryTerminalKernel(fixture!.zombiePid)).toMatchObject({
+           bytes: 136,
+@@ -646,6 +655,47 @@ finally:
+     expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
+   });
+ 
++  it("verifies an exited birth across fresh enumerations without querying its session again", () => {
++    const { state, source, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = rootIdentity;
++    state.rows.set(200, terminal);
++    expect(api.census(Date.now() + 1000, 200, "complete")).toEqual([]);
++    expect(source.readSessionIds.mock.calls.map(([pids]) => pids)).toEqual([[200], [200]]);
++    expect(source.listProcesses.mock.calls.map(([options]) => options.pids)).toEqual([
++      [200],
++      [200],
++      [200],
++      [200],
++    ]);
++  });
++
++  it("obtains a complete owned observation after a newly terminal process", () => {
++    const { state, api } = fakeNativeProcessApi();
++    const { sid: _sid, ...terminal } = leafIdentity;
++    state.rows.set(300, terminal);
++    state.listed = [200, 300];
++    state.afterList = vi.fn();
++    const session = captureManagedDarwinSession(api, 200, rootIdentity.ppid);
++    expect(session.inspect(Date.now() + 1000)).toEqual({ state: "live", survivingPids: [200] });
++    expect(state.afterList).toHaveBeenCalledTimes(2);
++  });
++
++  it("preserves confirmed absences across successive changes in a complete read", () => {
++    const { state, api } = fakeNativeProcessApi();
++    state.afterList = () => {
++      state.rows.delete(200);
++      state.listed = [300];
++      state.afterList = () => {
++        state.listed = [200];
++        state.rows.set(200, { ...rootIdentity, startUsec: 999n });
++        state.afterList = undefined;
++      };
++    };
++    expect(() => api.census(Date.now() + 1000, 200, "complete")).toThrow(
++      "a confirmed absent PID was listed again",
++    );
++  });
++
+   it("accepts a stable foreign terminal PGID 1 without treating it as an owned live group", () => {
+     const { state, api } = fakeNativeProcessApi();
+     const { sid: _sid, ...terminal } = leafIdentity;
+@@ -842,11 +892,13 @@ print(listed)`;
+           }
+         };
+       };
+-      expect(() => api.census(Date.now() + 1000, 200)).toThrow(
+-        scenario === "observation denied" ? "Session lookup denied" : "census changed",
+-      );
++      const read = () => api.census(Date.now() + 1000, 200, "complete");
+       if (scenario === "child forks before exit") {
+-        expect(api.census(Date.now() + 1000, 200)).toEqual([301]);
++        expect(read()).toEqual([301]);
++      } else {
++        expect(read).toThrow(
++          scenario === "observation denied" ? "Session lookup denied" : "census changed",
++        );
+       }
+     },
+   );
+@@ -877,7 +929,7 @@ print(listed)`;
+           throw Object.assign(new Error("Session lookup denied"), { code: "EPERM" });
+         });
+       }
+-      expect(() => api.census(Date.now() + 1000, 200)).toThrow(
++      expect(() => api.census(Date.now() + 1000, 200, "complete")).toThrow(
+         scenario === "access denied" ? "Session lookup denied" : "census changed",
+       );
+     },
+@@ -902,10 +954,16 @@ print(listed)`;
+     }
+   });
+ 
+-  it.each(["transient uncertainty", "vanished member", "delivered cleanup"])(
++  it.each(["transient uncertainty", "vanished member", "delivered cleanup", "unverified delivery"])(
+     "reconciles normal exit after %s through the admission owner",
+     async (scenario) => {
+       const directory = createTempDir("darwin-normal-exit-");
++      const owner = createVitestResourceOwner(directory);
++      const delivery = scenario === "delivered cleanup" || scenario === "unverified delivery";
++      const unavailable = {
++        state: "indeterminate" as const,
++        error: new Error("Observation unavailable"),
++      };
+       const admission = path.join(directory, "admission");
+       const capture = darwinSession.captureManagedDarwinSession;
+       let child: ChildProcess | undefined;
+@@ -918,30 +976,33 @@ print(listed)`;
+         .mockImplementation((api, pid, parentPid) => {
+           actual = capture(api, pid, parentPid);
+           return {
+-            inspect: (deadline) => {
++            inspect: () => {
+               // Stable gives natural exits a half-budget to drain. Keep the simulated
+               // live member visible until this case actually attempts its cleanup.
+-              if (scenario === "delivered cleanup" && !cleanupAttempted) {
++              if (delivery && !cleanupAttempted) {
+                 return { state: "live", survivingPids: [pid] };
+               }
+-              if (++inspections === 1 && scenario !== "delivered cleanup") {
++              if (scenario === "unverified delivery") {
++                return unavailable;
++              }
++              if (++inspections === 1 && !delivery) {
+                 return scenario === "vanished member"
+                   ? { state: "live", survivingPids: [pid] }
+                   : { state: "indeterminate", error: firstError };
+               }
+-              return actual!.inspect(deadline);
++              // Script the recovered observation. The physical session is checked
++              // separately below, outside the simulated caller's short budget.
++              return { state: "dead" };
+             },
+-            signal: (signal, deadline) => {
++            signal: () => {
+               cleanupAttempted = true;
+               if (scenario === "transient uncertainty") {
+                 return { state: "indeterminate", error: firstError };
+               }
+-              const observed = actual!.signal(signal, deadline);
+-              // Controlled native delivery evidence exercises the finalizer's
+-              // policy; the physical orphan test below verifies real signaling.
+-              return scenario === "delivered cleanup"
+-                ? { ...observed, signaledPids: [pid] }
+-                : observed;
++              if (scenario === "unverified delivery") {
++                return { ...unavailable, signaledPids: [pid] };
++              }
++              return delivery ? { state: "dead", signaledPids: [pid] } : { state: "dead" };
+             },
+           };
+         });
+@@ -951,24 +1012,30 @@ print(listed)`;
+           args: ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0))"],
+           stdio: ["pipe", "pipe", "pipe"],
+           localCheckAdmission: admission,
++          env: { ...process.env, TMPDIR: directory },
+           cleanupDrainTimeoutMs: 1000,
+           onReady: (owned) => {
+             child = owned;
+             owned.stdin?.end();
+           },
+         }).catch((error: unknown) => error);
+-        if (scenario === "delivered cleanup") {
++        if (delivery) {
+           expect(outcome).toMatchObject({
+             code: "EPROCESSGROUP_CLEANUP_FAILED",
+-            processTreeState: "terminated",
++            processTreeState: scenario === "unverified delivery" ? "indeterminate" : "terminated",
+             signaledPids: [child!.pid],
+           });
+         } else {
+           expect(outcome).toBe(0);
+         }
+-        expect(actual!.inspect(Date.now() + 1000)).toEqual({ state: "dead" });
++        expectPhysicalSessionExit(actual!, 1000);
+         expect(queryKernel(child!.pid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
+-        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++        if (scenario === "unverified delivery") {
++          await expectRetainedAdmission(admission, owner);
++        } else {
++          owner.assertReleased();
++          expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++        }
+       } finally {
+         mockedCapture.mockRestore();
+         if (child?.pid) {
+@@ -1010,14 +1077,7 @@ print(listed)`;
+         processTreeState: "indeterminate",
+       });
+       expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
+-      expect(() => owner.assertReleased()).toThrow("Unreleased Vitest resource claim");
+-      await expect(
+-        runManagedCommand({
+-          bin: process.execPath,
+-          args: ["-e", "throw new Error('competitor must not start')"],
+-          localCheckAdmission: admission,
+-        }),
+-      ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
++      await expectRetainedAdmission(admission, owner);
+       expect(queryKernel(child!.pid!)).toEqual({ missing: true, bytes: 0, errno: 3 });
+     } finally {
+       loader.mockRestore();
+@@ -1050,6 +1110,7 @@ print(listed)`;
+     "joins independent-output children in another owned PGID after %s",
+     async (mode, { signal }) => {
+       const directory = createTempDir("darwin-session-child-");
++      const owner = createVitestResourceOwner(directory);
+       const admission = path.join(directory, "admission");
+       const ready = path.join(directory, "ready.json");
+       const script = path.join(directory, "fork.py");
+@@ -1072,36 +1133,45 @@ else:
+       );
+       const abort = new AbortController();
+       let child: ChildProcess | undefined;
+-      let closed: Promise<unknown> | undefined;
+       let leaf: DarwinProcessIdentity | undefined;
+       const api = loadDarwinProcessApi();
+       let firstCensus = true;
+-      const loader =
+-        mode === "uncertain normal exit"
+-          ? vi.spyOn(darwinSession, "loadDarwinProcessApi").mockReturnValue({
+-              ...api,
+-              census: (deadline, sid) => {
+-                if (firstCensus) {
+-                  firstCensus = false;
+-                  throw new Error("Transient initial census uncertainty");
+-                }
+-                return api.census(deadline, sid);
+-              },
+-            })
+-          : undefined;
++      let leaderGone = false;
++      const leaseWhileLeafSurvives: boolean[] = [];
+       const command = runManagedCommand({
+         bin: "/usr/bin/python3",
+         args: ["-I", "-S", "-B", script, ready],
++        env: { ...process.env, TMPDIR: directory },
+         stdio: ["pipe", "pipe", "pipe"],
+         localCheckAdmission: admission,
+         requireProcessTreeExit: true,
++        darwinProcessApi: {
++          ...api,
++          identity: (pid, deadline) => {
++            const result = api.identity(pid, deadline);
++            if (mode === "abort" && leaf && abort.signal.aborted) {
++              if (pid === leaf.sid) {
++                leaderGone = result.state === "missing";
++              } else if (leaderGone && pid === leaf.pid && result.state === "live") {
++                leaseWhileLeafSurvives.push(fs.existsSync(path.join(admission, "owner.json")));
++              }
++            }
++            return result;
++          },
++          census: (deadline, sid, observation) => {
++            if (mode === "uncertain normal exit" && firstCensus) {
++              firstCensus = false;
++              throw new Error("Transient initial census uncertainty");
++            }
++            return api.census(deadline, sid, observation);
++          },
++        },
+         signal: abort.signal,
+         abortKillGraceMs: 1000,
+         cleanupDrainTimeoutMs: 2000,
+         timeoutMs: 8000,
+         onReady: (owned) => {
+           child = owned;
+-          closed = once(owned, "close");
+         },
+       }).catch((error: unknown) => error);
+       try {
+@@ -1118,38 +1188,53 @@ else:
+         }
+         leaf = observed.identity;
+         expect(leaf.sid).toBe(child?.pid);
++        const physicalSession = captureManagedDarwinSession(api, leaf.sid, process.pid);
+         expect(leaf.pgid).toBe(leaf.pid);
+         expect(leaf.pgid).not.toBe(child?.pid);
+         if (mode === "abort") {
++          await expectRetainedAdmission(admission, owner);
+           abort.abort();
+-          await closed;
+-          expect(api.identity(leaf.pid).state).toBe("live");
+-          expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(true);
+-          await expect(
+-            runManagedCommand({
+-              bin: process.execPath,
+-              args: ["-e", "throw new Error('competitor must not start')"],
+-              localCheckAdmission: admission,
+-            }),
+-          ).rejects.toMatchObject({ code: "ELOCAL_CHECK_BUSY" });
+         } else {
+           child?.stdin?.end("exit\n");
+         }
+         const outcome = await command;
+-        expect(outcome).toMatchObject(
+-          mode === "abort"
+-            ? { code: "ABORT_ERR" }
+-            : { code: "EPROCESSGROUP_CLEANUP_FAILED", processTreeState: "terminated" },
+-        );
++        if (mode === "abort") {
++          // The observer can retire the leaf before JavaScript handles the
++          // leader's close event. Check the actual intervening live observations.
++          expect(leaseWhileLeafSurvives).toContain(true);
++          expect(leaseWhileLeafSurvives).not.toContain(false);
++        }
++        const retained =
++          mode === "uncertain normal exit" &&
++          outcome instanceof Error &&
++          "processTreeState" in outcome &&
++          outcome.processTreeState === "indeterminate";
++        if (retained) {
++          // A bounded observer can expire after delivery. A later kernel check
++          // cannot retrospectively authorize releasing the caller's admission.
++          expect(outcome).toMatchObject({ code: "EPROCESSGROUP_CLEANUP_FAILED" });
++          expect(outcome.cause).toBeInstanceOf(AggregateError);
++          const errors = (outcome.cause as AggregateError).errors as Error[];
++          expect(errors.at(-1)?.message).toMatch(/cleanup deadline|ETIMEDOUT/u);
++          await expectRetainedAdmission(admission, owner);
++        } else {
++          expect(outcome).toMatchObject(
++            mode === "abort"
++              ? { code: "ABORT_ERR" }
++              : { code: "EPROCESSGROUP_CLEANUP_FAILED", processTreeState: "terminated" },
++          );
++          owner.assertReleased();
++        }
+         if (mode === "uncertain normal exit") {
+           expect(outcome).toMatchObject({ signaledPids: [leaf.pid] });
+         }
+         expect(queryKernel(leaf.pid)).toEqual({ missing: true, bytes: 0, errno: 3 });
+-        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(false);
++        expect(queryKernel(leaf.sid)).toEqual({ missing: true, bytes: 0, errno: 3 });
++        expectPhysicalSessionExit(physicalSession, 2000);
++        expect(fs.existsSync(path.join(admission, "owner.json"))).toBe(retained);
+       } finally {
+         abort.abort();
+         await command;
+-        loader?.mockRestore();
+         if (leaf) {
+           await retireOwnedFixture(leaf);
+         }

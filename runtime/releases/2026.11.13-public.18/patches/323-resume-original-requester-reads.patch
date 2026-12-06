@@ -1,0 +1,1451 @@
+diff --git a/config/test-lines-allocations/returned-parent-personal-reads.txt b/config/test-lines-allocations/returned-parent-personal-reads.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4eed3b8aceac58897e4f8b9b5d61fe9980e970f
+--- /dev/null
++++ b/config/test-lines-allocations/returned-parent-personal-reads.txt
+@@ -0,0 +1 @@
++358
+diff --git a/src/agents/agent-tools.assembly.ts b/src/agents/agent-tools.assembly.ts
+index 83dc887391339c767608d7560049a5f7403c1ef4..e435898bd766e587645d27027a01521358581454 100644
+--- a/src/agents/agent-tools.assembly.ts
++++ b/src/agents/agent-tools.assembly.ts
+@@ -1,3 +1,4 @@
++import { recordCallablePersonalReads } from "../auto-reply/requester-profile.js";
+ /**
+  * Builds one turn's tool list and records restrictions for work it can create.
+  *
+@@ -18,7 +19,7 @@ import { readScheduledToolTargets } from "../cron/execution-context-registry.js"
+ import { resolveEventSessionRoutingPolicy } from "../infra/event-session-routing.js";
+ import { mergeGatewayAgentCliPath } from "../infra/openclaw-cli-shim.js";
+ import { appendRuntimePluginToolGrant } from "../plugins/tool-grant-allowlist.js";
+-import { getPluginToolMeta } from "../plugins/tool-metadata.js";
++import { callablePersonalReadRegistrations, getPluginToolMeta } from "../plugins/tool-metadata.js";
+ import type { SkillSnapshot } from "../skills/types.js";
+ import { resolveGatewayMessageChannel } from "../utils/message-channel.js";
+ import { resolveSessionAgentId } from "./agent-scope.js";
+@@ -26,7 +27,10 @@ import {
+   bindAssembledAgentToolActionDescriptor,
+   copyAgentToolMetadata,
+ } from "./agent-tool-metadata.js";
+-import { createCodingToolsGatewayCaller } from "./agent-tools.caller.js";
++import {
++  createCodingToolsGatewayCaller,
++  resolveCodingToolSettlement,
++} from "./agent-tools.caller.js";
+ import {
+   captureLocalBrowserLoopbackConfig,
+   createLocalBrowserLoopbackPreparation,
+@@ -348,6 +352,8 @@ export function* assembleOpenClawCodingTools(
+   });
+   const pluginToolOptions = {
+     ...options,
++    settledPersonalRead: resolveCodingToolSettlement(capabilityProfile, options)?.receiptAdmission
++      ?.capturePersonalRead,
+     listingClientCaps,
+     agentSessionKey: options?.sessionKey,
+     agentChannel: resolveGatewayMessageChannel(options?.messageChannel ?? options?.messageProvider),
+@@ -583,6 +589,10 @@ export function* assembleOpenClawCodingTools(
+   assertMemoryFlushPersistenceToolAvailable(authorizedTools, options?.memoryFlushTools);
+   authorizedTools.forEach(bindAssembledAgentToolActionDescriptor);
+ 
++  recordCallablePersonalReads(options?.operationalRunInstance, () =>
++    callablePersonalReadRegistrations(callableTools),
++  );
++
+   // Any turn can create children, including a turn that is itself a child.
+   captureChildToolAllowlist({
+     options,
+diff --git a/src/agents/agent-tools.caller.ts b/src/agents/agent-tools.caller.ts
+index 37d843c9706059fddedb937f315fb73fd5d38365..d469e42d7d5f692fb2d6346a363a419fafca1cb6 100644
+--- a/src/agents/agent-tools.caller.ts
++++ b/src/agents/agent-tools.caller.ts
+@@ -21,6 +21,16 @@ import {
+   wrapToolWithGatewayCallerIdentity,
+ } from "./tools/gateway-caller-context.js";
+ 
++/** Discovery and final execution use the same policy-verified native settlement. */
++export function resolveCodingToolSettlement(
++  profile: ResolvedConversationCapabilityProfile,
++  options?: InternalCodingToolsOptions,
++) {
++  return profile.policy.requesterPolicySource === "completion-handoff"
++    ? options?.trustedInternalHandoff?.settleBatch
++    : undefined;
++}
++
+ /** Carries the coding surface's prepared policy and requesting route into plugin delegation. */
+ export function createCodingToolsGatewayCaller(params: {
+   options?: InternalCodingToolsOptions;
+@@ -58,10 +68,7 @@ export function createCodingToolsGatewayCaller(params: {
+         buildPluginToolGroups({ tools: [tool], toolMeta: getPluginToolMeta }),
+       ),
+     )(tool.name);
+-  const settleBatch =
+-    capabilityProfile.policy.requesterPolicySource === "completion-handoff"
+-      ? options?.trustedInternalHandoff?.settleBatch
+-      : undefined;
++  const settleBatch = resolveCodingToolSettlement(capabilityProfile, options);
+   const identity =
+     options && agentId && sessionKey?.trim()
+       ? {
+diff --git a/src/agents/curated-memory-admission.ts b/src/agents/curated-memory-admission.ts
+index a3009abbbdb558467d5c4de6fc20ed3b21841e4b..e4a6aa5a7eb1cdfcb80ea5a46ca100ede66f0be2 100644
+--- a/src/agents/curated-memory-admission.ts
++++ b/src/agents/curated-memory-admission.ts
+@@ -32,15 +32,19 @@ export async function resolveCuratedMemoryAccess(params: {
+     return undefined;
+   }
+   const requester = readAdmittedChannelRequester(admittedRunContext.operationalRunInstance);
++  const space = requester?.deliverySpace;
+   if (
+     !requester?.senderId ||
+     !requester.channel ||
+     !requester.accountId ||
+-    !requester.deliverySpace ||
++    space?.kind !== "space" ||
++    !space.id ||
++    !space.nativeChannelId ||
+     params.agentId !== tryResolveAgentOperationAgentId(config)
+   ) {
+     return undefined;
+   }
++  const { id: spaceId, nativeChannelId: conversationId } = space;
+   const registration = resolveChannelPluginRegistration(requester.channel, { loadedOnly: true });
+   const read = registration?.plugin.security?.resolvePrivateConversationAudience;
+   const pluginIsCurrent = registration?.captureReadAuthority?.();
+@@ -64,8 +68,8 @@ export async function resolveCuratedMemoryAccess(params: {
+           cfg: config,
+           accountId: requester.accountId!,
+           requesterId: requester.senderId!,
+-          spaceId: requester.deliverySpace!.id,
+-          conversationId: requester.deliverySpace!.nativeChannelId,
++          spaceId,
++          conversationId,
+           signal,
+         }),
+       AUDIENCE_BUDGET_MS,
+@@ -82,8 +86,8 @@ export async function resolveCuratedMemoryAccess(params: {
+       !audience.botId ||
+       !Array.isArray(audience.principalIds) ||
+       audience.ownerId !== requester.senderId ||
+-      audience.conversationId !== requester.deliverySpace.nativeChannelId ||
+-      audience.spaceId !== requester.deliverySpace.id ||
++      audience.conversationId !== space.nativeChannelId ||
++      audience.spaceId !== space.id ||
+       audience.principalIds.length !== 2 ||
+       audience.principalIds[0] !== audience.ownerId ||
+       audience.principalIds[1] !== audience.botId ||
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
+index 6d7c1434fff3822357fe3c1d6c25c4b1d87e35ac..f0dcf36df38d88ff92a51610bd7f3a97c83cdce6 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
+@@ -381,6 +381,7 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+         registerRunCleanup: (cleanup) => generationCleanups.push(cleanup),
+         inboundEventKind: attempt.currentInboundEventKind,
+         inputProvenance: attempt.inputProvenance,
++        trustedInternalHandoff: attempt.trustedInternalHandoff,
+         disableMessageTool: attempt.disableMessageTool,
+         forceMessageTool: attempt.forceMessageTool,
+         inheritedToolAllowlistRef: inheritedToolAllowlist,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.web-search.test.ts b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.web-search.test.ts
+index 15e2ca5f4c79a420452ed607b8f56ba8ccd280d1..c56ef4e0fbe31c4c4854faa6cbac1bcc89d9fa31 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.web-search.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.web-search.test.ts
+@@ -14,6 +14,7 @@ import {
+   prepareSystemAgentRunAdmission,
+ } from "../../admitted-run-context.js";
+ import { wrapToolWithBeforeToolCallHook } from "../../agent-tools.before-tool-call.js";
++import { resolveCodingToolSettlement } from "../../agent-tools.caller.js";
+ import type { AnyAgentTool } from "../../agent-tools.types.js";
+ import { markCodeModePermissionChangeResult } from "../../code-mode-permission-change.js";
+ import { createStubTool } from "../../test-helpers/agent-tool-stubs.js";
+@@ -149,6 +150,55 @@ it.each(["completion", "permission change"] as const)(
+   },
+ );
+ 
++it.each(["original", "different target", "ordinary"] as const)(
++  "passes a %s completion through the native attempt to the policy-bound coding surface",
++  async (mode) => {
++    const batch = {
++      sourceSessionKeys: [childSessionKey],
++      isCurrent: () => true,
++      receiptAdmission: {
++        prepare: async () => ({
++          current: { sources: [], assertCurrent() {} },
++          isCurrent: () => true,
++        }),
++      },
++    };
++    const handoff =
++      mode === "ordinary"
++        ? undefined
++        : {
++            kind: "subagent-completion" as const,
++            sourceSessionKey: childSessionKey,
++            targetSessionKey:
++              mode === "different target" ? "agent:main:another" : dashboardSessionKey,
++            targetSessionId: "search-guidance",
++            provider: "anthropic",
++            model: "test-model",
++            settleBatch: batch,
++          };
++    codingTools.mockReturnValue([createStubTool("read")]);
++    await using _fixture = await createFixture({
++      config: { session: { store: storePath } },
++      sessionKey: dashboardSessionKey,
++      sessionId: "search-guidance",
++      trustedInternalHandoff: handoff,
++      inputProvenance: handoff
++        ? {
++            kind: "inter_session",
++            sourceSessionKey: childSessionKey,
++            sourceTool: "subagent_settle",
++          }
++        : undefined,
++    });
++    const options = codingTools.mock.calls[0]?.[0];
++    assert(options?.conversationCapabilityProfile);
++    expect(options.trustedInternalHandoff).toBe(handoff);
++    expect(resolveCodingToolSettlement(options.conversationCapabilityProfile, options)).toBe(
++      mode === "original" ? batch : undefined,
++    );
++  },
++);
++
+ it("prepares tools without enumerating unrelated attempt state", async () => {
+   const enumerate = vi.fn((target: EmbeddedRunAttemptInternalParams) => Reflect.ownKeys(target));
+   codingTools.mockReturnValue([createStubTool("read")]);
+diff --git a/src/agents/openclaw-plugin-tools.ts b/src/agents/openclaw-plugin-tools.ts
+index fd01d403188c340fe607b679cfcdca68dc27186b..2586565020981692b83c3981b52cbaf60a541670 100644
+--- a/src/agents/openclaw-plugin-tools.ts
++++ b/src/agents/openclaw-plugin-tools.ts
+@@ -500,6 +500,7 @@ function* resolveOpenClawPluginToolSteps(
+   const assertRequestCurrent = params.options?.assertInvocationCurrent;
+   const resolution = {
+     ...pluginToolInputs,
++    settledPersonalRead: params.options?.settledPersonalRead,
+     bindExecutionCapabilities: preparePluginToolExecutionCapabilities({
+       sandbox: params.options?.sandbox?.enabled ? params.options.sandbox : undefined,
+       skillsSnapshot: params.options?.pluginExecutionSkillsSnapshot,
+diff --git a/src/agents/openclaw-tools.plugin-context.ts b/src/agents/openclaw-tools.plugin-context.ts
+index ff5ae9585a3e1a849f3e63206a172b8f172fb1ad..e9782a64720ab7e7c4b16d9633ff1bc8c06c519b 100644
+--- a/src/agents/openclaw-tools.plugin-context.ts
++++ b/src/agents/openclaw-tools.plugin-context.ts
+@@ -18,6 +18,7 @@ export type OpenClawPluginToolOptions = Pick<
+   | "runId"
+   | "inputProvenance"
+   | "assertInvocationCurrent"
++  | "settledPersonalRead"
+   | "assertInputCommitAllowed"
+   | "agentChannel"
+   | "agentAccountId"
+diff --git a/src/agents/openclaw-tools.types.ts b/src/agents/openclaw-tools.types.ts
+index d6b83c97f9d623d92c60ae569d24ea08552459c1..a426a7e314068db58b17e9c5dc1ee0cadbe28e58 100644
+--- a/src/agents/openclaw-tools.types.ts
++++ b/src/agents/openclaw-tools.types.ts
+@@ -21,6 +21,7 @@ import type { SandboxFsBridge } from "./sandbox/fs-bridge.js";
+ import type { SpawnedToolContext } from "./spawned-context.js";
+ import type { ToolFsPolicy } from "./tool-fs-policy.js";
+ import type { CronToolOptions } from "./tools/cron-tool.types.js";
++import type { GatewayToolCallerReceiptAdmission } from "./tools/gateway-caller-receipt.types.js";
+ import type { QuestionPromptDelivery } from "./tools/question-prompt-send.js";
+ import type {
+   SessionsYieldCallback,
+@@ -145,6 +146,7 @@ export type OpenClawToolsOptions = {
+   questionInputMode?: ReturnType<typeof resolveConversationQuestionInputMode>;
+   /** Host-bound standalone request/grant authority, never supplied by tool arguments. */
+   assertInvocationCurrent?: () => void;
++  settledPersonalRead?: GatewayToolCallerReceiptAdmission["capturePersonalRead"];
+   assertInputCommitAllowed?: () => void;
+   /** Exact admitted session policy shared with terminal-input authorization. */
+   execSession?: ExecSessionDefaults;
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+index b0d0fb864306ded33a745a5c6a9dc87a3eb87ba7..f61d48e6ed69f32d6c52ee6f567cf9d83e41f7af 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+@@ -64,7 +64,10 @@ import {
+ } from "./subagent-announce-dispatch.js";
+ import { resolveExactSubagentCompletionEvent } from "./subagent-announce-handoff.js";
+ import { resolveCompletionDeliveryOrigins } from "./subagent-announce-origin.js";
+-import { captureSubagentRequesterMcpScope } from "./subagent-requester-mcp-scope.js";
++import {
++  bindRequesterSettleReceipt,
++  captureSubagentRequesterMcpScope,
++} from "./subagent-requester-mcp-scope.js";
+ import { resolveRequesterStoreKey } from "./subagent-requester-store-key.js";
+ 
+ /** Another owner (a yielded requester or an idle cron turn) settles this completion. */
+@@ -530,7 +533,14 @@ async function sendSubagentAnnounceDirectlyBound(
+                       settleBatch: {
+                         sourceSessionKeys: params.settleWakeSourceSessionKeys,
+                         isCurrent: isCompletionDeliveryAllowed,
+-                        receiptAdmission: params.sourceReceiptAdmission,
++                        receiptAdmission: bindRequesterSettleReceipt({
++                          receipt: params.sourceReceiptAdmission,
++                          records: params.requesterScopeRecords ?? [],
++                          sessionKey: canonicalRequesterSessionKey,
++                          sessionId: requesterActivity.sessionId,
++                          destination: directAgentOrigin,
++                          isCurrent: isCompletionDeliveryAllowed,
++                        }),
+                       },
+                     }
+                   : {}),
+diff --git a/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts b/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
+index 226e92636e168d72687169855c2b052059e9d557..c0da2d7aea961adace78ce28661bde68d8cc1436 100644
+--- a/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
++++ b/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
+@@ -1,8 +1,18 @@
+ import { afterEach, expect, it } from "vitest";
++import {
++  admitChannelRequester,
++  bindRequesterProfile,
++  recordCallablePersonalReads,
++} from "../../../auto-reply/requester-profile.js";
+ import { resolveMcpRequesterScope } from "../../mcp-requester-scope.js";
++import { createOperationalRunInstanceRef } from "../../operational-run-instance.js";
++import type { GatewayToolCallerReceiptAdmission } from "../../tools/gateway-caller-receipt.types.js";
+ import { subagentRuns } from "../registry/subagent-registry-memory.js";
+ import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
+-import { captureSubagentRequesterMcpScope } from "./subagent-requester-mcp-scope.js";
++import {
++  bindRequesterSettleReceipt,
++  captureSubagentRequesterMcpScope,
++} from "./subagent-requester-mcp-scope.js";
+ 
+ const scope = {
+   requesterSenderId: "original-user",
+@@ -135,3 +145,60 @@ it("cannot move an issued credential by changing both the durable projection and
+     }),
+   ).toEqual({});
+ });
++
++it("requires one current originating parent operation across the complete settling cohort", () => {
++  const rows = [retain("read-child-a"), retain("read-child-b")];
++  const run = createOperationalRunInstanceRef("first-parent-operation");
++  const registration = {};
++  const sessionKey = "agent:team-a:main",
++    sessionId = "parent-original",
++    profileId = "fixture-subject";
++  const destination = { channel: "discord", to: "channel:42", accountId: "team-a" };
++  const carrier = {
++    SenderId: "original-user",
++    AccountId: "team-a",
++    OriginatingChannel: "discord",
++    OriginatingTo: destination.to,
++    GroupSpace: "123",
++    NativeChannelId: "42",
++  };
++  bindRequesterProfile(carrier, { id: profileId, displayName: null, isCurrent: () => true });
++  admitChannelRequester(carrier, run, () => () => {}, false);
++  recordCallablePersonalReads(run, () => [registration]);
++  for (const row of rows) subagentRuns.bindRequesterRunInstance(row, run);
++  const receipt = {
++    prepare: async () => ({ current: { sources: [], assertCurrent() {} }, isCurrent: () => true }),
++  };
++  const bind = () =>
++    bindRequesterSettleReceipt({
++      records: rows,
++      sessionKey,
++      sessionId,
++      destination,
++      receipt,
++      isCurrent: () => true,
++    })!;
++  const lookup = (bound: GatewayToolCallerReceiptAdmission) =>
++    bound.capturePersonalRead?.({
++      registration,
++      profileId,
++      channel: "discord",
++      guildId: "123",
++      sessionKey,
++      sessionId,
++      destination,
++    });
++  expect(lookup(receipt)).toBeUndefined();
++  const original = bind();
++  expect(lookup(original)).toBeDefined();
++  subagentRuns.bindRequesterRunInstance(
++    rows[1]!,
++    createOperationalRunInstanceRef("another-original"),
++  );
++  expect(lookup(bind())).toBeUndefined();
++  expect(() => lookup(original)).toThrow();
++  subagentRuns.bindRequesterRunInstance(rows[1]!, run);
++  subagentRuns.retireCompletionAuthority(rows[0]!);
++  expect(lookup(bind())).toBeUndefined();
++  expect(() => lookup(original)).toThrow();
++});
+diff --git a/src/agents/subagents/announce/subagent-requester-mcp-scope.ts b/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
+index 8109574604a9b3474f7a5fe0fd7408a4b8b2381b..022f5aac30fc3461aa5819bc80bd404d05fd01ae 100644
+--- a/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
++++ b/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
+@@ -1,9 +1,12 @@
++import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
+ import {
+   assertMcpRequesterScopeMatches,
+   type McpRequesterScopeContext,
+ } from "../../mcp-requester-scope.js";
++import type { GatewayToolCallerReceiptAdmission } from "../../tools/gateway-caller-receipt.types.js";
+ import { subagentRuns } from "../registry/subagent-registry-memory.js";
+ import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
++import { createPersonalReadSettlement } from "./subagent-settle-personal-read.js";
+ 
+ /** Completed work remains deliverable when the original requester can no longer use personal tools. */
+ export function captureSubagentRequesterMcpScope(params: {
+@@ -44,3 +47,44 @@ export function captureSubagentRequesterMcpScope(params: {
+   }
+   return { mcpRequesterScope: scope, mcpRequesterScopeAssertCurrent: assertCurrent };
+ }
++
++/** Carry only reads eligible on the returning workers’ original requester. */
++export function bindRequesterSettleReceipt(params: {
++  receipt?: GatewayToolCallerReceiptAdmission;
++  records: readonly SubagentRunRecord[];
++  sessionKey: string;
++  sessionId: string;
++  destination?: DeliveryContext;
++  isCurrent: () => boolean;
++}) {
++  const { receipt, destination } = params;
++  if (!receipt || !destination?.channel || !destination.to || !params.records.length)
++    return receipt;
++  try {
++    const owners = params.records.map((row) =>
++      subagentRuns.captureCompletionRequesterSource(row, {
++        sessionKey: params.sessionKey,
++        sessionId: params.sessionId,
++      }),
++    );
++    const original = owners[0]?.custody.requesterRunInstance;
++    if (!original || !owners.every((owner) => owner?.custody.requesterRunInstance === original))
++      return receipt;
++    return createPersonalReadSettlement(
++      receipt,
++      original,
++      { sessionKey: params.sessionKey, sessionId: params.sessionId, destination },
++      () => {
++        if (!params.isCurrent()) throw new Error("Worker settlement has ended.");
++        for (const owner of owners) {
++          if (owner?.custody.requesterRunInstance !== original)
++            throw new Error("Original requester changed.");
++          owner.assertCurrent();
++        }
++      },
++    );
++  } catch {
++    // Result delivery can still proceed without any personal read.
++  }
++  return receipt;
++}
+diff --git a/src/agents/subagents/announce/subagent-settle-personal-read.ts b/src/agents/subagents/announce/subagent-settle-personal-read.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..036f5ac68af93276d0007399cac0931849a806a7
+--- /dev/null
++++ b/src/agents/subagents/announce/subagent-settle-personal-read.ts
+@@ -0,0 +1,57 @@
++import { readAdmittedChannelRequester } from "../../../auto-reply/requester-profile.js";
++import { channelRouteTargetsMatchExact } from "../../../plugin-sdk/channel-route.js";
++import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
++import type { OperationalRunInstanceRef } from "../../operational-run-instance.js";
++import type { GatewayToolCallerReceiptAdmission } from "../../tools/gateway-caller-receipt.types.js";
++
++/** This specific settlement can only resume a read originally callable on its human parent. */
++export function createPersonalReadSettlement(
++  receipt: GatewayToolCallerReceiptAdmission,
++  run: OperationalRunInstanceRef,
++  target: { sessionKey: string; sessionId: string; destination: DeliveryContext },
++  assertCurrent: () => void,
++): GatewayToolCallerReceiptAdmission {
++  const requester = readAdmittedChannelRequester(run);
++  const eligible = requester?.personalReadRegistrations;
++  if (!requester || !eligible?.size) return receipt;
++  const original =
++    requester.source.kind === "dashboard"
++      ? { channel: requester.channel, to: requester.source.sessionKey }
++      : requester.deliverySpace?.route;
++  if (!original || !channelRouteTargetsMatchExact({ left: original, right: target.destination }))
++    return receipt;
++  return {
++    prepare: () => receipt.prepare(),
++    capturePersonalRead(request) {
++      if (
++        !eligible.has(request.registration) ||
++        request.profileId !== requester.profileId ||
++        request.sessionKey !== target.sessionKey ||
++        request.sessionId !== target.sessionId ||
++        (requester.deliverySpace?.kind === "space" &&
++          (request.channel !== requester.channel ||
++            request.guildId !== requester.deliverySpace?.id)) ||
++        !channelRouteTargetsMatchExact({
++          left: original,
++          right: {
++            channel: request.destination?.channel ?? original.channel,
++            to: request.destination?.to ?? original.to,
++            accountId: request.destination?.accountId ?? target.destination.accountId,
++            threadId: request.destination?.threadId ?? target.destination.threadId,
++          },
++        })
++      )
++        return undefined;
++      const check = () => {
++        assertCurrent();
++        if (
++          !requester.isIdentityCurrent() ||
++          (requester.source.kind === "dashboard" && !requester.source.isPrivate())
++        )
++          throw new Error("Original personal requester changed.");
++      };
++      check();
++      return check;
++    },
++  };
++}
+diff --git a/src/agents/subagents/registry/subagent-completion-mcp-owner.ts b/src/agents/subagents/registry/subagent-completion-mcp-owner.ts
+index 3e02acbfd8503e5638c23890b27237dd7374a07b..c4728e796b06e36815a653295d396613b644090a 100644
+--- a/src/agents/subagents/registry/subagent-completion-mcp-owner.ts
++++ b/src/agents/subagents/registry/subagent-completion-mcp-owner.ts
+@@ -7,13 +7,12 @@ import type { SubagentCompletionCustody } from "./subagent-registry-memory.types
+ import type { SubagentRunRecord } from "./subagent-registry.types.js";
+ 
+ /** The source that admitted the child selects its transcript at issuance and again at dispatch. */
+-export function captureRetainedRequesterMcpScope(
++export function captureRetainedRequesterSource(
+   custody: SubagentCompletionCustody | undefined,
+   requester: { sessionKey: string; sessionId: string },
+   readCurrent: () => SubagentRunRecord | undefined,
+ ) {
+-  const scope = captureChannelMcpRequesterScope(custody?.authority.requesterOrigin);
+-  if (!custody || !scope || !isDeepStrictEqual(custody.requesterTranscript, requester)) {
++  if (!custody || !isDeepStrictEqual(custody.requesterTranscript, requester)) {
+     return undefined;
+   }
+   const assertCurrent = () => {
+@@ -32,7 +31,23 @@ export function captureRetainedRequesterMcpScope(
+     ) {
+       throw new Error("MCP requester completion owner changed");
+     }
+-    assertMcpRequesterScopeMatches(current.requesterMcpScope, scope, "completion-record");
++    return current;
++  };
++  assertCurrent();
++  return { custody, assertCurrent };
++}
++
++export function captureRetainedRequesterMcpScope(
++  owner: ReturnType<typeof captureRetainedRequesterSource>,
++) {
++  const scope = captureChannelMcpRequesterScope(owner?.custody.authority.requesterOrigin);
++  if (!owner || !scope) return undefined;
++  const assertCurrent = () => {
++    assertMcpRequesterScopeMatches(
++      owner.assertCurrent().requesterMcpScope,
++      scope,
++      "completion-record",
++    );
+   };
+   assertCurrent();
+   return { scope, assertCurrent };
+diff --git a/src/agents/subagents/registry/subagent-registry-memory.ts b/src/agents/subagents/registry/subagent-registry-memory.ts
+index 83b4ebb138a775041b112f47ff493186d4b913e5..7069f35c22fa60f748a296b4759cb518d34acb55 100644
+--- a/src/agents/subagents/registry/subagent-registry-memory.ts
++++ b/src/agents/subagents/registry/subagent-registry-memory.ts
+@@ -22,7 +22,10 @@ import {
+   runWithSubagentCompletionBatchAuthority,
+   selectCompletionAuthorityBatch,
+ } from "./subagent-completion-batch-authority.js";
+-import { captureRetainedRequesterMcpScope } from "./subagent-completion-mcp-owner.js";
++import {
++  captureRetainedRequesterMcpScope,
++  captureRetainedRequesterSource,
++} from "./subagent-completion-mcp-owner.js";
+ import { projectSubagentRunForSessionList } from "./subagent-delivery-state.js";
+ import { SubagentRunIndex } from "./subagent-registry-memory-index.js";
+ import type { SubagentCompletionCustody } from "./subagent-registry-memory.types.js";
+@@ -302,14 +305,13 @@ class SubagentRunMap extends Map<string, SubagentRunRecord> {
+     }
+   }
+ 
+-  /** Capture the exact credential owner independently of the weaker result-delivery baseline. */
+-  captureCompletionMcpOwner(
++  captureCompletionRequesterSource(
+     row: SubagentRunRecord,
+     requester: { sessionKey: string; sessionId: string },
+   ) {
+     const key = getSubagentRunRuntimeKey(this.currentValue(row));
+     const custody = this.completionAuthorities.get(key);
+-    return captureRetainedRequesterMcpScope(custody, requester, () => {
++    return captureRetainedRequesterSource(custody, requester, () => {
+       const current = getCurrentSubagentRunOwner(this, row);
+       return current &&
+         this.completionAuthorities.get(getSubagentRunRuntimeKey(current)) === custody
+@@ -318,6 +320,10 @@ class SubagentRunMap extends Map<string, SubagentRunRecord> {
+     });
+   }
+ 
++  captureCompletionMcpOwner(...args: Parameters<typeof this.captureCompletionRequesterSource>) {
++    return captureRetainedRequesterMcpScope(this.captureCompletionRequesterSource(...args));
++  }
++
+   /** Steering adopts an existing execution without replacing its completion source. */
+   bindRequesterRunInstance(entry: SubagentRunRecord, instance?: OperationalRunInstanceRef): void {
+     const custody = this.completionAuthorities.get(getSubagentRunRuntimeKey(entry));
+diff --git a/src/agents/tools/gateway-caller-receipt.types.ts b/src/agents/tools/gateway-caller-receipt.types.ts
+index 049f2b10a077eb7af077a90c0ef9681c28158ff9..14794224013ab4eff61ac37099b2d2550ffb5b26 100644
+--- a/src/agents/tools/gateway-caller-receipt.types.ts
++++ b/src/agents/tools/gateway-caller-receipt.types.ts
+@@ -1,7 +1,19 @@
+ import type { SessionEntriesCurrentCheck } from "../../config/sessions/session-entry-current.types.js";
++import type { DeliveryContext } from "../../utils/delivery-context.types.js";
++
++export type SettledPersonalRead = {
++  registration: object;
++  profileId: string;
++  channel: string;
++  guildId: string;
++  sessionKey?: string;
++  sessionId?: string;
++  destination?: DeliveryContext;
++};
+ 
+ /** A storage predicate supplies worker facts without replacing its caller's lifetime fences. */
+ export type GatewayToolCallerReceiptAdmission = {
++  capturePersonalRead?(request: SettledPersonalRead): (() => void) | undefined;
+   prepare(): Promise<{
+     current: SessionEntriesCurrentCheck;
+     isCurrent(): boolean;
+diff --git a/src/auto-reply/requester-profile.ts b/src/auto-reply/requester-profile.ts
+index c01169d9c9cd659fe2b8d5ce75246e0410f3113c..1b7f4d1d0c05c975fcc55c67473163b473fc969d 100644
+--- a/src/auto-reply/requester-profile.ts
++++ b/src/auto-reply/requester-profile.ts
+@@ -20,10 +20,14 @@ type AdmittedChannelRequester = {
+   channel?: string;
+   accountId?: string;
+   deliverySpace?: Readonly<{
+-    id: string;
+-    nativeChannelId: string;
++    kind: "space" | "direct";
++    id?: string;
++    nativeChannelId?: string;
+     route: Readonly<DeliveryContext>;
+   }>;
++  /** Identity remains independently revocable under a separately admitted settlement. */
++  isIdentityCurrent: () => boolean;
++  personalReadRegistrations?: ReadonlySet<object>;
+   assertCurrent: () => void;
+ };
+ const channelRuns = new WeakMap<OperationalRunInstanceRef, AdmittedChannelRequester>();
+@@ -77,12 +81,12 @@ class RequesterProfile {
+     this.#profile = Object.freeze({ ...profile });
+     this.#binding = requesterBinding(context);
+     if (
+-      context.GroupSpace &&
+-      context.NativeChannelId &&
++      (context.GroupSpace ? context.NativeChannelId : context.ChatType === "direct") &&
+       context.OriginatingChannel &&
+       context.OriginatingTo
+     ) {
+       this.#deliverySpace = Object.freeze({
++        kind: context.GroupSpace ? "space" : "direct",
+         id: context.GroupSpace,
+         nativeChannelId: context.NativeChannelId,
+         route: Object.freeze({
+@@ -156,6 +160,7 @@ class RequesterProfile {
+       channel,
+       deliverySpace: value.#deliverySpace,
+       source: value.#dashboard ?? { kind: "channel" },
++      isIdentityCurrent: identity.isCurrent,
+       assertCurrent() {
+         assertRunCurrent();
+         if (!identity.isCurrent()) {
+@@ -244,3 +249,12 @@ export function readAdmittedChannelRequester(run: OperationalRunInstanceRef) {
+   const requester = channelRuns.get(run);
+   return requester?.profileId ? requester : undefined;
+ }
++
++/** The filtered native roster establishes eligibility before the provider sees any tool schemas. */
++export function recordCallablePersonalReads(
++  run: OperationalRunInstanceRef | undefined,
++  registrations: () => Iterable<object>,
++): void {
++  const requester = run && readAdmittedChannelRequester(run);
++  if (requester) requester.personalReadRegistrations = new Set(registrations());
++}
+diff --git a/src/plugins/tool-factory-context.ts b/src/plugins/tool-factory-context.ts
+index 917786fd0b50359206056f27c8415f3e43844a84..e87a1ef61678be33cc9da4d9eb55f0881eee32e7 100644
+--- a/src/plugins/tool-factory-context.ts
++++ b/src/plugins/tool-factory-context.ts
+@@ -1,5 +1,6 @@
+ import { assertPluginToolInvocationSourceCurrent } from "../agents/agent-tool-source-execution-guard.js";
+ import type { PluginToolExecutionCapabilities } from "../agents/plugin-tool-execution.js";
++import type { GatewayToolCallerReceiptAdmission } from "../agents/tools/gateway-caller-receipt.types.js";
+ import { assertMemoryAudienceSession } from "./memory-audience.js";
+ import { resolveMemoryCapabilityRegistration } from "./memory-state.js";
+ import { getPluginInstance } from "./plugin-instance-scope.js";
+@@ -26,6 +27,7 @@ export function createPluginToolFactoryContext(params: {
+   registry: PluginRegistry;
+   context: OpenClawPluginToolContext;
+   assertInvocationCurrent?: () => void;
++  settledPersonalRead?: GatewayToolCallerReceiptAdmission["capturePersonalRead"];
+   ownerContinuation?: PluginToolOwnerContinuation;
+   bindExecutionCapabilities?: (
+     assertCurrent: () => void,
+@@ -70,7 +72,12 @@ export function createPluginToolFactoryContext(params: {
+       : {}),
+     withPersonalChannelRequester:
+       entry.personalChannelRequester && params.assertInvocationCurrent
+-        ? createPersonalChannelRequesterCheck(context, assertInvocationCurrent)
++        ? createPersonalChannelRequesterCheck(
++            context,
++            assertInvocationCurrent,
++            entry,
++            params.settledPersonalRead,
++          )
+         : undefined,
+     ...(entry.verifiedRequester
+       ? { withVerifiedRequester: createVerifiedRequesterCheck(context, assertInvocationCurrent) }
+diff --git a/src/plugins/tool-metadata.ts b/src/plugins/tool-metadata.ts
+index 2b9f083eea24dbe61a1cf215ac477bbf859493a8..e5e10962b976d7f4866b8e7f098fdfadea87f27c 100644
+--- a/src/plugins/tool-metadata.ts
++++ b/src/plugins/tool-metadata.ts
+@@ -28,8 +28,11 @@ export type PluginToolMcpMeta = {
+   };
+ };
+ 
++const PERSONAL_READ_REGISTRATION = Symbol("personalReadRegistration");
++
+ /** Runtime metadata used to trace an agent tool back to its owning plugin registration. */
+ type PluginToolMeta = {
++  [PERSONAL_READ_REGISTRATION]?: object;
+   pluginId: string;
+   kind?: PluginManifestRecord["kind"];
+   optional: boolean;
+@@ -49,11 +52,34 @@ export function setPluginToolMeta(tool: AnyAgentTool, meta: PluginToolMeta): voi
+   pluginToolMeta.set(tool, meta);
+ }
+ 
++/** Only the host's admitted factory context can identify an eligible personal read. */
++export function setFactoryToolMeta(
++  tool: AnyAgentTool,
++  registration: object,
++  context: { withPersonalChannelRequester?: unknown },
++  meta: PluginToolMeta,
++) {
++  setPluginToolMeta(
++    tool,
++    context.withPersonalChannelRequester
++      ? { ...meta, [PERSONAL_READ_REGISTRATION]: registration }
++      : meta,
++  );
++}
++
+ /** Reads plugin ownership metadata for a concrete agent tool instance. */
+ export function getPluginToolMeta(tool: AnyAgentTool): PluginToolMeta | undefined {
+   return pluginToolMeta.get(tool);
+ }
+ 
++/** Keep only opted-in registrations from the turn's policy-filtered, callable roster. */
++export function* callablePersonalReadRegistrations(tools: readonly AnyAgentTool[]) {
++  for (const tool of tools) {
++    const registration = getPluginToolMeta(tool)?.[PERSONAL_READ_REGISTRATION];
++    if (registration) yield registration;
++  }
++}
++
+ /** Shared catalog/report provenance; names never establish a tool's owner. */
+ export function classifyAgentToolSource(tool: object): {
+   source: "openclaw" | "mcp";
+diff --git a/src/plugins/tool-verified-requester.test-support.ts b/src/plugins/tool-verified-requester.test-support.ts
+index 0efb84fcd32e9f9695332ee129deb44d5af220cb..460d0a6de8dcaf31f78dbd2f6356ffe0d77aa6b2 100644
+--- a/src/plugins/tool-verified-requester.test-support.ts
++++ b/src/plugins/tool-verified-requester.test-support.ts
+@@ -12,6 +12,7 @@ import {
+   bindPluginToolCallbacks,
+   createPluginToolFactoryResolver,
+ } from "./tool-factory-runtime.js";
++import { setFactoryToolMeta } from "./tool-metadata.js";
+ import type { OpenClawPluginToolContext } from "./tool-types.js";
+ 
+ export function makeVerifiedRequesterTool(
+@@ -111,17 +112,25 @@ export function makePersonalChannelTool(
+   );
+   const [entry] = b.registry.tools;
+   assert(entry && !entry.contextVersion);
+-  const ctx = createPluginToolFactoryContext({
+-    entry,
+-    registry: b.registry,
+-    context,
+-    assertInvocationCurrent: captureGatewayToolCallerAssertion(),
+-  });
+-  const resolver = createPluginToolFactoryResolver((error) => assert.fail(error));
+-  const { resolved } = resolver.resolve(entry, ctx, ["read_example"]);
+-  assert(resolved && !Array.isArray(resolved));
+-  return {
+-    enabled: Boolean(ctx.withPersonalChannelRequester),
+-    tool: bindPluginToolCallbacks(entry, b.registry, resolved, ctx.assertInvocationCurrent),
++  const at = (
++    context: OpenClawPluginToolContext,
++    settledPersonalRead?: Parameters<
++      typeof createPluginToolFactoryContext
++    >[0]["settledPersonalRead"],
++  ) => {
++    const ctx = createPluginToolFactoryContext({
++      entry,
++      registry: b.registry,
++      context,
++      settledPersonalRead,
++      assertInvocationCurrent: captureGatewayToolCallerAssertion(),
++    });
++    const resolver = createPluginToolFactoryResolver((error) => assert.fail(error));
++    const { resolved } = resolver.resolve(entry, ctx, ["read_example"]);
++    assert(resolved && !Array.isArray(resolved));
++    const tool = bindPluginToolCallbacks(entry, b.registry, resolved, ctx.assertInvocationCurrent);
++    setFactoryToolMeta(tool, entry, ctx, { pluginId: entry.pluginId, optional: entry.optional });
++    return { enabled: Boolean(ctx.withPersonalChannelRequester), tool };
+   };
++  return { ...at(context), at };
+ }
+diff --git a/src/plugins/tool-verified-requester.test.ts b/src/plugins/tool-verified-requester.test.ts
+index 544c76e51f5643c85971c387c34470019009008b..dba7f8a35f60f4b3bf1088941d625b5830590310 100644
+--- a/src/plugins/tool-verified-requester.test.ts
++++ b/src/plugins/tool-verified-requester.test.ts
+@@ -1,13 +1,23 @@
+ import assert from "node:assert/strict";
+-import { expect, it, vi } from "vitest";
++import { expect, it, onTestFinished, vi } from "vitest";
++import { resolveMemoryAudienceFromEntry, assertMemoryAudienceCurrent } from "./memory-audience.js";
++import { fakeSessionOwner } from "./memory-audience.test-support.js";
++
++vi.mock("../config/sessions/session-delivery-generation.js", async () => {
++  const { fakeSessionGenerationModule } = await import("./memory-audience.test-support.js");
++  return fakeSessionGenerationModule;
++});
+ import { GATEWAY_OWNER_PROFILE_ID } from "../../packages/gateway-protocol/src/schema/user-profile-constants.js";
+ import { createDeferred } from "../../test/helpers/promise.js";
+ import {
+   createAdmittedRunOperatorAuthority,
+   createOperationalRunInstanceRef,
+ } from "../agents/admitted-run-context.js";
++import { resolveTurnToolSurface } from "../agents/agent-tools.turn-authority.js";
++import { createPersonalReadSettlement } from "../agents/subagents/announce/subagent-settle-personal-read.js";
+ import { withGatewayToolCallerIdentity } from "../agents/tools/gateway-caller-context.js";
+ import type { GatewayToolCallerIdentity } from "../agents/tools/gateway-caller-identity.types.js";
++import { recordCallablePersonalReads } from "../auto-reply/requester-profile.js";
+ import {
+   admitChannelRequester,
+   bindRequesterProfile,
+@@ -15,6 +25,7 @@ import {
+ } from "../auto-reply/requester-profile.js";
+ import type { MsgContext } from "../auto-reply/templating.js";
+ import { createReplyTurnParticipants } from "../sessions/session-controller.tool-authority.js";
++import { callablePersonalReadRegistrations } from "./tool-metadata.js";
+ import {
+   makePersonalChannelTool,
+   makeVerifiedRequesterTool,
+@@ -352,3 +363,224 @@ it("rechecks enrollment through the final result of the original v1 invocation",
+     expect(read).toHaveBeenCalledOnce();
+   });
+ });
++
++it.each(["first", "repeat", "denied"] as const)(
++  "uses the original callable roster for a %s personal read after the parent resumes",
++  async (mode) => {
++    let linked = true;
++    let active = true;
++    const parent = directTurn({
++      isCurrent: () => linked,
++      context: { GroupSpace: "73001", NativeChannelId: "42", OriginatingTo: "channel:42" },
++    });
++    const initial = { ...labelContext(), sessionId: "same-conversation" };
++    const read = vi
++      .fn<(_assert: () => void) => Promise<string>>()
++      .mockResolvedValue("worker-derived fact");
++    const fixture = await withGatewayToolCallerIdentity(parent, async () => {
++      const fixture = makePersonalChannelTool(initial, read);
++      const { callableTools } = resolveTurnToolSurface({
++        turnTools: mode === "denied" ? [] : [fixture.tool],
++        sessionTools: [fixture.tool],
++        ownerOnlyDenied: new Set(),
++      });
++      recordCallablePersonalReads(parent.operationalRunInstance, () =>
++        callablePersonalReadRegistrations(callableTools),
++      );
++      if (mode === "repeat") await fixture.tool.execute("original", {});
++      expect(read).toHaveBeenCalledTimes(mode === "repeat" ? 1 : 0);
++      return fixture;
++    });
++    const receipt = {
++      prepare: async () => ({
++        current: { sources: [], assertCurrent() {} },
++        isCurrent: () => active,
++      }),
++    };
++    const bound = createPersonalReadSettlement(
++      receipt,
++      parent.operationalRunInstance,
++      {
++        sessionKey: initial.sessionKey!,
++        sessionId: initial.sessionId,
++        destination: initial.deliveryContext,
++      },
++      () => {
++        if (!active) throw new Error("Stopped");
++      },
++    );
++    const settled = {
++      ...initial,
++      inputProvenance: {
++        kind: "inter_session",
++        sourceTool: "subagent_settle",
++        sourceSessionKey: "agent:main:subagent:child",
++      } as const,
++    };
++    const caller = {
++      ...parent,
++      requesterOrigin: undefined,
++      operationalRunInstance: createOperationalRunInstanceRef("completion"),
++      receiptAdmissions: [bound],
++    };
++    const assemblyCaller = { ...caller, receiptAdmissions: undefined };
++    const fromCatalog = await withGatewayToolCallerIdentity(assemblyCaller, async () => {
++      expect(fixture.at(settled).enabled).toBe(false);
++      const offered = fixture.at(settled, bound.capturePersonalRead);
++      if (mode !== "denied") {
++        expect(offered.enabled).toBe(true);
++        await expect(offered.tool.execute("without-receipt", {})).rejects.toThrow(
++          "Verified requester unavailable",
++        );
++      }
++      return offered;
++    });
++    if (mode !== "denied") {
++      const otherSource = { ...bound, capturePersonalRead: () => () => {} };
++      await withGatewayToolCallerIdentity(
++        { ...caller, receiptAdmissions: [otherSource] },
++        async () => {
++          await expect(fromCatalog.tool.execute("different-source", {})).rejects.toThrow(
++            "Verified requester unavailable",
++          );
++        },
++      );
++    }
++    await withGatewayToolCallerIdentity(caller, async () => {
++      expect(makePersonalChannelTool(settled, read).enabled).toBe(false);
++      expect(fixture.at({ ...settled, sessionId: "another" }).enabled).toBe(false);
++      expect(
++        fixture.at({
++          ...settled,
++          deliveryContext: { ...initial.deliveryContext, to: "channel:77" },
++        }).enabled,
++      ).toBe(false);
++      expect(
++        fixture.at({
++          ...settled,
++          inputProvenance: { ...settled.inputProvenance, sourceTool: "subagent_announce" },
++        }).enabled,
++      ).toBe(false);
++      expect(fixture.at({ ...settled, deliveryContext: { channel: "telegram" } }).enabled).toBe(
++        false,
++      );
++      const same = fromCatalog;
++      if (mode === "denied") {
++        expect(same.enabled).toBe(false);
++        await expect(same.tool.execute("denied", {})).rejects.toThrow("Label unavailable");
++        expect(read).not.toHaveBeenCalled();
++        return;
++      }
++      expect(same.enabled).toBe(true);
++      await expect(same.tool.execute("second", {})).resolves.toMatchObject({
++        details: "worker-derived fact",
++      });
++      linked = false;
++      await expect(same.tool.execute("unlinked", {})).rejects.toThrow();
++      linked = true;
++      active = false;
++      await expect(same.tool.execute("stopped", {})).rejects.toThrow();
++    });
++    expect(read).toHaveBeenCalledTimes({ first: 1, repeat: 2, denied: 0 }[mode]);
++  },
++);
++
++it("continues a linked owner's first reader lookup in the original provider DM after a worker", async () => {
++  const deliveryContext = {
++    channel: "discord",
++    accountId: origin.accountId,
++    to: "user:" + origin.senderId,
++  };
++  const sessionKey = origin.sessionKey;
++  const sessionId = "b9e3560d-1e0d-4b45-a789-0b40d20f38e1";
++  const entry = { sessionId, updatedAt: 1, chatType: "direct" as const };
++  fakeSessionOwner.rows.set(sessionKey, entry);
++  onTestFinished(() => {
++    fakeSessionOwner.rows.delete(sessionKey);
++  });
++  const audience = await resolveMemoryAudienceFromEntry(
++    {
++      agentId: "main",
++      sessionKey,
++      sessionId,
++      senderIsOwner: true,
++      storePath: "/tmp/fixture-personal-dm/main.sqlite",
++    },
++    entry,
++  );
++  assert(audience.status === "granted");
++  onTestFinished(audience.release);
++  const context = {
++    ...labelContext(deliveryContext.to),
++    sessionId,
++    memoryAudience: audience.audience,
++    assertMemoryAudienceCurrent: () => assertMemoryAudienceCurrent(audience.audience),
++  };
++  const original = directTurn({
++    context: { ChatType: "direct", NativeChannelId: "42", OriginatingTo: deliveryContext.to },
++  });
++  const read = vi.fn(async () => "worker supplied this merchant name");
++  const fixture = await withGatewayToolCallerIdentity(original, async () => {
++    const tool = makePersonalChannelTool(context, read);
++    expect(tool.enabled).toBe(true);
++    expect(tool.at({ ...context, memoryAudience: undefined }).enabled).toBe(false);
++    expect(
++      tool.at({ ...context, deliveryContext: { ...deliveryContext, to: "user:different" } })
++        .enabled,
++    ).toBe(false);
++    const legacy = makeVerifiedRequesterTool(subject, read, true, undefined, {
++      to: "user:another",
++      nativeChannelId: "42",
++    });
++    await expect(legacy.tool.execute("legacy-redirect", {})).rejects.toThrow(
++      "Verified requester unavailable",
++    );
++    recordCallablePersonalReads(original.operationalRunInstance, () =>
++      callablePersonalReadRegistrations([tool.tool]),
++    );
++    return tool;
++  });
++  expect(read).not.toHaveBeenCalled();
++  const receipt = createPersonalReadSettlement(
++    {
++      prepare: async () => ({
++        current: { sources: [], assertCurrent() {} },
++        isCurrent: () => true,
++      }),
++    },
++    original.operationalRunInstance,
++    { sessionKey, sessionId, destination: deliveryContext },
++    () => {},
++  );
++  // The settling parent has no direct conversation audience of its own.
++  const returned = {
++    ...context,
++    memoryAudience: undefined,
++    assertMemoryAudienceCurrent: undefined,
++    inputProvenance: { kind: "inter_session", sourceTool: "subagent_settle" } as const,
++  };
++  await withGatewayToolCallerIdentity(
++    {
++      ...original,
++      requesterOrigin: undefined,
++      operationalRunInstance: createOperationalRunInstanceRef("private-dm-return"),
++      receiptAdmissions: [receipt],
++    },
++    async () => {
++      expect(
++        fixture.at({ ...returned, deliveryContext: { ...deliveryContext, to: "channel:company" } })
++          .enabled,
++      ).toBe(false);
++      expect(
++        fixture.at({ ...returned, deliveryContext: { ...deliveryContext, to: "user:different" } })
++          .enabled,
++      ).toBe(false);
++      const resumed = fixture.at(returned);
++      expect(resumed.enabled).toBe(true);
++      await expect(resumed.tool.execute("worker-first", {})).resolves.toMatchObject({
++        details: "worker supplied this merchant name",
++      });
++    },
++  );
++  expect(read).toHaveBeenCalledOnce();
++});
+diff --git a/src/plugins/tool-verified-requester.ts b/src/plugins/tool-verified-requester.ts
+index 95675020930588b1deac2b1b9f798a52bff004dc..262029c6d67f68ce8c2f551364bd64fa17b11995 100644
+--- a/src/plugins/tool-verified-requester.ts
++++ b/src/plugins/tool-verified-requester.ts
+@@ -5,6 +5,10 @@ import {
+   getGatewayToolCallerIdentity,
+   resolveGatewayPersonalToolParticipant,
+ } from "../agents/tools/gateway-caller-context.js";
++import type {
++  GatewayToolCallerReceiptAdmission,
++  SettledPersonalRead,
++} from "../agents/tools/gateway-caller-receipt.types.js";
+ import {
+   readAdmittedChannelRequester,
+   type DashboardRequesterSource,
+@@ -84,6 +88,9 @@ function matchingRequester(
+         (context.agentAccountId !== undefined &&
+           context.agentAccountId !== (link.accountId ?? DEFAULT_ACCOUNT_ID)) ||
+         (context.requesterSenderId !== undefined && context.requesterSenderId !== link.senderId)) ||
++    (link.deliverySpace?.kind === "direct" &&
++      context.deliveryContext?.to !== undefined &&
++      !matchesOriginalSpaceRoute(context, link.deliverySpace)) ||
+     (origin.operatorProfileId !== undefined && origin.operatorProfileId !== expectedProfileId) ||
+     (origin.delegatedCreatorProfileId !== undefined &&
+       origin.delegatedCreatorProfileId !== expectedProfileId) ||
+@@ -101,14 +108,77 @@ function matchesOriginalSpaceRoute(
+ ) {
+   return (
+     space !== undefined &&
+-    context.nativeChannelId === space.nativeChannelId &&
++    (space.kind === "direct" || context.nativeChannelId === space.nativeChannelId) &&
+     channelRouteTargetsMatchExact({ left: context.deliveryContext, right: space.route })
+   );
+ }
+ 
++/** Both direct and settled reads use the factory, execution, and final-result lifetime. */
++async function runRequesterRead<T>(
++  owner: () => void,
++  expectedProfileId: string,
++  run: NonNullable<ReturnType<typeof getGatewayToolCallerIdentity>>["operationalRunInstance"],
++  check: () => void,
++  read: (assertCurrent: () => void) => Promise<T>,
++) {
++  const invocation = invocations.getStore();
++  const caller = getGatewayToolCallerIdentity();
++  const assertCaller = captureGatewayToolCallerAssertion();
++  if (
++    !invocation?.active ||
++    invocation.owner !== owner ||
++    !run ||
++    caller?.operationalRunInstance !== run ||
++    !assertCaller
++  )
++    return unavailable();
++  const assertSubject = () => {
++    if (
++      !invocation.active ||
++      invocations.getStore() !== invocation ||
++      getGatewayToolCallerIdentity() !== caller
++    )
++      unavailable();
++    try {
++      owner();
++      assertCaller();
++      const participant = resolveGatewayPersonalToolParticipant(undefined, {
++        requireSingleParticipant: true,
++      });
++      if (participant && participant.profileId !== expectedProfileId) unavailable();
++      check();
++    } catch {
++      unavailable();
++    }
++  };
++  let reading = true;
++  const assertCurrent = () => {
++    if (!reading) unavailable();
++    assertSubject();
++  };
++  try {
++    assertCurrent();
++    invocation.checks.push(assertSubject);
++    const result = await read(assertCurrent);
++    assertCurrent();
++    return result;
++  } finally {
++    reading = false;
++  }
++}
++
++function currentSettlementRead() {
++  const sources = getGatewayToolCallerIdentity()?.receiptAdmissions?.filter(
++    (item) => item.capturePersonalRead,
++  );
++  return sources?.length === 1 ? sources[0]?.capturePersonalRead : undefined;
++}
++
+ export function createPersonalChannelRequesterCheck(
+   context: OpenClawPluginToolContext,
+   owner: () => void,
++  registration: object,
++  settledPersonalRead?: GatewayToolCallerReceiptAdmission["capturePersonalRead"],
+ ): OpenClawPluginToolContext["withPersonalChannelRequester"] {
+   const currentEnrollment = () => {
+     const cfg = context.getRuntimeConfig
+@@ -122,122 +192,122 @@ export function createPersonalChannelRequesterCheck(
+   if (!enrolled) {
+     return undefined;
+   }
+-  const link = matchingRequester(context, getGatewayToolCallerIdentity(), enrolled.profileId);
+-  const space = link?.deliverySpace;
+-  if (
+-    !link ||
+-    (link.source.kind === "channel" &&
+-      (!space ||
+-        link.channel !== enrolled.channel ||
+-        space.id !== enrolled.guildId ||
+-        !matchesOriginalSpaceRoute(context, space)))
+-  ) {
+-    return undefined;
+-  }
+-  if (link.source.kind === "dashboard") {
++  const { profileId, channel, guildId } = enrolled;
++  const assertEnrollment = () => {
++    const current = currentEnrollment();
++    if (
++      current?.profileId !== profileId ||
++      current.channel !== channel ||
++      current.guildId !== guildId
++    )
++      unavailable();
++  };
++  const caller = getGatewayToolCallerIdentity();
++  const link = matchingRequester(context, caller, enrolled.profileId);
++  if (!link) {
++    if (
++      !caller?.operationalRunInstance ||
++      caller.agentId !== context.agentId ||
++      caller.sessionKey !== context.sessionKey ||
++      caller.personalToolUser !== undefined ||
++      context.inputProvenance?.kind !== "inter_session" ||
++      context.inputProvenance.sourceTool !== "subagent_settle"
++    )
++      return undefined;
++    // The provider prepares its catalog before the executor gets its receipt-bound caller.
++    const capture = settledPersonalRead ?? currentSettlementRead();
++    if (!capture) return undefined;
++    const request: SettledPersonalRead = {
++      registration,
++      profileId,
++      channel,
++      guildId,
++      sessionKey: context.sessionKey,
++      sessionId: context.sessionId,
++      destination: context.deliveryContext,
++    };
+     try {
+-      if (!link.source.isPrivate()) return undefined;
++      const check = capture(request);
++      return (
++        check &&
++        ((read) =>
++          runRequesterRead(
++            owner,
++            profileId,
++            caller.operationalRunInstance,
++            () => {
++              if (currentSettlementRead() !== capture) unavailable();
++              assertEnrollment();
++              check();
++            },
++            read,
++          ))
++      );
+     } catch {
+       return undefined;
+     }
+   }
+-  const { profileId, channel, guildId } = enrolled;
+-  const verified = createVerifiedRequesterCheck(context, owner);
+-  return (read) =>
+-    verified(profileId, async (assertRequester, sourceSpaceId) => {
+-      if (link.source.kind === "channel" && sourceSpaceId !== guildId) {
+-        unavailable();
+-      }
+-      const assertEnrollment = () => {
+-        const current = currentEnrollment();
++  const space = link.deliverySpace;
++  const direct = space?.kind === "direct";
++  const assertPersonalScope = () => {
++    assertEnrollment();
++    if (link.source.kind === "dashboard") {
++      if (!link.source.isPrivate()) unavailable();
++    } else {
++      if (!space || !matchesOriginalSpaceRoute(context, space)) unavailable();
++      if (direct) {
++        // The host resolves the original named owner's direct session even without a memory plugin.
+         if (
+-          !current ||
+-          current.profileId !== profileId ||
+-          current.channel !== channel ||
+-          current.guildId !== guildId
+-        ) {
++          context.memoryAudience?.kind !== "owner-private" ||
++          context.memoryAudience.agentId !== context.agentId ||
++          !context.assertMemoryAudienceCurrent
++        )
+           unavailable();
+-        }
+-      };
+-      // The same final-effect gate checks enrollment again if a plugin awaits after its read.
+-      invocations.getStore()?.checks.push(assertEnrollment);
+-      const assertCurrent = () => {
+-        assertRequester();
+-        assertEnrollment();
+-      };
+-      assertCurrent();
+-      const result = await read(assertCurrent);
+-      assertCurrent();
+-      return result;
++        context.assertMemoryAudienceCurrent();
++      } else if (link.channel !== channel || space.id !== guildId) unavailable();
++    }
++  };
++  try {
++    assertPersonalScope();
++  } catch {
++    return undefined;
++  }
++  const verified = createVerifiedRequesterCheck(context, owner, assertPersonalScope);
++  return (read) =>
++    verified(profileId, (assertCurrent, sourceSpaceId) => {
++      if (space?.kind === "space" && sourceSpaceId !== guildId) unavailable();
++      return read(assertCurrent);
+     });
+ }
+ 
+ export function createVerifiedRequesterCheck(
+   context: OpenClawPluginToolContext,
+   owner: () => void,
++  assertScope?: () => void,
+ ): NonNullable<OpenClawPluginToolContext<2>["withVerifiedRequester"]> {
+   const assemblyRun = getGatewayToolCallerIdentity()?.operationalRunInstance;
+   return async (expectedProfileId, read) => {
+-    const invocation = invocations.getStore();
+     const caller = getGatewayToolCallerIdentity();
+-    if (
+-      !invocation?.active ||
+-      invocation.owner !== owner ||
+-      !assemblyRun ||
+-      caller?.operationalRunInstance !== assemblyRun
+-    ) {
+-      return unavailable();
+-    }
+     const link = matchingRequester(context, caller, expectedProfileId);
+-    if (!link) {
+-      return unavailable();
+-    }
+-    const assertCaller = captureGatewayToolCallerAssertion();
++    if (!link) return unavailable();
+     const space = link.deliverySpace;
+     const matchesSpaceRoute = () => matchesOriginalSpaceRoute(context, space);
+     const sourceSpaceId = matchesSpaceRoute() ? space?.id : undefined;
+-    let reading = true;
+-    const assertSubject = (): void => {
+-      if (!invocation.active || invocations.getStore() !== invocation) {
+-        unavailable();
+-      }
+-      try {
+-        owner();
++    return runRequesterRead(
++      owner,
++      expectedProfileId,
++      assemblyRun,
++      () => {
++        assertScope?.();
+         link.assertCurrent();
+         if (
+-          getGatewayToolCallerIdentity() !== caller ||
+-          !assertCaller ||
+           (link.source.kind === "dashboard" &&
+             (!matchesDashboardDestination(context, link.source) || !link.source.isPrivate())) ||
+           (sourceSpaceId !== undefined && !matchesSpaceRoute())
+-        ) {
+-          unavailable();
+-        }
+-        assertCaller();
+-        const person = resolveGatewayPersonalToolParticipant(undefined, {
+-          requireSingleParticipant: true,
+-        });
+-        if (person && person.profileId !== expectedProfileId) {
++        )
+           unavailable();
+-        }
+-      } catch {
+-        unavailable();
+-      }
+-    };
+-    const assertCurrent = (): void => {
+-      if (!reading) {
+-        unavailable();
+-      }
+-      assertSubject();
+-    };
+-    try {
+-      assertCurrent();
+-      invocation.checks.push(assertSubject);
+-      const result = await read(assertCurrent, sourceSpaceId);
+-      assertCurrent();
+-      return result;
+-    } finally {
+-      reading = false;
+-    }
++      },
++      (assertCurrent) => read(assertCurrent, sourceSpaceId),
++    );
+   };
+ }
+diff --git a/src/plugins/tools.ts b/src/plugins/tools.ts
+index ddc479e662005467c9d6f04d663ae80a0485fd79..1d1dc6e1091e14caa32be2acf862e87459f0537b 100644
+--- a/src/plugins/tools.ts
++++ b/src/plugins/tools.ts
+@@ -38,10 +38,7 @@ import {
+   type PluginRuntimeLoadContext,
+ } from "./runtime/load-context.js";
+ import { resolvePluginRuntimeLoadContext } from "./runtime/load-context.resolve.js";
+-import {
+-  createPluginToolFactoryContext,
+-  type PluginToolOwnerContinuation,
+-} from "./tool-factory-context.js";
++import { createPluginToolFactoryContext } from "./tool-factory-context.js";
+ import {
+   bindPluginToolCallbacks,
+   createPluginToolFactoryResolver,
+@@ -52,7 +49,7 @@ import {
+   inspectionToolOwners,
+   samePluginToolSource,
+ } from "./tool-inspection-state.js";
+-import { setPluginToolMeta } from "./tool-metadata.js";
++import { setFactoryToolMeta } from "./tool-metadata.js";
+ import type { OpenClawPluginToolContext } from "./types.js";
+ 
+ function normalizeDenylist(list?: string[]) {
+@@ -194,14 +191,14 @@ export function ensureStandalonePluginToolRegistryLoaded(params: {
+   return loadPluginRegistryHandle(loadState.loadOptions);
+ }
+ 
+-type PluginToolResolutionParams = {
+-  context: OpenClawPluginToolContext;
+-  /** Host-owned turn fence for factories and retained tool callbacks. */
+-  assertInvocationCurrent?: () => void;
+-  ownerContinuation?: PluginToolOwnerContinuation;
+-  bindExecutionCapabilities?: Parameters<
+-    typeof createPluginToolFactoryContext
+-  >[0]["bindExecutionCapabilities"];
++type PluginToolResolutionParams = Pick<
++  Parameters<typeof createPluginToolFactoryContext>[0],
++  | "context"
++  | "assertInvocationCurrent"
++  | "settledPersonalRead"
++  | "ownerContinuation"
++  | "bindExecutionCapabilities"
++> & {
+   existingToolNames?: Set<string>;
+   clientCaps?: string[];
+   toolAllowlist?: string[];
+@@ -589,6 +586,7 @@ function* resolvePluginToolsFromRegistry(
+         registry: owner.registry,
+         context: params.context,
+         assertInvocationCurrent: params.assertInvocationCurrent,
++        settledPersonalRead: params.settledPersonalRead,
+         ownerContinuation: params.ownerContinuation,
+         bindExecutionCapabilities: params.bindExecutionCapabilities,
+       });
+@@ -724,7 +722,7 @@ function* resolvePluginToolsFromRegistry(
+         existingNormalized.add(normalizedToolName);
+         pluginToolOwnersByName.set(normalizedToolName, entry.pluginId);
+         const metadata = manifestPlugin?.toolMetadata?.[name];
+-        setPluginToolMeta(tool, {
++        setFactoryToolMeta(tool, entry, factoryContext, {
+           pluginId: entry.pluginId,
+           ...(manifestPlugin?.kind ? { kind: manifestPlugin.kind } : {}),
+           optional: entry.optional || metadata?.optional === true,

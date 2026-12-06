@@ -1,0 +1,258 @@
+diff --git a/src/infra/sqlite-child-shutdown.ts b/src/infra/sqlite-child-shutdown.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f8df1f920f615516e35c4513951140f709549aa
+--- /dev/null
++++ b/src/infra/sqlite-child-shutdown.ts
+@@ -0,0 +1,46 @@
++import type { ChildProcess } from "node:child_process";
++import { toStringifiedError } from "@openclaw/normalization-core/error-coercion";
++
++/** A signal refusal can synchronously emit a child error, before kill() returns. */
++export function createSqliteChildShutdown(
++  child: ChildProcess,
++  message: Parameters<ChildProcess["send"]>[0],
++  onError: (error: Error) => void,
++) {
++  let closeRequested = false;
++  let killRequested = false;
++  function close() {
++    if (closeRequested) {
++      return;
++    }
++    closeRequested = true;
++    try {
++      child.send(message, (error) => {
++        if (error) {
++          onError(error);
++        }
++      });
++    } catch (error) {
++      onError(toStringifiedError(error));
++    }
++  }
++  return {
++    close,
++    force() {
++      if (killRequested) {
++        return;
++      }
++      killRequested = true;
++      try {
++        if (child.kill("SIGKILL")) {
++          return;
++        }
++      } catch (error) {
++        onError(toStringifiedError(error));
++      }
++      if (child.connected) {
++        close();
++      }
++    },
++  };
++}
+diff --git a/src/infra/sqlite-integrity-worker.test.ts b/src/infra/sqlite-integrity-worker.test.ts
+index 9248651168f21ba4379f12fef0d454b2b8018a36..ca6d169a1861eefd230c7060ff99cadd7d35e35e 100644
+--- a/src/infra/sqlite-integrity-worker.test.ts
++++ b/src/infra/sqlite-integrity-worker.test.ts
+@@ -263,6 +263,33 @@ describe("SQLite integrity child", () => {
+       vi.useRealTimers();
+     }
+   });
++  it("asks a connected integrity child to close when its forced signal is refused", async () => {
++    const { source } = fixture("refused-signal", "CREATE TABLE records(value INTEGER)");
++    const worker = createIntegrityChild();
++    Object.assign(worker, { connected: true });
++    vi.mocked(fork).mockReturnValueOnce(worker);
++    const refusal = Object.assign(new Error("signal refused"), { code: "EPERM" });
++    const original = new Error("integrity child failed");
++    const kill = vi.spyOn(worker, "kill").mockImplementation(() => {
++      if (kill.mock.calls.length === 1) {
++        worker.emit("error", refusal);
++      }
++      return false;
++    });
++    const check = inScope(() => inspect(source));
++    const observed = check.catch((error: unknown) => error);
++    try {
++      await vi.waitFor(() => expect(worker.send).toHaveBeenCalledOnce());
++      worker.emit("error", original);
++      expect(kill.mock.calls).toEqual([["SIGKILL"]]);
++      expect(worker.send).toHaveBeenLastCalledWith({ type: "close" }, expect.any(Function));
++    } finally {
++      worker.emit("close", 0, null);
++      await observed;
++    }
++    expect(await observed).toBe(original);
++  });
++
+   it("closes the native reader after reporting structural damage", async () => {
+     let fragmentCountOffset = 0;
+     const { source } = fixture(
+diff --git a/src/infra/sqlite-integrity-worker.ts b/src/infra/sqlite-integrity-worker.ts
+index d78b220c080214c3284175638b82c9751ed0b12c..b1eadc0d4ac605d3a4405194cf7efaf75d01e471 100644
+--- a/src/infra/sqlite-integrity-worker.ts
++++ b/src/infra/sqlite-integrity-worker.ts
+@@ -11,6 +11,7 @@ import { restoreNativeErrorResponse } from "./native-error-response.js";
+ import { resolveRuntimeProcessEntrypointUrl } from "./runtime-process-url.js";
+ import { resolveRuntimeWorkerArgv } from "./runtime-worker-url.js";
+ import { readSqliteBusyTimeout } from "./sqlite-busy-timeout.js";
++import { createSqliteChildShutdown } from "./sqlite-child-shutdown.js";
+ import { recordSqliteDatabaseIntegrity } from "./sqlite-database-admission.js";
+ import {
+   readSqliteIntegrityFileIdentity,
+@@ -68,6 +69,7 @@ type IntegrityProcess = {
+   closed: Promise<void>;
+   retired: boolean;
+   closeBudgetMs: number;
++  shutdown: ReturnType<typeof createSqliteChildShutdown>;
+   failure?: Error;
+   runtimeFailure?: Error;
+ };
+@@ -141,14 +143,10 @@ async function closeIntegrityProcess(worker: IntegrityProcess): Promise<void> {
+     worker.retired = true;
+     if (worker.child.connected) {
+       // Child-initiated disconnect preserves the parent's close event on Node 26.
+-      worker.child.send({ type: "close" }, (error) => {
+-        if (error) {
+-          worker.child.kill("SIGKILL");
+-        }
+-      });
++      worker.shutdown.close();
+     }
+   }
+-  const timeout = setTimeout(() => worker.child.kill("SIGKILL"), worker.closeBudgetMs);
++  const timeout = setTimeout(worker.shutdown.force, worker.closeBudgetMs);
+   timeout.unref();
+   try {
+     await worker.closed;
+@@ -265,6 +263,7 @@ export function assertSqliteIntegrityInWorker(
+       const { promise: closed, resolve: onClosed } = createDeferredCore();
+       active = {
+         child,
++        shutdown: createSqliteChildShutdown(child, { type: "close" }, onChildError),
+         closed: closed.then(async () => {
+           launched.runtimeFailure = await runtimeFailure().catch(toStringifiedError);
+         }),
+@@ -272,11 +271,12 @@ export function assertSqliteIntegrityInWorker(
+         closeBudgetMs: timeoutMs,
+       };
+       const launched = active;
+-      child.on("error", (error) => {
+-        launched.failure = toStringifiedError(error);
++      function onChildError(error: Error) {
++        launched.failure ??= error;
+         launched.retired = true;
+-        child.kill("SIGKILL");
+-      });
++        launched.shutdown.force();
++      }
++      child.on("error", onChildError);
+       child.once("close", () => {
+         launched.retired = true;
+         onClosed();
+@@ -312,7 +312,7 @@ export function assertSqliteIntegrityInWorker(
+       };
+       const kill = () => {
+         reader.retired = true;
+-        worker.kill("SIGKILL");
++        reader.shutdown.force();
+       };
+       const onAbort = () => {
+         failure = toStringifiedError(signal.reason);
+diff --git a/src/infra/sqlite-readonly-worker-session.test.ts b/src/infra/sqlite-readonly-worker-session.test.ts
+index 93aefd14792a741a4663c44f74282960a4ebb1a0..f41ea6442505e95dc2c5beefb59a310dabe81d09 100644
+--- a/src/infra/sqlite-readonly-worker-session.test.ts
++++ b/src/infra/sqlite-readonly-worker-session.test.ts
+@@ -24,6 +24,7 @@ import { createSqliteWorkerTransferOwner } from "./sqlite-worker-transfer.js";
+ 
+ type Send = (message: unknown, callback: (error: Error | null) => void) => boolean;
+ class MockChild extends EventEmitter {
++  connected = true;
+   ref = vi.fn();
+   unref = vi.fn();
+   stdout = new EventEmitter();
+@@ -146,6 +147,38 @@ it.each([
+   },
+ );
+ 
++it("holds close after a synchronous signal refusal without repeating the force or IPC request", async () => {
++  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++  try {
++    const { child, session } = createSession();
++    const refusal = Object.assign(new Error("signal refused"), { code: "EPERM" });
++    child.emit("spawn");
++    child.kill.mockImplementation(() => {
++      // One synchronous event exercises the real reentry without overflowing the test runner.
++      if (child.kill.mock.calls.length === 1) {
++        child.emit("error", refusal);
++      }
++      return false;
++    });
++    const read = session.run("/fixture/source.sqlite", { mode: "staging-create" });
++    const observed = read.catch((error: unknown) => error);
++    const closing = session.close();
++    const closeState = observeSettlement(closing);
++    const readState = observeSettlement(read);
++    expect(child.kill).not.toHaveBeenCalled();
++    vi.advanceTimersByTime(60_000);
++    expect(child.kill.mock.calls).toEqual([["SIGKILL"]]);
++    expect(child.send.mock.calls.filter(([message]) => message === "close")).toHaveLength(1);
++    await nextTurn();
++    expect([readState.settled, closeState.settled]).toEqual([false, false]);
++    child.emit("close", 0, null);
++    await closing;
++    expect(await observed).toBe(refusal);
++  } finally {
++    vi.useRealTimers();
++  }
++});
++
+ it("does not mark a runnable runtime unavailable after an ordinary worker abort", async () => {
+   const { session, child } = createSession();
+   const result = session.run("/fixture/snapshot", { mode: "staging-create" });
+diff --git a/src/infra/sqlite-readonly-worker-session.ts b/src/infra/sqlite-readonly-worker-session.ts
+index 6ff954cbce896afd804568cac63cb34f69048b47..1d111d1ac43b30719ed34dd3c757a5246ab19b1a 100644
+--- a/src/infra/sqlite-readonly-worker-session.ts
++++ b/src/infra/sqlite-readonly-worker-session.ts
+@@ -14,6 +14,7 @@ import {
+   prepareChildRuntimeFailure,
+ } from "./child-runtime-viability.js";
+ import { tryProcessCwd } from "./safe-cwd.js";
++import { createSqliteChildShutdown } from "./sqlite-child-shutdown.js";
+ import { captureSqliteAuthSchema } from "./sqlite-readonly-auth-schema.js";
+ import {
+   createSqliteAuthTransferReceiver,
+@@ -143,14 +144,15 @@ export function createSqliteReadOnlyWorkerSession(
+     }
+     authReaderResources.clear();
+   });
+-  const retire = (error?: unknown) => {
++  const shutdown = createSqliteChildShutdown(child, "close", retire);
++  function retire(error?: unknown) {
+     setIdle(false);
+     retired = true;
+     if (pending && error !== undefined) {
+       pending.failure ??= error;
+     }
+-    child.kill("SIGKILL");
+-  };
++    shutdown.force();
++  }
+   const sendMessage = (message: Parameters<ChildProcess["send"]>[0]) =>
+     child.send(message, (error) => {
+       if (error) {
+@@ -430,12 +432,8 @@ export function createSqliteReadOnlyWorkerSession(
+       // An idle child may flush Node's compile cache before exiting. Retain the
+       // inspection budget as a ceiling if shutdown does not finish normally.
+       const timer = setTimeout(() => retire(), host.closeTimeoutMs);
+-      try {
+-        // Child-owned disconnect preserves Node's process-and-pipes close event.
+-        sendMessage("close");
+-      } catch (error) {
+-        retire(error);
+-      }
++      // Child-owned disconnect preserves Node's process-and-pipes close event.
++      shutdown.close();
+       try {
+         await closed;
+       } finally {

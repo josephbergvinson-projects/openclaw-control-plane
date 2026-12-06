@@ -1,0 +1,1034 @@
+diff --git a/extensions/discord/src/draft-stream.ts b/extensions/discord/src/draft-stream.ts
+index 45c8140fde6cea0075428b5f8d7b6fd7a8cb3790..ddd0654575ed062527d2535253800e90df976bcd 100644
+--- a/extensions/discord/src/draft-stream.ts
++++ b/extensions/discord/src/draft-stream.ts
+@@ -4,6 +4,7 @@ import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+ import { deleteChannelMessage, editChannelMessage } from "./internal/api.messages.js";
+ import { withDiscordRequestAuthority } from "./internal/request-authority.js";
+ import type { RequestClient } from "./internal/rest.js";
++import type { DiscordQueuedProgressReceipt } from "./queued-progress-receipt.js";
+ import { createDiscordRetryRunner } from "./retry.js";
+ import { resolveDiscordMessageFlags } from "./send.shared.js";
+ 
+@@ -13,11 +14,18 @@ const DEFAULT_THROTTLE_MS = 1200;
+ const DISCORD_PREVIEW_ALLOWED_MENTIONS = { parse: [] };
+ 
+ type DiscordDraftMessage = { channelId: string; messageId: string };
+-type DiscordDraftUpdate = { text: string; complete: boolean; assertCurrent?: () => void };
++type DiscordDraftUpdate = {
++  text: string;
++  complete: boolean;
++  queued?: boolean;
++  assertCurrent?: () => void;
++};
+ 
+ export function createDiscordDraftStream(params: {
+   rest: RequestClient;
+   channelId: string;
++  queuedReceipt?: DiscordQueuedProgressReceipt;
++  assertCurrent?: () => void;
+   maxChars?: number;
+   replyToMessageId?: string | (() => string | undefined);
+   throttleMs?: number;
+@@ -38,12 +46,15 @@ export function createDiscordDraftStream(params: {
+   const flags = resolveDiscordMessageFlags({ suppressEmbeds: params.suppressEmbeds });
+ 
+   const streamState = { stopped: false, final: false };
++  let lookupQueuedReceipt = true;
+   let streamMessage: DiscordDraftMessage | undefined;
+   let textReceipt = { text: "" };
+ 
+   const sendOrEditStreamMessage = async ({
+     text,
+     complete,
++    queued,
++    assertCurrent,
+   }: DiscordDraftUpdate): Promise<boolean> => {
+     const receipt = textReceipt;
+     const targetChannelId = channelId;
+@@ -74,6 +85,43 @@ export function createDiscordDraftStream(params: {
+         allowed_mentions: DISCORD_PREVIEW_ALLOWED_MENTIONS,
+         ...(flags ? { flags } : {}),
+       };
++      if (
++        !streamMessage &&
++        lookupQueuedReceipt &&
++        params.queuedReceipt?.channelId === targetChannelId
++      ) {
++        let id: string | undefined | null;
++        try {
++          const assertReceiptCurrent = () => {
++            params.assertCurrent?.();
++            assertCurrent?.();
++          };
++          const owner = params.queuedReceipt;
++          id = await withDiscordRequestAuthority(assertReceiptCurrent, () =>
++            owner.resolve(queued === true, assertReceiptCurrent),
++          );
++        } catch (error) {
++          // An unconfirmed POST may already exist. Later progress can recover it, including after restart.
++          params.warn?.(`discord queue receipt unavailable: ${formatErrorMessage(error)}`);
++          return false;
++        }
++        if (id === null) {
++          // An old or ambiguous card cannot safely be replaced by a fresh draft.
++          // Silence this preview only; the independent final keeps its ordinary delivery.
++          streamState.stopped = true;
++          params.warn?.("discord queued progress stopped: unable to confirm the original receipt");
++          return false;
++        }
++        lookupQueuedReceipt = false;
++        if (id) {
++          streamMessage = { channelId: targetChannelId, messageId: id };
++          if (queued) {
++            // A replay may recover a card with newer commentary already on it.
++            receipt.text = trimmed;
++            return true;
++          }
++        }
++      }
+       if (streamMessage !== undefined) {
+         await editChannelMessage(rest, streamMessage.channelId, streamMessage.messageId, {
+           body,
+@@ -81,6 +129,9 @@ export function createDiscordDraftStream(params: {
+         receipt.text = trimmed;
+         return true;
+       }
++      if (queued) {
++        return false;
++      }
+       const replyToMessageId = (
+         typeof params.replyToMessageId === "function"
+           ? params.replyToMessageId()
+@@ -143,10 +194,14 @@ export function createDiscordDraftStream(params: {
+     warnPrefix: "discord stream preview cleanup failed",
+   });
+   const { loop, update: updateDraft, stop, discardPending, seal } = lifecycle;
+-  const update = (text: string, options?: { complete?: boolean; assertCurrent?: () => void }) =>
++  const update = (
++    text: string,
++    options?: { complete?: boolean; queued?: boolean; assertCurrent?: () => void },
++  ) =>
+     updateDraft({
+       text,
+       complete: options?.complete === true,
++      queued: options?.queued,
+       assertCurrent: options?.assertCurrent,
+     });
+ 
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
+index 4e0910d4691ff7264dd8b4ca16a1cdf0fe7e0df0..350feb37a1fec49debca1da65e637d7bc14953b6 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
+@@ -9,6 +9,7 @@ import {
+ import { describe, expect, it, onTestFinished, vi } from "vitest";
+ import { RequestClient } from "../internal/discord.js";
+ import { withDiscordRequestAuthority } from "../internal/request-authority.js";
++import { createQueuedProgressReceipt } from "../queued-progress-receipt.js";
+ import { createDiscordDraftPreviewController } from "./message-handler.draft-preview.js";
+ import { createDiscordBeforePayloadDelivery } from "./message-handler.process-reply-runtime.js";
+ 
+@@ -19,6 +20,7 @@ type RetainedDraft = Parameters<NonNullable<ReplyDispatchRuntimeInfo["adoptProgr
+ 
+ function createContinuationHarness(options?: {
+   realTimers?: boolean;
++  withQueuedReceipt?: boolean;
+   missingId?: boolean;
+   queueRequests?: boolean;
+   mode?: "partial" | "block" | "progress";
+@@ -74,7 +76,25 @@ function createContinuationHarness(options?: {
+       return Response.json(options?.missingId ? {} : { id: messageId });
+     },
+   });
++  let receipt: { startedAt: number; messageId?: string } | undefined;
++  const queuedReceipt = options?.withQueuedReceipt
++    ? createQueuedProgressReceipt(
++        { accountId: "default", channelId: "c1", botId: "bot", sourceId: "10001" },
++        rest,
++        () => ({
++          observe: async () => ({ value: receipt, comparison: JSON.stringify(receipt ?? null) }),
++          compareAndApply: async (_key, _comparison, intent) => {
++            if (intent.action !== "set") {
++              throw new Error("Unexpected receipt operation");
++            }
++            receipt = intent.value;
++            return { status: "applied" };
++          },
++        }),
++      )
++    : undefined;
+   const controller = createDiscordDraftPreviewController({
++    queuedReceipt,
+     cfg: {},
+     discordConfig: options?.discordConfig ?? {
+       streaming: {
+@@ -228,6 +248,61 @@ function pushTool(
+ }
+ 
+ describe("Discord draft preview REST lifecycle", () => {
++  it("keeps the queued Discord acknowledgment editable across dispatch closeout", async () => {
++    const { controller, visible, requests, rest } = createContinuationHarness({
++      withQueuedReceipt: true,
++      discordConfig: {
++        streaming: {
++          mode: "progress",
++          progress: { label: false, commentary: true, toolProgress: false },
++        },
++      },
++    });
++    const assertCurrent = vi.fn();
++    await controller.showQueuedReceipt(assertCurrent);
++    expectCard(visible, ["queued"]);
++    expect(assertCurrent).toHaveBeenCalled();
++    await controller.showQueuedReceipt(assertCurrent);
++    await controller.cleanup();
++    expect([...visible.keys()]).toEqual(["1"]);
++    controller.handleQueuedFollowupAdmitted();
++    controller.handleAssistantMessageBoundary();
++    await controller.pushItemEvent({
++      kind: "preamble",
++      phase: "end",
++      itemId: "update",
++      progressText: "I located the requested file.",
++    });
++    await advancePreview(controller);
++    expectCard(visible, ["I located the requested file."], ["queued"]);
++    await controller.lifecycle.deliver({
++      kind: "final",
++      payload: { text: "The requested file is ready." },
++      deliverNormally: async (payload) => {
++        const sent = await rest.post(Routes.channelMessages("c1"), {
++          body: { content: payload.text },
++        });
++        return { visibleReplySent: Boolean(sent) };
++      },
++    });
++    await controller.cleanup({ queuedFollowupSettled: true });
++    expect(visible.get("2")).toBe("The requested file is ready.");
++    expect(requests).toEqual(["POST", "PATCH", "POST"]);
++  });
++
++  it("keeps ambient, revoked and already-started followups from publishing a queue receipt", async () => {
++    const ambient = createContinuationHarness({ isRoomEvent: true });
++    await ambient.controller.showQueuedReceipt(() => {});
++    expect(ambient.visible.size).toBe(0);
++    const held = createContinuationHarness({ withQueuedReceipt: true });
++    await expect(held.controller.showQueuedReceipt(assertAuthority("stopped"))).rejects.toThrow(
++      "stopped",
++    );
++    held.controller.handleQueuedFollowupAdmitted();
++    await held.controller.showQueuedReceipt(() => {});
++    expect(held.visible.size).toBe(0);
++  });
++
+   it("refuses a resumed checkpoint revoked while its PATCH waits for admission", async () => {
+     const harness = createContinuationHarness();
+     await stageDelegation(harness.controller);
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.ts b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+index 832967704063cb8d8d06dd4f1e14df2507374ea7..0d49d8080d78d2e047d21b036d10fb3b6e3deb0f 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+@@ -28,6 +28,10 @@ import {
+   withDiscordRequestAuthority,
+ } from "../internal/request-authority.js";
+ import { DISCORD_TEXT_CHUNK_LIMIT } from "../outbound-payload.js";
++import {
++  queuedDiscordText,
++  type DiscordQueuedProgressReceipt,
++} from "../queued-progress-receipt.js";
+ 
+ type DraftReplyReference = {
+   peek: () => string | undefined;
+@@ -46,6 +50,7 @@ export function createDiscordDraftPreviewController(params: {
+   discordConfig: DiscordConfig;
+   accountId: string;
+   abortSignal?: AbortSignal;
++  queuedReceipt?: DiscordQueuedProgressReceipt;
+   isPolicyCurrent?: () => boolean;
+   sourceRepliesAreToolOnly: boolean;
+   groupThread?: boolean;
+@@ -85,9 +90,20 @@ export function createDiscordDraftPreviewController(params: {
+   const canStreamDraft = previewAvailable && !accountBlockStreamingEnabled;
+   let currentChannelId = params.deliverChannelId;
+   let progressTurn = 0;
+-  const createDraftStream = () =>
++  let queuedReceiptOwnsDraft = false;
++  let queuedFollowupStarted = false;
++  function assertSourceCurrent() {
++    assertChannelAuthority?.();
++    params.abortSignal?.throwIfAborted();
++    if (params.isPolicyCurrent?.() === false) {
++      throw new Error("Discord progress policy changed");
++    }
++  }
++  const createDraftStream = (queuedReceipt?: DiscordQueuedProgressReceipt) =>
+     createDiscordDraftStream({
+       rest: params.deliveryRest,
++      queuedReceipt,
++      assertCurrent: queuedReceipt ? assertSourceCurrent : undefined,
+       channelId: currentChannelId,
+       maxChars: draftMaxChars,
+       replyToMessageId: () => params.replyReference.peek(),
+@@ -98,7 +114,9 @@ export function createDiscordDraftPreviewController(params: {
+       log: params.log,
+       warn: params.log,
+     });
+-  let draftStream = canStreamDraft ? createDraftStream() : undefined;
++  let draftStream = canStreamDraft
++    ? createDraftStream(discordStreamMode === "progress" ? params.queuedReceipt : undefined)
++    : undefined;
+   const draftChunking =
+     draftStream && discordStreamMode === "block"
+       ? resolveChannelDraftStreamingChunking(params.cfg, "discord", params.accountId, {
+@@ -177,6 +195,7 @@ export function createDiscordDraftPreviewController(params: {
+     }
+     await draftStream.flush();
+   };
++  let finalDelivered = false;
+   const lifecycle = createLivePreviewLifecycle<ReplyPayload, string>({
+     draft: draftStream
+       ? {
+@@ -195,6 +214,7 @@ export function createDiscordDraftPreviewController(params: {
+     cleanupUndelivered: true,
+     onFinalStarted: freezeProgress,
+     onFinalDelivered: () => {
++      finalDelivered = true;
+       progressDraft.markFinalReplyDelivered();
+     },
+     onCleanupFailure: (err) => params.log(`discord: draft cleanup failed: ${String(err)}`),
+@@ -234,6 +254,32 @@ export function createDiscordDraftPreviewController(params: {
+     return beganNewTurn;
+   };
+ 
++  async function cleanup({
++    failed = false,
++    queuedFollowupSettled = false,
++  }: { failed?: boolean; queuedFollowupSettled?: boolean } = {}) {
++    // Primary dispatch closes as soon as it queues. Its successor retains the editable receipt.
++    if (
++      queuedReceiptOwnsDraft &&
++      !queuedFollowupSettled &&
++      !failed &&
++      !params.abortSignal?.aborted
++    ) {
++      return;
++    }
++    try {
++      progressNarratorLifecycle?.stopTurn();
++      progressDraft.cancel();
++      await lifecycle.cleanup({ failed });
++      await draftStream?.cleanupPendingMessages();
++      if (finalDelivered) {
++        await params.queuedReceipt?.delivered(assertSourceCurrent);
++      }
++    } catch (err) {
++      params.log(`discord: draft cleanup failed: ${String(err)}`);
++    }
++  }
++
+   return {
+     get draftStream() {
+       return draftStream;
+@@ -554,20 +600,42 @@ export function createDiscordDraftPreviewController(params: {
+       return beginNewProgressTurn();
+     },
+     resetReasoningProgress: progressDraft.resetReasoningProgress,
++    async showQueuedReceipt(assertRequestCurrent: () => void) {
++      const stream = draftStream;
++      if (
++        !stream ||
++        !params.queuedReceipt ||
++        discordStreamMode !== "progress" ||
++        queuedFollowupStarted ||
++        queuedReceiptOwnsDraft ||
++        stream.messageId()
++      ) {
++        return;
++      }
++      const assertCurrent = () => {
++        assertRequestCurrent();
++        assertSourceCurrent();
++      };
++      assertCurrent();
++      // Later admission can race the REST readback. The same stream owns the receipt and the work.
++      queuedReceiptOwnsDraft = true;
++      stream.update(queuedDiscordText, {
++        complete: true,
++        queued: true,
++        assertCurrent,
++      });
++      await stream.flush();
++    },
+     handleQueuedFollowupAdmitted() {
++      queuedFollowupStarted = true;
++      if (queuedReceiptOwnsDraft) {
++        return false;
++      }
+       return beginNewProgressTurn({ force: true });
+     },
+     flush,
+-    async cleanup({ failed = false }: { failed?: boolean } = {}) {
+-      try {
+-        progressNarratorLifecycle?.stopTurn();
+-        progressDraft.cancel();
+-        await lifecycle.cleanup({ failed });
+-        await draftStream?.cleanupPendingMessages();
+-      } catch (err) {
+-        params.log(`discord: draft cleanup failed: ${String(err)}`);
+-      }
+-    },
++    cleanup,
++    cleanupQueuedFollowup: draftStream ? () => cleanup({ queuedFollowupSettled: true }) : undefined,
+   };
+ }
+ 
+diff --git a/extensions/discord/src/monitor/message-handler.process-reactions.ts b/extensions/discord/src/monitor/message-handler.process-reactions.ts
+index 0f5cf4fcb0dd6fa3117f0e437c9123598110295c..aafc9b561c8d662d7a4ae02504b85f3eb27ff626 100644
+--- a/extensions/discord/src/monitor/message-handler.process-reactions.ts
++++ b/extensions/discord/src/monitor/message-handler.process-reactions.ts
+@@ -209,6 +209,7 @@ export function createDiscordMessageReactionRuntime(params: {
+   return {
+     feedbackRest,
+     deliveryRest,
++    willAcknowledge: shouldSendAckReaction || statusReactionsEnabled,
+     statusReactionsExplicitlyEnabled,
+     statusReactionsEnabled,
+     get controller() {
+diff --git a/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts b/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
+index 9fc490f7177d021e2585f2f26a86c07e64312030..f9d3528ae4baec0957c38ce26a8ad0bfa3a441b7 100644
+--- a/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
++++ b/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
+@@ -5,6 +5,7 @@ import {
+   resolveChannelStreamingBlockEnabled,
+ } from "openclaw/plugin-sdk/channel-outbound";
+ import { resolveMarkdownTableMode } from "openclaw/plugin-sdk/markdown-table-runtime";
++import { parseDateStringTimestampMs } from "openclaw/plugin-sdk/number-runtime";
+ import { resolveChunkMode } from "openclaw/plugin-sdk/reply-chunking";
+ import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
+ import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
+@@ -15,6 +16,7 @@ import { readLatestAssistantTextByIdentity } from "openclaw/plugin-sdk/session-t
+ import { resolveDiscordMaxLinesPerMessage } from "../accounts.js";
+ import { discordInboundEventDelivery } from "../inbound-event-delivery.js";
+ import type { RequestClient } from "../internal/discord.js";
++import { createQueuedProgressReceipt } from "../queued-progress-receipt.js";
+ import { buildDiscordMessageProcessContext } from "./message-handler.context.js";
+ import { createDiscordDraftPreviewController } from "./message-handler.draft-preview.js";
+ import type { DiscordMessagePreflightContext } from "./message-handler.preflight.types.js";
+@@ -198,6 +200,19 @@ export function createDiscordMessageReplyRuntime(params: {
+   };
+ 
+   const draftPreview = createDiscordDraftPreviewController({
++    queuedReceipt:
++      ctx.turnAdoptionLifecycle && ctx.botUserId && deliverChannelId === messageChannelId
++        ? createQueuedProgressReceipt(
++            {
++              accountId,
++              botId: ctx.botUserId,
++              channelId: messageChannelId,
++              sourceId: ctx.message.id,
++              sourceCreatedAt: parseDateStringTimestampMs(ctx.message.timestamp),
++            },
++            params.deliveryRest,
++          )
++        : undefined,
+     groupThread: Boolean(ctxPayload.GroupThread),
+     isRoomEvent: params.isRoomEvent,
+     cfg,
+diff --git a/extensions/discord/src/monitor/message-handler.process.ts b/extensions/discord/src/monitor/message-handler.process.ts
+index 7eb668fac26a8f8745d44a88f832e446590ffe5a..e37e2bc8a8f0ffeb994925682b4ec6cd68c805b6 100644
+--- a/extensions/discord/src/monitor/message-handler.process.ts
++++ b/extensions/discord/src/monitor/message-handler.process.ts
+@@ -269,6 +269,10 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+           return false;
+         }
+       : undefined,
++    onQueuedFollowupWaiting:
++      draftPreview.isProgressMode && !reactions.willAcknowledge
++        ? (assertCurrent) => draftPreview.showQueuedReceipt(assertCurrent)
++        : undefined,
+     onQueuedFollowupAdmitted: draftPreview.draftStream
+       ? () => {
+           if (draftPreview.handleQueuedFollowupAdmitted()) {
+@@ -277,7 +281,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+         }
+       : undefined,
+     // Queued turns can finish after dispatch closeout has already cleaned up.
+-    onQueuedFollowupSettled: draftPreview.draftStream ? () => draftPreview.cleanup() : undefined,
++    onQueuedFollowupSettled: draftPreview.cleanupQueuedFollowup,
+     suppressDefaultToolProgressMessages:
+       (sourceRepliesAreToolOnly && reactions.statusReactionsExplicitlyEnabled) ||
+       draftPreview.suppressDefaultToolProgressMessages
+diff --git a/extensions/discord/src/queued-progress-receipt.test.ts b/extensions/discord/src/queued-progress-receipt.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b325a7065a505efc8b384f8bba51050db1726f4
+--- /dev/null
++++ b/extensions/discord/src/queued-progress-receipt.test.ts
+@@ -0,0 +1,236 @@
++import { CHANNEL_INGRESS_RETENTION_DEFAULTS } from "openclaw/plugin-sdk/channel-outbound";
++import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
++import {
++  createPluginStateKeyedStoreV2ForTests,
++  resetPluginStateStoreForTests,
++} from "openclaw/plugin-sdk/plugin-state-test-runtime";
++import { createOpenClawTestState } from "openclaw/plugin-sdk/test-state";
++import { describe, expect, it, onTestFinished, vi } from "vitest";
++import { createDiscordDraftStream } from "./draft-stream.js";
++import { RequestClient } from "./internal/rest.js";
++import { createQueuedProgressReceipt, queuedDiscordText } from "./queued-progress-receipt.js";
++
++async function fixture() {
++  const disk = await createOpenClawTestState({
++    prefix: "discord-queue-receipt-",
++    layout: "state-only",
++  });
++  onTestFinished(async () => {
++    vi.restoreAllMocks();
++    resetPluginStateStoreForTests();
++    await disk.cleanup();
++  });
++  const scope = { botId: "bot-a", accountId: "work", sourceId: "incoming-a", channelId: "room-a" };
++  const messages = new Map<
++    string,
++    {
++      id: string;
++      content: string;
++      author: { id: string };
++      channel_id: string;
++      message_reference?: { message_id: string; channel_id: string };
++    }
++  >();
++  const requests: string[] = [];
++  let loseResponse = false;
++  const admission: { beforePost?: () => Promise<void> } = {};
++  function streamFor(overrides?: Partial<typeof scope>) {
++    const target = { ...scope, ...overrides };
++    let disconnected = false;
++    const rest = new RequestClient("fixture-token", {
++      queueRequests: false,
++      fetch: async (input, init, assertCurrent?: () => void) => {
++        if (disconnected) {
++          throw new Error("Original gateway transport disconnected");
++        }
++        if (init?.method === "POST") {
++          await admission.beforePost?.();
++        }
++        assertCurrent?.();
++        const method = init?.method ?? "GET";
++        const url = new URL(input instanceof Request ? input.url : input);
++        const channelId = /\/channels\/([^/]+)\/messages/u.exec(url.pathname)?.[1];
++        if (!channelId) {
++          throw new Error("Unexpected Discord fixture route");
++        }
++        requests.push(method);
++        if (method === "GET") {
++          expect(url.searchParams.has("around")).toBe(true);
++          return Response.json(
++            [...messages.values()].filter((message) => message.channel_id === channelId),
++          );
++        }
++        if (typeof init?.body !== "string") {
++          throw new Error("Invalid Discord request");
++        }
++        const body = JSON.parse(init.body) as {
++          content: string;
++          message_reference?: { message_id: string };
++        };
++        if (method === "PATCH") {
++          const message = messages.get(url.pathname.split("/").at(-1)!)!;
++          message.content = body.content;
++          return Response.json(message);
++        }
++        const id = String(messages.size + 1);
++        const message = {
++          channel_id: channelId,
++          author: { id: target.botId },
++          id,
++          content: body.content,
++          ...(body.message_reference
++            ? { message_reference: { ...body.message_reference, channel_id: channelId } }
++            : {}),
++        };
++        if (body.content === queuedDiscordText) {
++          expect(body).toMatchObject({
++            nonce: `q:${target.sourceId}`,
++            enforce_nonce: true,
++            allowed_mentions: { replied_user: false },
++            message_reference: { message_id: target.sourceId },
++          });
++        }
++        messages.set(id, message);
++        if (loseResponse) {
++          // Discord accepted the external write but the caller never received its ID.
++          loseResponse = false;
++          disconnected = true;
++          return Response.json({});
++        }
++        return Response.json(message);
++      },
++    });
++    const queuedReceipt = createQueuedProgressReceipt(target, rest, (assertCurrent) =>
++      createPluginStateKeyedStoreV2ForTests(
++        "discord",
++        {
++          namespace: "queued-progress-receipts",
++          maxEntries: 20_000,
++          overflowPolicy: "reject-new",
++          env: disk.env,
++        },
++        { assertCurrent },
++      ),
++    );
++    return createDiscordDraftStream({ channelId: target.channelId, rest, queuedReceipt });
++  }
++  return {
++    messages,
++    requests,
++    admission,
++    entries: () =>
++      createPluginStateKeyedStoreV2ForTests(
++        "discord",
++        {
++          namespace: "queued-progress-receipts",
++          maxEntries: 20_000,
++          overflowPolicy: "reject-new",
++          env: disk.env,
++        },
++        { assertCurrent() {} },
++      ).entries(),
++    streamFor,
++    loseResponse: () => {
++      loseResponse = true;
++    },
++  };
++}
++
++type Stream = ReturnType<typeof createDiscordDraftStream>;
++async function send(stream: Stream, text: string, queued = false) {
++  stream.update(text, { complete: true, queued });
++  await stream.flush();
++}
++
++describe("held Discord progress receipt on the native keyed store", () => {
++  it.each([false, true])(
++    "edits the original after a long restart (create response lost: %s)",
++    async (ambiguous) => {
++      const h = await fixture();
++      const first = h.streamFor();
++      if (ambiguous) {
++        h.loseResponse();
++      }
++      await send(first, queuedDiscordText, true);
++      expect(h.messages.size).toBe(1);
++      expect(first.messageId()).toBe(ambiguous ? undefined : "1");
++
++      // The former Control UI turn no longer holds the lane. Replay goes directly into authored progress.
++      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30 * 60_000);
++      await send(h.streamFor(), "I checked the referenced source.");
++      expect([...h.messages.values()].map((m) => m.content)).toEqual([
++        "I checked the referenced source.",
++      ]);
++      // A redelivery of the old queue event must not revert newer commentary.
++      await send(h.streamFor(), queuedDiscordText, true);
++      expect(h.messages.get("1")?.content).toBe("I checked the referenced source.");
++      expect(h.requests).toEqual(ambiguous ? ["POST", "GET", "PATCH"] : ["POST", "PATCH"]);
++    },
++  );
++
++  it("separates another physical request, bot and channel while sharing the store", async () => {
++    const h = await fixture();
++    await send(h.streamFor(), queuedDiscordText, true);
++    await send(h.streamFor({ sourceId: "incoming-b" }), queuedDiscordText, true);
++    await send(h.streamFor({ accountId: "personal", botId: "bot-b" }), "Private progress.");
++    await send(h.streamFor({ channelId: "room-b" }), "Another room.");
++    await send(h.streamFor({ sourceId: "incoming-b" }), "Second request progress.");
++    expect([...h.messages.values()].map((m) => m.content)).toEqual([
++      queuedDiscordText,
++      "Second request progress.",
++      "Private progress.",
++      "Another room.",
++    ]);
++    expect(h.requests).toEqual(["POST", "POST", "POST", "POST", "PATCH"]);
++  });
++
++  it("rechecks the original submit at transport after a retry has published and its nonce has expired", async () => {
++    const h = await fixture();
++    const entered = createDeferred<void>();
++    const release = createDeferred<void>();
++    h.admission.beforePost = async () => {
++      h.admission.beforePost = undefined;
++      entered.resolve();
++      await release.promise;
++    };
++    const delayed = send(h.streamFor(), queuedDiscordText, true);
++    try {
++      await entered.promise;
++      await send(h.streamFor(), queuedDiscordText, true);
++      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10 * 60_000);
++    } finally {
++      release.resolve();
++      await delayed;
++    }
++    expect(h.requests).toEqual(["GET", "POST"]);
++    expect([...h.messages.keys()]).toEqual(["1"]);
++    const [confirmed] = await h.entries();
++    expect(confirmed!.expiresAt).toBeGreaterThan(confirmed!.createdAt);
++  });
++
++  it("preserves Stop and refuses an uncorroborated late replacement", async () => {
++    const h = await fixture();
++    const stopped = h.streamFor();
++    stopped.update(queuedDiscordText, {
++      complete: true,
++      queued: true,
++      assertCurrent: () => {
++        throw new Error("stopped");
++      },
++    });
++    await stopped.flush();
++    expect(h.requests).toEqual([]);
++    expect(await h.entries()).toHaveLength(0);
++    h.loseResponse();
++    await send(h.streamFor(), queuedDiscordText, true);
++    const [pending] = await h.entries();
++    expect(pending!.expiresAt! - pending!.createdAt).toBe(
++      CHANNEL_INGRESS_RETENTION_DEFAULTS.failedTtlMs,
++    );
++    h.messages.get("1")!.author.id = "another-bot";
++    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30 * 60_000);
++    await send(h.streamFor(), "Late update.");
++    expect(h.requests).toEqual(["POST", "GET"]);
++    expect(h.messages.get("1")?.content).toBe(queuedDiscordText);
++  });
++});
+diff --git a/extensions/discord/src/queued-progress-receipt.ts b/extensions/discord/src/queued-progress-receipt.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..32452474f3d21451593525da9694aa0c5dd9229f
+--- /dev/null
++++ b/extensions/discord/src/queued-progress-receipt.ts
+@@ -0,0 +1,164 @@
++import { Routes } from "discord-api-types/v10";
++import { CHANNEL_INGRESS_RETENTION_DEFAULTS } from "openclaw/plugin-sdk/channel-outbound";
++import type { PluginStateKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
++import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
++import { withDiscordRequestAuthority } from "./internal/request-authority.js";
++import type { RequestClient } from "./internal/rest.js";
++import { getDiscordRuntime } from "./runtime.js";
++
++export const queuedDiscordText = "I’ve received your request. It’s queued behind the current task.";
++
++const nonceRetryWindowMs = 60_000;
++
++type Receipt = { startedAt: number; messageId?: string };
++type Store = Pick<PluginStateKeyedStore<Receipt, 2>, "observe" | "compareAndApply">;
++type Scope = {
++  accountId: string;
++  channelId: string;
++  sourceId: string;
++  botId: string;
++  sourceCreatedAt?: number;
++};
++export type DiscordQueuedProgressReceipt = ReturnType<typeof createQueuedProgressReceipt>;
++
++/** Only held requests create rows. All other drafts use one exact-key read on their first send. */
++export function createQueuedProgressReceipt(
++  scope: Scope,
++  rest: RequestClient,
++  open: (assertCurrent: () => void) => Store = (assertCurrent) =>
++    getDiscordRuntime().state.openKeyedStoreV2<Receipt>(
++      {
++        namespace: "queued-progress-receipts",
++        maxEntries: CHANNEL_INGRESS_RETENTION_DEFAULTS.completedMaxEntries,
++        overflowPolicy: "reject-new",
++      },
++      { assertCurrent },
++    ),
++) {
++  const key = JSON.stringify([scope.accountId, scope.botId, scope.channelId, scope.sourceId]);
++  let confirmed: string | undefined;
++  return {
++    channelId: scope.channelId,
++    async resolve(queued: boolean, assertCurrent: () => void) {
++      assertCurrent();
++      if (confirmed) {
++        return confirmed;
++      }
++      const store = open(assertCurrent);
++      let observed = await store.observe(key);
++      let claimed = false;
++      if (!observed.value) {
++        // A pending ingress can outlive terminal dedupe retention. Never replace a possibly
++        // expired acknowledgment for that old source; its substantive final still runs.
++        if (
++          scope.sourceCreatedAt !== undefined &&
++          Date.now() - scope.sourceCreatedAt >= CHANNEL_INGRESS_RETENTION_DEFAULTS.failedTtlMs
++        ) {
++          return null;
++        }
++        if (!queued) {
++          return undefined;
++        }
++        const claim = await store.compareAndApply(key, observed.comparison, {
++          operation: "update",
++          action: "set",
++          value: { startedAt: Date.now() },
++          ttlMs: CHANNEL_INGRESS_RETENTION_DEFAULTS.failedTtlMs,
++        });
++        claimed = claim.status === "applied";
++        observed = claim.status === "conflict" ? claim.current : await store.observe(key);
++      }
++      const pending = observed.value;
++      if (!pending) {
++        throw new Error("Discord queue receipt claim disappeared");
++      }
++      if (pending.messageId) {
++        return (confirmed = pending.messageId);
++      }
++      let id: string | undefined;
++      if (!claimed) {
++        // A transport loss can leave a published reply with no durable local ID. Corroborate
++        // the bot-authored reply in the submission window before considering a nonce retry.
++        const around = String(BigInt(Math.max(0, pending.startedAt - 1_420_070_400_000)) << 22n);
++        const page = await rest.get(Routes.channelMessages(scope.channelId), {
++          around,
++          limit: 100,
++        });
++        const matches = Array.isArray(page)
++          ? page.filter((message: unknown) => isAcknowledgment(message, scope))
++          : undefined;
++        if (!matches || matches.length > 1) {
++          return null;
++        }
++        id = matches[0]?.id;
++        if (!id && Date.now() - pending.startedAt >= nonceRetryWindowMs) {
++          return null;
++        }
++      }
++      if (!id) {
++        assertCurrent();
++        const assertSubmitCurrent = () => {
++          assertCurrent();
++          if (Date.now() - pending.startedAt >= nonceRetryWindowMs) {
++            throw new Error("Discord queue receipt nonce window elapsed before retry");
++          }
++        };
++        const sent = await withDiscordRequestAuthority(assertSubmitCurrent, () =>
++          rest.post(Routes.channelMessages(scope.channelId), {
++            body: {
++              content: queuedDiscordText,
++              nonce: `q:${scope.sourceId}`,
++              enforce_nonce: true,
++              allowed_mentions: { parse: [], replied_user: false },
++              message_reference: { message_id: scope.sourceId, fail_if_not_exists: true },
++            },
++          }),
++        );
++        if (!isRecord(sent) || typeof sent.id !== "string" || !sent.id) {
++          throw new Error("Discord queue receipt response is missing its message ID");
++        }
++        id = sent.id;
++      }
++      const result = await store.compareAndApply(key, observed.comparison, {
++        action: "set",
++        operation: "update",
++        value: { ...pending, messageId: id },
++        ttlMs: CHANNEL_INGRESS_RETENTION_DEFAULTS.completedTtlMs,
++      });
++      if (result.status === "conflict" && result.current.value?.messageId !== id) {
++        throw new Error("Discord queue receipt ownership changed");
++      }
++      return (confirmed = id);
++    },
++    async delivered(assertCurrent: () => void) {
++      if (!confirmed) {
++        return;
++      }
++      const store = open(assertCurrent);
++      const observed = await store.observe(key);
++      if (observed.value?.messageId === confirmed) {
++        await store.compareAndApply(key, observed.comparison, {
++          action: "set",
++          operation: "update",
++          value: observed.value,
++          ttlMs: CHANNEL_INGRESS_RETENTION_DEFAULTS.completedTtlMs,
++        });
++      }
++    },
++  };
++}
++
++function isAcknowledgment(message: unknown, scope: Scope): message is { id: string } {
++  return (
++    isRecord(message) &&
++    typeof message.id === "string" &&
++    message.channel_id === scope.channelId &&
++    isRecord(message.author) &&
++    message.author.id === scope.botId &&
++    !message.webhook_id &&
++    message.content === queuedDiscordText &&
++    isRecord(message.message_reference) &&
++    message.message_reference.message_id === scope.sourceId &&
++    message.message_reference.channel_id === scope.channelId
++  );
++}
+diff --git a/src/auto-reply/reply/agent-runner.runreplyagent.steering-receipts.cases.ts b/src/auto-reply/reply/agent-runner.runreplyagent.steering-receipts.cases.ts
+index f7b4ebc16180d3b735b520a4ec9ff9938fd47223..f0508ac7ee9e845742fac118ba176b8fa345bd8d 100644
+--- a/src/auto-reply/reply/agent-runner.runreplyagent.steering-receipts.cases.ts
++++ b/src/auto-reply/reply/agent-runner.runreplyagent.steering-receipts.cases.ts
+@@ -125,9 +125,8 @@ export function registerSteeringReceiptCases({
+     },
+   );
+ 
+-  it("queues instead of steering when privilege facts differ on the active route", async ({
+-    signal,
+-  }) => {
++  async function expectDeferredWithoutSteering(discordTurn: boolean, signal: AbortSignal) {
++    const admission: ReplyOperationRunState = {};
+     const actualQueue = await vi.importActual<typeof import("./queue.js")>("./queue.js");
+     const followupTasks: Promise<void>[] = [];
+     const observeFollowup =
+@@ -156,9 +155,14 @@ export function registerSteeringReceiptCases({
+       isActive: true,
+       shouldSteer: true,
+       resolvedQueueMode: "steer",
+-      runOverrides: { config: { messages: { queue: { allowCollaborativeSteering: false } } } },
++      sessionCtx: discordTurn ? { Provider: "discord", SenderId: "discord-operator" } : undefined,
++      runOverrides: {
++        ...(discordTurn ? { messageProvider: "discord", senderId: "discord-operator" } : {}),
++        config: { messages: { queue: { allowCollaborativeSteering: false } } },
++      },
+       bindActiveAuthority: false,
+       opts: {
++        [REPLY_OPERATION_RUN_STATE]: admission,
+         onBlockReply,
+         turnAdoptionLifecycle: {
+           onAdopted,
+@@ -172,10 +176,14 @@ export function registerSteeringReceiptCases({
+         ...followupRun,
+         run: {
+           ...followupRun.run,
+-          runtimePluginToolGrant: {
+-            pluginId: "workboard",
+-            toolNames: ["workboard_complete"],
+-          },
++          ...(discordTurn
++            ? { messageProvider: "webchat", senderId: "control-ui-operator" }
++            : {
++                runtimePluginToolGrant: {
++                  pluginId: "workboard",
++                  toolNames: ["workboard_complete"],
++                },
++              }),
+         },
+       }),
+     );
+@@ -191,6 +199,7 @@ export function registerSteeringReceiptCases({
+         ),
+         signal,
+       );
++      expect(admission.admission).toMatchObject({ status: "accepted", mode: "followup" });
+       expect(onDeferred).toHaveBeenCalledOnce();
+       expect(state.backendQueueMessageMock).not.toHaveBeenCalled();
+       expect(state.runEmbeddedAgentMock).not.toHaveBeenCalled();
+@@ -212,7 +221,14 @@ export function registerSteeringReceiptCases({
+       clearSessionQueues(["main"], getSessionControllerEntryForOperation(active).target);
+       await Promise.all(followupTasks);
+     }
+-  });
++  }
++
++  it("queues instead of steering when privilege facts differ on the active route", ({ signal }) =>
++    expectDeferredWithoutSteering(false, signal));
++
++  it("queues authenticated Discord input while a Control UI turn owns the same session", ({
++    signal,
++  }) => expectDeferredWithoutSteering(true, signal));
+ 
+   it("does not steer, enqueue, or start a second run after accepted Gateway injection", async () => {
+     const runState: ReplyOperationRunState = {};
+diff --git a/src/auto-reply/reply/dispatch-from-config.finalize.ts b/src/auto-reply/reply/dispatch-from-config.finalize.ts
+index 609e992d639194d0eeb7d78fc9823c191f3e4131..ec65e214aaa2c9b90696bef717581add788f9ea5 100644
+--- a/src/auto-reply/reply/dispatch-from-config.finalize.ts
++++ b/src/auto-reply/reply/dispatch-from-config.finalize.ts
+@@ -1,5 +1,6 @@
+ import {
+   createMissingReplyNotice,
++  isRequiredReplyExpectation,
+   resolveReplyCompletion,
+   shouldDeliverMissingReplyNotice,
+ } from "../../agents/reply-completion.js";
+@@ -164,6 +165,27 @@ export async function finalizeDispatchAndAudit(state: ExecuteDispatchReadyState)
+               : " Please send it again after the current response finishes.");
+           setReplyPayloadMetadata(reply, { queueAdmissionNotice: true });
+         } else if (isPolicyDrop() || !explicitFollowupQueued) {
++          if (
++            !isPolicyDrop() &&
++            !state.sendPolicyDenied &&
++            isRequiredReplyExpectation(state.replyOperationRunState.replyCompletion?.expectation) &&
++            (!suppressDelivery ||
++              state.params.replyOptions?.allowProgressCallbacksWhenSourceDeliverySuppressed)
++          ) {
++            try {
++              await state.params.replyOptions?.onQueuedFollowupWaiting?.(() => {
++                throwIfDispatchOperationAborted();
++                if (isPolicyDrop()) {
++                  throw new Error("Queued followup was dropped before receipt delivery");
++                }
++              });
++            } catch (error) {
++              throwIfDispatchOperationAborted();
++              logVerbose(
++                `dispatch-from-config: queued receipt unavailable: ${formatErrorMessage(error)}`,
++              );
++            }
++          }
+           continue;
+         }
+       }
+diff --git a/src/auto-reply/reply/dispatch-from-config.queue-notices.test-support.ts b/src/auto-reply/reply/dispatch-from-config.queue-notices.test-support.ts
+index b36d90e367ad1ce0091a03d15485d84935ce9f20..e09c9fb4bf87432a3b4b219e2e39d5620965d7ee 100644
+--- a/src/auto-reply/reply/dispatch-from-config.queue-notices.test-support.ts
++++ b/src/auto-reply/reply/dispatch-from-config.queue-notices.test-support.ts
+@@ -175,6 +175,9 @@ export function registerQueuedFollowupNoticeCases(): void {
+     const releaseProgress = createDeferred();
+     const settings = createQueueSettings({ mode: "followup", cap: 1, dropPolicy: "old" });
+     const run = createQueueTestRun({ prompt: "stop the current work", messageId: "bob" });
++    const queuedProgress = vi.fn<(assertCurrent: () => void) => void>((assertCurrent) =>
++      assertCurrent(),
++    );
+     const disposition = vi.fn();
+     run.onQueueDisposition = disposition;
+     const deliveredTexts: string[] = [];
+@@ -219,7 +222,10 @@ export function registerQueuedFollowupNoticeCases(): void {
+       cfg: { agents: { defaults: { verboseDefault: "on" } } },
+       dispatcher,
+       replyOptions: durable
+-        ? { turnAdoptionLifecycle: { onAdopted() {}, onDropped() {} } }
++        ? {
++            onQueuedFollowupWaiting: queuedProgress,
++            turnAdoptionLifecycle: { onAdopted() {}, onDropped() {} },
++          }
+         : undefined,
+       replyResolver,
+     });
+@@ -258,6 +264,9 @@ export function registerQueuedFollowupNoticeCases(): void {
+         releaseProgress.resolve();
+       }
+       const result = await dispatch;
++      expect(queuedProgress).toHaveBeenCalledTimes(
++        durable && phase === "still queued" && reason !== "explicit-followup" ? 1 : 0,
++      );
+       expect(deliveredTexts).toEqual([
+         ...(phase === "evicted during progress flush" ? ["💬 Preparing the queue notice"] : []),
+         ...(phase === "still queued" && reason === "explicit-followup"
+diff --git a/test/vitest/vitest.extension-database-workers-paths.mjs b/test/vitest/vitest.extension-database-workers-paths.mjs
+index 909e9f6dba94f5707d03ac30790a82d16153f1e4..a9e28d948d4bbca42cf99484e85938b18ea3ca5e 100644
+--- a/test/vitest/vitest.extension-database-workers-paths.mjs
++++ b/test/vitest/vitest.extension-database-workers-paths.mjs
+@@ -95,6 +95,7 @@ export const databaseWorkerExtensionTestFiles = [
+   "extensions/minimax/speech-provider.test.ts",
+   "extensions/minimax/tts.test.ts",
+   "extensions/discord/src/monitor/outage-history.test.ts",
++  "extensions/discord/src/queued-progress-receipt.test.ts",
+   "extensions/discord/src/monitor/ingress.test.ts",
+   "extensions/discord/src/monitor/listeners.thread-delete.session-store.integration.test.ts",
+   "extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts",

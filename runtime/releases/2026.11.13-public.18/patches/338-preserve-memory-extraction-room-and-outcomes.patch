@@ -1,0 +1,531 @@
+diff --git a/docs/reference/session-management-compaction/housekeeping.md b/docs/reference/session-management-compaction/housekeeping.md
+index 5e245e790df77b56f872af803955887eaed2288a..49de6921371232a92b20d5e941198a253dc87df5 100644
+--- a/docs/reference/session-management-compaction/housekeeping.md
++++ b/docs/reference/session-management-compaction/housekeeping.md
+@@ -67,6 +67,14 @@ When memory flush refreshes stale usage, it includes projected messages appended
+ after the latest valid provider usage report before saving the total as fresh.
+ The following compaction check therefore accounts for that later transcript growth.
+ 
++When a flush needs several model requests, OpenClaw uses the same soft margin
++to leave room to read existing notes before saving. It keeps tool calls paired
++with their results. A single group can use the margin if it fits the actual
++input limit. Every later request is checked against its prepared input limit.
++
++After three consecutive failures, the session records the failed save and its
++compaction cycle. The next cycle gets a fresh retry budget.
++
+ Notes:
+ 
+ - The built-in prompt and system prompt include a `NO_REPLY` hint to suppress delivery.
+diff --git a/src/agents/memory-extraction-budget.ts b/src/agents/memory-extraction-budget.ts
+index d5f01160ad9a6a3d5462c638ab44d28c114371e8..66bd88611f6a7357d329ac888a3fd4b90be326b5 100644
+--- a/src/agents/memory-extraction-budget.ts
++++ b/src/agents/memory-extraction-budget.ts
+@@ -4,8 +4,16 @@ import { estimateCompactedRequestTokens } from "./sessions/compaction/request-bu
+ 
+ /** An unsent extraction can be split; a started extraction must never replay its writes. */
+ export class MemoryExtractionBudgetError extends Error {
+-  constructor(readonly maxHistoryTokens: number) {
+-    super("Memory extraction does not fit the prepared request allowance.");
++  constructor(
++    readonly maxHistoryTokens: number,
++    readonly preferredHistoryTokens = maxHistoryTokens,
++    readonly exceedsRequestLimit = true,
++  ) {
++    super(
++      exceedsRequestLimit
++        ? "Memory extraction does not fit the prepared request allowance."
++        : "Memory extraction needs a smaller history segment to leave room for tool results.",
++    );
+     this.name = "MemoryExtractionBudgetError";
+   }
+ }
+@@ -13,16 +21,28 @@ export class MemoryExtractionBudgetError extends Error {
+ export function assertMemoryExtractionRequestFits(
+   messages: AgentMessage[],
+   budget: CompactionRequestBudget,
++  workingRoom?: { tokens: number; plannedHistoryTokens?: number },
+ ): void {
+-  if (
+-    estimateCompactedRequestTokens(messages, budget) >
+-    budget.contextWindow - budget.reserveTokens
+-  ) {
++  const requestTokens = estimateCompactedRequestTokens(messages, budget);
++  const inputLimit = budget.contextWindow - budget.reserveTokens;
++  const maxHistoryTokens = Math.max(0, inputLimit - budget.fixedTokens - budget.pendingTokens);
++  // A flush may read existing notes before appending. Use its configured working
++  // window for planning. The model's actual input and output ceiling still applies.
++  const requestedWorkingTokens = workingRoom?.tokens ?? 0;
++  const workingTokens =
++    requestedWorkingTokens > 0 && requestedWorkingTokens < maxHistoryTokens
++      ? requestedWorkingTokens
++      : 0;
++  const preferredHistoryTokens = maxHistoryTokens - workingTokens;
++  // A fallback model can grant a smaller history budget than the previous plan.
++  const alreadyPlanned = (workingRoom?.plannedHistoryTokens ?? Infinity) <= preferredHistoryTokens;
++  const planningLimit = alreadyPlanned ? inputLimit : inputLimit - workingTokens;
++  const exceedsRequestLimit = requestTokens > inputLimit;
++  if (requestTokens > planningLimit) {
+     throw new MemoryExtractionBudgetError(
+-      Math.max(
+-        0,
+-        budget.contextWindow - budget.reserveTokens - budget.fixedTokens - budget.pendingTokens,
+-      ),
++      maxHistoryTokens,
++      preferredHistoryTokens,
++      exceedsRequestLimit,
+     );
+   }
+ }
+diff --git a/src/auto-reply/reply/agent-runner-memory.test-support.ts b/src/auto-reply/reply/agent-runner-memory.test-support.ts
+index 406368059c51ca3c72fcea1410ddaa48ae16f421..d207900385801dfa116b43a495ef9f44745be9f2 100644
+--- a/src/auto-reply/reply/agent-runner-memory.test-support.ts
++++ b/src/auto-reply/reply/agent-runner-memory.test-support.ts
+@@ -28,6 +28,33 @@ export function createFreshSessionEntry(overrides: Partial<SessionEntry>): Sessi
+   });
+ }
+ 
++const maxFlushFailures = 3;
++export const memoryFlushFailureCases = [
++  {
++    failure: "error payload",
++    initial: {},
++    outcome: "failed",
++    expected: { kind: "failed", failureCount: 1 },
++  },
++  // Caller cancellation must not consume a flush attempt.
++  { failure: "user abort", initial: {}, outcome: "failed", expected: undefined },
++  {
++    failure: "exhaustion",
++    initial: { memoryFlush: { kind: "failed", failureCount: maxFlushFailures - 1 } },
++    outcome: "exhausted",
++    expected: { kind: "failed", failureCount: maxFlushFailures, compactionCount: 1 },
++  },
++  {
++    failure: "first failure after compaction",
++    initial: {
++      compactionCount: 2,
++      memoryFlush: { kind: "failed", failureCount: maxFlushFailures, compactionCount: 1 },
++    },
++    outcome: "failed",
++    expected: { kind: "failed", failureCount: 1, compactionCount: 1 },
++  },
++] as const;
++
+ export function createFlushSessionEntry(overrides: Partial<SessionEntry> = {}): SessionEntry {
+   return createFreshSessionEntry({ totalTokens: 80_000, compactionCount: 1, ...overrides });
+ }
+diff --git a/src/auto-reply/reply/agent-runner-memory.test.ts b/src/auto-reply/reply/agent-runner-memory.test.ts
+index a4866b5743e88866ae8060cdbef4e84f767460fe..4e028ed55515f8f3f1d9a98a6432dc6567131383 100644
+--- a/src/auto-reply/reply/agent-runner-memory.test.ts
++++ b/src/auto-reply/reply/agent-runner-memory.test.ts
+@@ -69,6 +69,7 @@ import {
+ } from "./agent-runner-memory.js";
+ import {
+   createFlushSessionEntry,
++  memoryFlushFailureCases,
+   createFreshSessionEntry,
+   createMemoryFlushPlan,
+   createModifiedMemoryFlushPlan,
+@@ -138,8 +139,6 @@ beforeAll(async () => {
+     await vi.importActual<typeof import("./session-updates.js")>("./session-updates.js"));
+ });
+ 
+-const TEST_MAX_FLUSH_FAILURES = 3;
+-
+ type MemoryFlushTestParams = Parameters<typeof runMemoryFlushIfNeededRaw>[0] & {
+   modelContextTokens?: number;
+ };
+@@ -545,18 +544,11 @@ describe("runMemoryFlushIfNeeded", () => {
+     },
+   );
+ 
+-  it.each([
+-    { failure: "error payload", outcome: "failed", initialFailures: 0 },
+-    // #80755: caller cancellation must not consume a flush attempt.
+-    { failure: "user abort", outcome: "failed", initialFailures: 0 },
+-    { failure: "exhaustion", outcome: "exhausted", initialFailures: TEST_MAX_FLUSH_FAILURES - 1 },
+-  ] as const)(
++  it.each(memoryFlushFailureCases)(
+     "records $failure without changing the source session",
+-    async ({ failure, outcome, initialFailures }) => {
++    async ({ failure, outcome, initial, expected }) => {
+       const storePath = path.join(rootDir, "sessions.json");
+-      const sessionEntry = createFlushSessionEntry(
+-        initialFailures ? { memoryFlush: { kind: "failed", failureCount: initialFailures } } : {},
+-      );
++      const sessionEntry = createFlushSessionEntry(initial);
+       await writeTestSessionStore(storePath, "main", sessionEntry);
+       const followupRun = createTestFollowupRun();
+       if (failure === "error payload") {
+@@ -585,15 +577,9 @@ describe("runMemoryFlushIfNeeded", () => {
+       expect(followupRun.run.sessionId).toBe("session");
+       expect(loadMainSessionEntry(storePath)).toMatchObject({
+         sessionId: "session",
+-        compactionCount: 1,
++        compactionCount: sessionEntry.compactionCount,
+       });
+-      expect(loadMainSessionEntry(storePath).memoryFlush).toEqual(
+-        failure === "user abort"
+-          ? undefined
+-          : failure === "exhaustion"
+-            ? { kind: "succeeded", compactionCount: 1 }
+-            : { kind: "failed", failureCount: 1 },
+-      );
++      expect(loadMainSessionEntry(storePath).memoryFlush).toEqual(expected);
+     },
+   );
+ 
+diff --git a/src/auto-reply/reply/agent-runner-memory.ts b/src/auto-reply/reply/agent-runner-memory.ts
+index 38f13c18a0a287ab0834d07b5f6b2b7976e3a0b0..47d18ca5478a426607950af793b0edd074de3bff 100644
+--- a/src/auto-reply/reply/agent-runner-memory.ts
++++ b/src/auto-reply/reply/agent-runner-memory.ts
+@@ -74,6 +74,7 @@ import {
+ import {
+   isToolsMemoryFlushPlan,
+   resolveMemoryFlushPlanForRun,
++  resolveMemoryFlushThreshold,
+   type MemoryFlushPlanForRunResolution,
+ } from "./memory-flush-plan.js";
+ import {
+@@ -606,15 +607,7 @@ export async function runMemoryFlushIfNeeded(
+   );
+   const persistedPromptTokens = resolveFreshSessionTotalTokens(entry);
+ 
+-  // The soft margin belongs only to early flushing, leaving room before blocking compaction.
+-  const flushThreshold = Math.max(
+-    0,
+-    resolveCompactionThreshold({
+-      contextWindowTokens,
+-      reserveTokensFloor: memoryFlushPlan.reserveTokensFloor,
+-    }) - Math.max(0, Math.floor(memoryFlushPlan.softThresholdTokens)),
+-  );
+-
++  const flushThreshold = resolveMemoryFlushThreshold(contextWindowTokens, memoryFlushPlan);
+   const shouldReadTranscript = persistedPromptTokens === undefined;
+ 
+   const forceFlushTranscriptBytes = memoryFlushPlan.forceFlushTranscriptBytes;
+@@ -756,6 +749,7 @@ export async function runMemoryFlushIfNeeded(
+     });
+     await runMemoryFlushSegments({
+       messages: memorySession.sessionManager.buildSessionContext().messages,
++      followupTokens: memoryFlushPlan.softThresholdTokens,
+       workspaceDir: params.followupRun.run.workspaceDir,
+       signal: deferredLifecycle.signal,
+       runSegment: async (extraction) => {
+diff --git a/src/auto-reply/reply/memory-flush-extraction.test.ts b/src/auto-reply/reply/memory-flush-extraction.test.ts
+index 095b49c15a427f40cbd1e83af772011d0b9fe3d3..dd3a47397f8e8910b1ec09ab1853c0f7e65b566f 100644
+--- a/src/auto-reply/reply/memory-flush-extraction.test.ts
++++ b/src/auto-reply/reply/memory-flush-extraction.test.ts
+@@ -53,6 +53,142 @@ describe("original memory extraction history", () => {
+     timestamp: 3,
+   };
+ 
++  it("preserves the original local refusal after a provider adapter absorbs a follow-up error", async () => {
++    const source = [user("original")];
++    const budget = { contextWindow: 1000, reserveTokens: 100, fixedTokens: 0, pendingTokens: 0 };
++    let starts = 0;
++    let localError: unknown;
++    await expect(
++      runMemoryFlushSegments({
++        messages: source,
++        workspaceDir: process.cwd(),
++        signal: new AbortController().signal,
++        runSegment: async (extraction) => {
++          extraction.onPreparedBudget(budget);
++          extraction.onPreparedBudget(budget, source);
++          starts += 1;
++          try {
++            extraction.onPreparedBudget(budget, [...source, user("read result ".repeat(3000))]);
++          } catch (error) {
++            localError = error;
++          }
++          extraction.assertPrepared();
++        },
++      }),
++    ).rejects.toThrow(MemoryExtractionBudgetError);
++    expect(localError).toBeInstanceOf(MemoryExtractionBudgetError);
++    expect(starts).toBe(1);
++  });
++
++  it("still invokes the extractor when runtime input uses the working room of an empty source", async () => {
++    const runtime = [user("runtime detail ".repeat(90))];
++    const inputLimit = estimateCompactionHistoryTokens(runtime);
++    const budget = {
++      contextWindow: inputLimit,
++      reserveTokens: 0,
++      fixedTokens: 0,
++      pendingTokens: 0,
++    };
++    let sent = 0;
++    await runMemoryFlushSegments({
++      messages: [],
++      followupTokens: Math.floor(inputLimit / 2),
++      workspaceDir: process.cwd(),
++      signal: new AbortController().signal,
++      runSegment: async (extraction) => {
++        extraction.onPreparedBudget(budget);
++        extraction.onPreparedBudget(budget, runtime);
++        sent += 1;
++      },
++    });
++    expect(sent).toBe(1);
++  });
++
++  it("replans unsent history when the next model has less working room", async () => {
++    const original = Array.from({ length: 4 }, (_, i) => user(`source ${i} `.repeat(120)));
++    const read: AgentMessage = { ...result, content: [{ type: "text", text: "note ".repeat(32) }] };
++    const full = estimateCompactionHistoryTokens(original.slice(0, 3));
++    const working = estimateCompactionHistoryTokens([call, read]);
++    const written: AgentMessage[][] = [];
++    let preparations = 0;
++    await runMemoryFlushSegments({
++      messages: original,
++      followupTokens: working,
++      workspaceDir: process.cwd(),
++      signal: new AbortController().signal,
++      runSegment: async (extraction) => {
++        const history = extraction.sessionManager.buildSessionContext().messages;
++        const budget = {
++          contextWindow: full + (preparations++ === 0 ? working : 0),
++          reserveTokens: 0,
++          fixedTokens: 0,
++          pendingTokens: 0,
++        };
++        extraction.onPreparedBudget(budget);
++        extraction.onPreparedBudget(budget, history);
++        extraction.onPreparedBudget(budget, [...history, call, read]);
++        written.push(history);
++      },
++    });
++    expect(written.flat()).toEqual(original);
++  });
++
++  it.each([2, 4])("leaves working room for a read across %i original turns", async (count) => {
++    const original = Array.from({ length: count }, (_, i) => user(`source ${i} `.repeat(120)));
++    const read: AgentMessage = {
++      ...result,
++      content: [{ type: "text", text: "earlier note ".repeat(20) }],
++    };
++    const full = estimateCompactionHistoryTokens(original.slice(0, 2));
++    const working = estimateCompactionHistoryTokens([call, read]);
++    const budget = {
++      contextWindow: full + 100,
++      reserveTokens: 100,
++      fixedTokens: 0,
++      pendingTokens: 0,
++    };
++    const sent: AgentMessage[][] = [];
++    const written: AgentMessage[][] = [];
++    await runMemoryFlushSegments({
++      messages: original,
++      followupTokens: working,
++      workspaceDir: process.cwd(),
++      signal: new AbortController().signal,
++      runSegment: async (extraction) => {
++        const history = extraction.sessionManager.buildSessionContext().messages;
++        extraction.onPreparedBudget(budget);
++        extraction.onPreparedBudget(budget, history);
++        sent.push(history);
++        extraction.onPreparedBudget(budget, [...history, call, read]);
++        written.push(history);
++      },
++    });
++    expect(sent.flat()).toEqual(original);
++    expect(written).toEqual(sent);
++  });
++
++  it("keeps a complete tool exchange that needs some of the preferred working room", async () => {
++    const original = [call, result];
++    const full = estimateCompactionHistoryTokens(original);
++    const sent: AgentMessage[][] = [];
++    await runMemoryFlushSegments({
++      messages: original,
++      followupTokens: full - 1,
++      workspaceDir: process.cwd(),
++      signal: new AbortController().signal,
++      runSegment: async (extraction) => {
++        extraction.onPreparedBudget({
++          contextWindow: full,
++          reserveTokens: 0,
++          fixedTokens: 0,
++          pendingTokens: 0,
++        });
++        sent.push(extraction.sessionManager.buildSessionContext().messages);
++      },
++    });
++    expect(sent).toEqual([original]);
++  });
++
+   it("checks the actual provider history rather than a smaller detached transcript", async () => {
+     const original = [user("original source")];
+     const budget = { contextWindow: 1_000, reserveTokens: 0, fixedTokens: 0, pendingTokens: 0 };
+diff --git a/src/auto-reply/reply/memory-flush-extraction.ts b/src/auto-reply/reply/memory-flush-extraction.ts
+index fa280683f779c9c1f3168375563fcc2ad2737dce..5aa20a2cdb9a73af1575f4f7b41c97517e6714ad 100644
+--- a/src/auto-reply/reply/memory-flush-extraction.ts
++++ b/src/auto-reply/reply/memory-flush-extraction.ts
+@@ -22,6 +22,7 @@ import { SessionManager } from "../../agents/sessions/session-manager.js";
+ export async function runMemoryFlushSegments(params: {
+   messages: AgentMessage[];
+   workspaceDir: string;
++  followupTokens?: number;
+   signal: AbortSignal;
+   runSegment: (extraction: {
+     sessionManager: SessionManager;
+@@ -34,10 +35,12 @@ export async function runMemoryFlushSegments(params: {
+     ) => void;
+   }) => Promise<void>;
+ }): Promise<void> {
+-  const pendingSegments = [params.messages];
++  const pendingSegments: { messages: AgentMessage[]; plannedHistoryTokens?: number }[] = [
++    { messages: params.messages },
++  ];
+   while (pendingSegments.length > 0) {
+     params.signal.throwIfAborted();
+-    const segment = pendingSegments.shift()!;
++    const { messages: segment, plannedHistoryTokens } = pendingSegments.shift()!;
+     const sessionManager = createMemoryExtractionSession(segment, params.workspaceDir);
+     const extractionMessages = sessionManager.buildSessionContext().messages;
+     let rejectedBudget: MemoryExtractionBudgetError | undefined;
+@@ -81,12 +84,15 @@ export async function runMemoryFlushSegments(params: {
+                   ? sessionManager.buildSessionContext().messages
+                   : extractionMessages),
+               budget,
++              providerAttempted
++                ? undefined
++                : { tokens: params.followupTokens ?? 0, plannedHistoryTokens },
+             );
+             // The second publication is immediately before streaming. Keep that
+             // fact across auth/model candidates; their effects may never replay.
+             providerAttempted ||= atProviderBoundary;
+           } catch (error) {
+-            if (error instanceof MemoryExtractionBudgetError && !providerAttempted) {
++            if (error instanceof MemoryExtractionBudgetError) {
+               rejectedBudget = error;
+             }
+             throw error;
+@@ -99,15 +105,25 @@ export async function runMemoryFlushSegments(params: {
+       }
+     }
+     if (rejectedBudget) {
++      if (providerAttempted) {
++        throw rejectedBudget;
++      }
+       const split = splitMemoryExtractionHistory(
+         segment,
+         rejectedBudget.maxHistoryTokens,
++        rejectedBudget.preferredHistoryTokens,
+         params.signal,
+       );
+-      if (split.length < 2) {
++      if (split.length < 2 && rejectedBudget.exceedsRequestLimit) {
+         throw rejectedBudget;
+       }
+-      pendingSegments.unshift(...split);
++      // Runtime-added input can consume the soft margin even with no source messages.
++      // A permitted empty source still needs its actual extraction invocation.
++      const segments = split.length ? split : [segment];
++      const plannedBudget = rejectedBudget.preferredHistoryTokens;
++      pendingSegments.unshift(
++        ...segments.map((messages) => ({ messages, plannedHistoryTokens: plannedBudget })),
++      );
+     }
+   }
+ }
+@@ -116,6 +132,7 @@ export async function runMemoryFlushSegments(params: {
+ function splitMemoryExtractionHistory(
+   history: AgentMessage[],
+   maxHistoryTokens: number,
++  preferredHistoryTokens: number,
+   signal?: AbortSignal,
+ ): AgentMessage[][] {
+   const groups: AgentMessage[][] = [];
+@@ -158,8 +175,8 @@ function splitMemoryExtractionHistory(
+   let current: AgentMessage[] = [];
+   let currentTokens = 0;
+   // Message pressure adds before the request estimator rounds the combined history.
+-  const fits = (tokens: number) =>
+-    estimateCompactionHistoryTokensFromFacts([{ tokens }]) <= maxHistoryTokens;
++  const fits = (tokens: number, limit = preferredHistoryTokens) =>
++    estimateCompactionHistoryTokensFromFacts([{ tokens }]) <= limit;
+   for (const turnGroups of turns) {
+     signal?.throwIfAborted();
+     const groupsWithTokens = turnGroups.map((messages) => ({
+@@ -171,7 +188,7 @@ function splitMemoryExtractionHistory(
+       ? [{ messages: turnGroups.flat(), tokens: turnTokens }]
+       : groupsWithTokens;
+     for (const { messages, tokens } of units) {
+-      if (!fits(tokens)) {
++      if (!fits(tokens, maxHistoryTokens)) {
+         throw new Error(
+           "An indivisible memory extraction group cannot fit the prepared request allowance.",
+         );
+diff --git a/src/auto-reply/reply/memory-flush-outcome.ts b/src/auto-reply/reply/memory-flush-outcome.ts
+index 01da311cae2293fcc75d5fb91e8f2e29f24896de..317c55a35e9e36752714581ab4472e0dcf486392 100644
+--- a/src/auto-reply/reply/memory-flush-outcome.ts
++++ b/src/auto-reply/reply/memory-flush-outcome.ts
+@@ -59,21 +59,22 @@ export async function recordMemoryFlushFailure(
+       const updatedEntry = await updateSessionEntry(
+         { storePath, sessionKey },
+         (currentEntry) => {
+-          failureCount =
+-            (currentEntry.memoryFlush?.kind === "failed"
+-              ? currentEntry.memoryFlush.failureCount
+-              : 0) + 1;
++          const previous = currentEntry.memoryFlush;
++          const cycle = currentEntry.compactionCount ?? 0;
++          const previousFailures =
++            previous?.kind === "failed" &&
++            (previous.failureCount < MAX_FLUSH_FAILURES || previous.compactionCount === cycle)
++              ? previous.failureCount
++              : 0;
++          failureCount = Math.min(previousFailures + 1, MAX_FLUSH_FAILURES);
++          const compactionCount =
++            failureCount >= MAX_FLUSH_FAILURES ? cycle : previous?.compactionCount;
+           return {
+-            memoryFlush:
+-              failureCount >= MAX_FLUSH_FAILURES
+-                ? { kind: "succeeded", compactionCount: currentEntry.compactionCount ?? 0 }
+-                : {
+-                    kind: "failed",
+-                    ...(currentEntry.memoryFlush?.compactionCount !== undefined
+-                      ? { compactionCount: currentEntry.memoryFlush.compactionCount }
+-                      : {}),
+-                    failureCount,
+-                  },
++            memoryFlush: {
++              kind: "failed",
++              ...(compactionCount !== undefined ? { compactionCount } : {}),
++              failureCount,
++            },
+           };
+         },
+         { skipMaintenance: true, takeCacheOwnership: true },
+diff --git a/src/auto-reply/reply/memory-flush-plan.ts b/src/auto-reply/reply/memory-flush-plan.ts
+index bee044e701dedbad4939a569d55b554c12636066..db39855d0a6b19b23e9285f461ce0bb899c4bcee 100644
+--- a/src/auto-reply/reply/memory-flush-plan.ts
++++ b/src/auto-reply/reply/memory-flush-plan.ts
+@@ -1,4 +1,5 @@
+ import { asNonNegativeFiniteNumber } from "@openclaw/normalization-core/number-coercion";
++import { resolveCompactionThreshold } from "../../../packages/agent-core/src/harness/compaction/compaction-threshold.js";
+ import { resolveEffectiveCompactionReserveTokens } from "../../agents/agent-compaction-constants.js";
+ import type { AgentRunTerminalReplySnapshot } from "../../agents/agent-run-terminal-reply.types.js";
+ import { DEFAULT_AGENT_COMPACTION_RESERVE_TOKENS_FLOOR } from "../../agents/agent-settings.js";
+@@ -28,6 +29,17 @@ export type MemoryFlushPlanForRunResolution = Omit<MemoryFlushPlanResolution, "p
+   plan: ResolvedMemoryFlushPlan;
+ };
+ 
++export function resolveMemoryFlushThreshold(
++  contextWindowTokens: number,
++  { reserveTokensFloor, softThresholdTokens }: MemoryFlushTiming,
++): number {
++  const compactionThreshold = resolveCompactionThreshold({
++    contextWindowTokens,
++    reserveTokensFloor,
++  });
++  return Math.max(0, compactionThreshold - Math.max(0, Math.floor(softThresholdTokens)));
++}
++
+ function resolveMemoryFlushTiming(params: {
+   cfg?: OpenClawConfig;
+   contextWindowTokens?: number;
