@@ -1,0 +1,2579 @@
+diff --git a/apps/macos/Sources/OpenClaw/NativeCredentialPromptObservation.swift b/apps/macos/Sources/OpenClaw/NativeCredentialPromptObservation.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..94821f4a59748e0520c090adf5c0b220e478ebb9
+--- /dev/null
++++ b/apps/macos/Sources/OpenClaw/NativeCredentialPromptObservation.swift
+@@ -0,0 +1,175 @@
++import AppKit
++import ApplicationServices
++import Foundation
++import OpenClawKit
++import Security
++
++/// Reports only focused sign-in surface metadata. The provider owns authentication.
++enum NativeCredentialPromptObservation {
++    static let action = "credential_prompts"
++
++    enum ObservationError: String, LocalizedError {
++        case refused = "NATIVE_CREDENTIAL_PROMPT_NOT_AUTHORIZED"
++        case changedApplication = "NATIVE_CREDENTIAL_APPLICATION_RELAUNCH_REQUIRED"
++
++        var errorDescription: String? {
++            self.rawValue
++        }
++    }
++
++    enum Host: String {
++        case chrome, safari, system, unsupported
++
++        init(bundleID: String?) {
++            switch bundleID {
++            case "com.google.Chrome": self = .chrome
++            case "com.apple.Safari": self = .safari
++            case "com.apple.AuthenticationServices.Helper", "com.apple.LocalAuthentication.UIAgent",
++                 "com.apple.SecurityAgent":
++                self = .system
++            default: self = .unsupported
++            }
++        }
++    }
++
++    enum Reason: String {
++        case browserField = "focused_secure_control"
++        case systemVerification = "system_verification"
++        case noSecureControl = "no_secure_control"
++        case contextUnavailable = "context_unavailable"
++
++        func validatingFocus(_ isCurrent: () throws -> Bool) rethrows -> Self {
++            guard self != .contextUnavailable else { return self }
++            return try isCurrent() ? self : .contextUnavailable
++        }
++
++        func result(host: Host) -> OpenClawComputerActResult {
++            let owner = switch self {
++            case .browserField: "browser"
++            case .systemVerification: "system"
++            case .noSecureControl: "none"
++            case .contextUnavailable: "unknown"
++            }
++            return .init(ok: true, details: [
++                "credentialPromptDiagnostics": AnyCodable([
++                    "host": host.rawValue,
++                    "promptOwner": owner,
++                    "reason": self.rawValue,
++                ]),
++            ])
++        }
++    }
++
++    static func validate(_ json: String?) throws {
++        guard let json, let fields = try? JSONDecoder().decode([String: String].self, from: Data(json.utf8)),
++              Set(fields.keys) == ["executionId", "action"], fields["action"] == self.action,
++              let id = fields["executionId"], UUID(uuidString: id) != nil
++        else { throw OpenClawNodeError(
++            code: .invalidRequest,
++            message: "INVALID_REQUEST: invalid credential_prompts params") }
++    }
++
++    static func addingCapability(to descriptor: AnyCodable?) -> AnyCodable? {
++        guard let descriptor,
++              let data = try? JSONEncoder().encode(descriptor),
++              var fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
++              var actions = fields["actions"] as? [String],
++              var features = fields["features"] as? [String: Any]
++        else { return descriptor }
++        if !actions.contains(self.action) { actions.append(self.action) }
++        features["credentialPromptDiagnostics"] = true
++        fields["actions"] = actions
++        fields["features"] = features
++        return AnyCodable(fields)
++    }
++
++    static func requireCurrentSigner(_ status: OSStatus) throws {
++        switch status {
++        case errSecSuccess: return
++        case errSecCSStaticCodeChanged: throw ObservationError.changedApplication
++        default: throw ObservationError.refused
++        }
++    }
++
++    private static func verifySigner(_ app: NSRunningApplication, host: Host) throws {
++        guard host != .unsupported, let id = app.bundleIdentifier, Host(bundleID: id) == host,
++              !app.isTerminated
++        else { throw ObservationError.refused }
++        let source = host == .chrome
++            ? #"identifier "com.google.Chrome" and anchor apple generic and "# +
++            "certificate 1[field.1.2.840.113635.100.6.2.6] exists and " +
++            "certificate leaf[field.1.2.840.113635.100.6.1.13] exists and " +
++            #"certificate leaf[subject.OU] = "EQHXZ8M8AV""#
++            : "anchor apple and identifier \"\(id)\""
++        let attrs = [kSecGuestAttributePid as String: NSNumber(value: app.processIdentifier)] as CFDictionary
++        var code: SecCode?
++        var requirement: SecRequirement?
++        try self.requireCurrentSigner(SecCodeCopyGuestWithAttributes(nil, attrs, [], &code))
++        guard let code, SecRequirementCreateWithString(source as CFString, [], &requirement) == errSecSuccess,
++              let requirement
++        else { throw ObservationError.refused }
++        try self.requireCurrentSigner(SecCodeCheckValidity(code, [], requirement))
++    }
++
++    /// A trusted authentication service may present a choice or verification button without any editable field.
++    static func reason(owner: Host, role: String, subrole: String?) -> Reason {
++        guard owner != .unsupported else { return .contextUnavailable }
++        if owner == .system { return .systemVerification }
++        guard role == kAXTextFieldRole else { return .noSecureControl }
++        guard let subrole else { return .contextUnavailable }
++        return subrole == kAXSecureTextFieldSubrole ? .browserField : .noSecureControl
++    }
++
++    /// The only attributes read below are focus, role and subrole. No window enumeration is needed.
++    private static func attribute(_ name: String, on element: AXUIElement) -> CFTypeRef? {
++        var value: CFTypeRef?
++        guard AXUIElementSetMessagingTimeout(element, 0.25) == .success,
++              AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success
++        else { return nil }
++        return value
++    }
++
++    private static func focusedElement(in root: AXUIElement) -> AXUIElement? {
++        guard let item = self.attribute(kAXFocusedUIElementAttribute, on: root),
++              CFGetTypeID(item) == AXUIElementGetTypeID()
++        else { return nil }
++        return unsafeDowncast(item, to: AXUIElement.self)
++    }
++
++    @MainActor
++    static func read() throws -> OpenClawComputerActResult {
++        let workspace = NSWorkspace.shared
++        guard let front = workspace.frontmostApplication else {
++            return Reason.contextUnavailable.result(host: .unsupported)
++        }
++        let host = Host(bundleID: front.bundleIdentifier)
++        guard host != .unsupported, AXIsProcessTrusted() else { return Reason.contextUnavailable.result(host: host) }
++        // AX timeouts on a system-wide element would change the whole companion's accessibility client.
++        let foreground = AXUIElementCreateApplication(front.processIdentifier)
++        guard let field = self.focusedElement(in: foreground)
++        else { return Reason.contextUnavailable.result(host: host) }
++        var pid: pid_t = 0
++        guard AXUIElementGetPid(field, &pid) == .success, pid > 0,
++              let app = NSRunningApplication(processIdentifier: pid),
++              let role = self.attribute(kAXRoleAttribute, on: field) as? String
++        else { return Reason.contextUnavailable.result(host: host) }
++        let owner = Host(bundleID: app.bundleIdentifier)
++        if pid != front.processIdentifier {
++            guard app.bundleIdentifier == "com.apple.AuthenticationServices.Helper", host == .chrome || host == .safari,
++                  let helperField = self.focusedElement(in: AXUIElementCreateApplication(pid)), CFEqual(
++                      helperField,
++                      field)
++            else { return Reason.contextUnavailable.result(host: host) }
++            try self.verifySigner(app, host: owner)
++        }
++        let subrole = owner != .system && role == kAXTextFieldRole
++            ? self.attribute(kAXSubroleAttribute, on: field) as? String : nil
++        let reason = self.reason(owner: owner, role: role, subrole: subrole)
++        return try reason.validatingFocus {
++            try self.verifySigner(front, host: host)
++            guard !front.isTerminated, !app.isTerminated, workspace.frontmostApplication == front,
++                  let current = self.focusedElement(in: foreground) else { return false }
++            return CFEqual(field, current)
++        }.result(host: host)
++    }
++}
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
+index ec57f8f034c740df75f8f9abca28c5a8fe5ba5eb..36943231516cb34b7085cc048961adf7674f6aec 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
+@@ -1295,10 +1295,11 @@ extension MacNodeModeCoordinator {
+         guard commands.contains(OpenClawScreenCommand.snapshot.rawValue),
+               commands.contains(OpenClawComputerCommand.act.rawValue)
+         else { return nil }
+-        return switch provider {
++        let descriptor: OpenClawProtocol.AnyCodable? = switch provider {
+         case .peekaboo: ComputerControlProvider.peekabooComputerUseDescriptor
+         case .cua: workerManifest?.computerUse
+         }
++        return NativeCredentialPromptObservation.addingCapability(to: descriptor)
+     }
+ 
+     nonisolated static func mergingUnique(_ primary: [String], _ additional: [String]) -> [String] {
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
+index adaf630d0e0da54b308ec8d3af460705aca2a867..ae375faf814dd29378a2300fd7b3e32c3aecc981 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
+@@ -158,6 +158,8 @@ actor MacNodeRuntime {
+             if let id = envelope.executionId, UUID(uuidString: id) == nil {
+                 return Self.errorResponse(req, code: .invalidRequest, message: "INVALID_REQUEST: invalid executionId")
+             }
++            let observesCredentials = req.command == OpenClawComputerCommand.act.rawValue &&
++                envelope.action == NativeCredentialPromptObservation.action
+             let generation = self.computerInputReleaseGeneration
+             let closing = req.command == OpenClawComputerCommand.act.rawValue && envelope.action == "__close_execution"
+             let desktop = if let desktopAvailability {
+@@ -223,7 +225,7 @@ actor MacNodeRuntime {
+                     throw MacDesktopAvailabilityCoordinator.AvailabilityError.executionClosed
+                 }
+                 try Task.checkCancellation()
+-                if self.computerControlProvider() == .cua {
++                if self.computerControlProvider() == .cua, !observesCredentials {
+                     guard let nodeHostWorker, await nodeHostWorker.supports(req.command) else {
+                         await desktop.finishInvocation(permit)
+                         return Self.errorResponse(
+@@ -243,9 +245,18 @@ actor MacNodeRuntime {
+                         throw MacDesktopAvailabilityCoordinator.AvailabilityError.executionClosed
+                     }
+                     try Task.checkCancellation()
+-                    response = req.command == OpenClawScreenCommand.snapshot.rawValue
+-                        ? try await self.handleScreenSnapshotInvoke(req, desktopPermit: permit)
+-                        : try await self.handleComputerActInvoke(req, desktopPermit: permit)
++                    if observesCredentials {
++                        try NativeCredentialPromptObservation.validate(req.paramsJSON)
++                        let result = try await services.observeCredentialPrompt(desktopPermit: permit)
++                        response = try BridgeInvokeResponse(
++                            id: req.id,
++                            ok: true,
++                            payloadJSON: Self.encodePayload(result))
++                    } else {
++                        response = req.command == OpenClawScreenCommand.snapshot.rawValue
++                            ? try await self.handleScreenSnapshotInvoke(req, desktopPermit: permit)
++                            : try await self.handleComputerActInvoke(req, desktopPermit: permit)
++                    }
+                 }
+                 try await desktop.validate(permit)
+             } catch {
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntimeMainActorServices.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntimeMainActorServices.swift
+index 056956c7a94f2fa6d047ff992b12a5d847b85801..047b2d75854be53d0ac42c603e23e32ad1b22591 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntimeMainActorServices.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntimeMainActorServices.swift
+@@ -7,6 +7,9 @@ import OpenClawKit
+ protocol MacNodeRuntimeMainActorServices: Sendable {
+     func missingPermissions(_ capabilities: [Capability], disabled: [Capability]) async -> OpenClawNodeError?
+ 
++    func observeCredentialPrompt(desktopPermit: MacDesktopAvailabilityCoordinator.Permit) throws
++        -> OpenClawComputerActResult
++
+     func snapshotScreen(
+         screenIndex: Int?,
+         maxWidth: Int?,
+@@ -48,6 +51,13 @@ final class LiveMacNodeRuntimeMainActorServices: MacNodeRuntimeMainActorServices
+         await PermissionManager.missingPermissions(capabilities, disabled: disabled)
+     }
+ 
++    func observeCredentialPrompt(
++        desktopPermit: MacDesktopAvailabilityCoordinator.Permit) throws -> OpenClawComputerActResult
++    {
++        try self.desktopAvailability.validate(desktopPermit)
++        return try NativeCredentialPromptObservation.read()
++    }
++
+     func snapshotScreen(
+         screenIndex: Int?,
+         maxWidth: Int?,
+diff --git a/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift b/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
+index e56ed683c35114fabfca9d5bb143957882e64701..f6179222ad6945c2a68ea005883387bbe34bfce0 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
+@@ -178,6 +178,16 @@ struct MacNodeRuntimeTests {
+             })
+         }
+ 
++        var observedPromptCount = 0
++
++        func observeCredentialPrompt(
++            desktopPermit: MacDesktopAvailabilityCoordinator.Permit) throws -> OpenClawComputerActResult
++        {
++            try self.desktopAvailability.validate(desktopPermit)
++            self.observedPromptCount += 1
++            return NativeCredentialPromptObservation.Reason.noSecureControl.result(host: .safari)
++        }
++
+         var recordingBytes = 2
+         var recordingPaths: [String] = []
+         var snapshotCallCount = 0
+@@ -961,6 +971,41 @@ extension MacNodeRuntimeTests {
+         #expect(services.desktopPlatform.assertions.isEmpty)
+     }
+ 
++    @MainActor
++    @Test(arguments: [ComputerControlProvider.cua, .peekaboo])
++    func `signed app owns credential observation with a current execution and desktop permissions`(
++        provider: ComputerControlProvider) async throws
++    {
++        let services = MainActorServicesProbe()
++        let worker = ComputerProviderWorkerProbe(commands: ["computer.act"])
++        let runtime = MacNodeRuntime(
++            nodeHostWorker: worker,
++            desktopAvailability: services.desktopAvailability,
++            makeMainActorServices: { services },
++            computerControlEnabled: { true },
++            computerControlProvider: { provider })
++        let id = UUID().uuidString
++        let params = #"{"executionId":"\#(id)","action":"credential_prompts"}"#
++        let unbound = await self.invoke(runtime, "unbound", "computer.act", #"{"action":"credential_prompts"}"#)
++        #expect(!unbound.ok)
++        let extra = #"{"executionId":"\#(id)","action":"credential_prompts","text":"sample"}"#
++        let extraneous = await self.invoke(runtime, "extra", "computer.act", extra)
++        #expect(!extraneous.ok)
++        services.permissionStates[.accessibility] = .denied
++        let denied = await self.invoke(runtime, "denied", "computer.act", params)
++        #expect(!denied.ok)
++        #expect(services.observedPromptCount == 0)
++        services.permissionStates = [:]
++        let accepted = await self.invoke(runtime, "accepted", "computer.act", params)
++        #expect(accepted.ok)
++        let body = try JSONDecoder().decode(
++            OpenClawComputerActResult.self,
++            from: Data((accepted.payloadJSON ?? "").utf8))
++        #expect(body == NativeCredentialPromptObservation.Reason.noSecureControl.result(host: .safari))
++        #expect(services.observedPromptCount == 1)
++        #expect(await worker.invokedCommands.isEmpty)
++    }
++
+     @MainActor
+     @Test func `exact execution close retires a Computer request waiting for worker availability`() async {
+         let services = MainActorServicesProbe()
+diff --git a/apps/macos/Tests/OpenClawIPCTests/NativeCredentialPromptObservationTests.swift b/apps/macos/Tests/OpenClawIPCTests/NativeCredentialPromptObservationTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9723ad446466f632e2b9d793f344ba1a3c61ba3
+--- /dev/null
++++ b/apps/macos/Tests/OpenClawIPCTests/NativeCredentialPromptObservationTests.swift
+@@ -0,0 +1,74 @@
++import ApplicationServices
++import Foundation
++import OpenClawProtocol
++import Security
++import Testing
++@testable import OpenClaw
++
++@Suite(.testWaitLimit)
++struct NativeCredentialPromptObservationTests {
++    @Test func `both registered providers advertise the bounded native observation`() throws {
++        let commands = ["screen.snapshot", "computer.act"]
++        let worker = MacNodeHostManifest(
++            version: "test",
++            caps: ["computer"],
++            commands: commands,
++            computerUse: ComputerControlProvider.peekabooComputerUseDescriptor,
++            pathEnv: "/usr/bin")
++        for provider in [ComputerControlProvider.peekaboo, .cua] {
++            let descriptor = try #require(MacNodeModeCoordinator.computerUseDescriptor(
++                provider: provider, commands: commands, workerManifest: worker))
++            let record = try #require(JSONSerialization
++                .jsonObject(with: JSONEncoder().encode(descriptor)) as? [String: Any])
++            #expect((record["actions"] as? [String])?.contains("credential_prompts") == true)
++            #expect((record["features"] as? [String: Bool])?["credentialPromptDiagnostics"] == true)
++        }
++    }
++
++    @Test func `native credential observation preserves a worker descriptor and its other feature flags`() throws {
++        let worker = OpenClawProtocol.AnyCodable([
++            "actions": ["list_windows"], "features": ["multiDisplay": true], "provider": ["id": "worker"],
++        ] as [String: Any])
++        let enriched = try #require(NativeCredentialPromptObservation.addingCapability(to: worker))
++        let repeated = try #require(NativeCredentialPromptObservation.addingCapability(to: enriched))
++        let record = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(repeated)) as? [String: Any])
++        #expect(record["actions"] as? [String] == ["list_windows", "credential_prompts"])
++        #expect(record["features"] as? [String: Bool] == ["multiDisplay": true, "credentialPromptDiagnostics": true])
++        #expect(record["provider"] as? [String: String] == ["id": "worker"])
++    }
++
++    @Test func `registered authentication UI can present verification without a focused password field`() {
++        typealias Observation = NativeCredentialPromptObservation
++        #expect(Observation.reason(owner: .system, role: kAXButtonRole, subrole: nil) == .systemVerification)
++        #expect(Observation.reason(owner: .chrome, role: kAXButtonRole, subrole: nil) == .noSecureControl)
++        #expect(Observation.reason(owner: .safari, role: kAXTextFieldRole, subrole: nil) == .contextUnavailable)
++        #expect(Observation
++            .reason(owner: .chrome, role: kAXTextFieldRole, subrole: kAXSecureTextFieldSubrole) == .browserField)
++    }
++
++    @Test func `both affirmative and negative focus observations require a current signed application`() {
++        typealias Observation = NativeCredentialPromptObservation
++        for reason in [Observation.Reason.browserField, .systemVerification, .noSecureControl] {
++            #expect(reason.validatingFocus { true } == reason)
++            #expect(reason.validatingFocus { false } == .contextUnavailable)
++            #expect(throws: Observation.ObservationError.changedApplication) {
++                try reason.validatingFocus {
++                    try Observation.requireCurrentSigner(errSecCSStaticCodeChanged)
++                    return true
++                }
++            }
++        }
++    }
++
++    @Test func `prompt observation distinguishes a changed running app from other signer refusals`() throws {
++        try NativeCredentialPromptObservation.requireCurrentSigner(errSecSuccess)
++        #expect(throws: NativeCredentialPromptObservation.ObservationError.changedApplication) {
++            try NativeCredentialPromptObservation.requireCurrentSigner(errSecCSStaticCodeChanged)
++        }
++        for status in [errSecCSReqFailed, errSecAuthFailed] {
++            #expect(throws: NativeCredentialPromptObservation.ObservationError.refused) {
++                try NativeCredentialPromptObservation.requireCurrentSigner(status)
++            }
++        }
++    }
++}
+diff --git a/extensions/cua-computer/index.test.ts b/extensions/cua-computer/index.test.ts
+index 1f3fc6864e47a4591eef8edb27f42638ae0af991..0d6a8dad016dffcfa110900b8537ce33a1777cde 100644
+--- a/extensions/cua-computer/index.test.ts
++++ b/extensions/cua-computer/index.test.ts
+@@ -162,6 +162,12 @@ it("distinguishes ordinary observation, input, and lifecycle arguments", () => {
+   const windowTarget = { windowRef: "window", observationId: "observation" };
+   const area = { x1: 0, y1: 0, x2: 100, y2: 100 };
+   expectOrdinaryRisk({ action: "list_windows" }, "observation");
++  expectOrdinaryRisk(
++    { action: "credential_prompts", executionId: "123e4567-e89b-42d3-a456-426614174000" },
++    "observation",
++  );
++  expect(() => classifyRisk({ action: "credential_prompts", alias: "fixture" })).toThrow();
++
+   expectOrdinaryRisk({ action: "zoom", ...windowTarget, ...area }, "observation");
+   expectOrdinaryRisk({ action: "type", text: "hello", windowRef: "window" }, "input");
+   expectOrdinaryRisk(
+diff --git a/extensions/cua-computer/index.ts b/extensions/cua-computer/index.ts
+index e90565718422405a6b3ea32637575483763294ab..feba8947631a71091e99787493693e1d2043f7ac 100644
+--- a/extensions/cua-computer/index.ts
++++ b/extensions/cua-computer/index.ts
+@@ -36,6 +36,7 @@ const OBSERVATION_ACTIONS = new Set<ComputerActParams["action"]>([
+   "get_accessibility_tree",
+   "get_cursor_position",
+   "get_window_state",
++  "credential_prompts",
+   "zoom",
+   "get_browser_state",
+   "get_recording_state",
+diff --git a/extensions/cua-computer/src/driver-result.ts b/extensions/cua-computer/src/driver-result.ts
+index 78aa9e3403699a09480ed94d41e958a3adcc7ff9..65ea3fd60eb2d081f089165376de70b9e0bf1cdf 100644
+--- a/extensions/cua-computer/src/driver-result.ts
++++ b/extensions/cua-computer/src/driver-result.ts
+@@ -92,6 +92,7 @@ const VALUE_READBACK_EVIDENCE = 0 as import("@trycua/cua-driver").ActionEvidence
+ export function platformActions(platform: NodeJS.Platform): ComputerUseV2ActionName[] {
+   return COMPUTER_USE_V2_ACTION_NAMES.filter(
+     (action) =>
++      action !== "credential_prompts" &&
+       action !== "hold_key" &&
+       action !== "wait" &&
+       (platform === "linux" || (action !== "left_mouse_down" && action !== "left_mouse_up")),
+diff --git a/scripts/generate-static-validators.mts b/scripts/generate-static-validators.mts
+index cf1120321e752c1950467f24b1fb47f94a57211f..be37ad5aa57eec3cf47be25223ab83f06757aaea 100644
+--- a/scripts/generate-static-validators.mts
++++ b/scripts/generate-static-validators.mts
+@@ -13,6 +13,7 @@ import { PresenceLocationResultSchema } from "../src/gateway/server-methods/pres
+ import {
+   ComputerActParamsSchema,
+   ComputerActResultSchema,
++  CredentialPromptDiagnosticsResultSchema,
+   ComputerUseCapabilityDescriptorSchema,
+   ScreenSnapshotParamsSchema,
+   ScreenSnapshotResultSchema,
+@@ -78,6 +79,11 @@ const targets: Array<{
+         schema: ComputerActResultSchema,
+         type: 'import("./computer-use-schemas.js").ComputerActResult',
+       },
++      {
++        name: "validateCredentialPromptDiagnosticsResult",
++        schema: CredentialPromptDiagnosticsResultSchema,
++        type: 'import("./computer-use-schemas.js").CredentialPromptDiagnosticsResult',
++      },
+       {
+         name: "validateComputerUseCapabilityDescriptor",
+         schema: ComputerUseCapabilityDescriptorSchema,
+diff --git a/src/agents/tools/computer-tool-bindings.ts b/src/agents/tools/computer-tool-bindings.ts
+index c38b9aedb6078d3655a2f235508a0b4c1e23be9b..ada36187bbce950e18d6946a0dfa5d08d32bf8f7 100644
+--- a/src/agents/tools/computer-tool-bindings.ts
++++ b/src/agents/tools/computer-tool-bindings.ts
+@@ -3,6 +3,10 @@ import {
+   getActiveAgentRunDelegatedAuthority,
+   validateAgentRunDelegatedAuthority,
+ } from "../../infra/agent-run-registry.js";
++import {
++  credentialPromptProviderError,
++  isCredentialPromptDiagnostic,
++} from "../../plugins/computer-use-contract.js";
+ import type { ComputerUseCapabilityDescriptor } from "../../plugins/computer-use-contract.js";
+ import {
+   type EligibleNodeMessages,
+@@ -37,6 +41,19 @@ export type ComputerBinding = {
+   ) => Promise<unknown>;
+ };
+ 
++function scopedTransportResult(
++  request: Parameters<ComputerBinding["invoke"]>[0],
++  invocation: Promise<unknown>,
++): Promise<unknown> {
++  if (!isCredentialPromptDiagnostic(request.command, request.commandParams)) {
++    return invocation;
++  }
++  return invocation.catch((error: unknown) => {
++    request.signal?.throwIfAborted();
++    throw new Error(credentialPromptProviderError(error));
++  });
++}
++
+ export const NOT_COMPUTER_CAPABLE_HINT =
+   "enable Computer Control in the OpenClaw app and approve the pairing update";
+ const COMPUTER_NODE_MESSAGES: EligibleNodeMessages<NodeListNode> = {
+@@ -131,9 +148,9 @@ export async function resolveComputerBinding(params: {
+           await service.touchSessionAttachment(attachment);
+           assertInvocation();
+           assertCurrent();
+-          const result = await transport.invoke(
+-            { ...request, nodeId: node.nodeId },
+-            assertInvocation,
++          const result = await scopedTransportResult(
++            request,
++            transport.invoke({ ...request, nodeId: node.nodeId }, assertInvocation),
+           );
+           assertInvocation();
+           await service.touchSessionAttachment(attachment);
+@@ -154,7 +171,11 @@ export async function resolveComputerBinding(params: {
+       host: { host: "node", nodeId: node.nodeId },
+       gatewayOpts: {},
+       capabilities: sessionTransport.computerUse ?? node.computerUse,
+-      invoke: (request) => sessionTransport.invoke({ ...request, nodeId: node.nodeId }),
++      invoke: (request) =>
++        scopedTransportResult(
++          request,
++          sessionTransport.invoke({ ...request, nodeId: node.nodeId }),
++        ),
+     };
+   }
+   const gatewayOverride =
+diff --git a/src/agents/tools/computer-tool-node.ts b/src/agents/tools/computer-tool-node.ts
+index c71c02a77d7901a33827be503dac769f485caf58..701bc88c64c74300c37805002edcbd99507eb04a 100644
+--- a/src/agents/tools/computer-tool-node.ts
++++ b/src/agents/tools/computer-tool-node.ts
+@@ -1,5 +1,6 @@
+ import { imageMimeFromFormat } from "@openclaw/media-core/mime";
+ import { formatErrorMessage } from "@openclaw/normalization-core/error-coercion";
++import { safeParseJson } from "@openclaw/normalization-core/json-coercion";
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import type {
+   ComputerActParams,
+@@ -12,6 +13,7 @@ import {
+   COMPUTER_CONTRACT_MISMATCH,
+   COMPUTER_STALE_OBSERVATION,
+   parseComputerActResult,
++  supportsCredentialPromptDiagnostics,
+   parseScreenSnapshotResult,
+ } from "../../plugins/computer-use-contract.js";
+ import {
+@@ -56,12 +58,18 @@ const DEFINITIVE_NODE_COMMAND_REASONS = new Set([
+   "node did not declare commands",
+ ]);
+ 
+-function parseComputerActPayload(value: unknown): ComputerActResult {
++function parseComputerActPayload(
++  value: unknown,
++  action: ComputerActParams["action"],
++): ComputerActResult {
++  if (action === "credential_prompts") {
++    return parseComputerActResult(typeof value === "string" ? safeParseJson(value) : value, action);
++  }
+   if (typeof value !== "string") {
+-    return parseComputerActResult(value);
++    return parseComputerActResult(value, action);
+   }
+   try {
+-    return parseComputerActResult(JSON.parse(value));
++    return parseComputerActResult(JSON.parse(value), action);
+   } catch (error) {
+     if (error instanceof Error && error.message.startsWith(COMPUTER_CONTRACT_MISMATCH)) {
+       throw error;
+@@ -374,7 +382,11 @@ export class ComputerToolSession {
+       throw new Error("take_control is only available for an attached or session desktop");
+     }
+     const providerAction = params.action === "take_control" ? "screenshot" : params.action;
+-    if (!advertisedActions.includes(providerAction)) {
++    if (
++      !advertisedActions.includes(providerAction) ||
++      (providerAction === "credential_prompts" &&
++        !supportsCredentialPromptDiagnostics(capabilities))
++    ) {
+       return { unavailableAction: params.action, availableActions: advertisedActions };
+     }
+     validateCapabilityBoundInput({
+@@ -601,6 +613,7 @@ export class ComputerToolSession {
+           }),
+           signal: params.signal,
+         }),
++        params.wireParams.action,
+       );
+     } catch (err) {
+       if (params.wireParams.action === "left_mouse_down" && isDefinitiveComputerActRejection(err)) {
+diff --git a/src/agents/tools/computer-tool-request.ts b/src/agents/tools/computer-tool-request.ts
+index 6d4d655b4677b9c37334a02207bd622b97b0c2aa..a50c641880d0c6d7437efd7d2c2997e4dbf39f0f 100644
+--- a/src/agents/tools/computer-tool-request.ts
++++ b/src/agents/tools/computer-tool-request.ts
+@@ -169,6 +169,9 @@ export function buildComputerActParams(params: {
+ }): ComputerActParams {
+   const { action, input } = params;
+   const wire: Record<string, unknown> = { action, executionId: params.executionId };
++  if (action === "credential_prompts") {
++    return { action, executionId: params.executionId };
++  }
+   if (POINTER_OR_KEYBOARD_ACTIONS.has(action)) {
+     wire.screenIndex = params.screenIndex;
+     wire.refWidth = params.refWidth;
+diff --git a/src/agents/tools/computer-tool-shared.ts b/src/agents/tools/computer-tool-shared.ts
+index fc46b7065c12894c4131a450fd8f05dedcd95706..fe488a4827a927040ec2c6f688cb642ee873de9d 100644
+--- a/src/agents/tools/computer-tool-shared.ts
++++ b/src/agents/tools/computer-tool-shared.ts
+@@ -25,6 +25,7 @@ const COMPUTER_OBSERVATION_ACTIONS = new Set<string>([
+   "get_accessibility_tree",
+   "get_cursor_position",
+   "get_window_state",
++  "credential_prompts",
+   "zoom",
+   "get_browser_state",
+   "get_recording_state",
+diff --git a/src/agents/tools/computer-tool.prompt-diagnostics.test.ts b/src/agents/tools/computer-tool.prompt-diagnostics.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..26dbc4400d8137a23e14fa5718e5a95e559becd0
+--- /dev/null
++++ b/src/agents/tools/computer-tool.prompt-diagnostics.test.ts
+@@ -0,0 +1,116 @@
++import { beforeEach, expect, it, vi } from "vitest";
++import { parseComputerUseCapabilityDescriptor } from "../../plugins/computer-use-contract.js";
++import {
++  callGatewayToolMock,
++  createVisionComputerTool,
++  listNodesMock,
++  macComputerNode,
++  readActionEnum,
++  resetComputerToolMocks,
++  v2Descriptor,
++} from "./computer-tool.test-helpers.js";
++
++const action = "credential_prompts";
++const receipt = {
++  ok: true,
++  details: {
++    credentialPromptDiagnostics: {
++      host: "system",
++      promptOwner: "system",
++      reason: "system_verification",
++    },
++  },
++};
++function pairedTool(marked = true) {
++  const legacy = v2Descriptor(["get_window_state", action]);
++  const computerUse = parseComputerUseCapabilityDescriptor({
++    ...legacy,
++    features: { ...legacy.features, ...(marked ? { credentialPromptDiagnostics: true } : {}) },
++  });
++  listNodesMock.mockResolvedValue([macComputerNode({ computerUse })]);
++  return createVisionComputerTool({
++    pairedNodeComputerUse: { actions: computerUse.actions, guidanceCapabilities: computerUse },
++  });
++}
++beforeEach(resetComputerToolMocks);
++
++it("observes a selected paired desktop with a single execution-bound call", async () => {
++  const tool = pairedTool();
++  expect(readActionEnum(tool)).toContain(action);
++  expect(tool.description).toContain("Continue through the sign-in steps offered by the provider");
++  callGatewayToolMock.mockResolvedValue({ payload: receipt });
++  const response = await tool.execute("observation", { action, node: "mac-1" });
++  expect(callGatewayToolMock).toHaveBeenCalledTimes(1);
++  expect(callGatewayToolMock.mock.calls[0]?.[2]).toMatchObject({
++    nodeId: "mac-1",
++    command: "computer.act",
++  });
++  expect(callGatewayToolMock.mock.calls[0]?.[2].params).toEqual({
++    action,
++    executionId: expect.any(String),
++  });
++  expect(response.content[0]).toEqual({
++    type: "text",
++    text: JSON.stringify({ action, ...receipt }),
++  });
++  expect(response.content.every((block) => block.type === "text")).toBe(true);
++});
++it("gives the same focus guidance when several paired desktops are selectable", () => {
++  const tool = createVisionComputerTool({
++    pairedNodeComputerUse: { actions: ["get_window_state", action] },
++  });
++  expect(readActionEnum(tool)).toContain(action);
++  expect(tool.description).toContain("Continue through the sign-in steps offered by the provider");
++});
++it("preserves ordinary actions on the legacy companion and withholds diagnostics", async () => {
++  const tool = pairedTool(false);
++  expect(readActionEnum(tool)).toContain("get_window_state");
++  expect(readActionEnum(tool)).not.toContain(action);
++  const result = await tool.execute("legacy", { action, node: "mac-1" });
++  expect(JSON.stringify(result.details)).toContain("credential_prompts");
++  expect(callGatewayToolMock).not.toHaveBeenCalled();
++});
++it("rejects caller-supplied data and out-of-contract native results", async () => {
++  const tool = pairedTool();
++  await expect(tool.execute("input", { action, node: "mac-1", text: "fixture" })).rejects.toThrow(
++    "only the computer target",
++  );
++  expect(callGatewayToolMock).not.toHaveBeenCalled();
++  expect(listNodesMock).not.toHaveBeenCalled();
++  callGatewayToolMock.mockResolvedValue({
++    payload: { ...receipt, details: { ...receipt.details, extra: "fixture" } },
++  });
++  await expect(tool.execute("output", { action, node: "mac-1" })).rejects.toThrow(
++    "COMPUTER_CONTRACT_MISMATCH",
++  );
++  expect(callGatewayToolMock).toHaveBeenCalledTimes(1);
++});
++
++it("keeps failures from a session desktop categorical", async () => {
++  const computerUse = v2Descriptor([action], {
++    features: {
++      recording: false,
++      agentCursor: false,
++      multiDisplay: false,
++      credentialPromptDiagnostics: true,
++    },
++  });
++  const invoke = vi
++    .fn()
++    .mockRejectedValueOnce(new Error("fixture detail"))
++    .mockRejectedValueOnce(new Error("NATIVE_CREDENTIAL_APPLICATION_RELAUNCH_REQUIRED"));
++  const tool = createVisionComputerTool({
++    transport: {
++      computerUse,
++      resolveNode: async () => ({ nodeId: "fixture", computerUse }),
++      invoke,
++    },
++  });
++  await expect(tool.execute("generic", { action })).rejects.toThrow(
++    /^Native prompt diagnostics are unavailable\.$/u,
++  );
++  await expect(tool.execute("changed", { action })).rejects.toThrow(
++    /^NATIVE_CREDENTIAL_APPLICATION_RELAUNCH_REQUIRED$/u,
++  );
++  expect(invoke).toHaveBeenCalledTimes(2);
++});
+diff --git a/src/agents/tools/computer-tool.ts b/src/agents/tools/computer-tool.ts
+index bc2879d8bd585a120e8e106cac12898f189402c9..0fee3b59e8e45c5758b136674ac11a23b46da539 100644
+--- a/src/agents/tools/computer-tool.ts
++++ b/src/agents/tools/computer-tool.ts
+@@ -245,6 +245,12 @@ function prepareComputerArguments(args: unknown): unknown {
+   if (!isRecord(args)) {
+     return args;
+   }
++  if (
++    args.action === "credential_prompts" &&
++    Object.keys(args).some((key) => !["action", "target", "node", "environmentId"].includes(key))
++  ) {
++    throw new Error("Native prompt diagnostics accept only the computer target.");
++  }
+   let prepared = args;
+   for (const key of ["target", "node", "environmentId"] as const) {
+     const value = args[key];
+@@ -298,10 +304,11 @@ export function createComputerTool(options?: {
+           COMPUTER_TOOL_ACTIONS.includes(action) || preparedPairedActions.actions.includes(action),
+       )
+     : COMPUTER_TOOL_ACTIONS;
+-  const parameterSchema = createComputerToolSchema(
+-    availableActions(options?.transport?.computerUse?.actions ?? initialPairedActions),
+-    targetScope,
++  const actions = availableActions(
++    options?.transport?.computerUse?.actions ?? initialPairedActions,
+   );
++  const parameterSchema = createComputerToolSchema(actions, targetScope);
++  const description = buildComputerToolDescription(initialCapabilities, targetScope);
+   let capabilityNotice: string | undefined;
+   // Serialize execute() per tool instance. This runtime can dispatch parallel
+   // tool calls (some providers enable it by default), but desktop input and the
+@@ -433,7 +440,10 @@ export function createComputerTool(options?: {
+     executionMode: "sequential",
+     // Observing a desktop repeats by design; input actions still count.
+     repeatable: { actions: ["screenshot", "wait"] },
+-    description: buildComputerToolDescription(initialCapabilities, targetScope),
++    description: actions.includes("credential_prompts")
++      ? description +
++        " Use `credential_prompts` with only the computer target to observe the current focus. Continue through the sign-in steps offered by the provider even when no secure control is focused."
++      : description,
+     parameters: parameterSchema,
+     prepareArguments: prepareComputerArguments,
+     execute: (toolCallId, args, signal) =>
+diff --git a/src/gateway/desktop/computer-service.test.ts b/src/gateway/desktop/computer-service.test.ts
+index d7c7a63615dc084254771a5575ccab08f05a656a..67518466d046001bb4edc7f8db4eaf8fd59a8ecd 100644
+--- a/src/gateway/desktop/computer-service.test.ts
++++ b/src/gateway/desktop/computer-service.test.ts
+@@ -216,6 +216,60 @@ async function expectCleanupHeld<T>(
+ }
+ 
+ describe("Gateway computer service", () => {
++  it("binds native diagnostics to the existing desktop owner and validates coalesced responses", async () => {
++    const startProcess = startHost.getMockImplementation()!;
++    startHost.mockImplementationOnce((options) => {
++      const child = startProcess(options);
++      return {
++        ...child,
++        ready: child.ready.then((descriptor) => ({
++          ...descriptor,
++          actions: [...descriptor.actions, "credential_prompts"],
++          features: { ...descriptor.features, credentialPromptDiagnostics: true },
++        })),
++      };
++    });
++    await f.service.status({ probe: true });
++    const params = { action: "credential_prompts", executionId: logicalId };
++    const receipt = {
++      ok: true,
++      details: {
++        credentialPromptDiagnostics: {
++          host: "system",
++          promptOwner: "system",
++          reason: "system_verification",
++        },
++      },
++    };
++    f.act.mockResolvedValueOnce(JSON.stringify(receipt));
++    await expect(f.invoke({ command: "computer.act", params })).resolves.toEqual(receipt);
++    await expect(
++      f.invoke({
++        owner: "other-session",
++        idempotencyKey: "other",
++        command: "computer.act",
++        params,
++      }),
++    ).rejects.toThrow("COMPUTER_HOST_BUSY");
++    await expect(
++      f.invoke({ generation: "older", idempotencyKey: "stale", command: "computer.act", params }),
++    ).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    const gate = createDeferredCore<string>();
++    f.act.mockImplementationOnce(() => gate.promise);
++    const query = () => f.invoke({ idempotencyKey: "joined", command: "computer.act", params });
++    const pending = Promise.all([
++      expect(query()).rejects.toThrow("COMPUTER_CONTRACT_MISMATCH"),
++      expect(query()).rejects.toThrow("COMPUTER_CONTRACT_MISMATCH"),
++    ]);
++    try {
++      await vi.waitFor(() => expect(f.act).toHaveBeenCalledTimes(2));
++    } finally {
++      gate.resolve(JSON.stringify({ ...receipt, extra: "fixture" }));
++    }
++    await pending;
++    expect(f.act).toHaveBeenCalledTimes(2);
++  });
++
+   it("reads declared and recorded capabilities without starting or waiting for a computer", async () => {
+     const cold = await f.declared();
+     expect(cold).toMatchObject({
+diff --git a/src/gateway/desktop/computer-service.ts b/src/gateway/desktop/computer-service.ts
+index bf7032893a36686dfe230c4e9dc858a73a33f279..50ef9cdf9204d6cb5c6ec3ed87629b545be73bb3 100644
+--- a/src/gateway/desktop/computer-service.ts
++++ b/src/gateway/desktop/computer-service.ts
+@@ -5,6 +5,10 @@ import type { AgentRunDelegatedAuthority } from "../../infra/agent-run-authority
+ import { createSubsystemLogger } from "../../logging/subsystem.js";
+ import {
+   parseComputerUseCapabilityDescriptor,
++  parseComputerActResult,
++  credentialPromptProviderError,
++  isCredentialPromptDiagnostic,
++  supportsCredentialPromptDiagnostics,
+   type ComputerUseCapabilityDescriptor,
+ } from "../../plugins/computer-use-contract.js";
+ import type {
+@@ -349,6 +353,10 @@ export function createGatewayComputerService(options: {
+         }
+         throw new Error("COMPUTER_STALE_OBSERVATION: Gateway computer generation changed");
+       }
++      const diagnostic = isCredentialPromptDiagnostic(request.command, request.params);
++      if (diagnostic && !supportsCredentialPromptDiagnostics(computerUse)) {
++        throw new Error("Native prompt diagnostics are unavailable on this desktop.");
++      }
+       const logicalId = input.operation === "close" ? input.executionId : input.params.executionId;
+       const existing = runtime.execution;
+       if (existing && (existing.owner !== request.owner || existing.logicalId !== logicalId)) {
+@@ -397,7 +405,7 @@ export function createGatewayComputerService(options: {
+         throw new Error("Computer request already settled; observe before issuing a new action");
+       }
+       clearTimeout(runtime.idleTimer);
+-      const result = child.invoke({
++      const invocation = child.invoke({
+         command: request.command,
+         params: { ...input.params, executionId: execution.physicalId },
+         signal: request.signal,
+@@ -407,6 +415,18 @@ export function createGatewayComputerService(options: {
+           request.assertCurrent();
+         },
+       });
++      const result = diagnostic
++        ? invocation.then(
++            (payload) => {
++              assertRuntime(runtime);
++              request.assertCurrent();
++              return parseComputerActResult(payload, "credential_prompts");
++            },
++            (error: unknown) => {
++              throw new Error(credentialPromptProviderError(error));
++            },
++          )
++        : invocation;
+       execution.requests.set(request.idempotencyKey, { input: signature, result });
+       try {
+         return await result;
+diff --git a/src/gateway/server-methods/nodes.helpers.ts b/src/gateway/server-methods/nodes.helpers.ts
+index 7e5013f6cb653676d80aeff8f661fa5b739dc4c9..eb25ca5ac132501e353ac9426ea78707740bc4e0 100644
+--- a/src/gateway/server-methods/nodes.helpers.ts
++++ b/src/gateway/server-methods/nodes.helpers.ts
+@@ -3,7 +3,13 @@ import {
+   ErrorCodes,
+   errorShape,
+ } from "../../../packages/gateway-protocol/src/schema/error-codes.js";
+-import type { RespondFn } from "./types.js";
++import {
++  credentialPromptProviderError,
++  parseComputerActResult,
++} from "../../plugins/computer-use-contract.js";
++import { parseGatewayPayload } from "../server-json.js";
++import { emitTalkPttNodeEvent } from "./nodes.invoke-talk-events.js";
++import type { GatewayRequestContext, RespondFn } from "./types.js";
+ export { parseGatewayPayload } from "../server-json.js";
+ 
+ export const respondUnavailableOnNodeInvokeError: <T extends { ok: boolean; error?: unknown }>(
+@@ -42,3 +48,59 @@ export function respondUnavailableOnNodeInvokeErrorWithProvenance<
+   );
+   return false;
+ }
++
++export function respondWithNodeInvocationResult(params: {
++  respond: RespondFn;
++  context: Pick<GatewayRequestContext, "broadcast">;
++  nodeId: string;
++  command: string;
++  promptDiagnostic: boolean;
++  result: { payload?: unknown; payloadJSON?: string | null };
++  decoded: boolean;
++}) {
++  const { respond, context, nodeId, command, result } = params;
++  const decoded = result.payloadJSON ? parseGatewayPayload(result.payloadJSON) : result.payload;
++  if (params.promptDiagnostic) {
++    const payload = parseComputerActResult(decoded, "credential_prompts");
++    respond(
++      true,
++      { ok: true, nodeId, command, payload, payloadJSON: JSON.stringify(payload) },
++      undefined,
++    );
++    return;
++  }
++  emitTalkPttNodeEvent({ context, nodeId, command, payload: decoded });
++  respond(
++    true,
++    {
++      ok: true,
++      nodeId,
++      command,
++      payload: params.decoded ? decoded : result.payload,
++      payloadJSON: result.payloadJSON ?? null,
++    },
++    undefined,
++  );
++}
++
++export function respondWithCredentialPromptFailure(
++  respond: RespondFn,
++  error: unknown,
++  nodeCommandDispatched: boolean,
++  permission?: { message: string; permissionMissing: unknown },
++) {
++  respond(
++    false,
++    undefined,
++    errorShape(
++      ErrorCodes.UNAVAILABLE,
++      permission?.message ?? credentialPromptProviderError(error),
++      {
++        details: {
++          nodeCommandDispatched,
++          ...(permission ? { permissionMissing: permission.permissionMissing } : {}),
++        },
++      },
++    ),
++  );
++}
+diff --git a/src/gateway/server-methods/nodes.invoke-abort.test.ts b/src/gateway/server-methods/nodes.invoke-abort.test.ts
+index bffea4d7e05e66d770977cdcc135ccb3fbd061ee..0c86ae615dae129f42c3c767c8e99a3d54604467 100644
+--- a/src/gateway/server-methods/nodes.invoke-abort.test.ts
++++ b/src/gateway/server-methods/nodes.invoke-abort.test.ts
+@@ -112,12 +112,17 @@ function startNodeInvoke(options: {
+   command?: string;
+   config?: Record<string, unknown>;
+   commands?: string[];
++  computerUse?: unknown;
+   client?: GatewayRequestHandlerOptions["client"];
+   requestParams?: Record<string, unknown>;
+   validateAgentRuntimeApprovalAuthority?: () => boolean;
+ }) {
+   const respond = vi.fn();
+-  const getSession = () => ({ ...session, commands: options.commands ?? session.commands });
++  const getSession = () => ({
++    ...session,
++    computerUse: options.computerUse,
++    commands: options.commands ?? session.commands,
++  });
+   const invokeNode = createNodeInvokeTestHarness({
+     nodeHandlers: nodeInvokeHandlers,
+     getRuntimeConfig: () => options.config ?? {},
+@@ -159,6 +164,82 @@ function createNodeInvokeStreamClient(
+   };
+ }
+ 
++describe("paired native prompt observations", () => {
++  const params = {
++    action: "credential_prompts",
++    executionId: "123e4567-e89b-42d3-a456-426614174000",
++  };
++  const receipt = {
++    ok: true,
++    details: {
++      credentialPromptDiagnostics: {
++        host: "chrome",
++        promptOwner: "none",
++        reason: "no_secure_control",
++      },
++    },
++  };
++  const computerUse = { actions: [params.action], features: { credentialPromptDiagnostics: true } };
++  function observe(invoke: NodeRegistry["invoke"], declaration: unknown, input: unknown = params) {
++    return startNodeInvoke({
++      invoke,
++      computerUse: declaration,
++      command: "computer.act",
++      commands: ["computer.act", "screen.snapshot"],
++      requestParams: { params: input },
++    });
++  }
++  it("projects negotiated results without echoing alternate node fields", async () => {
++    const invoke = vi.fn().mockResolvedValue({
++      ok: true,
++      payloadJSON: JSON.stringify(receipt),
++      payload: { extra: "fixture" },
++    });
++    const { invocation, respond } = observe(invoke, computerUse);
++    await invocation;
++    expectNodeReply(respond, {
++      ok: true,
++      nodeId: "paired-node",
++      command: "computer.act",
++      payload: receipt,
++      payloadJSON: JSON.stringify(receipt),
++    });
++    expect(invoke).toHaveBeenCalledOnce();
++  });
++  it("refuses legacy, unrecognized and data-bearing requests before dispatch", async () => {
++    for (const [declaration, input] of [
++      [{ ...computerUse, features: {} }, params],
++      [computerUse, { ...params, action: "future_action" }],
++      [computerUse, { ...params, alias: "fixture" }],
++    ]) {
++      const invoke = vi.fn();
++      const { invocation, respond } = observe(invoke, declaration, input);
++      await invocation;
++      expect(respond.mock.calls[0]?.[0]).toBe(false);
++      expect(invoke).not.toHaveBeenCalled();
++    }
++  });
++  it("keeps fixed native refusal reasons and discards other provider content", async () => {
++    for (const [message, expected] of [
++      [
++        "NATIVE_CREDENTIAL_APPLICATION_RELAUNCH_REQUIRED",
++        "NATIVE_CREDENTIAL_APPLICATION_RELAUNCH_REQUIRED",
++      ],
++      ["NATIVE_CREDENTIAL_PROMPT_NOT_AUTHORIZED", "NATIVE_CREDENTIAL_PROMPT_NOT_AUTHORIZED"],
++      ["fixture", "Native prompt diagnostics are unavailable."],
++    ]) {
++      const invoke = vi.fn().mockResolvedValue({
++        ok: false,
++        error: { code: "UNAVAILABLE", message, details: { value: "fixture" } },
++      });
++      const { invocation, respond } = observe(invoke, computerUse);
++      await invocation;
++      expectFailure(respond, { message: expected });
++      expect(JSON.stringify(respond.mock.calls)).not.toContain("fixture");
++    }
++  });
++});
++
+ describe("node.invoke caller cancellation", () => {
+   it.each([true, false])(
+     "projects native permissions only into the authenticated session (bound=%s)",
+diff --git a/src/gateway/server-methods/nodes.invoke.ts b/src/gateway/server-methods/nodes.invoke.ts
+index 96333a011cd2a1456d5e9660e10835ed8c237d62..45cbc63c4617c58c5ec3f0a1ccab3fc87ca9b6f1 100644
+--- a/src/gateway/server-methods/nodes.invoke.ts
++++ b/src/gateway/server-methods/nodes.invoke.ts
+@@ -11,6 +11,12 @@ import {
+   isBrowserProxyNodeInvokeCommand,
+   isPrivateNodeInvokeCommand,
+ } from "../../infra/node-commands.js";
++import {
++  isCredentialPromptDiagnostic,
++  isUnknownComputerAction,
++  parseComputerActParamsJSON,
++  supportsCredentialPromptDiagnostics,
++} from "../../plugins/computer-use-contract.js";
+ import { awaitWithinDeadline, ABSOLUTE_DEADLINE_EXPIRED } from "../../utils/absolute-deadline.js";
+ import { isForbiddenBrowserProxyMutation } from "../node-browser-proxy-policy.js";
+ import { isNodeCommandAllowed, resolveNodeCommandAllowlist } from "../node-command-policy.js";
+@@ -32,11 +38,11 @@ import { handleNodeInvokeProgress } from "./nodes.handlers.invoke-progress.js";
+ import { handleNodeInvokeResult } from "./nodes.handlers.invoke-result.js";
+ import {
+   respondUnavailableOnNodeInvokeErrorWithProvenance,
+-  parseGatewayPayload,
++  respondWithNodeInvocationResult,
++  respondWithCredentialPromptFailure,
+ } from "./nodes.helpers.js";
+ import { captureNodeSystemRunEventSource } from "./nodes.invoke-authority.js";
+ import { shouldQueueAsPendingForegroundAction } from "./nodes.invoke-foreground.js";
+-import { emitTalkPttNodeEvent } from "./nodes.invoke-talk-events.js";
+ import { toPendingParamsJSON } from "./nodes.pending.js";
+ import { publishNodePermissionMissing } from "./nodes.permission-missing.js";
+ import {
+@@ -160,24 +166,7 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+         : undefined;
+     const withinInvokeDeadline = <T>(operation: () => Promise<T>) =>
+       awaitWithinDeadline(operation, invokeDeadlineAtMs, () => performance.now());
+-    const respondWithInvocationResult = (
+-      result: { payload?: unknown; payloadJSON?: string | null },
+-      responsePayload: "original" | "decoded",
+-    ) => {
+-      const payload = result.payloadJSON ? parseGatewayPayload(result.payloadJSON) : result.payload;
+-      emitTalkPttNodeEvent({ context, nodeId, command, payload });
+-      respond(
+-        true,
+-        {
+-          ok: true,
+-          nodeId,
+-          command,
+-          payload: responsePayload === "decoded" ? payload : result.payload,
+-          payloadJSON: result.payloadJSON ?? null,
+-        },
+-        undefined,
+-      );
+-    };
++    const promptDiagnostic = isCredentialPromptDiagnostic(command, p.params);
+     let nodeCommandDispatched = false;
+     const resolveRemainingInvokeTimeoutMs = () =>
+       invokeDeadlineAtMs === undefined
+@@ -313,6 +302,9 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+             `node wake done node=${nodeId} req=${wakeReqId} connected=true totalMs=${totalDurationMs}`,
+           );
+         }
++        if (promptDiagnostic) {
++          parseComputerActParamsJSON(JSON.stringify(p.params));
++        }
+         const authorizeNodeCommand = (
+           session: NonNullable<typeof nodeSession>,
+           authorizationCfg: typeof cfg,
+@@ -338,6 +330,18 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+             });
+             return false;
+           }
++          if (session.computerUse && isUnknownComputerAction(command, p.params)) {
++            respondError(respond, ErrorCodes.INVALID_REQUEST, "Unknown computer action.");
++            return false;
++          }
++          if (promptDiagnostic && !supportsCredentialPromptDiagnostics(session.computerUse)) {
++            respondError(
++              respond,
++              ErrorCodes.INVALID_REQUEST,
++              "Native prompt diagnostics are unavailable on this desktop.",
++            );
++            return false;
++          }
+           return true;
+         };
+         // A reload may revoke authority for an in-flight request, but it must not
+@@ -382,6 +386,12 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+         if (rejectDisabledUpload()) {
+           return;
+         }
++        const dispatchAllowed = () =>
++          isUploadAllowed() &&
++          (!promptDiagnostic ||
++            supportsCredentialPromptDiagnostics(
++              context.nodeRegistry.getForPairingGeneration(nodeId, generation.key)?.computerUse,
++            ));
+         const policyResult = await withinInvokeDeadline(() =>
+           applyPluginNodeInvokePolicy({
+             context,
+@@ -413,7 +423,7 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+                 lifecycle: wakeLifecycle,
+               })) && isUploadAllowed(),
+             // Carry the upload gate through to the policy's final send.
+-            isApprovalAuthorityActive: isUploadAllowed,
++            isApprovalAuthorityActive: dispatchAllowed,
+             ...(nodeInvokeStream ? { nodeInvokeStream } : {}),
+           }),
+         );
+@@ -436,6 +446,16 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+               client,
+               context,
+             });
++            const providerError = asOptionalObjectRecord(policyResult.details)?.nodeError;
++            if (promptDiagnostic && providerError) {
++              respondWithCredentialPromptFailure(
++                respond,
++                providerError,
++                nodeCommandDispatched,
++                permission,
++              );
++              return;
++            }
+             const errorCode = policyResult.unavailable
+               ? ErrorCodes.UNAVAILABLE
+               : ErrorCodes.INVALID_REQUEST;
+@@ -448,7 +468,15 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+             });
+             return;
+           }
+-          respondWithInvocationResult(policyResult, "original");
++          respondWithNodeInvocationResult({
++            respond,
++            context,
++            nodeId,
++            command,
++            promptDiagnostic,
++            result: policyResult,
++            decoded: false,
++          });
+           return;
+         }
+         const dispatchSession = resolveDispatchableNodeSession(
+@@ -491,7 +519,7 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+             idleTimeoutMs: nodeInvokeStream.idleTimeoutMs,
+           }),
+           isDispatchAuthorized: () =>
+-            isUploadAllowed() && (nodeInvokeStream?.isRuntimeCurrent() ?? true),
++            dispatchAllowed() && (nodeInvokeStream?.isRuntimeCurrent() ?? true),
+           onDispatchReady: (invokeId) => {
+             nodeCommandDispatched = true;
+             nodeInvokeStream?.onDispatchReady(invokeId);
+@@ -501,6 +529,23 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+           return;
+         }
+         if (!res.ok) {
++          if (promptDiagnostic) {
++            const permission = publishNodePermissionMissing({
++              error: res.error,
++              nodeId,
++              nodeName: nodeSession.displayName,
++              command,
++              client,
++              context,
++            });
++            respondWithCredentialPromptFailure(
++              respond,
++              res.error,
++              nodeCommandDispatched,
++              permission,
++            );
++            return;
++          }
+           if (
+             shouldQueueAsPendingForegroundAction({
+               platform: nodeSession.platform,
+@@ -588,7 +633,15 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+           });
+           return;
+         }
+-        respondWithInvocationResult(res, "decoded");
++        respondWithNodeInvocationResult({
++          respond,
++          context,
++          nodeId,
++          command,
++          promptDiagnostic,
++          result: res,
++          decoded: true,
++        });
+       } finally {
+         releaseApprovalHandoff?.();
+         releaseNodeWakeLifecycle(nodeId, wakeLifecycle);
+diff --git a/src/plugins/computer-use-contract.ts b/src/plugins/computer-use-contract.ts
+index cdf3ecb11f9104418a12434386bb0d1895882b27..1f683d5efc8f38a1de3aea96c193c5151e934b7e 100644
+--- a/src/plugins/computer-use-contract.ts
++++ b/src/plugins/computer-use-contract.ts
+@@ -1,5 +1,7 @@
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import {
+   COMPUTER_CONTRACT_MISMATCH,
++  COMPUTER_USE_V2_ACTION_NAMES,
+   type ComputerActParams,
+   type ComputerActResult,
+   type ComputerUseCapabilityDescriptor,
+@@ -9,6 +11,7 @@ import {
+ import {
+   validateComputerActParams,
+   validateComputerActResult,
++  validateCredentialPromptDiagnosticsResult,
+   validateComputerUseCapabilityDescriptor,
+   validateScreenSnapshotParams,
+   validateScreenSnapshotResult,
+@@ -67,21 +70,95 @@ export function parseScreenSnapshotParamsJSON(
+ }
+ 
+ /** Validate one provider result envelope. */
+-export function parseComputerActResult(value: unknown): ComputerActResult {
++export function parseComputerActResult(
++  value: unknown,
++  action?: ComputerActParams["action"],
++): ComputerActResult {
++  if (action === "credential_prompts") {
++    if (!validateCredentialPromptDiagnosticsResult(value)) {
++      throw new Error(`${COMPUTER_CONTRACT_MISMATCH}: invalid native prompt diagnostic`);
++    }
++    return value;
++  }
+   if (!validateComputerActResult(value)) {
+     throw new Error(`${COMPUTER_CONTRACT_MISMATCH}: invalid computer.act result`);
+   }
+   return value;
+ }
+ 
+-/** Validate one bounded Computer Use declaration carried by a node connect. */
++export function isCredentialPromptDiagnostic(command: string, params: unknown): boolean {
++  return command === "computer.act" && isRecord(params) && params.action === "credential_prompts";
++}
++
++/** Old signed companions used this name for a different, unbounded response. */
++export function supportsCredentialPromptDiagnostics(
++  descriptor?: ComputerUseCapabilityDescriptor,
++): boolean {
++  return (
++    descriptor?.features.credentialPromptDiagnostics === true &&
++    descriptor.actions.includes("credential_prompts")
++  );
++}
++
++/** A provider failure has no value-bearing diagnostic fields. */
++export function credentialPromptProviderError(error: unknown): string {
++  const message = isRecord(error) ? error.message : undefined;
++  for (const reason of [
++    "NATIVE_CREDENTIAL_PROMPT_NOT_AUTHORIZED",
++    "NATIVE_CREDENTIAL_APPLICATION_RELAUNCH_REQUIRED",
++  ]) {
++    if (message === reason || message === `UNAVAILABLE: ${reason}`) {
++      return reason;
++    }
++  }
++  return "Native prompt diagnostics are unavailable.";
++}
++
++const recognizedActions = new Set<string>(COMPUTER_USE_V2_ACTION_NAMES);
++const MAX_DECLARED_COMPUTER_ACTIONS = 128;
++
++export function isUnknownComputerAction(command: string, params: unknown): boolean {
++  return (
++    command === "computer.act" &&
++    isRecord(params) &&
++    typeof params.action === "string" &&
++    params.action !== "__close_execution" &&
++    params.action !== "__take_control" &&
++    !recognizedActions.has(params.action)
++  );
++}
++
++/** Negotiate recognized actions while validating the rest of the declaration exactly. */
+ export function parseComputerUseCapabilityDescriptor(
+   value: unknown,
+ ): ComputerUseCapabilityDescriptor {
+-  if (!validateComputerUseCapabilityDescriptor(value)) {
++  let negotiated = value;
++  if (isRecord(value) && Array.isArray(value.actions)) {
++    const actions: unknown[] = value.actions;
++    if (
++      actions.length > MAX_DECLARED_COMPUTER_ACTIONS ||
++      !actions.every(
++        (action): action is string =>
++          typeof action === "string" && /^[a-z][a-z0-9_]{0,63}$/u.test(action),
++      ) ||
++      new Set(actions).size !== actions.length
++    ) {
++      throw new Error(`${COMPUTER_CONTRACT_MISMATCH}: invalid capability actions`);
++    }
++    const diagnostics =
++      isRecord(value.features) && value.features.credentialPromptDiagnostics === true;
++    negotiated = {
++      ...value,
++      actions: actions.filter(
++        (action) =>
++          recognizedActions.has(action) && (action !== "credential_prompts" || diagnostics),
++      ),
++    };
++  }
++  if (!validateComputerUseCapabilityDescriptor(negotiated)) {
+     throw new Error(`${COMPUTER_CONTRACT_MISMATCH}: invalid capability descriptor`);
+   }
+-  return value;
++  return negotiated;
+ }
+ 
+ /** Validate and project a `screen.snapshot` result without retaining unknown fields. */
+diff --git a/src/plugins/computer-use-prompt-diagnostics.test.ts b/src/plugins/computer-use-prompt-diagnostics.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..199496d184d890c8e7c0db5b87cc8e1e2d3f3e0e
+--- /dev/null
++++ b/src/plugins/computer-use-prompt-diagnostics.test.ts
+@@ -0,0 +1,97 @@
++import { describe, expect, it } from "vitest";
++import {
++  COMPUTER_USE_V2_ACTION_NAMES,
++  parseComputerActParamsJSON,
++  parseComputerActResult,
++  parseComputerUseCapabilityDescriptor,
++} from "./computer-use-contract.js";
++
++const action = "credential_prompts";
++const request = { action, executionId: "123e4567-e89b-42d3-a456-426614174000" };
++const features = { recording: false, multiDisplay: false, agentCursor: false };
++const descriptor = {
++  contractVersion: 2,
++  provider: { id: "fixture", generation: "1", label: "Fixture" },
++  actions: ["get_window_state", action],
++  targets: ["window"],
++  deliveryModes: ["foreground"],
++  observations: ["accessibility"],
++  features,
++};
++const diagnostic = { host: "safari", promptOwner: "browser", reason: "focused_secure_control" };
++const receipt = { ok: true, details: { credentialPromptDiagnostics: diagnostic } };
++
++describe("native prompt diagnostics", () => {
++  it("retains the previous 38-action companion's other 36 actions", () => {
++    const legacy = COMPUTER_USE_V2_ACTION_NAMES.filter(
++      (a) =>
++        !["left_mouse_down", "left_mouse_up", "hold_key", "wait", "credential_prompts"].includes(a),
++    );
++    const actions = [...legacy, action, "type_secret"];
++    expect(actions).toHaveLength(38);
++    expect(parseComputerUseCapabilityDescriptor({ ...descriptor, actions })).toEqual({
++      ...descriptor,
++      actions: legacy,
++    });
++  });
++  it("retains every recognized marked action alongside a future name", () => {
++    const current = {
++      ...descriptor,
++      features: { ...features, credentialPromptDiagnostics: true },
++      actions: [...COMPUTER_USE_V2_ACTION_NAMES],
++    };
++    expect(
++      parseComputerUseCapabilityDescriptor({
++        ...current,
++        actions: [...current.actions, "future_observation"],
++      }),
++    ).toEqual(current);
++    expect(() =>
++      parseComputerActParamsJSON(JSON.stringify({ ...request, action: "future_observation" })),
++    ).toThrow("invalid params");
++  });
++  it("still rejects malformed or oversized declarations before filtering", () => {
++    for (const difference of [
++      { actions: ["missing", "missing"] },
++      { actions: ["bad name"] },
++      { actions: [false] },
++      { actions: Array.from({ length: 129 }, (_, i) => `future_${i}`) },
++      { targets: ["other"] },
++      { features: { ...features, credentialPromptDiagnostics: "true" } },
++    ]) {
++      expect(() => parseComputerUseCapabilityDescriptor({ ...descriptor, ...difference })).toThrow(
++        "COMPUTER_CONTRACT_MISMATCH",
++      );
++    }
++  });
++  it("requires exactly the action and a canonical host execution ID", () => {
++    expect(parseComputerActParamsJSON(JSON.stringify(request))).toEqual(request);
++    for (const difference of [
++      { executionId: undefined },
++      { executionId: "invalid" },
++      { alias: "fixture" },
++      { text: "fixture" },
++      { value: "fixture" },
++      { ref: "fixture" },
++      { windowRef: "fixture" },
++    ]) {
++      expect(() =>
++        parseComputerActParamsJSON(JSON.stringify({ ...request, ...difference })),
++      ).toThrow("invalid params");
++    }
++  });
++  it("returns only bounded categorical observations", () => {
++    expect(parseComputerActResult(receipt, "credential_prompts")).toEqual(receipt);
++    for (const malformed of [
++      { ok: true },
++      { ...receipt, observation: { kind: "screen" } },
++      { ...receipt, details: { ...receipt.details, extra: "fixture" } },
++      { ...receipt, details: { credentialPromptDiagnostics: { ...diagnostic, value: "fixture" } } },
++      { ...receipt, details: { credentialPromptDiagnostics: { ...diagnostic, host: "fixture" } } },
++    ]) {
++      expect(() => parseComputerActResult(malformed, "credential_prompts")).toThrow(
++        "COMPUTER_CONTRACT_MISMATCH",
++      );
++    }
++  });
++});
+diff --git a/src/plugins/computer-use-schemas.ts b/src/plugins/computer-use-schemas.ts
+index ddc84f5c20fc6440196ab2020b16aa220f69a676..ae0804b3ba0f8f1c1f6c4f8347e88f134c9f6cde 100644
+--- a/src/plugins/computer-use-schemas.ts
++++ b/src/plugins/computer-use-schemas.ts
+@@ -45,6 +45,7 @@ export const COMPUTER_USE_V2_ACTION_NAMES = [
+   "stop_recording",
+   "replay_trajectory",
+   "invoke_menu",
++  "credential_prompts",
+ ] as const;
+ 
+ export type ComputerUseV2ActionName = (typeof COMPUTER_USE_V2_ACTION_NAMES)[number];
+@@ -160,6 +161,10 @@ const ComputerActV1ParamsSchema = Type.Union([
+ /** Canonical inner payload accepted by the `computer.act` node command. */
+ export const ComputerActParamsSchema = Type.Union([
+   ...ComputerActV1ParamsSchema.anyOf,
++  closedObject({
++    action: Type.Literal("credential_prompts"),
++    executionId: Type.String({ pattern: COMPUTER_EXECUTION_ID_PATTERN }),
++  }),
+   actionObject(["list_apps", "list_windows", "get_cursor_position"], {}),
+   actionObject(["get_accessibility_tree"], {
+     windowRef: Type.Optional(Type.String({ minLength: 1 })),
+@@ -334,6 +339,29 @@ const ComputerObservationSchema = closedObject({
+   ),
+ });
+ 
++/** A native prompt observation can return only these categorical fields. */
++export const CredentialPromptDiagnosticsResultSchema = closedObject({
++  ok: Type.Literal(true),
++  details: closedObject({
++    credentialPromptDiagnostics: closedObject({
++      host: Type.Enum(["chrome", "safari", "system", "unsupported"] as const, { type: "string" }),
++      promptOwner: Type.Enum(["browser", "system", "none", "unknown"] as const, { type: "string" }),
++      reason: Type.Enum(
++        [
++          "focused_secure_control",
++          "system_verification",
++          "no_secure_control",
++          "context_unavailable",
++        ] as const,
++        { type: "string" },
++      ),
++    }),
++  }),
++});
++export type CredentialPromptDiagnosticsResult = Static<
++  typeof CredentialPromptDiagnosticsResultSchema
++>;
++
+ export const ComputerActResultSchema = closedObject({
+   ok: Type.Boolean(),
+   // v2026.8.1 nodes return these coordinates after input and upgrade independently.
+@@ -387,6 +415,7 @@ export const ComputerUseCapabilityDescriptorSchema = closedObject({
+     recording: Type.Boolean(),
+     agentCursor: Type.Boolean(),
+     multiDisplay: Type.Boolean(),
++    credentialPromptDiagnostics: Type.Optional(Type.Literal(true)),
+   }),
+ });
+ 
+diff --git a/src/plugins/computer-use-validators.generated.d.ts b/src/plugins/computer-use-validators.generated.d.ts
+index e9bbfb4dc2de3d493cea538012e3e05e49c6d40c..2c525c58811f53355976662e699fd003aaa6b94d 100644
+--- a/src/plugins/computer-use-validators.generated.d.ts
++++ b/src/plugins/computer-use-validators.generated.d.ts
+@@ -5,6 +5,9 @@ export function validateComputerActParams(
+ export function validateComputerActResult(
+   value: unknown,
+ ): value is import("./computer-use-schemas.js").ComputerActResult;
++export function validateCredentialPromptDiagnosticsResult(
++  value: unknown,
++): value is import("./computer-use-schemas.js").CredentialPromptDiagnosticsResult;
+ export function validateComputerUseCapabilityDescriptor(
+   value: unknown,
+ ): value is import("./computer-use-schemas.js").ComputerUseCapabilityDescriptor;
+diff --git a/src/plugins/computer-use-validators.generated.js b/src/plugins/computer-use-validators.generated.js
+index 24bfc2d62d016aad39af22c310fd08c1e246e8b7..8d90373d208aaabef05b6a277dab1b49e75962a9 100644
+--- a/src/plugins/computer-use-validators.generated.js
++++ b/src/plugins/computer-use-validators.generated.js
+@@ -569,6 +569,7 @@ var validateComputerActParams = (() => {
+         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+         /(^action$|^executionId$|^keys$|^durationMs$|^screenIndex$|^refWidth$|^windowRef$|^elementRef$|^observationId$|^deliveryMode$)/u,
+         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
++        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+         /(^action$|^executionId$)/u,
+         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+         /(^action$|^executionId$|^windowRef$|^query$|^depth$|^maxElements$)/u,
+@@ -974,12 +975,22 @@ var validateComputerActParams = (() => {
+             !("deliveryMode" in value) ||
+             (typeof value.deliveryMode == "string" &&
+               (value.deliveryMode === "background" || value.deliveryMode === "foreground")))) ||
++        (typeof value == "object" &&
++          value !== null &&
++          !Array.isArray(value) &&
++          "action" in value &&
++          "executionId" in value &&
++          Object.getOwnPropertyNames(value).length === 2 &&
++          typeof value.action == "string" &&
++          value.action === "credential_prompts" &&
++          typeof value.executionId == "string" &&
++          External[14].test(value.executionId)) ||
+         (typeof value == "object" &&
+           value !== null &&
+           !Array.isArray(value) &&
+           "action" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_14, unique_15) => External[14].test(unique_14) || !1,
++            (unique_14, unique_15) => External[15].test(unique_14) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           (value.action === "list_apps" ||
+@@ -987,19 +998,19 @@ var validateComputerActParams = (() => {
+             value.action === "get_cursor_position") &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[15].test(value.executionId)))) ||
++            (typeof value.executionId == "string" && External[16].test(value.executionId)))) ||
+         (typeof value == "object" &&
+           value !== null &&
+           !Array.isArray(value) &&
+           "action" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_16, unique_17) => External[16].test(unique_16) || !1,
++            (unique_16, unique_17) => External[17].test(unique_16) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "get_accessibility_tree" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[17].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[18].test(value.executionId))) &&
+           (value.windowRef === void 0 ||
+             !("windowRef" in value) ||
+             (typeof value.windowRef == "string" &&
+@@ -1022,13 +1033,13 @@ var validateComputerActParams = (() => {
+           "action" in value &&
+           "windowRef" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_18, unique_19) => External[18].test(unique_18) || !1,
++            (unique_18, unique_19) => External[19].test(unique_18) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "get_window_state" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[19].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[20].test(value.executionId))) &&
+           typeof value.windowRef == "string" &&
+           (value.windowRef.length >= 2 ||
+             (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
+@@ -1052,13 +1063,13 @@ var validateComputerActParams = (() => {
+           "action" in value &&
+           "app" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_20, unique_21) => External[20].test(unique_20) || !1,
++            (unique_20, unique_21) => External[21].test(unique_20) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           (value.action === "launch_app" || value.action === "kill_app") &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[21].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[22].test(value.executionId))) &&
+           typeof value.app == "string" &&
+           (value.app.length >= 2 || (value.app.length >= 1 && CodePointCount(value.app) >= 1))) ||
+         (typeof value == "object" &&
+@@ -1067,13 +1078,13 @@ var validateComputerActParams = (() => {
+           "action" in value &&
+           "windowRef" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_22, unique_23) => External[22].test(unique_22) || !1,
++            (unique_22, unique_23) => External[23].test(unique_22) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "bring_to_front" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[23].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[24].test(value.executionId))) &&
+           typeof value.windowRef == "string" &&
+           (value.windowRef.length >= 2 ||
+             (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1))) ||
+@@ -1086,13 +1097,13 @@ var validateComputerActParams = (() => {
+           "observationId" in value &&
+           "value" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_24, unique_25) => External[24].test(unique_24) || !1,
++            (unique_24, unique_25) => External[25].test(unique_24) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "set_value" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[25].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[26].test(value.executionId))) &&
+           typeof value.windowRef == "string" &&
+           (value.windowRef.length >= 2 ||
+             (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
+@@ -1114,13 +1125,13 @@ var validateComputerActParams = (() => {
+           "windowRef" in value &&
+           "path" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_26, unique_27) => External[26].test(unique_26) || !1,
++            (unique_26, unique_27) => External[27].test(unique_26) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "invoke_menu" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[27].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[28].test(value.executionId))) &&
+           typeof value.windowRef == "string" &&
+           (value.windowRef.length >= 2 ||
+             (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
+@@ -1150,13 +1161,13 @@ var validateComputerActParams = (() => {
+           "x2" in value &&
+           "y2" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_29, unique_30) => External[28].test(unique_29) || !1,
++            (unique_29, unique_30) => External[29].test(unique_29) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "zoom" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[29].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[30].test(value.executionId))) &&
+           typeof value.windowRef == "string" &&
+           (value.windowRef.length >= 2 ||
+             (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
+@@ -1177,13 +1188,13 @@ var validateComputerActParams = (() => {
+           "action" in value &&
+           "windowRef" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_31, unique_32) => External[30].test(unique_31) || !1,
++            (unique_31, unique_32) => External[31].test(unique_31) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "get_browser_state" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[31].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[32].test(value.executionId))) &&
+           typeof value.windowRef == "string" &&
+           (value.windowRef.length >= 2 ||
+             (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1))) ||
+@@ -1194,13 +1205,13 @@ var validateComputerActParams = (() => {
+           "browserRef" in value &&
+           "pageRef" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_33, unique_34) => External[32].test(unique_33) || !1,
++            (unique_33, unique_34) => External[33].test(unique_33) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "get_browser_state" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[33].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[34].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1237,13 +1248,13 @@ var validateComputerActParams = (() => {
+           "action" in value &&
+           "windowRef" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_35, unique_36) => External[34].test(unique_35) || !1,
++            (unique_35, unique_36) => External[35].test(unique_35) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_prepare" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[35].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[36].test(value.executionId))) &&
+           typeof value.windowRef == "string" &&
+           (value.windowRef.length >= 2 ||
+             (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
+@@ -1258,7 +1269,7 @@ var validateComputerActParams = (() => {
+                 (value.profileName.length >= 1 && CodePointCount(value.profileName) >= 1)) &&
+               (value.profileName.length <= 64 ||
+                 (value.profileName.length <= 128 && CodePointCount(value.profileName) <= 64)) &&
+-              External[36].test(value.profileName)))) ||
++              External[37].test(value.profileName)))) ||
+         (typeof value == "object" &&
+           value !== null &&
+           !Array.isArray(value) &&
+@@ -1267,13 +1278,13 @@ var validateComputerActParams = (() => {
+           "pageRef" in value &&
+           "url" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_37, unique_38) => External[37].test(unique_37) || !1,
++            (unique_37, unique_38) => External[38].test(unique_37) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_navigate" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[38].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[39].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1290,13 +1301,13 @@ var validateComputerActParams = (() => {
+           "pageRef" in value &&
+           "observationId" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_39, unique_40) => External[39].test(unique_39) || !1,
++            (unique_39, unique_40) => External[40].test(unique_39) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_click" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[40].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[41].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1327,13 +1338,13 @@ var validateComputerActParams = (() => {
+           "elementRef" in value &&
+           "text" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_41, unique_42) => External[41].test(unique_41) || !1,
++            (unique_41, unique_42) => External[42].test(unique_41) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_type" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[42].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[43].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1362,13 +1373,13 @@ var validateComputerActParams = (() => {
+           "pageRef" in value &&
+           "dialogAction" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_43, unique_44) => External[43].test(unique_43) || !1,
++            (unique_43, unique_44) => External[44].test(unique_43) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_dialog" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[44].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[45].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1386,13 +1397,13 @@ var validateComputerActParams = (() => {
+           "dialogAction" in value &&
+           "dialogRef" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_45, unique_46) => External[45].test(unique_45) || !1,
++            (unique_45, unique_46) => External[46].test(unique_45) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_dialog" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[46].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[47].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1420,13 +1431,13 @@ var validateComputerActParams = (() => {
+           "dialogAction" in value &&
+           "dialogRef" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_47, unique_48) => External[47].test(unique_47) || !1,
++            (unique_47, unique_48) => External[48].test(unique_47) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_dialog" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[48].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[49].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1452,13 +1463,13 @@ var validateComputerActParams = (() => {
+           "elementRef" in value &&
+           "resourceHandles" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_49, unique_50) => External[49].test(unique_49) || !1,
++            (unique_49, unique_50) => External[50].test(unique_49) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_set_input_files" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[50].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[51].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1473,7 +1484,7 @@ var validateComputerActParams = (() => {
+             (value.elementRef.length >= 1 && CodePointCount(value.elementRef) >= 1)) &&
+           Array.isArray(value.resourceHandles) &&
+           value.resourceHandles.every(
+-            (unique_51, index) => typeof unique_51 == "string" && External[51].test(unique_51),
++            (unique_51, index) => typeof unique_51 == "string" && External[52].test(unique_51),
+           ) &&
+           value.resourceHandles.length >= 1 &&
+           value.resourceHandles.length <= 32) ||
+@@ -1486,13 +1497,13 @@ var validateComputerActParams = (() => {
+           "observationId" in value &&
+           "elementRef" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_52, unique_53) => External[52].test(unique_52) || !1,
++            (unique_52, unique_53) => External[53].test(unique_52) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_download" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[53].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[54].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1514,13 +1525,13 @@ var validateComputerActParams = (() => {
+           "observationId" in value &&
+           "pointerAction" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_54, unique_55) => External[54].test(unique_54) || !1,
++            (unique_54, unique_55) => External[55].test(unique_54) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "browser_pointer" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[55].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[56].test(value.executionId))) &&
+           typeof value.browserRef == "string" &&
+           (value.browserRef.length >= 2 ||
+             (value.browserRef.length >= 1 && CodePointCount(value.browserRef) >= 1)) &&
+@@ -1567,13 +1578,13 @@ var validateComputerActParams = (() => {
+           "action" in value &&
+           "reason" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_56, unique_57) => External[56].test(unique_56) || !1,
++            (unique_56, unique_57) => External[57].test(unique_56) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "escalate_scope" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[57].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[58].test(value.executionId))) &&
+           typeof value.reason == "string" &&
+           (value.reason === "ax_tree_pixel_mismatch" ||
+             value.reason === "background_delivery_failed" ||
+@@ -1585,25 +1596,25 @@ var validateComputerActParams = (() => {
+           !Array.isArray(value) &&
+           "action" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_58, unique_59) => External[58].test(unique_58) || !1,
++            (unique_58, unique_59) => External[59].test(unique_58) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           (value.action === "get_recording_state" || value.action === "stop_recording") &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[59].test(value.executionId)))) ||
++            (typeof value.executionId == "string" && External[60].test(value.executionId)))) ||
+         (typeof value == "object" &&
+           value !== null &&
+           !Array.isArray(value) &&
+           "action" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_60, unique_61) => External[60].test(unique_60) || !1,
++            (unique_60, unique_61) => External[61].test(unique_60) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "start_recording" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[61].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[62].test(value.executionId))) &&
+           (value.recordVideo === void 0 ||
+             !("recordVideo" in value) ||
+             typeof value.recordVideo == "boolean")) ||
+@@ -1613,15 +1624,15 @@ var validateComputerActParams = (() => {
+           "action" in value &&
+           "resourceHandle" in value &&
+           Object.getOwnPropertyNames(value).every(
+-            (unique_62, unique_63) => External[62].test(unique_62) || !1,
++            (unique_62, unique_63) => External[63].test(unique_62) || !1,
+           ) &&
+           typeof value.action == "string" &&
+           value.action === "replay_trajectory" &&
+           (value.executionId === void 0 ||
+             !("executionId" in value) ||
+-            (typeof value.executionId == "string" && External[63].test(value.executionId))) &&
++            (typeof value.executionId == "string" && External[64].test(value.executionId))) &&
+           typeof value.resourceHandle == "string" &&
+-          External[64].test(value.resourceHandle) &&
++          External[65].test(value.resourceHandle) &&
+           (value.delayMs === void 0 ||
+             !("delayMs" in value) ||
+             (Number.isInteger(value.delayMs) &&
+@@ -1768,8 +1779,48 @@ var validateComputerActParams = (() => {
+             Object.getOwnPropertyNames(value.details).length <= 64));
+     return (value) => check_0(value);
+   })(),
+-  validateComputerUseCapabilityDescriptor = (() => {
++  validateCredentialPromptDiagnosticsResult = (() => {
+     let External = [],
++      check_0 = (value) =>
++        typeof value == "object" &&
++        value !== null &&
++        !Array.isArray(value) &&
++        "ok" in value &&
++        "details" in value &&
++        Object.getOwnPropertyNames(value).length === 2 &&
++        typeof value.ok == "boolean" &&
++        value.ok === !0 &&
++        typeof value.details == "object" &&
++        value.details !== null &&
++        !Array.isArray(value.details) &&
++        "credentialPromptDiagnostics" in value.details &&
++        Object.getOwnPropertyNames(value.details).length === 1 &&
++        typeof value.details.credentialPromptDiagnostics == "object" &&
++        value.details.credentialPromptDiagnostics !== null &&
++        !Array.isArray(value.details.credentialPromptDiagnostics) &&
++        "host" in value.details.credentialPromptDiagnostics &&
++        "promptOwner" in value.details.credentialPromptDiagnostics &&
++        "reason" in value.details.credentialPromptDiagnostics &&
++        Object.getOwnPropertyNames(value.details.credentialPromptDiagnostics).length === 3 &&
++        typeof value.details.credentialPromptDiagnostics.host == "string" &&
++        (value.details.credentialPromptDiagnostics.host === "chrome" ||
++          value.details.credentialPromptDiagnostics.host === "safari" ||
++          value.details.credentialPromptDiagnostics.host === "system" ||
++          value.details.credentialPromptDiagnostics.host === "unsupported") &&
++        typeof value.details.credentialPromptDiagnostics.promptOwner == "string" &&
++        (value.details.credentialPromptDiagnostics.promptOwner === "browser" ||
++          value.details.credentialPromptDiagnostics.promptOwner === "system" ||
++          value.details.credentialPromptDiagnostics.promptOwner === "none" ||
++          value.details.credentialPromptDiagnostics.promptOwner === "unknown") &&
++        typeof value.details.credentialPromptDiagnostics.reason == "string" &&
++        (value.details.credentialPromptDiagnostics.reason === "focused_secure_control" ||
++          value.details.credentialPromptDiagnostics.reason === "system_verification" ||
++          value.details.credentialPromptDiagnostics.reason === "no_secure_control" ||
++          value.details.credentialPromptDiagnostics.reason === "context_unavailable");
++    return (value) => check_0(value);
++  })(),
++  validateComputerUseCapabilityDescriptor = (() => {
++    let External = [/(^recording$|^agentCursor$|^multiDisplay$|^credentialPromptDiagnostics$)/u],
+       check_0 = (value) =>
+         typeof value == "object" &&
+         value !== null &&
+@@ -1851,9 +1902,10 @@ var validateComputerActParams = (() => {
+               unique_0 === "start_recording" ||
+               unique_0 === "stop_recording" ||
+               unique_0 === "replay_trajectory" ||
+-              unique_0 === "invoke_menu"),
++              unique_0 === "invoke_menu" ||
++              unique_0 === "credential_prompts"),
+         ) &&
+-        value.actions.length <= 40 &&
++        value.actions.length <= 41 &&
+         new Set(value.actions.map(Hash)).size === value.actions.length &&
+         Array.isArray(value.targets) &&
+         value.targets.every(
+@@ -1886,10 +1938,16 @@ var validateComputerActParams = (() => {
+         "recording" in value.features &&
+         "agentCursor" in value.features &&
+         "multiDisplay" in value.features &&
+-        Object.getOwnPropertyNames(value.features).length === 3 &&
++        Object.getOwnPropertyNames(value.features).every(
++          (unique_4, unique_5) => External[0].test(unique_4) || !1,
++        ) &&
+         typeof value.features.recording == "boolean" &&
+         typeof value.features.agentCursor == "boolean" &&
+-        typeof value.features.multiDisplay == "boolean";
++        typeof value.features.multiDisplay == "boolean" &&
++        (value.features.credentialPromptDiagnostics === void 0 ||
++          !("credentialPromptDiagnostics" in value.features) ||
++          (typeof value.features.credentialPromptDiagnostics == "boolean" &&
++            value.features.credentialPromptDiagnostics === !0));
+     return (value) => check_0(value);
+   })(),
+   validateScreenSnapshotParams = (() => {
+@@ -1955,6 +2013,7 @@ export {
+   validateComputerActParams,
+   validateComputerActResult,
+   validateComputerUseCapabilityDescriptor,
++  validateCredentialPromptDiagnosticsResult,
+   validateScreenSnapshotParams,
+   validateScreenSnapshotResult,
+ };
+diff --git a/src/worker/node-computer-validator.generated.js b/src/worker/node-computer-validator.generated.js
+index 1f49dc7fe32013b484345aea4ad3b843e90ff5cd..63ab0d79e130d67fa4822a5c0f0a70606bbb03b4 100644
+--- a/src/worker/node-computer-validator.generated.js
++++ b/src/worker/node-computer-validator.generated.js
+@@ -54,6 +54,7 @@ var isNodeWorkerComputerInput = (() => {
+       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+       /(^action$|^executionId$|^keys$|^durationMs$|^screenIndex$|^refWidth$|^windowRef$|^elementRef$|^observationId$|^deliveryMode$)/u,
+       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
++      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+       /(^action$|^executionId$)/u,
+       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+       /(^action$|^executionId$|^windowRef$|^query$|^depth$|^maxElements$)/u,
+@@ -640,12 +641,22 @@ var isNodeWorkerComputerInput = (() => {
+               (typeof value.params.deliveryMode == "string" &&
+                 (value.params.deliveryMode === "background" ||
+                   value.params.deliveryMode === "foreground")))) ||
++          (typeof value.params == "object" &&
++            value.params !== null &&
++            !Array.isArray(value.params) &&
++            "action" in value.params &&
++            "executionId" in value.params &&
++            Object.getOwnPropertyNames(value.params).length === 2 &&
++            typeof value.params.action == "string" &&
++            value.params.action === "credential_prompts" &&
++            typeof value.params.executionId == "string" &&
++            External[17].test(value.params.executionId)) ||
+           (typeof value.params == "object" &&
+             value.params !== null &&
+             !Array.isArray(value.params) &&
+             "action" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_16, unique_17) => External[17].test(unique_16) || !1,
++              (unique_16, unique_17) => External[18].test(unique_16) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             (value.params.action === "list_apps" ||
+@@ -654,20 +665,20 @@ var isNodeWorkerComputerInput = (() => {
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[18].test(value.params.executionId)))) ||
++                External[19].test(value.params.executionId)))) ||
+           (typeof value.params == "object" &&
+             value.params !== null &&
+             !Array.isArray(value.params) &&
+             "action" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_18, unique_19) => External[19].test(unique_18) || !1,
++              (unique_18, unique_19) => External[20].test(unique_18) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "get_accessibility_tree" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[20].test(value.params.executionId))) &&
++                External[21].test(value.params.executionId))) &&
+             (value.params.windowRef === void 0 ||
+               !("windowRef" in value.params) ||
+               (typeof value.params.windowRef == "string" &&
+@@ -696,14 +707,14 @@ var isNodeWorkerComputerInput = (() => {
+             "action" in value.params &&
+             "windowRef" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_20, unique_21) => External[21].test(unique_20) || !1,
++              (unique_20, unique_21) => External[22].test(unique_20) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "get_window_state" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[22].test(value.params.executionId))) &&
++                External[23].test(value.params.executionId))) &&
+             typeof value.params.windowRef == "string" &&
+             (value.params.windowRef.length >= 2 ||
+               (value.params.windowRef.length >= 1 &&
+@@ -733,14 +744,14 @@ var isNodeWorkerComputerInput = (() => {
+             "action" in value.params &&
+             "app" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_22, unique_23) => External[23].test(unique_22) || !1,
++              (unique_22, unique_23) => External[24].test(unique_22) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             (value.params.action === "launch_app" || value.params.action === "kill_app") &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[24].test(value.params.executionId))) &&
++                External[25].test(value.params.executionId))) &&
+             typeof value.params.app == "string" &&
+             (value.params.app.length >= 2 ||
+               (value.params.app.length >= 1 && CodePointCount(value.params.app) >= 1))) ||
+@@ -750,14 +761,14 @@ var isNodeWorkerComputerInput = (() => {
+             "action" in value.params &&
+             "windowRef" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_24, unique_25) => External[25].test(unique_24) || !1,
++              (unique_24, unique_25) => External[26].test(unique_24) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "bring_to_front" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[26].test(value.params.executionId))) &&
++                External[27].test(value.params.executionId))) &&
+             typeof value.params.windowRef == "string" &&
+             (value.params.windowRef.length >= 2 ||
+               (value.params.windowRef.length >= 1 &&
+@@ -771,14 +782,14 @@ var isNodeWorkerComputerInput = (() => {
+             "observationId" in value.params &&
+             "value" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_26, unique_27) => External[27].test(unique_26) || !1,
++              (unique_26, unique_27) => External[28].test(unique_26) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "set_value" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[28].test(value.params.executionId))) &&
++                External[29].test(value.params.executionId))) &&
+             typeof value.params.windowRef == "string" &&
+             (value.params.windowRef.length >= 2 ||
+               (value.params.windowRef.length >= 1 &&
+@@ -804,14 +815,14 @@ var isNodeWorkerComputerInput = (() => {
+             "windowRef" in value.params &&
+             "path" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_28, unique_29) => External[29].test(unique_28) || !1,
++              (unique_28, unique_29) => External[30].test(unique_28) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "invoke_menu" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[30].test(value.params.executionId))) &&
++                External[31].test(value.params.executionId))) &&
+             typeof value.params.windowRef == "string" &&
+             (value.params.windowRef.length >= 2 ||
+               (value.params.windowRef.length >= 1 &&
+@@ -843,14 +854,14 @@ var isNodeWorkerComputerInput = (() => {
+             "x2" in value.params &&
+             "y2" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_31, unique_32) => External[31].test(unique_31) || !1,
++              (unique_31, unique_32) => External[32].test(unique_31) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "zoom" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[32].test(value.params.executionId))) &&
++                External[33].test(value.params.executionId))) &&
+             typeof value.params.windowRef == "string" &&
+             (value.params.windowRef.length >= 2 ||
+               (value.params.windowRef.length >= 1 &&
+@@ -873,14 +884,14 @@ var isNodeWorkerComputerInput = (() => {
+             "action" in value.params &&
+             "windowRef" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_33, unique_34) => External[33].test(unique_33) || !1,
++              (unique_33, unique_34) => External[34].test(unique_33) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "get_browser_state" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[34].test(value.params.executionId))) &&
++                External[35].test(value.params.executionId))) &&
+             typeof value.params.windowRef == "string" &&
+             (value.params.windowRef.length >= 2 ||
+               (value.params.windowRef.length >= 1 &&
+@@ -892,14 +903,14 @@ var isNodeWorkerComputerInput = (() => {
+             "browserRef" in value.params &&
+             "pageRef" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_35, unique_36) => External[35].test(unique_35) || !1,
++              (unique_35, unique_36) => External[36].test(unique_35) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "get_browser_state" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[36].test(value.params.executionId))) &&
++                External[37].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -942,14 +953,14 @@ var isNodeWorkerComputerInput = (() => {
+             "action" in value.params &&
+             "windowRef" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_37, unique_38) => External[37].test(unique_37) || !1,
++              (unique_37, unique_38) => External[38].test(unique_37) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_prepare" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[38].test(value.params.executionId))) &&
++                External[39].test(value.params.executionId))) &&
+             typeof value.params.windowRef == "string" &&
+             (value.params.windowRef.length >= 2 ||
+               (value.params.windowRef.length >= 1 &&
+@@ -968,7 +979,7 @@ var isNodeWorkerComputerInput = (() => {
+                 (value.params.profileName.length <= 64 ||
+                   (value.params.profileName.length <= 128 &&
+                     CodePointCount(value.params.profileName) <= 64)) &&
+-                External[39].test(value.params.profileName)))) ||
++                External[40].test(value.params.profileName)))) ||
+           (typeof value.params == "object" &&
+             value.params !== null &&
+             !Array.isArray(value.params) &&
+@@ -977,14 +988,14 @@ var isNodeWorkerComputerInput = (() => {
+             "pageRef" in value.params &&
+             "url" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_39, unique_40) => External[40].test(unique_39) || !1,
++              (unique_39, unique_40) => External[41].test(unique_39) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_navigate" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[41].test(value.params.executionId))) &&
++                External[42].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1003,14 +1014,14 @@ var isNodeWorkerComputerInput = (() => {
+             "pageRef" in value.params &&
+             "observationId" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_41, unique_42) => External[42].test(unique_41) || !1,
++              (unique_41, unique_42) => External[43].test(unique_41) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_click" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[43].test(value.params.executionId))) &&
++                External[44].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1049,14 +1060,14 @@ var isNodeWorkerComputerInput = (() => {
+             "elementRef" in value.params &&
+             "text" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_43, unique_44) => External[44].test(unique_43) || !1,
++              (unique_43, unique_44) => External[45].test(unique_43) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_type" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[45].test(value.params.executionId))) &&
++                External[46].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1088,14 +1099,14 @@ var isNodeWorkerComputerInput = (() => {
+             "pageRef" in value.params &&
+             "dialogAction" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_45, unique_46) => External[46].test(unique_45) || !1,
++              (unique_45, unique_46) => External[47].test(unique_45) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_dialog" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[47].test(value.params.executionId))) &&
++                External[48].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1114,14 +1125,14 @@ var isNodeWorkerComputerInput = (() => {
+             "dialogAction" in value.params &&
+             "dialogRef" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_47, unique_48) => External[48].test(unique_47) || !1,
++              (unique_47, unique_48) => External[49].test(unique_47) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_dialog" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[49].test(value.params.executionId))) &&
++                External[50].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1152,14 +1163,14 @@ var isNodeWorkerComputerInput = (() => {
+             "dialogAction" in value.params &&
+             "dialogRef" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_49, unique_50) => External[50].test(unique_49) || !1,
++              (unique_49, unique_50) => External[51].test(unique_49) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_dialog" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[51].test(value.params.executionId))) &&
++                External[52].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1188,14 +1199,14 @@ var isNodeWorkerComputerInput = (() => {
+             "elementRef" in value.params &&
+             "resourceHandles" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_51, unique_52) => External[52].test(unique_51) || !1,
++              (unique_51, unique_52) => External[53].test(unique_51) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_set_input_files" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[53].test(value.params.executionId))) &&
++                External[54].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1213,7 +1224,7 @@ var isNodeWorkerComputerInput = (() => {
+                 CodePointCount(value.params.elementRef) >= 1)) &&
+             Array.isArray(value.params.resourceHandles) &&
+             value.params.resourceHandles.every(
+-              (unique_53, index) => typeof unique_53 == "string" && External[54].test(unique_53),
++              (unique_53, index) => typeof unique_53 == "string" && External[55].test(unique_53),
+             ) &&
+             value.params.resourceHandles.length >= 1 &&
+             value.params.resourceHandles.length <= 32) ||
+@@ -1226,14 +1237,14 @@ var isNodeWorkerComputerInput = (() => {
+             "observationId" in value.params &&
+             "elementRef" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_54, unique_55) => External[55].test(unique_54) || !1,
++              (unique_54, unique_55) => External[56].test(unique_54) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_download" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[56].test(value.params.executionId))) &&
++                External[57].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1258,14 +1269,14 @@ var isNodeWorkerComputerInput = (() => {
+             "observationId" in value.params &&
+             "pointerAction" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_56, unique_57) => External[57].test(unique_56) || !1,
++              (unique_56, unique_57) => External[58].test(unique_56) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "browser_pointer" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[58].test(value.params.executionId))) &&
++                External[59].test(value.params.executionId))) &&
+             typeof value.params.browserRef == "string" &&
+             (value.params.browserRef.length >= 2 ||
+               (value.params.browserRef.length >= 1 &&
+@@ -1324,14 +1335,14 @@ var isNodeWorkerComputerInput = (() => {
+             "action" in value.params &&
+             "reason" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_58, unique_59) => External[59].test(unique_58) || !1,
++              (unique_58, unique_59) => External[60].test(unique_58) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "escalate_scope" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[60].test(value.params.executionId))) &&
++                External[61].test(value.params.executionId))) &&
+             typeof value.params.reason == "string" &&
+             (value.params.reason === "ax_tree_pixel_mismatch" ||
+               value.params.reason === "background_delivery_failed" ||
+@@ -1343,7 +1354,7 @@ var isNodeWorkerComputerInput = (() => {
+             !Array.isArray(value.params) &&
+             "action" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_60, unique_61) => External[61].test(unique_60) || !1,
++              (unique_60, unique_61) => External[62].test(unique_60) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             (value.params.action === "get_recording_state" ||
+@@ -1351,20 +1362,20 @@ var isNodeWorkerComputerInput = (() => {
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[62].test(value.params.executionId)))) ||
++                External[63].test(value.params.executionId)))) ||
+           (typeof value.params == "object" &&
+             value.params !== null &&
+             !Array.isArray(value.params) &&
+             "action" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_62, unique_63) => External[63].test(unique_62) || !1,
++              (unique_62, unique_63) => External[64].test(unique_62) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "start_recording" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[64].test(value.params.executionId))) &&
++                External[65].test(value.params.executionId))) &&
+             (value.params.recordVideo === void 0 ||
+               !("recordVideo" in value.params) ||
+               typeof value.params.recordVideo == "boolean")) ||
+@@ -1374,16 +1385,16 @@ var isNodeWorkerComputerInput = (() => {
+             "action" in value.params &&
+             "resourceHandle" in value.params &&
+             Object.getOwnPropertyNames(value.params).every(
+-              (unique_64, unique_65) => External[65].test(unique_64) || !1,
++              (unique_64, unique_65) => External[66].test(unique_64) || !1,
+             ) &&
+             typeof value.params.action == "string" &&
+             value.params.action === "replay_trajectory" &&
+             (value.params.executionId === void 0 ||
+               !("executionId" in value.params) ||
+               (typeof value.params.executionId == "string" &&
+-                External[66].test(value.params.executionId))) &&
++                External[67].test(value.params.executionId))) &&
+             typeof value.params.resourceHandle == "string" &&
+-            External[67].test(value.params.resourceHandle) &&
++            External[68].test(value.params.resourceHandle) &&
+             (value.params.delayMs === void 0 ||
+               !("delayMs" in value.params) ||
+               (Number.isInteger(value.params.delayMs) &&
+@@ -1399,7 +1410,7 @@ var isNodeWorkerComputerInput = (() => {
+         !Array.isArray(value.params) &&
+         "executionId" in value.params &&
+         typeof value.params.executionId == "string" &&
+-        External[68].test(value.params.executionId)) ||
++        External[69].test(value.params.executionId)) ||
+       (typeof value == "object" &&
+         value !== null &&
+         !Array.isArray(value) &&
+@@ -1410,7 +1421,7 @@ var isNodeWorkerComputerInput = (() => {
+         typeof value.operation == "string" &&
+         value.operation === "close" &&
+         typeof value.executionId == "string" &&
+-        External[69].test(value.executionId) &&
++        External[70].test(value.executionId) &&
+         typeof value.reason == "string" &&
+         (value.reason.length >= 2 ||
+           (value.reason.length >= 1 && CodePointCount(value.reason) >= 1)) &&

@@ -1,0 +1,344 @@
+diff --git a/src/infra/update-candidate-agent-deletion.ts b/src/infra/update-candidate-agent-deletion.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f240f0539e3b431646743815be315b4b7c7b1a0
+--- /dev/null
++++ b/src/infra/update-candidate-agent-deletion.ts
+@@ -0,0 +1,70 @@
++import path from "node:path";
++import type { DatabaseSync } from "node:sqlite";
++import type { Updateable } from "kysely";
++import {
++  parseAgentDeletionDatabasePaths,
++  parseCleanupPaths,
++} from "../state/agent-deletion-journal-paths.js";
++import { tableExists } from "../state/openclaw-state-db-schema-helpers.js";
++import type { DB } from "../state/openclaw-state-db.generated.js";
++import { executeSqliteQuerySync, getNodeSqliteKysely } from "./kysely-sync.js";
++import { resolveUpdateCandidateStatePath } from "./update-candidate-paths.js";
++
++/** Rebase journal locators in the captured shared database. A physical deletion claim
++ * still identifies the source inode. Never mint authority for its independent copy.
++ */
++export function projectCandidateAgentDeletionJournal(
++  db: DatabaseSync,
++  sourceRoot: string,
++  targetRoot: string,
++) {
++  if (!tableExists(db, "agent_deletion_journal")) {
++    return;
++  }
++  const queries = getNodeSqliteKysely<Pick<DB, "agent_deletion_journal">>(db);
++  const rows = executeSqliteQuerySync(
++    db,
++    queries.selectFrom("agent_deletion_journal").selectAll(),
++  ).rows;
++  const directory = (name: string) => resolveUpdateCandidateStatePath(sourceRoot, targetRoot, name);
++  const file = (name: string) => path.join(directory(path.dirname(name)), path.basename(name));
++  for (const row of rows) {
++    const directories = new Set([row.agent_dir, row.workspace_dir, row.sessions_dir]);
++    const databases =
++      typeof row.database_paths_json === "string"
++        ? parseAgentDeletionDatabasePaths(row.database_paths_json)
++        : [];
++    const databaseSet = new Set(databases);
++    const projectClaimPath = (name: string) =>
++      databaseSet.has(name) && !directories.has(name) ? file(name) : directory(name);
++    const updates: Updateable<DB["agent_deletion_journal"]> = {};
++    for (const key of ["agent_dir", "workspace_dir", "sessions_dir"] as const) {
++      if (typeof row[key] === "string") {
++        updates[key] = directory(row[key]);
++      }
++    }
++    if (typeof row.database_paths_json === "string") {
++      updates.database_paths_json = JSON.stringify(databases.map(file));
++    }
++    if (typeof row.cleanup_paths_json === "string") {
++      updates.cleanup_paths_json = JSON.stringify(
++        parseCleanupPaths(row.cleanup_paths_json).map((entry) => ({
++          ...entry,
++          path: projectClaimPath(entry.path),
++          canonicalPath: projectClaimPath(entry.canonicalPath),
++          parentPath: directory(entry.parentPath),
++          sourcePaths: entry.sourcePaths.map(projectClaimPath),
++        })),
++      );
++    }
++    if (Object.keys(updates).length) {
++      executeSqliteQuerySync(
++        db,
++        queries
++          .updateTable("agent_deletion_journal")
++          .set(updates)
++          .where("agent_id", "=", row.agent_id),
++      );
++    }
++  }
++}
+diff --git a/src/infra/update-candidate-state.schema.test.ts b/src/infra/update-candidate-state.schema.test.ts
+index c0ef68e0aea5f02ac418696ed05261d10c022d84..d2fde19d1f586c28cb797b79dc3e5d761b041f69 100644
+--- a/src/infra/update-candidate-state.schema.test.ts
++++ b/src/infra/update-candidate-state.schema.test.ts
+@@ -12,7 +12,10 @@ import {
+   readUpdateDatabaseGenerationsIsolated,
+   readUpdateStateSchemaVersions,
+ } from "./update-candidate-state.js";
+-import { runUpdateCandidateSnapshotWorker } from "./update-candidate-state.test-support.js";
++import {
++  createStateSnapshotInput,
++  runUpdateCandidateSnapshotWorker,
++} from "./update-candidate-state.test-support.js";
+ import { updateStateSchemaVersionsMatch } from "./update-candidate-state.versions.js";
+ 
+ const dirs = useAutoCleanupTempDirTracker(afterEach);
+@@ -472,3 +475,89 @@ it.each([
+     }
+   },
+ );
++
++it("confines retained and pending agent deletion locators to the new candidate without granting physical cleanup authority", async () => {
++  const root = fs.realpathSync(dirs.make("update-deletion-journal-"));
++  const source = path.join(root, "source");
++  const target = path.join(root, "copy");
++  const shared = path.join(source, "state", "openclaw.sqlite");
++  fs.mkdirSync(target);
++  createDatabase(
++    shared,
++    `
++    CREATE TABLE agent_deletion_journal (
++      agent_id TEXT PRIMARY KEY, operation_id TEXT, agent_dir TEXT, workspace_dir TEXT,
++      sessions_dir TEXT, database_paths_json TEXT, cleanup_paths_json TEXT,
++      created_at INTEGER, cleanup_completed INTEGER, delete_files INTEGER
++    );
++  `,
++  );
++  const external = path.join(root, "old-workspace");
++  const paths = (state: string, id: string) => {
++    const dir = path.join(state, "agents", id, "agent");
++    return { dir, db: path.join(dir, "openclaw-agent.sqlite") };
++  };
++  {
++    using db = openNodeSqliteDatabase(shared);
++    for (const id of ["retained", "pending"]) {
++      const { dir, db: file } = paths(source, id);
++      const cleanup = {
++        path: dir,
++        canonicalPath: dir,
++        parentPath: path.dirname(dir),
++        sourcePaths: [dir, file],
++        kind: "target",
++        dev: "7",
++        ino: "83",
++        coversDescendants: true,
++        done: false,
++      };
++      db.prepare("INSERT INTO agent_deletion_journal VALUES (?,?,?,?,?,?,?,1,?,?)").run(
++        id,
++        "event-" + id,
++        dir,
++        external,
++        path.join(source, "agents", id, "sessions"),
++        JSON.stringify([file, file + "-wal"]),
++        JSON.stringify(id === "pending" ? [cleanup] : []),
++        Number(id === "retained"),
++        Number(id === "pending"),
++      );
++    }
++  }
++  await runUpdateCandidateSnapshotWorker(createStateSnapshotInput(root, source, target));
++  using copied = openNodeSqliteDatabase(path.join(target, "state", "openclaw.sqlite"), {
++    readOnly: true,
++  });
++  const rows = copied.prepare("SELECT * FROM agent_deletion_journal ORDER BY agent_id").all();
++  expect(rows).toHaveLength(2);
++  for (const row of rows) {
++    const id = String(row.agent_id);
++    const { dir, db: file } = paths(target, id);
++    expect(row.agent_dir).toBe(dir);
++    expect(JSON.parse(String(row.database_paths_json))).toEqual([file, file + "-wal"]);
++    expect(row.sessions_dir).toBe(path.join(target, "agents", id, "sessions"));
++    expect(path.relative(target, String(row.workspace_dir)).split(path.sep)[0]).toBe(
++      "candidate-external",
++    );
++    expect(row.operation_id).toBe("event-" + id);
++    if (id === "pending") {
++      const [claim] = JSON.parse(String(row.cleanup_paths_json));
++      expect(claim).toMatchObject({
++        path: dir,
++        canonicalPath: dir,
++        parentPath: path.dirname(dir),
++        sourcePaths: [dir, file],
++        dev: "7",
++        ino: "83",
++        done: false,
++      });
++      expect(row.cleanup_completed).toBe(0);
++    }
++  }
++  using original = openNodeSqliteDatabase(shared, { readOnly: true });
++  expect(
++    original.prepare("SELECT agent_dir FROM agent_deletion_journal WHERE agent_id='retained'").get()
++      ?.agent_dir,
++  ).toBe(paths(source, "retained").dir);
++});
+diff --git a/src/infra/update-candidate-state.ts b/src/infra/update-candidate-state.ts
+index 91eb07eb20a0ae9202ea53c8609913b747851612..bc81e33c9aa368f30a81000f45d72c0ffa1993d1 100644
+--- a/src/infra/update-candidate-state.ts
++++ b/src/infra/update-candidate-state.ts
+@@ -21,6 +21,7 @@ import { resolvePrivateSqliteSnapshotStagingRoot } from "./sqlite-private-direct
+ import { tryInspectSqliteReadOnlyInProcess } from "./sqlite-readonly-inspection.js";
+ import { retainSnapshotWork } from "./sqlite-readonly-location-cleanup.js";
+ import { createSqliteSnapshotStagingDirectory } from "./sqlite-snapshot-staging.js";
++import { projectCandidateAgentDeletionJournal } from "./update-candidate-agent-deletion.js";
+ import {
+   NativeCodexProjectionSchema,
+   copyNativeCodexProjection,
+@@ -638,6 +639,7 @@ export async function snapshotUpdateCandidateState(
+         }
+         const queries = getNodeSqliteKysely<CandidateStateDatabase>(db);
+         execApprovals.rebaseReceipt(db);
++        projectCandidateAgentDeletionJournal(db, sourceRoot, input.targetStateDir);
+         // Source process leases cannot own the independently opened rehearsal copy.
+         for (const table of leaseTables) {
+           if (tableExists(db, table)) {
+diff --git a/src/state/agent-deletion-journal-paths.ts b/src/state/agent-deletion-journal-paths.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0dc4b5da571dafee87083b56317d34134a4cadfd
+--- /dev/null
++++ b/src/state/agent-deletion-journal-paths.ts
+@@ -0,0 +1,38 @@
++import { isRecord, isStringArray } from "@openclaw/normalization-core/record-coerce";
++import type { AgentDeletionJournalCleanupPath } from "./agent-deletion-journal.types.js";
++
++export function parseAgentDeletionDatabasePaths(value: string): string[] {
++  const parsed: unknown = JSON.parse(value);
++  if (isStringArray(parsed)) {
++    return parsed;
++  }
++  throw new Error("Invalid agent deletion database path journal.");
++}
++
++export function parseCleanupPaths(value: string): AgentDeletionJournalCleanupPath[] {
++  const parsed: unknown = JSON.parse(value);
++  if (
++    !Array.isArray(parsed) ||
++    !parsed.every(
++      (entry): entry is AgentDeletionJournalCleanupPath =>
++        isRecord(entry) &&
++        typeof entry.path === "string" &&
++        typeof entry.canonicalPath === "string" &&
++        typeof entry.parentPath === "string" &&
++        (entry.kind === "target" || entry.kind === "symlink") &&
++        (entry.dev === null ||
++          (typeof entry.dev === "number" && Number.isInteger(entry.dev)) ||
++          (typeof entry.dev === "string" && /^(0|-?[1-9][0-9]*)$/u.test(entry.dev))) &&
++        (entry.ino === null ||
++          (typeof entry.ino === "number" && Number.isInteger(entry.ino)) ||
++          (typeof entry.ino === "string" && /^(0|-?[1-9][0-9]*)$/u.test(entry.ino))) &&
++        typeof entry.coversDescendants === "boolean" &&
++        typeof entry.done === "boolean" &&
++        (entry.note === undefined || typeof entry.note === "string") &&
++        isStringArray(entry.sourcePaths),
++    )
++  ) {
++    throw new Error("Invalid agent deletion cleanup path journal.");
++  }
++  return parsed;
++}
+diff --git a/src/state/agent-deletion-journal.read.ts b/src/state/agent-deletion-journal.read.ts
+index 66ae1f2109d7ecbdf87aae5c891ca6a503ddff6f..645e028a19792d5d15f6a28980637d0f1cdb6024 100644
+--- a/src/state/agent-deletion-journal.read.ts
++++ b/src/state/agent-deletion-journal.read.ts
+@@ -1,5 +1,4 @@
+ import path from "node:path";
+-import { isStringArray } from "@openclaw/normalization-core/record-coerce";
+ import { expressionBuilder } from "kysely";
+ import { cloneEnvWithPlatformSemantics } from "../config/config-env-vars.js";
+ import { resolveStateDir } from "../config/state-dir.js";
+@@ -16,6 +15,7 @@ import { normalizeAgentId } from "../routing/session-key.js";
+ import { isSessionStoreTopologyChange, sessionChanges } from "../sessions/session-row-changes.js";
+ import { hasTemplateDeletionOwnership } from "./agent-deletion-journal-authority.worker.js";
+ import { hasPreJournalStateSchema } from "./agent-deletion-journal-history.js";
++import { parseAgentDeletionDatabasePaths } from "./agent-deletion-journal-paths.js";
+ import { readAgentDeletionRecoveryHolds } from "./agent-deletion-journal-recovery.kernel.js";
+ import {
+   getAgentDeletionJournalStatus,
+@@ -124,14 +124,6 @@ export async function readAgentDeletionJournalStatusInWorker(
+   });
+ }
+ 
+-export function parseAgentDeletionDatabasePaths(value: string): string[] {
+-  const parsed: unknown = JSON.parse(value);
+-  if (isStringArray(parsed)) {
+-    return parsed;
+-  }
+-  throw new Error("Invalid agent deletion database path journal.");
+-}
+-
+ /** Read existing deletion history without initializing or repairing the journal. */
+ export function readRetainedAgentDeletionsFromDatabase(
+   database: EngineConnection,
+@@ -362,3 +354,5 @@ export function prepareAgentDatabaseDeletionSnapshotRead(
+     },
+   };
+ }
++
++export { parseAgentDeletionDatabasePaths } from "./agent-deletion-journal-paths.js";
+diff --git a/src/state/agent-deletion-journal.ts b/src/state/agent-deletion-journal.ts
+index f21de69e5dc2c10f510613a367903110d0a13480..fa5ee92440c552e7b84e51a2b9d732f50780094a 100644
+--- a/src/state/agent-deletion-journal.ts
++++ b/src/state/agent-deletion-journal.ts
+@@ -1,5 +1,4 @@
+ import path from "node:path";
+-import { isRecord, isStringArray } from "@openclaw/normalization-core/record-coerce";
+ import type { Selectable } from "kysely";
+ import { normalizeAgentDirRegistryPath } from "../agents/agent-dir-registry.js";
+ import {
+@@ -15,6 +14,7 @@ import { sessionChanges } from "../sessions/session-row-changes.js";
+ import { resolveAgentCreationClaimAgentId } from "./agent-creation-claim.js";
+ import { getAgentDeletionDatabaseCleanup } from "./agent-deletion-cleanup.js";
+ import { hasTemplateDeletionOwnership } from "./agent-deletion-journal-authority.worker.js";
++import { parseCleanupPaths } from "./agent-deletion-journal-paths.js";
+ import { agentDeletionJournalPublication } from "./agent-deletion-journal-publication.js";
+ import { resolveAgentDeletionRecoveryHolds } from "./agent-deletion-journal-recovery.js";
+ import {
+@@ -274,34 +274,6 @@ function fromRow(
+   };
+ }
+ 
+-export function parseCleanupPaths(value: string): AgentDeletionJournalCleanupPath[] {
+-  const parsed: unknown = JSON.parse(value);
+-  if (
+-    !Array.isArray(parsed) ||
+-    !parsed.every(
+-      (entry): entry is AgentDeletionJournalCleanupPath =>
+-        isRecord(entry) &&
+-        typeof entry.path === "string" &&
+-        typeof entry.canonicalPath === "string" &&
+-        typeof entry.parentPath === "string" &&
+-        (entry.kind === "target" || entry.kind === "symlink") &&
+-        (entry.dev === null ||
+-          (typeof entry.dev === "number" && Number.isInteger(entry.dev)) ||
+-          (typeof entry.dev === "string" && /^(0|-?[1-9][0-9]*)$/u.test(entry.dev))) &&
+-        (entry.ino === null ||
+-          (typeof entry.ino === "number" && Number.isInteger(entry.ino)) ||
+-          (typeof entry.ino === "string" && /^(0|-?[1-9][0-9]*)$/u.test(entry.ino))) &&
+-        typeof entry.coversDescendants === "boolean" &&
+-        typeof entry.done === "boolean" &&
+-        (entry.note === undefined || typeof entry.note === "string") &&
+-        isStringArray(entry.sourcePaths),
+-    )
+-  ) {
+-    throw new Error("Invalid agent deletion cleanup path journal.");
+-  }
+-  return parsed;
+-}
+-
+ /** Read the journal through an already validated shared-state connection. */
+ export function readAgentDeletionJournalInDatabase(
+   database: Pick<OpenClawStateDatabase, "db">,
+@@ -637,3 +609,5 @@ export async function assertNoAgentDatabaseLeasesAsync(
+     input: { agentId: normalizeAgentId(agentId) },
+   });
+ }
++
++export { parseCleanupPaths } from "./agent-deletion-journal-paths.js";

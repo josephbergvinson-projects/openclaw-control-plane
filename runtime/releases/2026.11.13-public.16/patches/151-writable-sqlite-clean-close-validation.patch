@@ -1,0 +1,266 @@
+diff --git a/src/infra/sqlite-clean-close-seal.ts b/src/infra/sqlite-clean-close-seal.ts
+index 787d158ce16febf64adf8b82a818725ef648a842..f9e1a361c887602350b751521b1bfe774393bc9a 100644
+--- a/src/infra/sqlite-clean-close-seal.ts
++++ b/src/infra/sqlite-clean-close-seal.ts
+@@ -47,6 +47,19 @@ function hasNoJournal(pathname: string): boolean {
+   });
+ }
+ 
++/** Verify the file state covered by a previously authenticated seal without rereading its facts. */
++export function isSqliteSealedFileCurrent(
++  pathname: string,
++  file: BigIntStats,
++  sealed: BigIntStats,
++): boolean {
++  try {
++    return file.size === sealed.size && file.mtimeNs === sealed.mtimeNs && hasNoJournal(pathname);
++  } catch {
++    return false;
++  }
++}
++
+ function decodeSeal(
+   bytes: string,
+   file: BigIntStats,
+diff --git a/src/infra/sqlite-database-admission-descriptor.ts b/src/infra/sqlite-database-admission-descriptor.ts
+index ac1cab5901edc7262bbb0b6d2291f684fc7d6612..1cb1882d2d1f7616ec66b9a83d1176fc3bb1c00d 100644
+--- a/src/infra/sqlite-database-admission-descriptor.ts
++++ b/src/infra/sqlite-database-admission-descriptor.ts
+@@ -38,7 +38,7 @@ export function resolveSqliteDatabaseFilePath(location: string): string {
+ 
+ /** Physical admission uses the existing host registry and its single restart-proof owner. */
+ export function createSqliteDatabaseDescriptorOwner(
+-  seals: Pick<SqliteDatabaseCleanCloseSeals, "load" | "markLoaded" | "isLoaded">,
++  seals: Pick<SqliteDatabaseCleanCloseSeals, "load" | "markLoaded" | "isLoaded" | "recheckFile">,
+ ) {
+   /** Private staging owners await this before dispatching any native consumer of the file.
+    * Sync public/offline callers retain their existing entry; they must not open this private token
+@@ -97,7 +97,7 @@ export function createSqliteDatabaseDescriptorOwner(
+         params.assertCurrent();
+         const record = state.registry.retainDescriptor(canonical, descriptor, opened);
+         installed = true;
+-        seals.load(record, { seal, refusal });
++        seals.load(record, { seal, refusal, file: opened });
+       } catch (error) {
+         // Before publication, this private owner has not dispatched a native user.
+         // An unexpected inode keeps the existing retain path's no-close policy.
+@@ -266,7 +266,7 @@ export function createSqliteDatabaseDescriptorOwner(
+           : state.registry.retainDescriptor(physical.canonicalPath, descriptor, opened);
+       state.registry.observeLocation(filename, record.identity);
+       if (exists) {
+-        seals.load(record, { seal, refusal });
++        seals.load(record, { seal, refusal, file: opened });
+       } else {
+         seals.markLoaded(record);
+       }
+@@ -442,6 +442,10 @@ export function createSqliteDatabaseDescriptorOwner(
+         return undefined;
+       }
+       const observed = identity(file);
++      const custody = state.registry.descriptors.get(observed);
++      if (custody) {
++        seals.recheckFile(custody, state.registry.records.get(observed), file);
++      }
+       state.registry.observeLocation(filename, observed);
+       return observed;
+     } catch (error) {
+diff --git a/src/infra/sqlite-database-admission-seal.ts b/src/infra/sqlite-database-admission-seal.ts
+index afbaca9b32d39af1fae4524d215b7a12b31ea961..bcdce7aaa86c2075224260437a2dbc6ebdee836d 100644
+--- a/src/infra/sqlite-database-admission-seal.ts
++++ b/src/infra/sqlite-database-admission-seal.ts
+@@ -1,4 +1,4 @@
+-import fs from "node:fs";
++import fs, { type BigIntStats } from "node:fs";
+ import type { DatabaseSync } from "node:sqlite";
+ import { threadId } from "node:worker_threads";
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+@@ -6,6 +6,7 @@ import { hasPendingAgentStartupColumns } from "../state/openclaw-agent-db-additi
+ import { sqliteDatabaseSealSchemaFor } from "../state/openclaw-database-seal-schema.js";
+ import {
+   invalidateSqliteCleanCloseSeal,
++  isSqliteSealedFileCurrent,
+   readSqliteCleanCloseSeal,
+   writeSqliteCleanCloseSeal,
+ } from "./sqlite-clean-close-seal.js";
+@@ -14,6 +15,7 @@ import {
+   readSqliteDatabaseAdmissionIdentity as identity,
+   readSqliteDatabaseFactRevision,
+   readSqliteDatabaseGeneration,
++  revokeSqliteDatabaseAdmissionFacts,
+   isSqliteDatabaseAdmissionFactCurrent as valid,
+   type Admission,
+   type SqliteDatabaseDescriptorCustody,
+@@ -103,6 +105,32 @@ export class SqliteDatabaseCleanCloseSeals {
+     SharedArrayBuffer
+   >();
+ 
++  private readonly sealedFiles = new WeakMap<SqliteDatabaseDescriptorCustody, BigIntStats>();
++
++  recheckFile(
++    custody: SqliteDatabaseDescriptorCustody,
++    record: Admission | undefined,
++    file: BigIntStats,
++  ): void {
++    const sealed = this.sealedFiles.get(custody);
++    if (!sealed || isSqliteSealedFileCurrent(custody.location, file, sealed)) {
++      return;
++    }
++    this.sealedFiles.delete(custody);
++    const previous = this.loaded.get(custody);
++    if (previous) {
++      Atomics.store(new Int32Array(previous), SqliteDatabaseGenerationSlot.sealPresent, 0);
++    }
++    for (const fact of custody.facts.values()) {
++      Atomics.store(new Int32Array(fact.current), 0, 0);
++    }
++    if (record) {
++      Atomics.store(new Int32Array(record.generation), SqliteDatabaseGenerationSlot.sealPresent, 0);
++      revokeSqliteDatabaseAdmissionFacts(record);
++      record.cleanCloseRefusal = "file-mismatch";
++    }
++  }
++
+   constructor(
+     private readonly publishFact: (
+       record: Admission,
+@@ -139,6 +167,7 @@ export class SqliteDatabaseCleanCloseSeals {
+     record: Admission,
+     prepared?: {
+       seal: ReturnType<typeof readSqliteCleanCloseSeal>;
++      file: BigIntStats;
+       refusal?: import("./sqlite-clean-close-seal.js").SqliteCleanCloseSealRefusal;
+     },
+   ): void {
+@@ -158,15 +187,12 @@ export class SqliteDatabaseCleanCloseSeals {
+       if (prepared?.refusal) {
+         record.cleanCloseRefusal = prepared.refusal;
+       }
++      const file = prepared?.file ?? fs.fstatSync(record.descriptor, { bigint: true });
+       const seal = prepared
+         ? prepared.seal
+-        : readSqliteCleanCloseSeal(
+-            record.location,
+-            fs.fstatSync(record.descriptor, { bigint: true }),
+-            (reason) => {
+-              record.cleanCloseRefusal = reason;
+-            },
+-          );
++        : readSqliteCleanCloseSeal(record.location, file, (reason) => {
++            record.cleanCloseRefusal = reason;
++          });
+       if (!seal || typeof seal.facts !== "string") {
+         return;
+       }
+@@ -243,6 +269,10 @@ export class SqliteDatabaseCleanCloseSeals {
+         record.cleanCloseRefusal = "schema-mismatch";
+         return;
+       }
++      const descriptor = this.references.descriptor(record);
++      if (descriptor) {
++        this.sealedFiles.set(descriptor, file);
++      }
+       delete record.cleanCloseRefusal;
+       for (const [name, schemaDependent, value] of facts) {
+         this.publishFact(
+@@ -263,6 +293,10 @@ export class SqliteDatabaseCleanCloseSeals {
+   invalidate(location: string, record?: Admission): void {
+     invalidateSqliteCleanCloseSeal(record?.location ?? location);
+     if (record) {
++      const descriptor = this.references.descriptor(record);
++      if (descriptor) {
++        this.sealedFiles.delete(descriptor);
++      }
+       Atomics.store(new Int32Array(record.generation), SqliteDatabaseGenerationSlot.sealPresent, 0);
+     }
+   }
+@@ -342,6 +376,10 @@ export class SqliteDatabaseCleanCloseSeals {
+           SqliteDatabaseGenerationSlot.sealPresent,
+           written ? 1 : 0,
+         );
++        const descriptor = this.references.descriptor(record);
++        if (written && descriptor) {
++          this.sealedFiles.set(descriptor, file);
++        }
+         return written;
+       } catch {
+         // Sealing is an optimization after successful native disposal.
+diff --git a/src/state/openclaw-agent-db.integrity-cache.test.ts b/src/state/openclaw-agent-db.integrity-cache.test.ts
+index 42b4266e37c55eb92a695cc33fe36f2e75f27863..cd8c800441d84dd3adf5bd17d07b9a9ed3576974 100644
+--- a/src/state/openclaw-agent-db.integrity-cache.test.ts
++++ b/src/state/openclaw-agent-db.integrity-cache.test.ts
+@@ -22,6 +22,7 @@ import {
+   resetGatewayWorkAdmission,
+ } from "../process/gateway-work-admission.js";
+ import { createDeferredCore } from "../shared/deferred.js";
++import { OPENCLAW_AGENT_SCHEMA_VERSION } from "./openclaw-agent-db-contract.js";
+ import {
+   claimOpenClawAgentDatabaseLease,
+   invalidateOpenClawAgentDatabaseIntegrityBeforeMutation,
+@@ -42,6 +43,9 @@ import {
+ } from "./openclaw-agent-db.js";
+ import { sqliteDatabaseSealSchemaFor } from "./openclaw-database-seal-schema.js";
+ import { createOpenClawDatabaseMaintenanceScope } from "./openclaw-state-db-async-lifecycle.js";
++import { closeOpenClawStateDatabaseByPath } from "./openclaw-state-db-cache.js";
++import { OPENCLAW_STATE_SCHEMA_VERSION } from "./openclaw-state-db-contract.js";
++import { CONTENT_VERSION_KEY } from "./openclaw-state-db-schema-version.js";
+ import {
+   closeOpenClawStateDatabaseForTest,
+   openOpenClawStateDatabase,
+@@ -625,6 +629,57 @@ it("does not lend remembered integrity to explicit verification of a replacement
+   }
+ });
+ 
++it.each([true, false])(
++  "checks an in-place upgrade after retiring a shared state connection (header advanced: %s)",
++  (updateHeader) => {
++    const env = { OPENCLAW_STATE_DIR: tempDirs.make("shared-external-reopen-") };
++    const { path: pathname } = openOpenClawStateDatabase({ env });
++    expect(closeOpenClawStateDatabaseByPath(pathname)).toBe(true);
++    const next = OPENCLAW_STATE_SCHEMA_VERSION + 1;
++    {
++      using writer = new NativeDatabaseSync(pathname);
++      writer.exec("BEGIN IMMEDIATE");
++      writer
++        .prepare(
++          "INSERT OR REPLACE INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES (?, ?, ?)",
++        )
++        .run(CONTENT_VERSION_KEY, JSON.stringify(next), Date.now());
++      if (updateHeader) {
++        writer.exec(`PRAGMA user_version = ${next}`);
++      }
++      writer.exec("COMMIT");
++    }
++    expect(() => openOpenClawStateDatabase({ env })).toThrow(`newer schema version ${next}`);
++  },
++);
++
++it.each([true, false])(
++  "checks an in-place upgrade after retiring a validated native connection (header advanced: %s)",
++  (updateHeader) => {
++    const options = {
++      agentId: "worker",
++      env: { OPENCLAW_STATE_DIR: tempDirs.make("agent-external-reopen-") },
++    };
++    const { path: pathname } = openOpenClawAgentDatabase(options);
++    expect(closeOpenClawAgentDatabaseByPath(pathname)).toBe(true);
++    const next = OPENCLAW_AGENT_SCHEMA_VERSION + 1;
++    {
++      using writer = new NativeDatabaseSync(pathname);
++      writer.exec("BEGIN IMMEDIATE");
++      writer
++        .prepare("UPDATE schema_meta SET schema_version = ? WHERE meta_key = 'primary'")
++        .run(next);
++      if (updateHeader) {
++        writer.exec(`PRAGMA user_version = ${next}`);
++      }
++      writer.exec("COMMIT");
++    }
++    expect(() => openOpenClawAgentDatabase(options)).toThrow(
++      updateHeader ? `newer schema version ${next}` : `metadata schema version ${next}`,
++    );
++  },
++);
++
+ it("rechecks the media version guard after a validated handle is replaced by a populated v0 store", () => {
+   const env = { OPENCLAW_STATE_DIR: tempDirs.make("agent-media-replacement-") };
+   const databasePath = openOpenClawAgentDatabase({ agentId: "worker-1", env }).path;

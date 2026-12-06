@@ -1,0 +1,265 @@
+diff --git a/apps/macos/Sources/OpenClaw/ConnectionModeCoordinator.swift b/apps/macos/Sources/OpenClaw/ConnectionModeCoordinator.swift
+index 42d4d2c166c15ebc999d7159409354f2e9d00d03..82becaed2a44049da5bfc15082eec8feeabf9ffe 100644
+--- a/apps/macos/Sources/OpenClaw/ConnectionModeCoordinator.swift
++++ b/apps/macos/Sources/OpenClaw/ConnectionModeCoordinator.swift
+@@ -49,7 +49,11 @@ final class ConnectionModeCoordinator {
+             NodesStore.shared.lastError = nil
+         }
+         if mode != .remote {
+-            _ = await NodeServiceManager.stop()
++            if mode == .local {
++                _ = await NodeServiceManager.stopForLocalMode()
++            } else {
++                _ = await NodeServiceManager.stop()
++            }
+             guard self.transition.isCurrent(applyGeneration, mode: mode) else { return }
+             NodesStore.shared.lastError = nil
+             await RemoteTunnelManager.shared.stopAll()
+diff --git a/apps/macos/Sources/OpenClaw/NodeServiceManager.swift b/apps/macos/Sources/OpenClaw/NodeServiceManager.swift
+index 8f01e075aacdc554eef3caf847f1138804f0d0a3..cb38f368c304d4ed82e60fb71f9c0861ef4a7232 100644
+--- a/apps/macos/Sources/OpenClaw/NodeServiceManager.swift
++++ b/apps/macos/Sources/OpenClaw/NodeServiceManager.swift
+@@ -20,6 +20,11 @@ enum NodeServiceManager {
+         await self.lifecycleQueue.run("stop", profile: profile)
+     }
+ 
++    /// Local-mode setup can retire an app-managed service but must respect an external supervisor.
++    static func stopForLocalMode(profile: AppProfile = .current) async -> String? {
++        await self.lifecycleQueue.run("stop", profile: profile, preservingExternalService: true)
++    }
++
+     static func restart(profile: AppProfile = .current) async -> String? {
+         await self.lifecycleQueue.run("restart", profile: profile)
+     }
+@@ -82,7 +87,11 @@ extension NodeServiceManager {
+     private actor LifecycleQueue {
+         private var tail: Task<String?, Never>?
+ 
+-        func run(_ action: String, profile: AppProfile) async -> String? {
++        func run(
++            _ action: String,
++            profile: AppProfile,
++            preservingExternalService: Bool = false) async -> String?
++        {
+             if NodeServiceManager.skipUnderProfile(profile, action: action) { return nil }
+             let predecessor = self.tail
+             let task = Task<String?, Never> {
+@@ -90,7 +99,8 @@ extension NodeServiceManager {
+                 let result = await NodeServiceManager.runServiceCommandResult(
+                     action,
+                     timeout: action == "stop" ? 15 : 20,
+-                    quiet: false)
++                    quiet: false,
++                    preservingExternalService: preservingExternalService)
+                 guard let error = NodeServiceManager.errorMessage(
+                     from: result,
+                     treatNotLoadedAsError: action != "stop")
+@@ -125,7 +135,8 @@ extension NodeServiceManager {
+     private static func runServiceCommandResult(
+         _ action: String,
+         timeout: Double,
+-        quiet: Bool) async -> CommandResult
++        quiet: Bool,
++        preservingExternalService: Bool = false) async -> CommandResult
+     {
+         // The bundled app worker is not a launchd service. Only a separate installed
+         // service owns CLI lifecycle work; an unreadable record must still fail closed.
+@@ -138,13 +149,28 @@ extension NodeServiceManager {
+         guard !arguments.isEmpty else {
+             return CommandResult(success: true, message: nil, parsed: nil)
+         }
++        let retainedCLI: GatewayLaunchAgentManager.InstalledServiceCLI?
++        if preservingExternalService {
++            guard let cli = self.installedServiceCLI() else {
++                return CommandResult(success: false, message: self.runtimeInspectionFailure, parsed: nil)
++            }
++            retainedCLI = cli
++            if cli.environment["OPENCLAW_SERVICE_REPAIR_POLICY"]?
++                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "external"
++            {
++                self.logger.info("automatic node service stop skipped (external owner)")
++                return CommandResult(success: true, message: nil, parsed: nil)
++            }
++        } else {
++            retainedCLI = nil
++        }
+         #if DEBUG
+         self.testingServiceCommandCalls.append([action])
+         #endif
+         let command: [String]
+         let env: [String: String]
+         if BundledRuntime.isBundledApp {
+-            guard let cli = self.installedServiceCLI() else {
++            guard let cli = retainedCLI ?? self.installedServiceCLI() else {
+                 return CommandResult(
+                     success: false,
+                     message: self.runtimeInspectionFailure,
+diff --git a/apps/macos/Tests/Fixtures/ConnectionModeCoordinator/Fixture.swift b/apps/macos/Tests/Fixtures/ConnectionModeCoordinator/Fixture.swift
+index 5dbf61db1809b5c4df0b0239d923e02cf25b9cb8..f280d6647d667bb96fedebcfcf94ef1dfd35a6de 100644
+--- a/apps/macos/Tests/Fixtures/ConnectionModeCoordinator/Fixture.swift
++++ b/apps/macos/Tests/Fixtures/ConnectionModeCoordinator/Fixture.swift
+@@ -41,7 +41,13 @@ final class NodesStore {
+ @MainActor
+ enum NodeServiceManager {
+     static var starts = 0
+-    static func stop() async {}
++    static var explicitStops = 0
++    static var localModeStops = 0
++    static func stop() async { self.explicitStops += 1 }
++    static func stopForLocalMode() async -> String? {
++        self.localModeStops += 1
++        return nil
++    }
+     static func start() async -> String? {
+         self.starts += 1
+         return nil
+@@ -144,6 +150,7 @@ enum ConnectionModeFixture {
+     static func main() async {
+         await self.launchChatSurvivesRemoteSetup()
+         await self.localChatSurvivesInitialization()
++        await self.localSetupUsesAutomaticNodeCleanup()
+         await self.supersededSetupCannotConfigure()
+         await self.hostedStartupWaitsForStaleTunnelRetirement()
+         if self.failures > 0 { exit(1) }
+@@ -201,6 +208,25 @@ enum ConnectionModeFixture {
+         self.expect(WebChatManager.shared.primaryWindowOpen, "launch chat closed during local initialization")
+     }
+ 
++    private static func localSetupUsesAutomaticNodeCleanup() async {
++        let explicitStops = NodeServiceManager.explicitStops
++        let localModeStops = NodeServiceManager.localModeStops
++        await ConnectionModeCoordinator().apply(mode: .local, paused: false)
++        self.expect(
++            NodeServiceManager.localModeStops == localModeStops + 1,
++            "local setup did not use automatic node cleanup")
++        self.expect(
++            NodeServiceManager.explicitStops == explicitStops,
++            "local setup used explicit node stop")
++        await ConnectionModeCoordinator().apply(mode: .unconfigured, paused: true)
++        self.expect(
++            NodeServiceManager.explicitStops == explicitStops + 1,
++            "unconfigured setup changed its existing node stop")
++        self.expect(
++            NodeServiceManager.localModeStops == localModeStops + 1,
++            "unconfigured setup broadened automatic local cleanup")
++    }
++
+     private static func supersededSetupCannotConfigure() async {
+         let coordinator = ConnectionModeCoordinator()
+         let gate = StartupGate()
+diff --git a/apps/macos/Tests/OpenClawIPCTests/NodeServiceManagerTests.swift b/apps/macos/Tests/OpenClawIPCTests/NodeServiceManagerTests.swift
+index 802fe93d543e6f35649d340d505c61d8f30fe494..bdd9b4700b2c67c5bdd76e669c1d3c76f662ecc8 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/NodeServiceManagerTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/NodeServiceManagerTests.swift
+@@ -22,6 +22,7 @@ import Testing
+ 
+             #expect(await NodeServiceManager.start(profile: profile) == nil)
+             #expect(await NodeServiceManager.stop(profile: profile) == nil)
++            #expect(await NodeServiceManager.stopForLocalMode(profile: profile) == nil)
+             #expect(await NodeServiceManager.restart(profile: profile) == nil)
+             #expect(await !NodeServiceManager.waitUntilRunning(profile: profile))
+             #expect(NodeServiceManager._testPersistentServiceCallSnapshot().commands.isEmpty)
+@@ -34,6 +35,7 @@ import Testing
+ 
+         #expect(await NodeServiceManager.start(profile: profile) == nil)
+         #expect(await NodeServiceManager.stop(profile: profile) == nil)
++        #expect(await NodeServiceManager.stopForLocalMode(profile: profile) == nil)
+         #expect(await NodeServiceManager.restart(profile: profile) == nil)
+         #expect(NodeServiceManager.launchdProgramArguments(profile: profile) == [])
+         #expect(await !(NodeServiceManager.waitUntilRunning(profile: profile)))
+@@ -60,11 +62,69 @@ import Testing
+                 #expect(await self.runNodeServiceAction(action, profile: profile) ==
+                     "Could not read the node service ownership record. Check the node LaunchAgent and retry.")
+             }
++            #expect(await NodeServiceManager.stopForLocalMode(profile: profile) ==
++                "Could not read the node service ownership record. Check the node LaunchAgent and retry.")
+             #expect(await !NodeServiceManager.waitUntilRunning(profile: profile))
+             #expect(NodeServiceManager._testPersistentServiceCallSnapshot().commands.isEmpty)
+         }
+     }
+ 
++    @Test(arguments: [
++        (nil as String?, false),
++        ("auto", false),
++        ("external", true),
++        (" ExTeRnAl\n", true),
++    ])
++    func `local cleanup preserves only explicitly external node services`(
++        policy: String?,
++        preserved: Bool) async throws
++    {
++        let root = try makeTempDirForTests()
++        defer { try? FileManager.default.removeItem(at: root) }
++        try await TestIsolation.withIsolatedState(
++            launchAgentHomeDirectory: root,
++            env: ["OPENCLAW_NODE_SERVICE_TEST_ROOT": root.path],
++            defaults: ["openclaw.gatewayProjectRootPath": nil])
++        {
++            CommandResolver.setProjectRoot(root.path)
++            let executable = root.appendingPathComponent("node_modules/.bin/openclaw")
++            try makeExecutableForTests(at: executable)
++            try """
++            #!/bin/sh
++            printf '%s\\n' "$2" >> "$OPENCLAW_NODE_SERVICE_TEST_ROOT/actions"
++            printf '{"ok":true}'
++            """.write(to: executable, atomically: false, encoding: .utf8)
++            let environment = policy.map { ["OPENCLAW_SERVICE_REPAIR_POLICY": $0] } ?? [:]
++            try self.installServiceFixture(
++                home: root,
++                executable: executable,
++                environment: environment,
++                programArguments: [
++                    root.appendingPathComponent("tools/node/bin/node").path,
++                    root.appendingPathComponent("lib/node_modules/openclaw/dist/index.js").path,
++                    "node", "run",
++                ])
++            let profile = AppProfile(environment: [:])
++            _ = try #require(NodeServiceManager.installedServiceCLI(profile: profile))
++            NodeServiceManager._testResetPersistentServiceCalls()
++            let actions = root.appendingPathComponent("actions")
++            func recordedActions() throws -> [String] {
++                guard FileManager.default.fileExists(atPath: actions.path) else { return [] }
++                return try String(contentsOf: actions, encoding: .utf8)
++                    .split(separator: "\n").map(String.init)
++            }
++
++            #expect(await NodeServiceManager.stopForLocalMode(profile: profile) == nil)
++            let automatic = preserved ? [] : ["stop"]
++            #expect(try recordedActions() == automatic)
++            #expect(NodeServiceManager._testPersistentServiceCallSnapshot().commands == automatic.map { [$0] })
++
++            // Explicit lifecycle remains available even when automatic cleanup preserved the service.
++            #expect(await NodeServiceManager.stop(profile: profile) == nil)
++            #expect(try recordedActions() == automatic + ["stop"])
++        }
++    }
++
+     @Test func `builds node service commands with current CLI shape`() async throws {
+         try await TestIsolation.withUserDefaultsValues(["openclaw.gatewayProjectRootPath": nil]) {
+             let tmp = try makeTempDirForTests()
+@@ -283,14 +343,23 @@ import Testing
+         """))
+     }
+ 
+-    private func installServiceFixture(home: URL, executable: URL) throws {
++    private func installServiceFixture(
++        home: URL,
++        executable: URL,
++        environment: [String: String] = [:],
++        programArguments: [String]? = nil) throws
++    {
+         try #require(LaunchAgentPlist.homeDirectoryURL.standardizedFileURL == home.standardizedFileURL)
+         let plist = home.appendingPathComponent("Library/LaunchAgents/\(nodeLaunchdLabel).plist")
+         try FileManager.default.createDirectory(
+             at: plist.deletingLastPathComponent(),
+             withIntermediateDirectories: true)
++        var definition: [String: Any] = [
++            "ProgramArguments": programArguments ?? [executable.path, "node", "run"],
++        ]
++        if !environment.isEmpty { definition["EnvironmentVariables"] = environment }
+         let data = try PropertyListSerialization.data(
+-            fromPropertyList: ["ProgramArguments": [executable.path, "node", "run"]], format: .xml, options: 0)
++            fromPropertyList: definition, format: .xml, options: 0)
+         try data.write(to: plist)
+     }
+ 

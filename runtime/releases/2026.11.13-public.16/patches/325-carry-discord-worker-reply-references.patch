@@ -1,0 +1,545 @@
+diff --git a/config/test-lines-allocations/discord-worker-reply-reference.txt b/config/test-lines-allocations/discord-worker-reply-reference.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f7d1915f71df9bf73bf038725dbecf5ff88f231
+--- /dev/null
++++ b/config/test-lines-allocations/discord-worker-reply-reference.txt
+@@ -0,0 +1 @@
++159
+diff --git a/extensions/discord/src/channel.test.ts b/extensions/discord/src/channel.test.ts
+index e1d0c2dd4c7a1e402dd0110fbc341994755c2795..6f4f0f1026b3b20282a3d5b75cfd89f6535192c4 100644
+--- a/extensions/discord/src/channel.test.ts
++++ b/extensions/discord/src/channel.test.ts
+@@ -323,6 +323,71 @@ describe("discordPlugin outbound", () => {
+     );
+   });
+ 
++  it("uses worker reply links only in the configured account's all mode", () => {
++    const resolve = discordPlugin.threading?.resolveReplyTransport;
++    assert(resolve);
++    const continuedSource = {
++      to: "channel:123456789011",
++      messageId: "123456789099",
++      nativeChannelId: "123456789011",
++    };
++    for (const replyToMode of [undefined, "off", "first", "batched", "all"] as const) {
++      const cfg = createCfg({ replyToMode: "all", accounts: { work: { replyToMode } } });
++      const result = resolve({
++        cfg: replyToMode === undefined ? {} : cfg,
++        accountId: "work",
++        continuedSource,
++      });
++      expect(result ?? null).toEqual(
++        replyToMode === "all" ? { continuedReplyToId: continuedSource.messageId } : null,
++      );
++    }
++  });
++
++  it.each([
++    {
++      to: "channel:123456789011",
++      physical: "channel:123456789011",
++      thread: undefined,
++      anchor: true,
++    },
++    { to: "channel:123456789022", physical: "123456789022", thread: "123456789022", anchor: true },
++    {
++      to: "channel:123456789022",
++      physical: "channel:123456789011",
++      thread: "123456789022",
++      anchor: false,
++    },
++    { to: "channel:123456789011", physical: "123456789011", thread: "123456789022", anchor: false },
++    { to: "channel:123456789011", physical: "123456789022", thread: "123456789022", anchor: true },
++    { to: "user:123456789033", physical: "123456789044", thread: "123456789022", anchor: false },
++    { to: "channel:123456789022", physical: undefined, thread: "123456789022", anchor: false },
++    { to: "channel:123456789011", physical: undefined, thread: undefined, anchor: true },
++    { to: "user:123456789033", physical: "channel:123456789044", thread: undefined, anchor: true },
++    { to: "@unresolved", physical: undefined, thread: undefined, anchor: false },
++    { to: "channel:123456789011", physical: "@unresolved", thread: undefined, anchor: false },
++  ])(
++    "validates the message's physical conversation on worker return: $to/$physical/$thread",
++    ({ to, physical, thread, anchor }) => {
++      const resolve = discordPlugin.threading?.resolveReplyTransport;
++      assert(resolve);
++      const cfg = createCfg({ replyToMode: "all" });
++      const messageId = "123456789099";
++      const params = {
++        cfg,
++        threadId: thread,
++        continuedSource: { to, nativeChannelId: physical, messageId },
++      };
++      expect(resolve(params) ?? null).toEqual(anchor ? { continuedReplyToId: messageId } : null);
++      expect(
++        resolve({
++          ...params,
++          continuedSource: { ...params.continuedSource, messageId: "internal-run-uuid" },
++        }) ?? null,
++      ).toBeNull();
++    },
++  );
++
+   it("resolves the current thread only for sends addressed to that thread's channel", () => {
+     const resolveAutoThreadId = discordPlugin.threading?.resolveAutoThreadId;
+     assert(resolveAutoThreadId);
+diff --git a/extensions/discord/src/channel.ts b/extensions/discord/src/channel.ts
+index 286b4fd9fcda075f3039f67cdafba0dc20f268b1..fe8c7ebdb60933379c085c4ea2c0937ac6c862a4 100644
+--- a/extensions/discord/src/channel.ts
++++ b/extensions/discord/src/channel.ts
+@@ -675,8 +675,36 @@ export const discordPlugin: ChannelPlugin<ResolvedDiscordAccount, DiscordProbe,
+       },
+       // Session-event turns carry internal UUIDs as message ids; Discord rejects a
+       // reply reference that is not a message snowflake, so drop such anchors.
+-      resolveReplyTransport: ({ replyToId }) =>
+-        replyToId && !normalizeDiscordSnowflake(replyToId) ? { replyToId: null } : null,
++      resolveReplyTransport: ({ cfg, accountId, threadId, replyToId, continuedSource }) => {
++        if (replyToId) return normalizeDiscordSnowflake(replyToId) ? null : { replyToId: null };
++        if (
++          !continuedSource ||
++          resolveDiscordAccount({ cfg, accountId }).config.replyToMode !== "all"
++        )
++          return null;
++        const messageId = normalizeDiscordSnowflake(continuedSource.messageId);
++        const outboundTo = resolveDiscordAttachedOutboundTarget({
++          to: continuedSource.to,
++          threadId,
++        });
++        if (!messageId || !looksLikeDiscordTargetId(outboundTo)) return null;
++        const target = parseDiscordTarget(outboundTo, { defaultKind: "channel" });
++        if (!target || !normalizeDiscordSnowflake(target.id)) return null;
++        if (target.kind === "channel") {
++          // Auto-threading moves delivery into a child while the starter still belongs to its parent.
++          if (continuedSource.nativeChannelId !== undefined) {
++            if (
++              !looksLikeDiscordTargetId(continuedSource.nativeChannelId) ||
++              normalizeDiscordMessagingTarget(continuedSource.nativeChannelId) !== target.normalized
++            )
++              return null;
++          } else if (threadId != null) {
++            return null;
++          }
++        }
++        // DMs are addressed by user ID; Discord assigns a separate physical channel ID.
++        return { continuedReplyToId: messageId };
++      },
+     },
+     outbound: {
+       ...discordOutbound,
+diff --git a/src/agents/agent-command-execution-identity.requester-final.test.ts b/src/agents/agent-command-execution-identity.requester-final.test.ts
+index 291fc26ca8351be6fe008aeb896382e95b2e34be..2e9108befab14b9a4f421e849b0931e2dd4ff30f 100644
+--- a/src/agents/agent-command-execution-identity.requester-final.test.ts
++++ b/src/agents/agent-command-execution-identity.requester-final.test.ts
+@@ -70,8 +70,11 @@ describe("admitted requester final delivery", () => {
+       message: "untrusted ingress",
+       allowModelOverride: false,
+       requesterFinalBinding: { append },
++      sourceReplyReference: { route: { channel: "discord", to: "channel:123" }, messageId: "456" },
+     };
+-    expect(sanitizePublicAgentCommandIngressOpts(forged).requesterFinalBinding).toBeUndefined();
++    const sanitized = sanitizePublicAgentCommandIngressOpts(forged);
++    expect(sanitized.requesterFinalBinding).toBeUndefined();
++    expect(sanitized.sourceReplyReference).toBeUndefined();
+     expect(append).not.toHaveBeenCalled();
+   });
+ 
+diff --git a/src/agents/command/delivery-reply-transport.ts b/src/agents/command/delivery-reply-transport.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3f4640f13556a98d83bc3685ac5e26523306643
+--- /dev/null
++++ b/src/agents/command/delivery-reply-transport.ts
+@@ -0,0 +1,36 @@
++import type { AnyChannelPlugin } from "../../channels/plugins/types.plugin.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { channelRouteTargetsMatchExact } from "../../plugin-sdk/channel-route.js";
++import type { DeliveryContext, SourceReplyReference } from "../../utils/delivery-context.types.js";
++
++export function resolveAgentReplyTransport(params: {
++  cfg: OpenClawConfig;
++  plugin?: AnyChannelPlugin;
++  source?: SourceReplyReference;
++  route: DeliveryContext;
++}) {
++  const { cfg, plugin, source, route } = params;
++  const { accountId, threadId } = route;
++  const transport = plugin?.threading?.resolveReplyTransport?.({
++    cfg,
++    accountId,
++    threadId,
++    ...(source && route.to && channelRouteTargetsMatchExact({ left: source.route, right: route })
++      ? {
++          continuedSource: {
++            to: route.to,
++            messageId: source.messageId,
++            nativeChannelId: source.nativeChannelId,
++          },
++        }
++      : {}),
++  });
++  return {
++    resolvedReplyToId: transport?.replyToId ?? undefined,
++    continuedReplyToId: transport?.continuedReplyToId,
++    resolvedThreadTarget:
++      transport && Object.hasOwn(transport, "threadId")
++        ? (transport.threadId ?? null)
++        : (threadId ?? null),
++  };
++}
+diff --git a/src/agents/command/delivery.test.ts b/src/agents/command/delivery.test.ts
+index 13c8ebe2f50ed0bedd24bf6d69cdecbacec4455c..5dfb7be9101326d9c95ede01ffa261f90bd622b4 100644
+--- a/src/agents/command/delivery.test.ts
++++ b/src/agents/command/delivery.test.ts
+@@ -4,6 +4,7 @@ import type { createReplyMediaPathNormalizer } from "../../auto-reply/reply/repl
+ import type { OpenClawConfig } from "../../config/config.js";
+ import type { deliverOutboundPayloads } from "../../infra/outbound/deliver.js";
+ import { getToolResult, runMessageAction } from "../../infra/outbound/message-action-runner.js";
++import { normalizeOutboundReplyFacts } from "../../infra/outbound/reply-policy.js";
+ import { setActivePluginRegistry } from "../../plugins/runtime.js";
+ import { createOutboundTestPlugin, createTestRegistry } from "../../test-utils/channel-plugins.js";
+ import { normalizeSessionDeliveryState } from "../../utils/delivery-context.shared.js";
+@@ -200,6 +201,62 @@ describe("deliverAgentCommandResult payload normalization", () => {
+     expectDeliveryStatusFields: expectStatus,
+   });
+ 
++  const sourceReply = {
++    route: { channel: "slack", to: "channel:C123", accountId: "default" },
++    messageId: "source-42",
++  };
++
++  it("leaves other channels' existing reply modes alone on continuation", async () => {
++    setSlackPlugin({ threading: { resolveReplyToMode: () => "all" } });
++    await deliverForTest({
++      payloads: [readyPayload],
++      opts: { replyAccountId: "default", sourceReplyReference: sourceReply },
++    });
++    expect(normalizeOutboundReplyFacts(outboundArgs())).toBeUndefined();
++  });
++
++  it.each([
++    { to: "channel:C123", sent: false, anchor: true },
++    { to: "channel:C123", sent: true, anchor: true },
++    { to: "channel:elsewhere", sent: false, anchor: false },
++  ])(
++    "keeps continued reply links out of message-send conversation matching: $to/$sent",
++    async ({ to, sent, anchor }) => {
++      setSlackPlugin({
++        threading: {
++          resolveReplyTransport: ({ continuedSource }) => ({
++            continuedReplyToId: continuedSource?.messageId,
++          }),
++        },
++      });
++      await deliverForTest({
++        payloads: [readyPayload],
++        opts: {
++          replyAccountId: "default",
++          sourceReplyReference: { ...sourceReply, route: { ...sourceReply.route, to } },
++        },
++        ...(sent
++          ? {
++              result: { didSendViaMessagingTool: true, messagingToolSentTexts: ["Ready"] },
++              sentTarget: { accountId: "default", text: "Ready" },
++            }
++          : {}),
++      });
++      if (sent) {
++        expect(outboundMock).not.toHaveBeenCalled();
++      } else {
++        expect(outboundMock).toHaveBeenCalledOnce();
++        const reply = normalizeOutboundReplyFacts(outboundArgs());
++        expect(reply).toEqual(
++          anchor
++            ? { source: "implicit", mode: "all", replyToId: sourceReply.messageId }
++            : undefined,
++        );
++        expect(outboundArgs().threadId).toBeNull();
++      }
++    },
++  );
++
+   it("rechecks delivery ownership after asynchronous payload preparation", async () => {
+     let deliveryCurrent = true;
+     normalizerMock.mockImplementationOnce(
+diff --git a/src/agents/command/delivery.ts b/src/agents/command/delivery.ts
+index 0bd89e8c2def59725a8a451dd530c23fcc328696..9f2529b07877de920c9a9e2ae21469732702e53d 100644
+--- a/src/agents/command/delivery.ts
++++ b/src/agents/command/delivery.ts
+@@ -66,6 +66,7 @@ import {
+   createAgentCommandDeliveryGuard,
+   createRestartOnlyAbortSignal,
+ } from "./delivery-authority.js";
++import { resolveAgentReplyTransport } from "./delivery-reply-transport.js";
+ import {
+   buildDeliveryResult,
+   deliveryStatusFromDurableSend,
+@@ -208,12 +209,6 @@ export async function deliverAgentCommandResult(
+             targetMode,
+           };
+     const resolvedThreadId = deliveryPlan.resolvedThreadId ?? opts.threadId;
+-    const replyTransport =
+-      deliveryPlugin?.threading?.resolveReplyTransport?.({
+-        cfg,
+-        accountId: resolvedAccountId,
+-        threadId: resolvedThreadId,
+-      }) ?? null;
+     return {
+       deliveryChannel,
+       deliveryPlugin,
+@@ -222,11 +217,17 @@ export async function deliverAgentCommandResult(
+       resolvedAccountId,
+       resolvedTarget: resolved.resolvedTarget,
+       deliveryTarget: resolved.resolvedTo,
+-      resolvedReplyToId: replyTransport?.replyToId ?? undefined,
+-      resolvedThreadTarget:
+-        replyTransport && Object.hasOwn(replyTransport, "threadId")
+-          ? (replyTransport.threadId ?? null)
+-          : (resolvedThreadId ?? null),
++      ...resolveAgentReplyTransport({
++        cfg,
++        plugin: deliveryPlugin,
++        source: opts.sourceReplyReference,
++        route: {
++          channel: deliveryChannel,
++          to: resolved.resolvedTo,
++          accountId: resolvedAccountId,
++          threadId: resolvedThreadId,
++        },
++      }),
+     };
+   };
+   const deliveryRoutingFailureReason = (
+@@ -284,6 +285,7 @@ export async function deliverAgentCommandResult(
+     resolvedTarget,
+     deliveryTarget,
+     resolvedReplyToId,
++    continuedReplyToId,
+     resolvedThreadTarget,
+     deliveryPlugin,
+   } = deliveryRouting;
+@@ -650,7 +652,7 @@ export async function deliverAgentCommandResult(
+               ...(opts.runId ? { runId: opts.runId } : {}),
+             },
+           },
+-          replyToId: resolvedReplyToId ?? null,
++          replyToId: resolvedReplyToId ?? continuedReplyToId ?? null,
+           threadId: resolvedThreadTarget ?? null,
+           bestEffort: bestEffortDeliver,
+           durability: bestEffortDeliver ? "best_effort" : "required",
+diff --git a/src/agents/command/types.ts b/src/agents/command/types.ts
+index 577451acec5606d15fbde87921700e30b4732765..9205164ad76f12f28b9ba8e04a7ab10d9066f316 100644
+--- a/src/agents/command/types.ts
++++ b/src/agents/command/types.ts
+@@ -21,6 +21,7 @@ import type {
+   UserTurnInput,
+   UserTurnTranscriptRecorder,
+ } from "../../sessions/user-turn-transcript.types.js";
++import type { SourceReplyReference } from "../../utils/delivery-context.types.js";
+ import type { ExecApprovalContinuationPromptRange } from "../bash-tools.exec-approval-output.js";
+ import type { ExecElevatedDefaults } from "../bash-tools.exec-types.js";
+ import type { BootstrapContextRunKind } from "../bootstrap-mode.js";
+@@ -57,6 +58,7 @@ export type AgentRunContext = {
+ /** Full trusted option surface for running an agent command. */
+ export type AgentCommandOpts = {
+   requesterFinalBinding?: AgentCommandRequesterFinalBinding;
++  sourceReplyReference?: SourceReplyReference;
+   message: string;
+   /** User-visible transcript body; defaults to message and excludes runtime-only context. */
+   transcriptMessage?: string;
+@@ -287,6 +289,7 @@ export const AGENT_COMMAND_PUBLIC_INGRESS_DEFAULTS = {
+   onAdmittedRunContext: undefined,
+   onPostAdmittedRunContext: undefined,
+   requesterFinalBinding: undefined,
++  sourceReplyReference: undefined,
+   beforeTerminalDelivery: undefined,
+   isTerminalOutcomeObserved: undefined,
+   prepareAssistantTranscriptMessage: undefined,
+diff --git a/src/agents/subagents/registry/subagent-requester-settle-identity.ts b/src/agents/subagents/registry/subagent-requester-settle-identity.ts
+index 7b4483f9d2377e7935365fb3e6525ec7e3b83e59..d64e7fc7c0c1773ed04471bbb0f8764b767b3362 100644
+--- a/src/agents/subagents/registry/subagent-requester-settle-identity.ts
++++ b/src/agents/subagents/registry/subagent-requester-settle-identity.ts
+@@ -1,5 +1,10 @@
+ import { isDeepStrictEqual } from "node:util";
++import { channelRouteTargetsMatchExact } from "../../../plugin-sdk/channel-route.js";
+ import { subagentCompletionForOutcome } from "../../../shared/subagent-completion.js";
++import type {
++  DeliveryContext,
++  SourceReplyReference,
++} from "../../../utils/delivery-context.types.js";
+ import { buildAnnounceIdempotencyKey } from "../../announce-idempotency.js";
+ import { SUBAGENT_ENDED_REASON_KILLED } from "./subagent-lifecycle-events.js";
+ import type { RequesterSettleWakeState, SubagentRunRecord } from "./subagent-registry.types.js";
+@@ -113,6 +118,35 @@ export function owesRequesterCompletion(entry: SubagentRunRecord): boolean {
+   return entry.expectsCompletionMessage === true && !isSubagentObligationRetired(entry);
+ }
+ 
++function sourceId(id: string | number | undefined): string | undefined {
++  if (typeof id === "string") return id.trim() || undefined;
++  return Number.isSafeInteger(id) ? String(id) : undefined;
++}
++
++/** The original message is usable only when every settled worker agrees on its route and id. */
++export function captureRequesterSourceReply(
++  batch: readonly SubagentRunRecord[],
++  route?: DeliveryContext,
++): Readonly<SourceReplyReference> | undefined {
++  const messageId = sourceId(batch[0]?.progressOrigin?.messageId);
++  if (!route?.to || !messageId) return undefined;
++  let nativeChannelId: string | undefined;
++  for (const { progressOrigin } of batch) {
++    if (
++      !progressOrigin ||
++      sourceId(progressOrigin.messageId) !== messageId ||
++      !channelRouteTargetsMatchExact({ left: progressOrigin, right: route })
++    )
++      return undefined;
++    if (progressOrigin.channelId != null) {
++      const id = sourceId(progressOrigin.channelId);
++      if (!id || (nativeChannelId !== undefined && nativeChannelId !== id)) return undefined;
++      nativeChannelId = id;
++    }
++  }
++  return Object.freeze({ route, messageId, nativeChannelId });
++}
++
+ /** Run, requester, and frozen delivery-policy bindings, distinct from wake progress. */
+ export function captureRequesterSettleRunIdentity(entry: SubagentRunRecord) {
+   return {
+diff --git a/src/agents/subagents/requester-cron-authority.test.ts b/src/agents/subagents/requester-cron-authority.test.ts
+index 35de940a450b9843518ba7522a90feb755c1198a..57700fa90b4a1518030f042dc1ac5d64cebfce26 100644
+--- a/src/agents/subagents/requester-cron-authority.test.ts
++++ b/src/agents/subagents/requester-cron-authority.test.ts
+@@ -296,6 +296,40 @@ it("captures an immutable route", async () => {
+   });
+ });
+ 
++it("uses the shared inbound message for a settled batch", async () => {
++  const route = { channel: "discord", to: "channel:original", accountId: "default" };
++  const batch = await capture("common-reply", 2);
++  const physical = "channel:123456789011";
++  const rows = batch.map((row) => ({
++    ...row,
++    progressOrigin: { ...route, messageId: "421", channelId: physical },
++  }));
++  expect(continuationCaller(rows, "return", route).sourceReply).toEqual({
++    route,
++    messageId: "421",
++    nativeChannelId: physical,
++  });
++  for (const change of [
++    { messageId: "422" },
++    { channelId: "channel:123456789022" },
++    { channelId: Number.MAX_SAFE_INTEGER + 1 },
++    { threadId: "123456789033" },
++    { accountId: "elsewhere" },
++  ]) {
++    const mixed = [
++      rows[0]!,
++      { ...rows[1]!, progressOrigin: { ...rows[1]!.progressOrigin, ...change } },
++    ];
++    expect(continuationCaller(mixed, "return", route).sourceReply).toBeUndefined();
++  }
++  expect(
++    continuationCaller([{ ...rows[0]!, progressOrigin: undefined }], "return", route).sourceReply,
++  ).toBeUndefined();
++  expect(
++    continuationCaller(rows, "return", { ...route, to: "channel:other" }).sourceReply,
++  ).toBeUndefined();
++});
++
+ it.each(["completion", "scope ended"] as const)(
+   "retains cohort authority through a scoped pause: %s",
+   async (outcome) => {
+diff --git a/src/agents/subagents/requester-cron-authority.ts b/src/agents/subagents/requester-cron-authority.ts
+index a900cf821c3e52b74ad718d39170beb94ae6ff5a..70f56b1accda6e4f786fd6492bab89d38df69123 100644
+--- a/src/agents/subagents/requester-cron-authority.ts
++++ b/src/agents/subagents/requester-cron-authority.ts
+@@ -14,6 +14,7 @@ import { captureActiveCronManagementAuthority } from "../cron-creator-authority-
+ import type { FollowupRequesterAuthority } from "./completion/session-followup-completion.types.js";
+ import type { SubagentRunRecord } from "./registry/subagent-registry.types.js";
+ import {
++  captureRequesterSourceReply,
+   sameRequesterSettleBatch,
+   resolveCurrentRequesterSettleBatch,
+ } from "./registry/subagent-requester-settle-identity.js";
+@@ -516,8 +517,10 @@ export function captureRequesterContinuationCaller(params: {
+ }): NonNullable<SessionControllerInput["continuationCaller"]> {
+   const deliveryRoute =
+     params.deliveryRoute && Object.freeze(structuredClone(params.deliveryRoute));
++  const sourceReply = captureRequesterSourceReply(params.batch, deliveryRoute);
+   return Object.freeze({
+     deliveryRoute,
++    ...(sourceReply ? { sourceReply } : {}),
+     run: <T>(run: () => Promise<T>) => withRequesterCronAuthority(params, run),
+   });
+ }
+diff --git a/src/channels/plugins/types.core.ts b/src/channels/plugins/types.core.ts
+index 8339eb784f9dadec86c7844038bbb3185bc5cd2a..6abaa068aea6b298f0f9ca926347bcd8f0657bf8 100644
+--- a/src/channels/plugins/types.core.ts
++++ b/src/channels/plugins/types.core.ts
+@@ -363,6 +363,8 @@ export type ChannelThreadingAdapter = {
+   resolveReplyTransport?: (params: {
+     cfg: OpenClawConfig;
+     accountId?: string | null;
++    /** Original message of a worker return to this exact destination. */
++    continuedSource?: { to: string; messageId: string; nativeChannelId?: string };
+     /** Originating inbound message in this routed channel; not an explicit reply target. */
+     currentMessageId?: string;
+     threadId?: string | number | null;
+@@ -374,6 +376,8 @@ export type ChannelThreadingAdapter = {
+     replyDelivery?: ReplyDeliveryContext;
+   }) => {
+     replyToId?: string | null;
++    /** A native message link for the returned final. It does not address a conversation thread. */
++    continuedReplyToId?: string;
+     /** Mark a channel-inferred target so outbound delivery can consume first-mode replies. */
+     replyToIdSource?: "implicit";
+     threadId?: string | number | null;
+diff --git a/src/gateway/agent-turn/agent-run-execution-phase.ts b/src/gateway/agent-turn/agent-run-execution-phase.ts
+index 824e73fbce1d9acaaaf2b3b2d908e937b4fa309c..6331f7bd43302fffc47448cb124317b45335ceaf 100644
+--- a/src/gateway/agent-turn/agent-run-execution-phase.ts
++++ b/src/gateway/agent-turn/agent-run-execution-phase.ts
+@@ -444,6 +444,7 @@ async function executeAgentRun(
+                 thinking: prepared.effectiveThinking,
+                 deliver: params.delivery.deliver,
+                 deliveryTargetMode: params.delivery.deliveryTargetMode,
++                sourceReplyReference: abortEntry?.input.continuationCaller?.sourceReply,
+                 // An unbound CLI turn must not acquire a provider from the internal delivery fallback.
+                 channel: params.delivery.originMessageChannel
+                   ? params.delivery.resolvedChannel
+diff --git a/src/sessions/session-controller.contracts.ts b/src/sessions/session-controller.contracts.ts
+index 3783800d8458cb1ced3fcdd1e10a3e6403d2cf31..516f89c7d82c2ed3d7ed3543801441916db1ad8b 100644
+--- a/src/sessions/session-controller.contracts.ts
++++ b/src/sessions/session-controller.contracts.ts
+@@ -22,7 +22,7 @@ import type { AgentRunDelegatedAuthority } from "../infra/agent-run-authority.ty
+ import type { DiagnosticEmbeddedRunOwner } from "../infra/diagnostic-model-request-provenance.js";
+ import type { Deferred, createDeferredCore } from "../shared/deferred.js";
+ import type { OpenClawAgentDatabaseIdentity } from "../state/openclaw-agent-db-identity.js";
+-import type { DeliveryContext } from "../utils/delivery-context.types.js";
++import type { DeliveryContext, SourceReplyReference } from "../utils/delivery-context.types.js";
+ import type {
+   ReplyOperationState,
+   ReplyOperationActivePhase,
+@@ -545,6 +545,7 @@ export type SessionControllerInput = {
+   /** Process-local requester identity reference; never serialized or accepted over RPC. */
+   readonly continuationCaller?: Readonly<{
+     deliveryRoute?: DeliveryContext;
++    sourceReply?: SourceReplyReference;
+     run<T>(run: () => Promise<T>): Promise<T>;
+   }>;
+   phase: "preparing" | "waiting" | "injecting" | "claimed" | "consumed";
+diff --git a/src/utils/delivery-context.types.ts b/src/utils/delivery-context.types.ts
+index b2b49fa765d9833ca622cd4836aeb8d1910b5bff..bf4ffa55654d347c0499fadcb906b01b4b1b5676 100644
+--- a/src/utils/delivery-context.types.ts
++++ b/src/utils/delivery-context.types.ts
+@@ -1,5 +1,13 @@
+ import type { ChannelRouteTargetInput } from "../plugin-sdk/channel-route.js";
+ 
++/** The inbound message a continued reply belongs to on its original channel. */
++export type SourceReplyReference = {
++  route: DeliveryContext;
++  messageId: string;
++  /** Physical channel that owned the inbound message, when recorded. */
++  nativeChannelId?: string;
++};
++
+ /** Canonical channel delivery target shared by sessions, cron, tasks, and plugins. */
+ export type DeliveryContext = Pick<
+   ChannelRouteTargetInput,

@@ -1,0 +1,656 @@
+diff --git a/config/test-lines-allocations/discord-install-checkpoint.txt b/config/test-lines-allocations/discord-install-checkpoint.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..dba40afcf75565d1816fae073dc8cd586aa8ab9c
+--- /dev/null
++++ b/config/test-lines-allocations/discord-install-checkpoint.txt
+@@ -0,0 +1 @@
++211
+diff --git a/extensions/discord/index.ts b/extensions/discord/index.ts
+index 309aae561aff3c28db9fa831c86cd6368b3b2c85..84ee235756b45534e8dbc7ca6c0d7f48049a8d95 100644
+--- a/extensions/discord/index.ts
++++ b/extensions/discord/index.ts
+@@ -3,6 +3,7 @@ import {
+   loadBundledEntryExportSync,
+   type OpenClawPluginApi,
+ } from "openclaw/plugin-sdk/channel-entry-contract";
++import { registerDiscordInstallCheckpoint } from "./install-checkpoint-api.js";
+ import { registerDiscordSubagentHooks } from "./subagent-hooks-api.js";
+ 
+ export default defineBundledChannelEntry({
+@@ -29,6 +30,7 @@ export default defineBundledChannelEntry({
+       exportName: "registerDiscordActivities",
+     })(api);
+     registerDiscordSubagentHooks(api);
++    registerDiscordInstallCheckpoint(api);
+   },
+   registerCapabilities(api) {
+     loadBundledEntryExportSync<(api: OpenClawPluginApi) => void>(import.meta.url, {
+diff --git a/extensions/discord/install-checkpoint-api.ts b/extensions/discord/install-checkpoint-api.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..37c696e38fb61e14dfd82eea190c8ee79e9517c7
+--- /dev/null
++++ b/extensions/discord/install-checkpoint-api.ts
+@@ -0,0 +1,35 @@
++import type { OpenClawPluginApi } from "openclaw/plugin-sdk/channel-entry-contract";
++import { offerInstallCheckpoint } from "./src/monitor/install-checkpoint.js";
++
++export function registerDiscordInstallCheckpoint(api: OpenClawPluginApi) {
++  api.registerGatewayMethod(
++    "discord.recoverInstallCheckpoint",
++    async ({ params, respond }) => {
++      const { accountId, botUserId, checkpointSha256, processInstanceId } = params;
++      if (
++        Object.keys(params).length !== 4 ||
++        typeof accountId !== "string" ||
++        !accountId ||
++        typeof botUserId !== "string" ||
++        !/^\d{15,20}$/u.test(botUserId) ||
++        typeof checkpointSha256 !== "string" ||
++        !/^[\da-f]{64}$/u.test(checkpointSha256) ||
++        typeof processInstanceId !== "string" ||
++        !processInstanceId
++      ) {
++        respond(false, undefined, {
++          code: "INVALID_REQUEST",
++          message: "Expected the account, bot, checkpoint digest and gateway instance.",
++        });
++        return;
++      }
++      const { getGatewayProcessInstanceId } = await import("openclaw/plugin-sdk/gateway-runtime");
++      const disposition =
++        processInstanceId === getGatewayProcessInstanceId()
++          ? await offerInstallCheckpoint(accountId, botUserId, checkpointSha256)
++          : "unmatched";
++      respond(true, { disposition });
++    },
++    { scope: "operator.admin" },
++  );
++}
+diff --git a/extensions/discord/src/monitor/install-checkpoint.ts b/extensions/discord/src/monitor/install-checkpoint.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..acea37656715da363927326863a62901488513c3
+--- /dev/null
++++ b/extensions/discord/src/monitor/install-checkpoint.ts
+@@ -0,0 +1,80 @@
++import { createHash } from "node:crypto";
++import { resolveGlobalSingleton } from "openclaw/plugin-sdk/global-singleton";
++
++type Disposition = "accepted" | "unmatched" | "not-ready";
++type Offer = (digest: string) => Promise<Disposition>;
++const receivers = resolveGlobalSingleton(
++  Symbol.for("openclaw.discord.installCheckpointReceivers"),
++  () => new Map<string, { botUserId: string; offer: Offer }>(),
++);
++
++export function matchesHeldSources(
++  held: ReadonlySet<string>,
++  admitted: ReadonlySet<string>,
++  selected: readonly { id: string }[],
++) {
++  const remaining = new Set(selected.map((row) => row.id));
++  return (
++    selected.every((row) => held.has(row.id)) &&
++    [...held].every((id) => admitted.has(id) || remaining.has(id))
++  );
++}
++
++export function registerInstallCheckpointReceiver(accountId: string, botUserId: string) {
++  let offer: Offer = async () => "not-ready";
++  const receiver = { botUserId, offer: (digest: string) => offer(digest) };
++  receivers.set(accountId, receiver);
++  const current = () => receivers.get(accountId) === receiver;
++  const retire = () => {
++    offer = async () => "unmatched";
++  };
++  return {
++    current,
++    retire,
++    close() {
++      retire();
++      if (current()) receivers.delete(accountId);
++    },
++    arm(
++      marker: { instance: string; since: number; drainedAt: number; drainedThrough: string },
++      resume: () => Promise<Disposition>,
++    ) {
++      const fingerprint = createHash("sha256")
++        .update(
++          JSON.stringify([
++            accountId,
++            botUserId,
++            marker.instance,
++            marker.since,
++            marker.drainedAt,
++            marker.drainedThrough,
++          ]),
++        )
++        .digest("hex");
++      let selected: Promise<Disposition> | undefined;
++      offer = async (digest) => {
++        if (!current() || digest !== fingerprint) return "unmatched";
++        // Concurrent offers share one scan. Only terminal outcomes survive the response.
++        selected ??= Promise.resolve()
++          .then(resume)
++          .catch((): Disposition => "not-ready")
++          .then((result) => {
++            if (result === "not-ready") selected = undefined;
++            return result;
++          });
++        return selected;
++      };
++    },
++  };
++}
++
++export async function offerInstallCheckpoint(
++  accountId: string,
++  botUserId: string,
++  digest: string,
++): Promise<Disposition> {
++  const receiver = receivers.get(accountId);
++  if (!receiver) return "not-ready";
++  if (receiver.botUserId !== botUserId) return "unmatched";
++  return await receiver.offer(digest);
++}
+diff --git a/extensions/discord/src/monitor/outage-history.ts b/extensions/discord/src/monitor/outage-history.ts
+index 04e7260972f43b6dbcc50f9d1b3d3f879da06c37..3091b3a55923d63e7889f4af959241e2680102a6 100644
+--- a/extensions/discord/src/monitor/outage-history.ts
++++ b/extensions/discord/src/monitor/outage-history.ts
+@@ -20,6 +20,7 @@ import {
+   resolveDiscordMentionPolicy,
+ } from "./allow-list.js";
+ import type { DiscordIngressDisposition } from "./ingress.js";
++import { matchesHeldSources } from "./install-checkpoint.js";
+ import type { DiscordLivePolicyReader } from "./live-policy.js";
+ import { resolveDiscordPreflightChannelAccess } from "./message-handler.preflight-channel-access.js";
+ import {
+@@ -144,6 +145,11 @@ export async function reconcileDiscordOutage(params: {
+   knownChannels: Iterable<DiscordOutageLane> | AsyncIterable<DiscordOutageLane>;
+   drainedAt?: number;
+   drainedThrough?: string;
++  /** Recheck the verified installation generation immediately before admitting its older sources. */
++  installationCurrent?: () => boolean;
++  noteHeldSources?: (channel: string, sourceIds: string[]) => void;
++  installationSources?: ReadonlyMap<string, ReadonlySet<string>>;
++  onHeldHistoryConflict?: (channel: string) => void;
+   client: Client;
+   readPolicy: DiscordLivePolicyReader;
+   current: () => boolean;
+@@ -220,7 +226,11 @@ export async function reconcileDiscordOutage(params: {
+   }
+ 
+   async function inspect(channel: APIChannel | OutageThread, parentName?: string): Promise<void> {
+-    if (!current() || seen.has(channel.id)) {
++    if (
++      !current() ||
++      seen.has(channel.id) ||
++      (params.installationSources && !params.installationSources.has(channel.id))
++    ) {
+       return;
+     }
+     seen.add(channel.id);
+@@ -387,9 +397,22 @@ export async function reconcileDiscordOutage(params: {
+         );
+       }
+       const decision = selectDiscordOutageRequests(entries, params.botUserId, owned);
++      const held = params.installationSources?.get(channel.id);
++      if (held && !matchesHeldSources(held, owned, decision.rows ?? [])) {
++        throw new HistoryGap(
++          "the original held sources changed before installation reconciliation",
++        );
++      }
+       for (const row of decision.rows ?? []) {
+-        // Inspect the whole interval first. An older outstanding Stop still gates a newer request.
+-        if (BigInt(row.id) < oldestAutomaticId) {
++        const earlyInstallationSource = BigInt(row.id) < oldestAutomaticId;
++        if (earlyInstallationSource && !params.installationCurrent?.()) {
++          if (params.noteHeldSources) {
++            params.noteHeldSources(
++              channel.id,
++              (decision.rows ?? []).map((source) => source.id),
++            );
++            return;
++          }
+           throw new HistoryGap(
+             `source ${row.id} is older than the one-hour automatic admission window`,
+           );
+@@ -436,6 +459,11 @@ export async function reconcileDiscordOutage(params: {
+         if (params.liveSinceReady(channel.id)) {
+           throw new HistoryGap("the channel received new activity before admission");
+         }
++        if (earlyInstallationSource && !params.installationCurrent?.()) {
++          throw new HistoryGap(
++            "the installation ended before admission; review the original source",
++          );
++        }
+         const result = await params.accept({
+           ...row,
+           ...(guildId ? { guild_id: guildId, member } : {}),
+@@ -455,6 +483,7 @@ export async function reconcileDiscordOutage(params: {
+       if (!current()) {
+         return;
+       }
++      if (err instanceof HistoryGap) params.onHeldHistoryConflict?.(channel.id);
+       issue(
+         `Channel ${channel.id}${sourceIds.length ? ` source ${sourceIds.slice(0, 3).join(", ")}` : ""}: ${historyError(err, "history or admission unavailable")}.`,
+       );
+diff --git a/extensions/discord/src/monitor/outage-install-checkpoint.test.ts b/extensions/discord/src/monitor/outage-install-checkpoint.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..636ffc1e78ddf1b6c98fa8c557a12ae3997fc0c5
+--- /dev/null
++++ b/extensions/discord/src/monitor/outage-install-checkpoint.test.ts
+@@ -0,0 +1,211 @@
++import { createHash } from "node:crypto";
++import {
++  getGatewayProcessInstanceId,
++  type GatewayRequestHandlerOptions,
++} from "openclaw/plugin-sdk/gateway-runtime";
++import {
++  closeOpenClawStateDatabaseForTest,
++  createChannelIngressQueueForTests,
++  createPluginStateKeyedStoreForTests,
++  resetPluginStateStoreForTests,
++} from "openclaw/plugin-sdk/plugin-state-test-runtime";
++import { createTestPluginApi } from "openclaw/plugin-sdk/plugin-test-api";
++import { createOpenClawTestState, type OpenClawTestState } from "openclaw/plugin-sdk/test-state";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { registerDiscordInstallCheckpoint } from "../../install-checkpoint-api.js";
++import { reconcileDiscordOutage } from "./outage-history.js";
++import {
++  bot,
++  channelId,
++  fixture,
++  from,
++  guildId,
++  id,
++  message,
++  owner,
++} from "./outage-history.test-helpers.js";
++import { createDiscordOutageRecovery } from "./outage.js";
++
++describe("Discord installation checkpoint", () => {
++  afterEach(() => vi.restoreAllMocks());
++  type Options = Parameters<typeof createDiscordOutageRecovery>[0];
++  type Store = NonNullable<Options["store"]>;
++  let disk: OpenClawTestState;
++  let channelStore: NonNullable<Options["channelStore"]>;
++  beforeEach(async () => {
++    disk = await createOpenClawTestState({ prefix: "discord-outage-", layout: "state-only" });
++    channelStore = createPluginStateKeyedStoreForTests("discord", {
++      namespace: "gateway-observed-channels",
++      retention: "retained",
++      env: disk.env,
++    });
++  });
++  afterEach(async () => {
++    closeOpenClawStateDatabaseForTest();
++    resetPluginStateStoreForTests();
++    await disk.cleanup();
++  });
++  it.each(["active", "retired", "changed-source"] as const)(
++    "rechecks an older original source at admission for an %s installation",
++    async (scenario) => {
++      const source = message(60_000, owner, "Inspect the build.");
++      const h = fixture([source]);
++      const base = {
++        ...h.common,
++        from,
++        to: from + 115 * 60_000,
++        knownChannels: [],
++        drainedAt: from,
++        drainedThrough: id(-5),
++        current: () => true,
++        liveSinceReady: () => false,
++      };
++      const held = new Map<string, Set<string>>();
++      await reconcileDiscordOutage({
++        ...base,
++        noteHeldSources: (channel, ids) => held.set(channel, new Set(ids)),
++      });
++      expect([...held.get(channelId)!]).toEqual([source.id]);
++      expect(h.submitted).toEqual([]);
++      if (scenario === "changed-source") source.id = id(60_001);
++      let calls = 0;
++      await reconcileDiscordOutage({
++        ...base,
++        installationSources: held,
++        installationCurrent: () => ++calls === 1 || scenario !== "retired",
++      });
++      expect(h.submitted.map((row) => row.id)).toEqual(scenario === "active" ? [source.id] : []);
++    },
++  );
++
++  it.each([
++    "accepted",
++    "changed",
++    "answered",
++    "disconnect",
++    "incomplete-drain",
++    "read-retry",
++    "lookup-retry",
++  ] as const)(
++    "matches a real stored checkpoint and reconciles its older original only once (%s)",
++    async (scenario) => {
++      const clock = vi.spyOn(Date, "now").mockReturnValue(from - 10);
++      const source = message(60_000, owner, "Inspect the original build.");
++      const rows = [source];
++      const options = { failRead: false };
++      const h = fixture(rows, options);
++      const store = createPluginStateKeyedStoreForTests<
++        NonNullable<Awaited<ReturnType<Store["lookup"]>>>
++      >("discord", {
++        namespace: "gateway-connection-checkpoints",
++        maxEntries: 512,
++        overflowPolicy: "reject-new",
++        env: disk.env,
++      });
++      const queue = createChannelIngressQueueForTests({
++        accountId: "fixture",
++        channelId: "discord",
++        stateDir: disk.stateDir,
++      });
++      await queue.enqueue(id(-5), { content: "prior admission" });
++      let failLookup = false;
++      const opts: Options = {
++        ...h.common,
++        accountId: "fixture",
++        channelStore,
++        store,
++        accept: async (row) => {
++          const result = await queue.enqueue(row.id, row);
++          if (result.duplicate) return "already-owned";
++          return h.common.accept(row);
++        },
++        findAdmittedIds: async (ids) => {
++          if (failLookup && h.submitted.length) throw new Error("temporarily unavailable");
++          return queue.findAdmittedIds!(ids);
++        },
++      };
++      const original = createDiscordOutageRecovery(opts);
++      await original.connected(false);
++      original.seen(Object.assign(message(-5, owner, "previous"), { guild_id: guildId }));
++      clock.mockReturnValue(from);
++      await original.close(scenario !== "incomplete-drain");
++      const k = JSON.stringify([opts.accountId, bot]);
++      const archived = (await store.lookup(k))!;
++      const captured = createHash("sha256")
++        .update(
++          JSON.stringify([
++            opts.accountId,
++            bot,
++            archived.instance,
++            archived.since,
++            archived.drainedAt,
++            archived.drainedThrough,
++          ]),
++        )
++        .digest("hex");
++      const registerGatewayMethod =
++        vi.fn<ReturnType<typeof createTestPluginApi>["registerGatewayMethod"]>();
++      registerDiscordInstallCheckpoint(createTestPluginApi({ registerGatewayMethod }));
++      const registration = registerGatewayMethod.mock.calls[0];
++      if (!registration) throw new Error("Missing gateway method registration");
++      const [method, rpc, scope] = registration;
++      expect(method).toBe("discord.recoverInstallCheckpoint");
++      expect(scope).toEqual({ scope: "operator.admin" });
++      const offer = async (overrides: Record<string, unknown> = {}) => {
++        const params = {
++          accountId: opts.accountId,
++          botUserId: bot,
++          checkpointSha256: captured,
++          processInstanceId: getGatewayProcessInstanceId(),
++          ...overrides,
++        };
++        const respond = vi.fn();
++        await rpc({
++          req: { type: "req", id: "cutover-test", method, params },
++          params,
++          client: null,
++          context: {} as GatewayRequestHandlerOptions["context"],
++          isWebchatConnect: () => false,
++          respond,
++        });
++        const [ok, value, error] = respond.mock.calls[0];
++        return ok ? value.disposition : error.code;
++      };
++      clock.mockReturnValue(from + 115 * 60_000);
++      const next = createDiscordOutageRecovery(opts);
++      try {
++        expect(await offer()).toBe("not-ready");
++        expect(await offer({ sourceId: source.id })).toBe("INVALID_REQUEST");
++        expect(await offer({ processInstanceId: "previous-instance" })).toBe("unmatched");
++        await next.connected(false);
++        expect(h.submitted).toEqual([]);
++        expect(await offer({ checkpointSha256: "0".repeat(64) })).toBe("unmatched");
++        expect(await offer({ botUserId: id(-31) })).toBe("unmatched");
++        if (scenario === "changed") next.changed(channelId);
++        if (scenario === "answered") rows.push(message(65_000, bot, "Reviewed.", source));
++        if (scenario === "disconnect") next.disconnected(Date.now());
++        if (scenario === "read-retry" || scenario === "lookup-retry") {
++          options.failRead = scenario === "read-retry";
++          failLookup = scenario === "lookup-retry";
++          expect(await Promise.all([offer(), offer()])).toEqual(["not-ready", "not-ready"]);
++          expect(h.submitted).toHaveLength(scenario === "read-retry" ? 0 : 1);
++          options.failRead = false;
++          failLookup = false;
++        }
++        const codes = await Promise.all([offer(), offer()]);
++        const expected = ["accepted", "read-retry", "lookup-retry"].includes(scenario)
++          ? "accepted"
++          : "unmatched";
++        expect(codes).toEqual([expected, expected]);
++        expect(await queue.findAdmittedIds!([source.id])).toEqual(
++          expected === "accepted" ? [source.id] : [],
++        );
++        expect(h.submitted.map((row) => row.id)).toEqual(
++          expected === "accepted" ? [source.id] : [],
++        );
++      } finally {
++        await next.close();
++      }
++    },
++  );
++});
+diff --git a/extensions/discord/src/monitor/outage.ts b/extensions/discord/src/monitor/outage.ts
+index 6136d2747fa06e074b50d05d5e30320edcbbc00a..667b7d6fe8f32176efe70df7a928dd326226338e 100644
+--- a/extensions/discord/src/monitor/outage.ts
++++ b/extensions/discord/src/monitor/outage.ts
+@@ -4,6 +4,7 @@ import type { PluginStateKeyedStore } from "openclaw/plugin-sdk/plugin-state-run
+ import type { Client } from "../internal/discord.js";
+ import { getDiscordRuntime } from "../runtime.js";
+ import type { DiscordIngressDisposition } from "./ingress.js";
++import { registerInstallCheckpointReceiver } from "./install-checkpoint.js";
+ import type { DiscordLivePolicyReader } from "./live-policy.js";
+ 
+ export type DiscordOutageLane = { id: string; guildId?: string };
+@@ -94,6 +95,8 @@ export function createDiscordOutageRecovery(params: {
+   let disconnectedAt: number | undefined;
+   let latestSource: string | undefined;
+   let liveDuringRead: Set<string> | undefined;
++  const installer = registerInstallCheckpointReceiver(params.accountId, params.botUserId);
++  let markHeldChange: ((id: string) => void) | undefined;
+   let operations = Promise.resolve();
+   let scan: Promise<void> | undefined;
+   let recoverySignal: AbortController | undefined;
+@@ -168,6 +171,8 @@ export function createDiscordOutageRecovery(params: {
+     if (!connection || closed) {
+       return;
+     }
++    installer.retire();
++    markHeldChange = undefined;
+     connection.abort();
+     connection = undefined;
+     if (recoverySignal) {
+@@ -212,6 +217,7 @@ export function createDiscordOutageRecovery(params: {
+         throw error;
+       }
+       if (!active() || resumed) {
++        installer.retire();
+         if (liveDuringRead === liveChanges) {
+           liveDuringRead = undefined;
+         }
+@@ -220,6 +226,7 @@ export function createDiscordOutageRecovery(params: {
+       const from = disconnectedAt ?? old?.since;
+       disconnectedAt = undefined;
+       if (from === undefined) {
++        installer.retire();
+         liveDuringRead = undefined;
+         if (old) {
+           warn(
+@@ -241,26 +248,81 @@ export function createDiscordOutageRecovery(params: {
+       recoverySignal = controller;
+       scan = Promise.resolve(scan)
+         .then(() => import("./outage-history.js"))
+-        .then(({ reconcileDiscordOutage }) =>
+-          reconcileDiscordOutage({
+-            ...params,
+-            from,
+-            to: now,
+-            knownChannels: knownChannels(active),
+-            drainedAt: old?.drainedAt,
+-            drainedThrough,
+-            current: active,
+-            signal: controller.signal,
+-            retireDeletedLane: forgetDeleted,
+-            ownsCheckpoint: async () => (await store?.observe?.(key))?.value?.instance === instance,
+-            liveSinceReady: (id) => liveChanges.has(id),
+-            warn: (message) => {
+-              if (active()) {
+-                warn(message);
++        .then(async ({ reconcileDiscordOutage }) => {
++          const held = new Map<string, ReadonlySet<string>>();
++          const conflicts = new Set<string>();
++          const sealed =
++            first && old?.since === from && old.drainedAt !== undefined && drainedThrough
++              ? { instance: old.instance, since: from, drainedAt: old.drainedAt, drainedThrough }
++              : undefined;
++          const currentInstallation = () => active() && installer.current();
++          const scanSources = (rechecking: boolean) =>
++            reconcileDiscordOutage({
++              ...params,
++              from,
++              to: now,
++              knownChannels: knownChannels(active),
++              drainedAt: old?.drainedAt,
++              drainedThrough,
++              current: active,
++              signal: controller.signal,
++              retireDeletedLane: forgetDeleted,
++              ownsCheckpoint: async () =>
++                (await store?.observe?.(key))?.value?.instance === instance,
++              liveSinceReady: (id) => liveChanges.has(id),
++              ...(rechecking
++                ? {
++                    installationSources: held,
++                    installationCurrent: currentInstallation,
++                    onHeldHistoryConflict: (channel: string) => conflicts.add(channel),
++                  }
++                : sealed && {
++                    noteHeldSources: (channel: string, ids: string[]) =>
++                      held.set(channel, new Set(ids)),
++                  }),
++              warn: (message) => {
++                if (active()) warn(message);
++              },
++            });
++          await scanSources(false);
++          if (!currentInstallation() || !sealed || !held.size) {
++            installer.retire();
++            return;
++          }
++          // While the normal receiver serves live traffic, retain observations only for
++          // the exact original lanes. The optional operator never supplies source IDs.
++          for (const id of liveChanges) if (!held.has(id)) liveChanges.delete(id);
++          markHeldChange = (id) => {
++            if (held.has(id)) liveChanges.add(id);
++          };
++          for (const [channel, ids] of held) {
++            warn(
++              `Channel ${channel} source ${[...ids].join(", ")} was outside the one-hour window; review the original request.`,
++            );
++          }
++          installer.arm(sealed, async () => {
++            if (!currentInstallation()) return "unmatched";
++            await scanSources(true);
++            if (!currentInstallation() || !params.findAdmittedIds) return "unmatched";
++            for (const [channel, sources] of held) {
++              // Each channel's history fits one ingress lookup, even across a large server.
++              const owned = new Set(await params.findAdmittedIds([...sources]));
++              if (!currentInstallation()) return "unmatched";
++              if ([...sources].every((id) => owned.has(id))) {
++                conflicts.delete(channel);
++                held.delete(channel);
++              } else if (conflicts.has(channel)) {
++                held.delete(channel);
+               }
+-            },
+-          }),
+-        )
++            }
++            const marker = await store?.observe?.(key);
++            if (marker?.value?.instance !== instance || !currentInstallation()) return "unmatched";
++            if (held.size) return "not-ready";
++            markHeldChange = undefined;
++            liveChanges.clear();
++            return conflicts.size ? "unmatched" : "accepted";
++          });
++        })
+         .catch(() => {
+           if (active()) {
+             warn("The offline interval could not be reconciled.");
+@@ -280,6 +342,7 @@ export function createDiscordOutageRecovery(params: {
+   function changed(id?: string) {
+     if (id) {
+       liveDuringRead?.add(id);
++      markHeldChange?.(id);
+     }
+   }
+   return {
+@@ -335,6 +398,7 @@ export function createDiscordOutageRecovery(params: {
+         });
+       }
+       closed = true;
++      installer.close();
+       params.signal?.removeEventListener("abort", abort);
+       await operations;
+       // Only an already-issued REST read can outlive this fence. Its continuation
+diff --git a/src/gateway/process-instance.ts b/src/gateway/process-instance.ts
+index cb4447d585550dff4f9e2e34b47215c5dc467ff0..1f8432523f9ff4e6fa242f88ef735a63067e8999 100644
+--- a/src/gateway/process-instance.ts
++++ b/src/gateway/process-instance.ts
+@@ -1,6 +1,10 @@
+ import { randomUUID } from "node:crypto";
++import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+ 
+-const gatewayProcessInstanceId = randomUUID();
++const gatewayProcessInstanceId = resolveGlobalSingleton(
++  Symbol.for("openclaw.gateway.processInstanceId"),
++  randomUUID,
++);
+ 
+ /** Stable for one Gateway process; changes across every restart, including PID reuse. */
+ export function getGatewayProcessInstanceId(): string {
+diff --git a/src/plugin-sdk/gateway-runtime.ts b/src/plugin-sdk/gateway-runtime.ts
+index 284d2d932228350c4fbe9d9efcb1b4883d840555..208114f8c454a7835798d293cf6af264ae4d6ae9 100644
+--- a/src/plugin-sdk/gateway-runtime.ts
++++ b/src/plugin-sdk/gateway-runtime.ts
+@@ -8,6 +8,7 @@ export { isGatewayClientRequestError, isGatewayTransportError } from "../gateway
+ // they must use the canonical redactor so URL userinfo/tokens never print.
+ export { redactSensitiveUrlLikeString } from "@openclaw/net-policy/redact-sensitive-url";
+ export { isLoopbackHost } from "../gateway/net.js";
++export { getGatewayProcessInstanceId } from "../gateway/process-instance.js";
+ export { resolveHostedPluginSurfaceUrl } from "../gateway/hosted-plugin-surface-url.js";
+ export type { HostedPluginSurfaceUrlParams } from "../gateway/hosted-plugin-surface-url.js";
+ export {
+diff --git a/test/vitest/vitest.extension-database-workers-paths.mjs b/test/vitest/vitest.extension-database-workers-paths.mjs
+index a9e28d948d4bbca42cf99484e85938b18ea3ca5e..06aeb2020caffc0762c1c1a5cdda8a3ac4d62b64 100644
+--- a/test/vitest/vitest.extension-database-workers-paths.mjs
++++ b/test/vitest/vitest.extension-database-workers-paths.mjs
+@@ -95,6 +95,7 @@ export const databaseWorkerExtensionTestFiles = [
+   "extensions/minimax/speech-provider.test.ts",
+   "extensions/minimax/tts.test.ts",
+   "extensions/discord/src/monitor/outage-history.test.ts",
++  "extensions/discord/src/monitor/outage-install-checkpoint.test.ts",
+   "extensions/discord/src/queued-progress-receipt.test.ts",
+   "extensions/discord/src/monitor/ingress.test.ts",
+   "extensions/discord/src/monitor/listeners.thread-delete.session-store.integration.test.ts",
