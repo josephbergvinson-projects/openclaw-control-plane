@@ -251,6 +251,28 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         self.assertIn('The gateway and Discord are reachable. Unavailable: whatsapp.', output.getvalue())
         self.assertNotIn('health audit passed', output.getvalue())
 
+    def test_terminal_account_logout_surfaces_with_green_gateway_readiness(self):
+        active = {'configured': True, 'enabled': True, 'linked': True, 'lifecycle': 'ready'}
+        for overrides, expected in [
+            ({'linked': False, 'lifecycle': 'blocked'}, True),
+            ({'linked': False, 'healthState': 'logged-out'}, True),
+            ({'linked': False, 'lifecycle': 'stopped'}, False),
+            ({'linked': False, 'lifecycle': 'blocked', 'enabled': False}, False),
+            ({'linked': False, 'lifecycle': 'blocked', 'configured': False}, False),
+            ({'lifecycle': 'starting', 'connected': False, 'lastDisconnect': {'status': 405}}, False),
+        ]:
+            with self.subTest(overrides=overrides):
+                status = json.loads(STATUS_JSON_OK)
+                status['health']['channels']['whatsapp'] = {
+                    **active, 'accounts': {'primary': active, 'private-name': {**active, **overrides}}}
+                cli = [cron.CommandResult(0, result) for result in
+                       (GATEWAY_STATUS_OK, json.dumps(status), SECURITY_AUDIT_ACCEPTED, NATIVE_RUN_HEALTH_OK, NATIVE_RUN_HEALTH_OK)]
+                with mock.patch.object(cron, 'resolve_openclaw_bin', return_value='/bin/openclaw'), \
+                     mock.patch.object(cron, 'run', side_effect=cli), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cron.main([]), int(expected))
+                self.assertEqual('Signed out: whatsapp.' in output.getvalue(), expected)
+                self.assertNotIn('private-name', output.getvalue())
+
     def test_unrelated_healthy_fields_do_not_establish_discord_connectivity(self):
         snapshot = json.loads(STATUS_JSON_OK)
         snapshot['health']['channels']['discord']['connected'] = False
