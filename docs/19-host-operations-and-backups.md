@@ -33,7 +33,7 @@ Routine host maintenance uses native OpenClaw command jobs, with checked helpers
 | Storage headroom | Daily | Measure internal/external capacity, run permitted cleanup when needed, measure again |
 | Launch definition integrity | Daily | Validate managed definitions and repair only supported templates |
 | Gateway health/auto-heal | Daily | Read readiness and supported status; use the configured bounded recovery path when applicable |
-| Health audit | Daily, deeper variant weekly | Combine runtime, delivery and recent maintenance evidence with read-only native Gateway/harness checks |
+| Health audit | Daily, deeper variant weekly | Check native component readiness and Discord connectivity alongside delivery, security and recent maintenance results |
 | Optional cloud backup start | Weekly if adopted | Request fresh scanning/upload through the backup client's supported interface after admission |
 | Optional cloud backup follow-up | Daily if adopted | Observe progress, preserve interruption state and resume only when its admission contract allows |
 
