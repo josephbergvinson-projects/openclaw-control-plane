@@ -21,6 +21,11 @@ except ModuleNotFoundError:
     from scripts.openclaw_cli_common import build_openclaw_env, resolve_openclaw_bin
 
 try:
+    from scripts.gateway_autoheal_cron import probe_readyz
+except ModuleNotFoundError:
+    from gateway_autoheal_cron import probe_readyz
+
+try:
     from scripts import resolve_capability as capability_resolver
     from scripts import google_capability_probe as google_probe
 except ModuleNotFoundError:
@@ -180,16 +185,15 @@ def run(cmd: list[str], *, timeout: int = 120) -> CommandResult:
 
 
 def status_deep_healthy(output: str) -> bool:
-    text = output.lower()
-    return (
-        'gateway service' in text
-        and 'running' in text
-        and 'health' in text
-        and 'gateway' in text
-        and 'reachable' in text
-        and 'discord' in text
-        and 'ok' in text
-    )
+    status = parse_json_object(output) or {}
+    health = status.get('health')
+    gateway = status.get('gateway')
+    if not isinstance(gateway, dict) or gateway.get('reachable') is not True or not isinstance(health, dict):
+        return False
+    channels = health.get('channels')
+    discord = channels.get('discord') if isinstance(channels, dict) else None
+    return (health.get('ok') is True and isinstance(discord, dict)
+            and discord.get('running') is True and discord.get('connected') is True)
 
 
 def gateway_status_healthy(output: str) -> bool:
@@ -829,6 +833,7 @@ def public_failure_message(
     deep_security_ok: bool,
     native_run_health_blocker: str | None,
     account_access_problem: str | None = None,
+    readiness_note: str = '',
 ) -> str:
     audit_name = 'weekly deep health audit' if weekly else 'daily health audit'
     problems: list[str] = []
@@ -845,11 +850,13 @@ def public_failure_message(
     if account_access_problem:
         problems.append(account_access_problem)
 
+    if not problems and readiness_note:
+        return f"OpenClaw's {audit_name} needs attention. The gateway and Discord are reachable. {readiness_note}"
     if not problems:
         problems.append('one or more required checks did not complete')
     detail = '; '.join(problems)
     if (
-        security_problems and gateway_ok and status_ok
+        security_problems and gateway_ok and status_ok and not readiness_note
         and (not weekly or deep_security_ok) and not native_run_health_blocker and not account_access_problem
     ):
         outcome = (
@@ -858,7 +865,8 @@ def public_failure_message(
         )
     else:
         outcome = 'No healthy result was recorded; inspect the affected check before relying on scheduled delivery.'
-    return f"OpenClaw's {audit_name} needs attention: {detail}. {outcome}"
+    note = f' {readiness_note}' if readiness_note else ''
+    return f"OpenClaw's {audit_name} needs attention: {detail}.{note} {outcome}"
 
 
 MAINTENANCE_JOB_IDS = dict(OPERATOR.get('scheduler.maintenance_job_ids', {}))
@@ -922,27 +930,36 @@ def main(argv: list[str] | None = None) -> int:
     if not gateway_ok:
         blockers.append('gateway_unreachable')
 
-    status = run([openclaw_bin, 'status', '--deep'], timeout=180)
+    status = run([openclaw_bin, 'status', '--deep', '--json'], timeout=180)
     status_ok = status.returncode == 0 and status_deep_healthy(status.output)
     if not status_ok:
         blockers.append('status_deep_unavailable')
+
+    readiness = probe_readyz()
+    if readiness.readiness_note or not readiness.healthy:
+        blockers.append('component_readiness')
 
     # The rendered audit inside `status --deep` carries counts and titles but no
     # checkIds, so the structured form is asked for first and the rendered one
     # is kept only as the fallback argument.
     security_audit = run([openclaw_bin, 'security', 'audit', '--json'], timeout=90)
     security_json = security_audit.output if security_audit.returncode == 0 else None
+    rendered_audit = ''
+    if parse_security_findings_json(security_json) is None:
+        rendered = run([openclaw_bin, 'status', '--deep'], timeout=180)
+        if rendered.returncode == 0:
+            rendered_audit = rendered.output
     company_posture_verified = verify_company_posture(openclaw_bin, security_json)
     _, security_blocker = classify_security(
         security_json,
-        status.output,
+        rendered_audit,
         company_posture_verified=company_posture_verified,
     )
     security_problems: list[str] = []
     if security_blocker:
         blockers.append(security_blocker)
         security_problems.append(public_security_problem(
-            security_json, status.output, security_blocker,
+            security_json, rendered_audit, security_blocker,
             company_posture_verified=company_posture_verified,
         ))
 
@@ -977,28 +994,27 @@ def main(argv: list[str] | None = None) -> int:
     if google_problem:
         blockers.append('google_account_access_unverified')
 
+    failure_message = public_failure_message(
+        weekly=args.weekly,
+        gateway_ok=gateway_ok,
+        status_ok=status_ok,
+        readiness_note=readiness.readiness_note,
+        security_problems=security_problems,
+        deep_security_ok=deep_security_ok,
+        native_run_health_blocker=native_run_health_blocker,
+        account_access_problem=google_problem,
+    ) if blockers else None
     schedule_problems = maintenance_problems(openclaw_bin) if args.maintenance else []
     if schedule_problems:
         return emit(
             f"OpenClaw's {'weekly deep health audit' if args.weekly else 'daily health audit'} needs attention: "
             + '; '.join(schedule_problems)
-            + ('. Other runtime checks also need attention.' if blockers else '. Runtime and native run health checks passed.'),
+            + (f'. {failure_message}' if failure_message else '. Runtime and native run health checks passed.'),
             exit_code=1,
         )
 
-    if blockers:
-        return emit(
-            public_failure_message(
-                weekly=args.weekly,
-                gateway_ok=gateway_ok,
-                status_ok=status_ok,
-                security_problems=security_problems,
-                deep_security_ok=deep_security_ok,
-                native_run_health_blocker=native_run_health_blocker,
-                account_access_problem=google_problem,
-            ),
-            exit_code=1,
-        )
+    if failure_message:
+        return emit(failure_message, exit_code=1)
 
     return emit(
         f"OpenClaw's {'weekly deep health audit' if args.weekly else 'daily health audit'} passed. "

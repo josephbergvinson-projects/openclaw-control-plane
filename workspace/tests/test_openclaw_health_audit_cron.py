@@ -184,6 +184,17 @@ Connectivity probe: ok
 Capability: read-only
 '''
 
+def setUpModule():
+    # Unit and entrypoint fixtures control all external providers, including the loopback gateway.
+    patcher = mock.patch.object(cron, 'probe_readyz', return_value=mock.Mock(healthy=True, readiness_note=''))
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
+STATUS_JSON_OK = json.dumps({'gateway': {'reachable': True}, 'health': {'ok': True, 'channels': {
+    'discord': {'running': True, 'connected': True},
+}}})
+
 STATUS_DEEP_OK = '''
 OpenClaw status
 Gateway service │ LaunchAgent installed · loaded · running
@@ -230,10 +241,27 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, output)
 
+    def test_other_component_outage_survives_a_healthy_gateway_discord_and_security_report(self):
+        cli = [cron.CommandResult(0, result) for result in
+               (GATEWAY_STATUS_OK, STATUS_JSON_OK, SECURITY_AUDIT_ACCEPTED, NATIVE_RUN_HEALTH_OK, NATIVE_RUN_HEALTH_OK)]
+        with mock.patch.object(cron, 'resolve_openclaw_bin', return_value='/bin/openclaw'), \
+             mock.patch.object(cron, 'probe_readyz', return_value=mock.Mock(healthy=False, readiness_note='Unavailable: whatsapp.')), \
+             mock.patch.object(cron, 'run', side_effect=cli), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cron.main([]), 1)
+        self.assertIn('The gateway and Discord are reachable. Unavailable: whatsapp.', output.getvalue())
+        self.assertNotIn('health audit passed', output.getvalue())
+
+    def test_unrelated_healthy_fields_do_not_establish_discord_connectivity(self):
+        snapshot = json.loads(STATUS_JSON_OK)
+        snapshot['health']['channels']['discord']['connected'] = False
+        snapshot['health']['channels']['other'] = {'connected': True, 'running': True}
+        self.assertFalse(cron.status_deep_healthy(json.dumps(snapshot)))
+        self.assertFalse(cron.status_deep_healthy(STATUS_DEEP_OK))
+
     def test_daily_compacts_accepted_security_findings(self):
         run_results = [
             cron.CommandResult(0, GATEWAY_STATUS_OK),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_OK),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_OK),
@@ -257,7 +285,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
     def test_gateway_failure_is_a_real_reader_facing_blocker(self):
         run_results = [
             cron.CommandResult(1, 'private gateway diagnostic'),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_OK),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_OK),
@@ -277,7 +305,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
     def test_weekly_success_is_natural_prose(self):
         run_results = [
             cron.CommandResult(0, GATEWAY_STATUS_OK),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_OK),
@@ -302,7 +330,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         )
         run_results = [
             cron.CommandResult(0, GATEWAY_STATUS_OK),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, audit),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_OK),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_OK),
@@ -324,7 +352,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         """Healthy operations/receipts cannot make an unaccepted warning green."""
         responses = {
             ('gateway', 'status'): GATEWAY_STATUS_OK,
-            ('status', '--deep'): STATUS_DEEP_OK,
+            ('status', '--deep', '--json'): STATUS_JSON_OK,
             ('security', 'audit', '--json'): SECURITY_AUDIT_DISCORD_BROAD_MEMBERS,
             ('security', 'audit', '--deep', '--json'): SECURITY_AUDIT_DISCORD_BROAD_MEMBERS,
             tuple(cron.NATIVE_RUN_HEALTH_ARGS): NATIVE_RUN_HEALTH_OK,
@@ -367,7 +395,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         """Finished rows waiting out their cleanup window are not the operator's problem."""
         run_results = [
             cron.CommandResult(0, GATEWAY_STATUS_OK),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_INFORMATIONAL),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_INFORMATIONAL),
@@ -394,7 +422,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         with mock.patch.object(cron, 'resolve_openclaw_bin', return_value='/bin/openclaw'), \
              mock.patch.object(cron, 'run', side_effect=[
                  cron.CommandResult(0, GATEWAY_STATUS_OK),
-                 cron.CommandResult(0, STATUS_DEEP_OK),
+                 cron.CommandResult(0, STATUS_JSON_OK),
                  cron.CommandResult(0, normal),
                  cron.CommandResult(0, deep),
                  cron.CommandResult(0, NATIVE_RUN_HEALTH_OK),
@@ -413,7 +441,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         """A current harness warning must remain visible without a repair loop."""
         run_results = [
             cron.CommandResult(0, GATEWAY_STATUS_OK),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_WARNING),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_WARNING),
@@ -436,7 +464,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         """A code this script has never heard of must not pass as history."""
         run_results = [
             cron.CommandResult(0, GATEWAY_STATUS_OK),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_UNKNOWN_FINDING),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_UNKNOWN_FINDING),
@@ -456,7 +484,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
     def test_native_runtime_harness_error_still_alerts(self):
         run_results = [
             cron.CommandResult(0, GATEWAY_STATUS_OK),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_ERROR),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_ERROR),
@@ -478,7 +506,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
     def test_native_health_failure_never_runs_an_automatic_repair(self):
         run_results = [
             cron.CommandResult(0, GATEWAY_STATUS_OK),
-            cron.CommandResult(0, STATUS_DEEP_OK),
+            cron.CommandResult(0, STATUS_JSON_OK),
             cron.CommandResult(0, SECURITY_AUDIT_ACCEPTED),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_ERROR),
             cron.CommandResult(0, NATIVE_RUN_HEALTH_ERROR),
@@ -517,6 +545,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
         baseline = {
             'gateway status': (0, GATEWAY_STATUS_OK),
             'status --deep': (0, STATUS_DEEP_OK),
+            'status --deep --json': (0, STATUS_JSON_OK),
             'security audit --json': (0, SECURITY_AUDIT_LIVE),
             'security audit --deep --json': (0, SECURITY_AUDIT_LIVE),
             ' '.join(cron.NATIVE_RUN_HEALTH_ARGS): (0, NATIVE_RUN_HEALTH_INFORMATIONAL),
@@ -526,7 +555,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
             ('accepted rendered fallback', 'security audit --json', (1, 'private diagnostic'), 0, 'health audit passed'),
             ('Google account failure', None, None, 1, 'Google exact-account refresh rejected'),
             ('gateway failure', 'gateway status', (7, 'private diagnostic'), 1, 'gateway RPC check failed'),
-            ('runtime timeout', 'status --deep', (124, 'private diagnostic'), 1, 'full runtime and Discord check did not complete'),
+            ('runtime timeout', 'status --deep --json', (124, 'private diagnostic'), 1, 'full runtime and Discord check did not complete'),
             ('native health failure', ' '.join(cron.NATIVE_RUN_HEALTH_ARGS), (7, 'private diagnostic'), 1, 'native run health check did not complete cleanly'),
             ('deep audit failure', 'security audit --deep --json', (7, 'private diagnostic'), 1, 'deep security check did not complete'),
             ('intentional shared sessions', 'security audit --json',
@@ -588,6 +617,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
                     audit_driver.write_text(
                         'import sys\n'
                         'from scripts import openclaw_health_audit_cron as module\n'
+                        'module.probe_readyz = lambda: __import__("types").SimpleNamespace(healthy=True, readiness_note="")\n'
                         f'module.google_account_access_problem = lambda: {google_problem!r}\n'
                         'raise SystemExit(module.main(sys.argv[1:]))\n'
                     )
@@ -735,7 +765,7 @@ class ScopedCompanyAlphaAcceptanceTests(unittest.TestCase):
                         deep_started = True
                     response = {
                         ('gateway', 'status'): GATEWAY_STATUS_OK,
-                        ('status', '--deep'): STATUS_DEEP_OK,
+                        ('status', '--deep', '--json'): STATUS_JSON_OK,
                         ('security', 'audit', '--json'): company_alpha_audit_json(),
                         ('security', 'audit', '--deep', '--json'): company_alpha_audit_json(),
                         tuple(cron.NATIVE_RUN_HEALTH_ARGS): NATIVE_RUN_HEALTH_OK,
@@ -1586,7 +1616,7 @@ class GoogleAccountHealthTests(unittest.TestCase):
     def test_daily_and_weekly_cannot_pass_when_google_account_check_fails(self):
         responses = {
             ('gateway', 'status'): GATEWAY_STATUS_OK,
-            ('status', '--deep'): STATUS_DEEP_OK,
+            ('status', '--deep', '--json'): STATUS_JSON_OK,
             ('security', 'audit', '--json'): SECURITY_AUDIT_ACCEPTED,
             ('security', 'audit', '--deep', '--json'): SECURITY_AUDIT_ACCEPTED,
             tuple(cron.NATIVE_RUN_HEALTH_ARGS): NATIVE_RUN_HEALTH_OK,
@@ -1670,7 +1700,7 @@ def test_headroom_attention_keeps_daily_and_weekly_health_audits_failed():
             )
             responses = {
                 ('gateway', 'status'): GATEWAY_STATUS_OK,
-                ('status', '--deep'): STATUS_DEEP_OK,
+                ('status', '--deep', '--json'): STATUS_JSON_OK,
                 ('security', 'audit', '--json'): SECURITY_AUDIT_ACCEPTED,
                 ('security', 'audit', '--deep', '--json'): SECURITY_AUDIT_ACCEPTED,
                 tuple(cron.NATIVE_RUN_HEALTH_ARGS): NATIVE_RUN_HEALTH_OK,
