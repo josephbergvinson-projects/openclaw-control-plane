@@ -1,0 +1,1309 @@
+diff --git a/src/infra/update-candidate-native-projection.ts b/src/infra/update-candidate-native-projection.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a776b6e9569dcf0ef58c9ec9fbb4e80bad0d920
+--- /dev/null
++++ b/src/infra/update-candidate-native-projection.ts
+@@ -0,0 +1,477 @@
++import { createHash } from "node:crypto";
++import { constants as fsConstants } from "node:fs";
++import fs from "node:fs/promises";
++import path from "node:path";
++import { z } from "zod";
++import { isPathInside } from "./path-guards.js";
++import { resolveUpdateCandidateStatePath } from "./update-candidate-paths.js";
++
++const NativeProjectionIdentitySchema = z.object({
++  device: z.number().int().safe(),
++  inode: z.number().int().safe(),
++  ownerUid: z.number().int().safe(),
++});
++const NativeProjectionEntrySchema = z.object({
++  relativePath: z.string(),
++  kind: z.enum(["directory", "file"]),
++  identity: NativeProjectionIdentitySchema,
++  mode: z.number().int().min(0).max(0o7777),
++  bytes: z.number().int().safe().nonnegative(),
++  mtimeMs: z.number().finite(),
++  ctimeMs: z.number().finite(),
++  sha256: z
++    .string()
++    .regex(/^[a-f0-9]{64}$/)
++    .optional(),
++});
++export const NativeCodexProjectionSchema = z.object({
++  schemaVersion: z.literal(1),
++  // This is invocation data from the existing stopped snapshot owner, not an
++  // account/config registry or authority to stop the user's Desktop process.
++  baselineSnapshot: z.object({ path: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }),
++  // The same stopped owner supplies this complete set; it is not discovered here.
++  expectedHomeIds: z.array(z.string().min(1)).min(1),
++  roots: z
++    .array(z.object({ path: z.string(), entries: z.array(NativeProjectionEntrySchema).min(1) }))
++    .min(1),
++  homes: z
++    .array(
++      z.object({
++        id: z.string().min(1),
++        codexHome: z.string(),
++        sqliteHome: z.string(),
++        providerLabel: z.string(),
++        familyPresence: z.record(z.string(), z.boolean()),
++      }),
++    )
++    .min(1),
++});
++export type NativeCodexProjection = z.infer<typeof NativeCodexProjectionSchema>;
++export type NativeCodexProjectionHome = NativeCodexProjection["homes"][number];
++
++function nativeCodexArg0Directory(home: Pick<NativeCodexProjectionHome, "codexHome">) {
++  return path.join(home.codexHome, "tmp", "arg0");
++}
++
++/** Native arg0 owns per-process executable aliases here; project only the physical container. */
++function isNativeCodexTransientArg0Directory(
++  source: string,
++  homes: readonly Pick<NativeCodexProjectionHome, "codexHome">[],
++): boolean {
++  return homes.some((home) => source === nativeCodexArg0Directory(home));
++}
++const NATIVE_CODEX_SQLITE_FAMILIES = [
++  "state_5.sqlite",
++  "logs_2.sqlite",
++  "goals_1.sqlite",
++  "memories_1.sqlite",
++  "memories_v2_1.sqlite",
++  "queue_1.sqlite",
++  "thread_history_1.sqlite",
++] as const;
++
++function nativeProjectionIdentity(info: import("node:fs").Stats) {
++  return { device: info.dev, inode: info.ino, ownerUid: info.uid };
++}
++
++export async function validateNativeCodexProjection(
++  value: NativeCodexProjection | undefined,
++  targetStateDir: string,
++) {
++  if (!value) {
++    return undefined;
++  }
++  const projection = NativeCodexProjectionSchema.parse(value);
++  const targetRoot = path.resolve(targetStateDir);
++  if (
++    targetRoot !== targetStateDir ||
++    (await fs.realpath(targetRoot)) !== targetRoot ||
++    projection.roots.some(
++      (root) => isPathInside(root.path, targetRoot) || isPathInside(targetRoot, root.path),
++    )
++  ) {
++    throw new Error("Native projection source and disposable generation overlap");
++  }
++  const baseline = await fs.open(
++    projection.baselineSnapshot.path,
++    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
++  );
++  try {
++    const before = await baseline.stat();
++    if (
++      !before.isFile() ||
++      before.nlink !== 1 ||
++      before.uid !== process.getuid?.() ||
++      (before.mode & 0o7777) !== 0o400 ||
++      before.size > 32 * 1024 * 1024 ||
++      (await fs.realpath(projection.baselineSnapshot.path)) !== projection.baselineSnapshot.path ||
++      createHash("sha256")
++        .update(await baseline.readFile())
++        .digest("hex") !== projection.baselineSnapshot.sha256
++    ) {
++      throw new Error("Stopped native projection baseline binding changed");
++    }
++    const after = await baseline.stat();
++    if (
++      before.dev !== after.dev ||
++      before.ino !== after.ino ||
++      before.size !== after.size ||
++      before.mtimeMs !== after.mtimeMs ||
++      before.ctimeMs !== after.ctimeMs
++    ) {
++      throw new Error("Stopped native projection baseline changed while read");
++    }
++  } finally {
++    await baseline.close();
++  }
++  const homeIds = projection.homes.map((home) => home.id);
++  const expectedIds = projection.expectedHomeIds;
++  if (
++    new Set(homeIds).size !== homeIds.length ||
++    new Set(expectedIds).size !== expectedIds.length ||
++    JSON.stringify([...homeIds].toSorted()) !== JSON.stringify([...expectedIds].toSorted())
++  ) {
++    throw new Error("Native projection does not match the complete admitted home set");
++  }
++  const transientArg0Roots = projection.homes.map(nativeCodexArg0Directory);
++  if (
++    projection.homes.some((home) =>
++      transientArg0Roots.some((transient) => isPathInside(transient, home.sqliteHome)),
++    )
++  ) {
++    throw new Error("Native SQLite home overlaps transient arg0 storage");
++  }
++  for (const [index, home] of projection.homes.entries()) {
++    for (const other of projection.homes.slice(index + 1)) {
++      if (
++        [home.codexHome, home.sqliteHome].some((locator) =>
++          [other.codexHome, other.sqliteHome].some(
++            (otherLocator) =>
++              isPathInside(locator, otherLocator) || isPathInside(otherLocator, locator),
++          ),
++        )
++      ) {
++        throw new Error("Native projection managed homes overlap");
++      }
++    }
++  }
++  const roots = projection.roots.map((root) => root.path);
++  if (
++    roots.some(
++      (root) =>
++        !projection.homes.some((home) => home.codexHome === root || home.sqliteHome === root),
++    )
++  ) {
++    throw new Error("Native projection root is not an actual admitted native home");
++  }
++  if (
++    new Set(roots).size !== roots.length ||
++    roots.some((root, index) =>
++      roots.some(
++        (other, otherIndex) =>
++          index !== otherIndex && (isPathInside(root, other) || isPathInside(other, root)),
++      ),
++    )
++  ) {
++    throw new Error("Native projection roots overlap");
++  }
++  for (const root of projection.roots) {
++    if (
++      path.parse(root.path).root === root.path ||
++      !path.isAbsolute(root.path) ||
++      path.normalize(root.path) !== root.path ||
++      (await fs.realpath(root.path)) !== root.path
++    ) {
++      throw new Error("Native projection root is not physical");
++    }
++    const names = new Set(root.entries.map((entry) => entry.relativePath));
++    if (names.size !== root.entries.length || !names.has("")) {
++      throw new Error("Native projection root inventory is incomplete");
++    }
++    for (const entry of root.entries) {
++      const relative = entry.relativePath;
++      if (
++        (relative &&
++          (path.isAbsolute(relative) ||
++            path.normalize(relative) !== relative ||
++            relative === "." ||
++            relative.split(path.sep).includes(".."))) ||
++        (relative === "" && entry.kind !== "directory")
++      ) {
++        throw new Error("Native projection entry escapes its root");
++      }
++      const source = path.join(root.path, relative);
++      if (
++        transientArg0Roots.some(
++          (transient) => source !== transient && isPathInside(transient, source),
++        )
++      ) {
++        throw new Error("Native projection must omit transient arg0 descendants");
++      }
++      const info = await fs.lstat(source);
++      if (
++        (await fs.realpath(source)) !== source ||
++        info.isSymbolicLink() ||
++        JSON.stringify(nativeProjectionIdentity(info)) !== JSON.stringify(entry.identity) ||
++        (info.mode & 0o7777) !== entry.mode ||
++        info.uid !== process.getuid?.() ||
++        info.mtimeMs !== entry.mtimeMs ||
++        info.ctimeMs !== entry.ctimeMs ||
++        (entry.kind === "directory"
++          ? !info.isDirectory()
++          : !info.isFile() || info.nlink !== 1 || info.size !== entry.bytes || !entry.sha256)
++      ) {
++        throw new Error("Native projection physical inventory changed");
++      }
++      if (
++        entry.kind === "directory" &&
++        !isNativeCodexTransientArg0Directory(source, projection.homes)
++      ) {
++        const expected = root.entries
++          .filter(
++            (candidate) =>
++              candidate.relativePath !== relative &&
++              path.dirname(candidate.relativePath) === (relative || "."),
++          )
++          .map((candidate) => path.basename(candidate.relativePath))
++          .toSorted();
++        if (JSON.stringify((await fs.readdir(source)).toSorted()) !== JSON.stringify(expected)) {
++          throw new Error("Native projection directory membership changed");
++        }
++      }
++    }
++  }
++  const sourceFor = (source: string) =>
++    projection.roots.find((candidate) => isPathInside(candidate.path, source));
++  for (const home of projection.homes) {
++    for (const source of [home.codexHome, home.sqliteHome]) {
++      const root = sourceFor(source);
++      if (
++        !root ||
++        !path.isAbsolute(source) ||
++        path.normalize(source) !== source ||
++        (await fs.realpath(source)) !== source ||
++        !root.entries.some(
++          (entry) =>
++            entry.relativePath === path.relative(root.path, source) && entry.kind === "directory",
++        )
++      ) {
++        throw new Error("Native managed home is outside the stopped inventory");
++      }
++    }
++    if (
++      Object.keys(home.familyPresence).toSorted().join("\n") !==
++      [...NATIVE_CODEX_SQLITE_FAMILIES].toSorted().join("\n")
++    ) {
++      throw new Error("Native projection must explicitly inventory seven families");
++    }
++    const root = sourceFor(home.sqliteHome);
++    if (!root) {
++      throw new Error("Native SQLite home is outside the stopped inventory");
++    }
++    for (const family of NATIVE_CODEX_SQLITE_FAMILIES) {
++      const relative = path.relative(root.path, path.join(home.sqliteHome, family));
++      const present = root.entries.some(
++        (entry) => entry.relativePath === relative && entry.kind === "file",
++      );
++      if (
++        present !== home.familyPresence[family] ||
++        (!present && family !== "memories_v2_1.sqlite" && family !== "thread_history_1.sqlite") ||
++        (!present &&
++          root.entries.some(
++            (entry) =>
++              entry.relativePath === relative + "-wal" || entry.relativePath === relative + "-shm",
++          ))
++      ) {
++        throw new Error("Native family presence changed after stopped capture");
++      }
++    }
++  }
++  return projection;
++}
++
++export async function copyNativeCodexProjection(
++  input: { stateDir: string; targetStateDir: string },
++  value: NativeCodexProjection | undefined,
++) {
++  const projection = await validateNativeCodexProjection(value, input.targetStateDir);
++  if (!projection) {
++    return undefined;
++  }
++  const sourceRoot = path.resolve(input.stateDir);
++  const targetRoot = path.resolve(input.targetStateDir);
++  const copiedFiles = new Map<string, import("node:fs").Stats>();
++  const project = (source: string) => {
++    const root = projection.roots.find((candidate) => isPathInside(candidate.path, source));
++    if (!root) {
++      throw new Error("Native projection source escaped admitted root");
++    }
++    return path.join(
++      resolveUpdateCandidateStatePath(sourceRoot, input.targetStateDir, root.path),
++      path.relative(root.path, source),
++    );
++  };
++  for (const root of projection.roots) {
++    const destinationRoot = project(root.path);
++    if (destinationRoot === targetRoot || !isPathInside(targetRoot, destinationRoot)) {
++      throw new Error("Native projection would modify original state");
++    }
++    for (const entry of [...root.entries].toSorted(
++      (a, b) =>
++        a.relativePath.split(path.sep).length - b.relativePath.split(path.sep).length ||
++        a.relativePath.localeCompare(b.relativePath),
++    )) {
++      const source = path.join(root.path, entry.relativePath);
++      const target = project(source);
++      if (entry.kind === "directory") {
++        await fs.mkdir(target, { recursive: true, mode: 0o700 });
++        if ((await fs.realpath(target)) !== target) {
++          throw new Error("Native projection destination is not physical");
++        }
++        continue;
++      }
++      const reader = await fs.open(source, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
++      try {
++        const before = await reader.stat();
++        if (
++          !before.isFile() ||
++          (await fs.realpath(source)) !== source ||
++          JSON.stringify(nativeProjectionIdentity(before)) !== JSON.stringify(entry.identity) ||
++          before.nlink !== 1 ||
++          before.size !== entry.bytes ||
++          (before.mode & 0o7777) !== entry.mode ||
++          before.mtimeMs !== entry.mtimeMs ||
++          before.ctimeMs !== entry.ctimeMs
++        ) {
++          throw new Error("Native projection source changed before copying");
++        }
++        const writer = await fs.open(
++          target,
++          fsConstants.O_WRONLY |
++            fsConstants.O_CREAT |
++            fsConstants.O_EXCL |
++            (fsConstants.O_NOFOLLOW ?? 0),
++          entry.mode,
++        );
++        try {
++          const digest = createHash("sha256");
++          const buffer = Buffer.alloc(1024 * 1024);
++          for (;;) {
++            const { bytesRead } = await reader.read(buffer, 0, buffer.length, null);
++            if (!bytesRead) {
++              break;
++            }
++            digest.update(buffer.subarray(0, bytesRead));
++            for (let offset = 0; offset < bytesRead;) {
++              const { bytesWritten } = await writer.write(buffer, offset, bytesRead - offset, null);
++              if (!bytesWritten) {
++                throw new Error("Native projection write made no progress");
++              }
++              offset += bytesWritten;
++            }
++          }
++          buffer.fill(0);
++          const after = await reader.stat();
++          if (
++            digest.digest("hex") !== entry.sha256 ||
++            before.dev !== after.dev ||
++            before.ino !== after.ino ||
++            before.size !== after.size ||
++            before.mtimeMs !== after.mtimeMs ||
++            before.ctimeMs !== after.ctimeMs
++          ) {
++            throw new Error("Native projection source bytes changed during copying");
++          }
++          await writer.chmod(entry.mode);
++          await writer.sync();
++          const written = await writer.stat();
++          if (
++            !written.isFile() ||
++            written.nlink !== 1 ||
++            written.uid !== entry.identity.ownerUid ||
++            written.size !== entry.bytes ||
++            (written.mode & 0o7777) !== entry.mode
++          ) {
++            throw new Error("Native projected file custody/write mismatch");
++          }
++          copiedFiles.set(target, written);
++        } finally {
++          await writer.close();
++        }
++      } finally {
++        await reader.close();
++      }
++    }
++    for (const entry of [...root.entries]
++      .filter((candidate) => candidate.kind === "directory")
++      .toSorted(
++        (a, b) => b.relativePath.split(path.sep).length - a.relativePath.split(path.sep).length,
++      )) {
++      const destination = project(path.join(root.path, entry.relativePath));
++      await fs.chmod(destination, entry.mode);
++      const directory = await fs.open(
++        destination,
++        fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0),
++      );
++      try {
++        await directory.sync();
++      } finally {
++        await directory.close();
++      }
++    }
++  }
++  // Verify the complete copied namespace before publishing paths. File bytes
++  // were hashed while writing through the exclusive file descriptor above.
++  // The retained arg0 container must be empty here; only source traversal omits its children.
++  for (const root of projection.roots) {
++    for (const entry of root.entries) {
++      const target = project(path.join(root.path, entry.relativePath));
++      const info = await fs.lstat(target);
++      if (
++        (await fs.realpath(target)) !== target ||
++        info.uid !== entry.identity.ownerUid ||
++        (info.mode & 0o7777) !== entry.mode
++      ) {
++        throw new Error("Native projected namespace custody changed");
++      }
++      if (entry.kind === "directory") {
++        const expected = root.entries
++          .filter(
++            (candidate) =>
++              candidate.relativePath !== entry.relativePath &&
++              path.dirname(candidate.relativePath) === (entry.relativePath || "."),
++          )
++          .map((candidate) => path.basename(candidate.relativePath))
++          .toSorted();
++        if (
++          !info.isDirectory() ||
++          JSON.stringify((await fs.readdir(target)).toSorted()) !== JSON.stringify(expected)
++        ) {
++          throw new Error("Native projected directory membership changed");
++        }
++      } else {
++        const copied = copiedFiles.get(target);
++        if (
++          !copied ||
++          !info.isFile() ||
++          info.nlink !== 1 ||
++          info.size !== entry.bytes ||
++          JSON.stringify(nativeProjectionIdentity(info)) !==
++            JSON.stringify(nativeProjectionIdentity(copied)) ||
++          info.mtimeMs !== copied.mtimeMs ||
++          info.ctimeMs !== copied.ctimeMs
++        ) {
++          throw new Error("Native projected file changed after copying");
++        }
++      }
++    }
++  }
++  await validateNativeCodexProjection(projection, input.targetStateDir);
++  return projection.homes.map((home) => ({
++    id: home.id,
++    codexHome: project(home.codexHome),
++    sqliteHome: project(home.sqliteHome),
++    providerLabel: home.providerLabel,
++    familyPresence: home.familyPresence,
++  }));
++}
+diff --git a/src/infra/update-candidate-rehearsal.ts b/src/infra/update-candidate-rehearsal.ts
+index e12ee26ca8b3c3e40be7e7337507bb1cc2f89f55..ae3d694c2f3f46e5393127c0215b90afb6cf7295 100644
+--- a/src/infra/update-candidate-rehearsal.ts
++++ b/src/infra/update-candidate-rehearsal.ts
+@@ -11,6 +11,10 @@ import { resolveDatabaseFamilyEngines } from "./database-engine/registry.js";
+ import { resolveUserPath } from "./home-dir.js";
+ import { tryListenOnPort } from "./ports-probe.js";
+ import { SUPERVISOR_HINT_ENV_VARS } from "./supervisor-markers.js";
++import type {
++  NativeCodexProjection,
++  NativeCodexProjectionHome,
++} from "./update-candidate-native-projection.js";
+ import {
+   resolveUpdateCandidateAvatar,
+   resolveUpdateCandidateStatePath,
+@@ -38,6 +42,7 @@ import { buildUpdateDoctorEnv } from "./update-runner-doctor.js";
+ import type { UpdateSnapshotCapacity } from "./update-snapshot-capacity.js";
+ 
+ export type UpdateCandidateRehearsal = {
++  nativeCodexHomes?: NativeCodexProjectionHome[];
+   stateDir: string;
+   configPath: string;
+   workspaceDir: string;
+@@ -185,6 +190,7 @@ function isolatedRuntimeConfig(
+ 
+ /** Prepare one disposable generation for candidate diagnostics. */
+ export async function prepareUpdateCandidateRehearsal(params: {
++  nativeCodexProjection?: NativeCodexProjection;
+   config: OpenClawConfigWithLegacyRoster;
+   candidateRoot: string;
+   sourceBundledPlugins?: UpdateCandidateBundledSource;
+@@ -254,6 +260,7 @@ export async function prepareUpdateCandidateRehearsal(params: {
+   };
+   const {
+     stateDir: tempDir,
++    nativeCodexHomes,
+     pluginPaths,
+     pluginCodeLinks,
+     snapshotCapacity,
+@@ -319,6 +326,7 @@ export async function prepareUpdateCandidateRehearsal(params: {
+     }
+     return {
+       stateDir: tempDir,
++      ...(nativeCodexHomes ? { nativeCodexHomes } : {}),
+       configPath,
+       workspaceDir,
+       env,
+diff --git a/src/infra/update-candidate-snapshot.ts b/src/infra/update-candidate-snapshot.ts
+index a7e31bebc96f8127c4a7d3fb804272e3e71377cf..dbeca14ffa62fa8c63e899456106309438bce73e 100644
+--- a/src/infra/update-candidate-snapshot.ts
++++ b/src/infra/update-candidate-snapshot.ts
+@@ -17,6 +17,10 @@ import { resolveRuntimeWorkerArgv, resolveRuntimeWorkerUrl } from "./runtime-wor
+ import { createPrivateSqliteTempDirectory } from "./sqlite-private-directory.js";
+ import { resolveSqliteInspectionBudget } from "./sqlite-readonly-worker.js";
+ import { measureUpdateStateFiles, withUpdateCandidateIoBudget } from "./update-candidate-io.js";
++import type {
++  NativeCodexProjection,
++  NativeCodexProjectionHome,
++} from "./update-candidate-native-projection.js";
+ import {
+   readUpdateCandidatePluginCodeLinks,
+   type UpdateCandidatePluginCodeLink,
+@@ -255,6 +259,7 @@ async function allocateSnapshotRoot(
+ 
+ /** The parent owns both the child and its scratch root, including a killed SQLite operation. */
+ export async function prepareUpdateCandidateStateSnapshot(params: {
++  nativeCodexProjection?: NativeCodexProjection;
+   config: OpenClawConfig;
+   candidateRoot: string;
+   sourceBundledPlugins?: UpdateCandidateBundledSource;
+@@ -269,6 +274,7 @@ export async function prepareUpdateCandidateStateSnapshot(params: {
+   onProgress?: (step: UpdateRunStep) => void | Promise<void>;
+ }): Promise<{
+   stateDir: string;
++  nativeCodexHomes?: NativeCodexProjectionHome[];
+   pluginPaths: Record<string, string>;
+   pluginCodeLinks: UpdateCandidatePluginCodeLink[];
+   snapshotCapacity: UpdateSnapshotCapacity;
+@@ -399,6 +405,7 @@ export async function prepareUpdateCandidateStateSnapshot(params: {
+               config: params.config,
+               targetStateDir: directory,
+               candidateRoot: params.candidateRoot,
++              nativeCodexProjection: params.nativeCodexProjection,
+               sourceBundledPlugins: params.sourceBundledPlugins,
+               fullIntegrityCheck: params.fullIntegrityCheck,
+               env: {
+@@ -514,15 +521,17 @@ export async function prepareUpdateCandidateStateSnapshot(params: {
+     directory = await allocateSnapshotRoot(capacity, { root: selectedRoot.directory, directory });
+     selectedRoot = capacity.selection!;
+     const pluginPlanPath = path.join(inventoryDirectory, inventory.pluginPlan);
+-    const { pluginPaths, pluginCodeLinks } = UpdateCandidateStateSnapshotSchema.parse(
+-      await run({
+-        mode: "snapshot",
+-        pluginPlanPath,
+-        databaseInventory: [...inventory.databases.keys()],
+-      }),
+-    );
++    const { pluginPaths, pluginCodeLinks, nativeCodexHomes } =
++      UpdateCandidateStateSnapshotSchema.parse(
++        await run({
++          mode: "snapshot",
++          pluginPlanPath,
++          databaseInventory: [...inventory.databases.keys()],
++        }),
++      );
+     return {
+       stateDir: directory,
++      ...(nativeCodexHomes ? { nativeCodexHomes } : {}),
+       pluginPaths,
+       pluginCodeLinks: pluginCodeLinks
+         ? await readUpdateCandidatePluginCodeLinks(pluginPlanPath, pluginCodeLinks)
+diff --git a/src/infra/update-candidate-state.discovery.ts b/src/infra/update-candidate-state.discovery.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..757d8f8bf0356627cbe5a956d933072c141af61e
+--- /dev/null
++++ b/src/infra/update-candidate-state.discovery.ts
+@@ -0,0 +1,72 @@
++import path from "node:path";
++import { resolveDaemonRuntimePinStorePath } from "../daemon/runtime-pin-store.js";
++import { listDefaultAgentDatabasePaths } from "../state/agent-database-path-discovery.js";
++import { resolveClientCredentialStorePath } from "./client-credential-paths.js";
++import { resolveStatePortRoots } from "./database-engine/state-port.js";
++import { resolveUserPath } from "./home-dir.js";
++import {
++  queueStateDatabaseSpelling,
++  type StateDatabaseDiscovery,
++  type UpdateStateDatabaseOwner,
++} from "./update-candidate-paths.js";
++import { type StateInput } from "./update-candidate-state.shared.js";
++import { updateStateDatabaseExists } from "./update-candidate-state.sizes.js";
++import { resolveAgentDirOverrideDatabasePaths } from "./update-candidate-state.versions.js";
++
++export async function collectStateDatabasePaths(
++  input: StateInput,
++  options: { includeUnconfiguredAgents?: boolean } = {},
++): Promise<Map<string, StateDatabaseDiscovery>> {
++  const shared = path.resolve(input.stateDir, "state", "openclaw.sqlite");
++  // Every discovery source queues one projection identity per database: with an
++  // extended-length state root, directory enumeration and a registry
++  // registration spell the same file differently, and queuing both copies
++  // breaks the snapshot with a duplicate destination. Each identity keeps
++  // every raw spelling so the published versions response matches the mixed
++  // alias baselines released updaters captured.
++  const stateRoot = path.resolve(input.stateDir);
++  const files = new Map<string, StateDatabaseDiscovery>();
++  const queue = (file: string, owner?: UpdateStateDatabaseOwner) => {
++    queueStateDatabaseSpelling(files, stateRoot, file, owner);
++  };
++  queue(shared, { role: "global" });
++  for (const file of resolveStatePortRoots({ ...input, env: input.env ?? process.env })) {
++    // Only the selected installation owns the published global recovery identity.
++    // Retained custom roots use the existing exact, opaque capture contract.
++    if (file !== shared && (await updateStateDatabaseExists(file))) {
++      queue(file);
++    }
++  }
++  // Published owners describe shared/agent schemas; local stores retain exact opaque contents.
++  queue(resolveClientCredentialStorePath({ OPENCLAW_STATE_DIR: stateRoot }));
++  queue(resolveDaemonRuntimePinStorePath({ OPENCLAW_STATE_DIR: stateRoot }));
++  const directories =
++    options.includeUnconfiguredAgents !== false
++      ? (await listDefaultAgentDatabasePaths(input.stateDir)).map((entry) => entry.agentId)
++      : [];
++  const configured = Object.entries(input.config.agents?.entries ?? {});
++  for (const file of resolveAgentDirOverrideDatabasePaths(input.env)) {
++    queue(file);
++  }
++  const projected = (input.config.agents?.list ?? []).map((agent) => [agent.id, agent] as const);
++  for (const [id, agent] of [...configured, ...projected]) {
++    directories.push(id);
++    if (agent.agentDir) {
++      queue(path.join(resolveUserPath(agent.agentDir, input.env), "openclaw-agent.sqlite"), {
++        role: "agent",
++        agentId: id,
++      });
++    }
++  }
++  for (const id of new Set(["main", ...directories])) {
++    queue(path.resolve(input.stateDir, "agents", id, "agent", "openclaw-agent.sqlite"), {
++      role: "agent",
++      agentId: id,
++    });
++  }
++  return new Map(
++    [...files.entries()].toSorted(([, a], [, b]) =>
++      a.spellings[0] < b.spellings[0] ? -1 : a.spellings[0] > b.spellings[0] ? 1 : 0,
++    ),
++  );
++}
+diff --git a/src/infra/update-candidate-state.native-codex.test.ts b/src/infra/update-candidate-state.native-codex.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2bfd5f8e8d7644f78d8950b257f4efafaf5ec80
+--- /dev/null
++++ b/src/infra/update-candidate-state.native-codex.test.ts
+@@ -0,0 +1,401 @@
++import { createHash } from "node:crypto";
++import fs from "node:fs/promises";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++import { afterEach, assert, expect, it } from "vitest";
++import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
++import type { NativeCodexProjection } from "./update-candidate-native-projection.js";
++import { UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME } from "./update-candidate-paths.js";
++import {
++  readUpdateCandidateStateInventoryInProcess,
++  snapshotUpdateCandidateState,
++} from "./update-candidate-state.js";
++
++const dirs = useAutoCleanupTempDirTracker(afterEach);
++const families = [
++  "state_5.sqlite",
++  "logs_2.sqlite",
++  "goals_1.sqlite",
++  "memories_1.sqlite",
++  "memories_v2_1.sqlite",
++  "queue_1.sqlite",
++  "thread_history_1.sqlite",
++];
++
++type NativeFixtureLayout =
++  | "shared cross-home locator"
++  | "nested cross-home locator"
++  | "equal within home";
++
++async function projectionFixture(
++  layout?: NativeFixtureLayout,
++  options: { staleArg0?: boolean; outsideArg0Symlink?: boolean } = {},
++) {
++  const root = dirs.make("candidate-native-stopped-");
++  const stateDir = path.join(root, "source");
++  const targetStateDir = path.join(root, "target");
++  await fs.mkdir(targetStateDir, { mode: 0o700 });
++  const homes: NativeCodexProjection["homes"] = [];
++  const roots: NativeCodexProjection["roots"] = [];
++  const retiredExecutable = path.join(root, "retired-native");
++  if (options.staleArg0 || options.outsideArg0Symlink) {
++    await fs.writeFile(retiredExecutable, "opaque retired executable fixture", { mode: 0o700 });
++  }
++  const homeIds =
++    layout === "equal within home"
++      ? ["first"]
++      : layout
++        ? ["first", "second"]
++        : ["first", "second", "third"];
++  for (const [index, id] of homeIds.entries()) {
++    let codexHome = path.join(stateDir, "agents", id, "agent", "codex-home");
++    let sqliteHome = path.join(codexHome, "sqlite");
++    if (layout === "shared cross-home locator" || layout === "nested cross-home locator") {
++      const firstRoot = path.join(stateDir, "native-a");
++      const secondRoot = path.join(stateDir, "native-b");
++      codexHome = index === 0 ? firstRoot : secondRoot;
++      sqliteHome =
++        layout === "shared cross-home locator"
++          ? index === 0
++            ? secondRoot
++            : path.join(secondRoot, "sqlite")
++          : path.join(secondRoot, index === 0 ? "foreign-sqlite" : "own-sqlite");
++    } else if (layout === "equal within home") {
++      sqliteHome = codexHome;
++    }
++    await fs.mkdir(codexHome, { recursive: true, mode: 0o700 });
++    await fs.mkdir(sqliteHome, { recursive: true, mode: 0o700 });
++    await fs.writeFile(path.join(codexHome, "auth.json"), '{"fixture":"opaque auth preserved"}', {
++      mode: 0o600,
++    });
++    await fs.writeFile(
++      path.join(codexHome, "models_cache.json"),
++      '{"fixture":"catalog preserved"}',
++      { mode: 0o600 },
++    );
++    if (options.staleArg0) {
++      const aliases = path.join(codexHome, "tmp", "arg0", "codex-arg0-fixture");
++      await fs.mkdir(aliases, { recursive: true, mode: 0o700 });
++      await fs.writeFile(path.join(aliases, ".lock"), "", { mode: 0o600 });
++      for (const name of ["applypatch", "apply_patch", "codex-execve-wrapper"]) {
++        await fs.symlink(retiredExecutable, path.join(aliases, name));
++      }
++    }
++    if (options.outsideArg0Symlink) {
++      const sibling = path.join(codexHome, "tmp", "arg0-other");
++      await fs.mkdir(sibling, { recursive: true, mode: 0o700 });
++      await fs.symlink(retiredExecutable, path.join(sibling, "apply_patch"));
++    }
++    const familyPresence: Record<string, boolean> = {};
++    for (const family of families) {
++      const present =
++        family !== "memories_v2_1.sqlite" && (family !== "thread_history_1.sqlite" || index === 0);
++      familyPresence[family] = present;
++      if (present) {
++        // Opaque bytes ensure this code never treats native SQLx families as
++        // OpenClaw agent databases or opens them through Node SQLite.
++        await fs.writeFile(path.join(sqliteHome, family), `${id}/${family}`, { mode: 0o600 });
++      }
++    }
++    await fs.writeFile(path.join(sqliteHome, "state_5.sqlite-wal"), `${id}/WAL`, { mode: 0o600 });
++    await fs.writeFile(path.join(sqliteHome, "state_5.sqlite-shm"), `${id}/SHM`, { mode: 0o600 });
++    homes.push({
++      id,
++      codexHome,
++      sqliteHome,
++      providerLabel: "fixture-native-provider",
++      familyPresence,
++    });
++  }
++  // Capture complete roots after all declared homes are populated. The two
++  // overlap fixtures have valid disjoint physical roots, so admission must
++  // reject their cross-home locators rather than an incomplete tree or plan.
++  for (const codexHome of new Set(homes.map((home) => home.codexHome))) {
++    const entries: NativeCodexProjection["roots"][number]["entries"] = [];
++    const walk = async (relativePath: string) => {
++      const source = path.join(codexHome, relativePath);
++      const info = await fs.lstat(source);
++      entries.push({
++        relativePath,
++        kind: info.isDirectory() ? "directory" : "file",
++        identity: { device: info.dev, inode: info.ino, ownerUid: info.uid },
++        mode: info.mode & 0o7777,
++        bytes: info.size,
++        mtimeMs: info.mtimeMs,
++        ctimeMs: info.ctimeMs,
++        ...(info.isFile()
++          ? {
++              sha256: createHash("sha256")
++                .update(await fs.readFile(source))
++                .digest("hex"),
++            }
++          : {}),
++      });
++      // Declare the stopped fixture independently of the production admission predicate.
++      if (info.isDirectory() && relativePath !== path.join("tmp", "arg0")) {
++        for (const child of await fs.readdir(source)) {
++          await walk(path.join(relativePath, child));
++        }
++      }
++    };
++    await walk("");
++    roots.push({ path: codexHome, entries });
++  }
++  const baseline = path.join(root, "sole-stopped-owner-fixture.json");
++  await fs.writeFile(baseline, '{"fixture":"existing P2 baseline owner"}', { mode: 0o400 });
++  const nativeCodexProjection: NativeCodexProjection = {
++    schemaVersion: 1,
++    baselineSnapshot: {
++      path: baseline,
++      sha256: createHash("sha256")
++        .update(await fs.readFile(baseline))
++        .digest("hex"),
++    },
++    expectedHomeIds: homes.map((home) => home.id),
++    roots,
++    homes,
++  };
++  const input = {
++    stateDir,
++    targetStateDir,
++    candidateRoot: fileURLToPath(new URL("../../", import.meta.url)),
++    config: {},
++    nativeCodexProjection,
++    env: {
++      HOME: root,
++      OPENCLAW_HOME: root,
++      OPENCLAW_STATE_DIR: stateDir,
++      OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1",
++    },
++  };
++  return { input, nativeCodexProjection };
++}
++
++async function prepared(
++  layout?: NativeFixtureLayout,
++  options?: Parameters<typeof projectionFixture>[1],
++) {
++  const projection = await projectionFixture(layout, options);
++  const inventory = await readUpdateCandidateStateInventoryInProcess(projection.input);
++  return { ...projection, inventory };
++}
++
++it("projects three native homes with durable payload intact and transient arg0 containers empty", async () => {
++  const { input, inventory, nativeCodexProjection } = await prepared(undefined, {
++    staleArg0: true,
++  });
++  const originalAliases = await Promise.all(
++    nativeCodexProjection.homes.flatMap((home) =>
++      ["applypatch", "apply_patch", "codex-execve-wrapper"].map(async (name) => {
++        const source = path.join(home.codexHome, "tmp", "arg0", "codex-arg0-fixture", name);
++        return { source, target: await fs.readlink(source), identity: await fs.lstat(source) };
++      }),
++    ),
++  );
++  const copied = await snapshotUpdateCandidateState({
++    ...input,
++    pluginPlanPath: path.join(input.targetStateDir, inventory.pluginPlan),
++    databaseInventory: [...inventory.databases.keys()],
++  });
++  expect(copied.nativeCodexHomes?.map((home) => home.id)).toEqual(["first", "second", "third"]);
++  for (const home of copied.nativeCodexHomes!) {
++    const original = nativeCodexProjection.homes.find((row) => row.id === home.id)!;
++    for (const locator of [home.codexHome, home.sqliteHome]) {
++      const relative = path.relative(input.targetStateDir, locator);
++      expect(relative).not.toBe("");
++      expect(path.isAbsolute(relative)).toBe(false);
++      expect(relative.split(path.sep)).not.toContain("..");
++      expect(await fs.realpath(locator)).toBe(locator);
++      expect(
++        nativeCodexProjection.homes.flatMap((source) => [source.codexHome, source.sqliteHome]),
++      ).not.toContain(locator);
++    }
++    expect(await fs.readFile(path.join(home.codexHome, "auth.json"))).toEqual(
++      await fs.readFile(path.join(original.codexHome, "auth.json")),
++    );
++    expect(await fs.readFile(path.join(home.codexHome, "models_cache.json"))).toEqual(
++      await fs.readFile(path.join(original.codexHome, "models_cache.json")),
++    );
++    expect(await fs.readdir(path.join(home.codexHome, "tmp", "arg0"))).toEqual([]);
++    for (const family of families) {
++      if (original.familyPresence[family]) {
++        expect(await fs.readFile(path.join(home.sqliteHome, family))).toEqual(
++          await fs.readFile(path.join(original.sqliteHome, family)),
++        );
++      } else {
++        await expect(fs.lstat(path.join(home.sqliteHome, family))).rejects.toMatchObject({
++          code: "ENOENT",
++        });
++      }
++    }
++    expect(await fs.readFile(path.join(home.sqliteHome, "state_5.sqlite-wal"))).toEqual(
++      await fs.readFile(path.join(original.sqliteHome, "state_5.sqlite-wal")),
++    );
++    expect(await fs.readFile(path.join(home.sqliteHome, "state_5.sqlite-shm"))).toEqual(
++      await fs.readFile(path.join(original.sqliteHome, "state_5.sqlite-shm")),
++    );
++    const copiedState = path.join(home.sqliteHome, "state_5.sqlite");
++    const originalState = path.join(original.sqliteHome, "state_5.sqlite");
++    const originalBytes = await fs.readFile(originalState);
++    const sourceIdentity = await fs.stat(originalState);
++    const copyIdentity = await fs.stat(copiedState);
++    expect([copyIdentity.dev, copyIdentity.ino]).not.toEqual([
++      sourceIdentity.dev,
++      sourceIdentity.ino,
++    ]);
++    await fs.writeFile(copiedState, "candidate migration fixture");
++    expect(await fs.readFile(originalState)).toEqual(originalBytes);
++  }
++  for (const { source, target, identity } of originalAliases) {
++    expect(await fs.readlink(source)).toBe(target);
++    expect(await fs.lstat(source)).toMatchObject({
++      dev: identity.dev,
++      ino: identity.ino,
++      uid: identity.uid,
++      mode: identity.mode,
++      nlink: identity.nlink,
++      mtimeMs: identity.mtimeMs,
++      ctimeMs: identity.ctimeMs,
++    });
++  }
++});
++
++it.each([
++  "explicit arg0 descendant",
++  "symlink outside arg0",
++  "SQLite home at arg0",
++  "SQLite home below arg0",
++] as const)("refuses %s while preserving the native source", async (violation) => {
++  const { input, nativeCodexProjection } = await projectionFixture(undefined, {
++    staleArg0: true,
++    outsideArg0Symlink: violation === "symlink outside arg0",
++  });
++  const home = nativeCodexProjection.homes[0];
++  assert(home);
++  const arg0 = path.join(home.codexHome, "tmp", "arg0");
++  let message = "Native SQLite home overlaps transient arg0 storage";
++  if (violation === "explicit arg0 descendant") {
++    const root = nativeCodexProjection.roots.find((entry) => entry.path === home.codexHome);
++    assert(root);
++    const source = path.join(arg0, "codex-arg0-fixture", ".lock");
++    const info = await fs.lstat(source);
++    root.entries.push({
++      relativePath: path.relative(root.path, source),
++      kind: "file",
++      identity: { device: info.dev, inode: info.ino, ownerUid: info.uid },
++      mode: info.mode & 0o7777,
++      bytes: info.size,
++      mtimeMs: info.mtimeMs,
++      ctimeMs: info.ctimeMs,
++      sha256: createHash("sha256")
++        .update(await fs.readFile(source))
++        .digest("hex"),
++    });
++    message = "Native projection must omit transient arg0 descendants";
++  } else if (violation === "symlink outside arg0") {
++    message = "Native projection physical inventory changed";
++  } else {
++    home.sqliteHome =
++      violation === "SQLite home at arg0" ? arg0 : path.join(arg0, "codex-arg0-fixture");
++  }
++  const sourceAlias = path.join(arg0, "codex-arg0-fixture", "apply_patch");
++  const originalTarget = await fs.readlink(sourceAlias);
++  await expect(readUpdateCandidateStateInventoryInProcess(input)).rejects.toThrow(message);
++  expect(await fs.readlink(sourceAlias)).toBe(originalTarget);
++  await expect(
++    fs.lstat(path.join(input.targetStateDir, UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME)),
++  ).rejects.toMatchObject({ code: "ENOENT" });
++});
++
++it("allows one native home's Codex and SQLite locators to be equal", async () => {
++  const { input, inventory } = await prepared("equal within home");
++  const copied = await snapshotUpdateCandidateState({
++    ...input,
++    pluginPlanPath: path.join(input.targetStateDir, inventory.pluginPlan),
++    databaseInventory: [...inventory.databases.keys()],
++  });
++  expect(copied.nativeCodexHomes).toHaveLength(1);
++  const home = copied.nativeCodexHomes?.[0];
++  if (!home) {
++    throw new Error("The copied generation omitted the admitted native home");
++  }
++  expect(home.codexHome).toBe(home.sqliteHome);
++  expect(await fs.readFile(path.join(home.sqliteHome, "state_5.sqlite"), "utf8")).toBe(
++    "first/state_5.sqlite",
++  );
++});
++
++it.each(["shared cross-home locator", "nested cross-home locator"] as const)(
++  "refuses %s before admitting a native copy plan",
++  async (layout) => {
++    await expect(prepared(layout)).rejects.toThrow("Native projection managed homes overlap");
++  },
++);
++
++it("refuses inventory output inside an admitted native root before changing its bytes or members", async () => {
++  const { input, nativeCodexProjection } = await projectionFixture();
++  const originals = await Promise.all(
++    nativeCodexProjection.roots.flatMap((root) =>
++      root.entries.map(async (entry) => {
++        const source = path.join(root.path, entry.relativePath);
++        return {
++          source,
++          kind: entry.kind,
++          value:
++            entry.kind === "file"
++              ? await fs.readFile(source)
++              : (await fs.readdir(source)).toSorted(),
++        };
++      }),
++    ),
++  );
++  const targetRoot = nativeCodexProjection.roots[0];
++  assert(targetRoot);
++  input.targetStateDir = targetRoot.path;
++  const pluginPlanPath = path.join(input.targetStateDir, UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME);
++  await expect(readUpdateCandidateStateInventoryInProcess(input)).rejects.toThrow(
++    "Native projection source and disposable generation overlap",
++  );
++  for (const original of originals) {
++    const current =
++      original.kind === "file"
++        ? await fs.readFile(original.source)
++        : (await fs.readdir(original.source)).toSorted();
++    expect(current).toEqual(original.value);
++  }
++  await expect(fs.lstat(pluginPlanPath)).rejects.toMatchObject({ code: "ENOENT" });
++});
++
++it.each([
++  "added source file",
++  "changed bytes",
++  "new absent-family sidecar",
++  "changed home set",
++  "noncanonical home",
++  "overlapping output",
++])("refuses native projection after %s without reopening native SQLite", async (drift) => {
++  const { input, inventory, nativeCodexProjection } = await prepared();
++  const home = nativeCodexProjection.homes[0];
++  assert(home);
++  const pluginPlanPath = path.join(input.targetStateDir, inventory.pluginPlan);
++  if (drift === "added source file") {
++    await fs.writeFile(path.join(home.codexHome, "newly-created"), "new");
++  } else if (drift === "changed bytes") {
++    await fs.writeFile(path.join(home.sqliteHome, "state_5.sqlite"), "replaced");
++  } else if (drift === "new absent-family sidecar") {
++    await fs.writeFile(path.join(home.sqliteHome, "memories_v2_1.sqlite-shm"), "orphan");
++  } else if (drift === "changed home set") {
++    nativeCodexProjection.homes.pop();
++  } else if (drift === "noncanonical home") {
++    home.codexHome += path.sep + ".";
++  } else {
++    input.targetStateDir = home.codexHome;
++  }
++  await expect(
++    snapshotUpdateCandidateState({
++      ...input,
++      pluginPlanPath,
++      databaseInventory: [...inventory.databases.keys()],
++    }),
++  ).rejects.toThrow(/Native/);
++});
+diff --git a/src/infra/update-candidate-state.shared.ts b/src/infra/update-candidate-state.shared.ts
+index 05d378de9e97ea91eb320d90c5ba9c07bfb16014..3efa2faf9cc73755b8cdf46ac0e83d68b35b3371 100644
+--- a/src/infra/update-candidate-state.shared.ts
++++ b/src/infra/update-candidate-state.shared.ts
+@@ -87,7 +87,10 @@ export async function rehydrateUpdateStateSchemaOwnership<
+   };
+ }
+ 
++import type { NativeCodexProjection } from "./update-candidate-native-projection.js";
++
+ export type StateInput = {
++  nativeCodexProjection?: NativeCodexProjection;
+   stateDir: string;
+   additionalPaths?: readonly string[];
+   config: OpenClawConfigWithLegacyRoster;
+diff --git a/src/infra/update-candidate-state.ts b/src/infra/update-candidate-state.ts
+index f9184bb267ebfafbdcdaff98883b1004359a1849..91eb07eb20a0ae9202ea53c8609913b747851612 100644
+--- a/src/infra/update-candidate-state.ts
++++ b/src/infra/update-candidate-state.ts
+@@ -3,7 +3,6 @@ import path from "node:path";
+ import type { DatabaseSync } from "node:sqlite";
+ import { z } from "zod";
+ import { resolveDaemonRuntimePinStorePath } from "../daemon/runtime-pin-store.js";
+-import { listDefaultAgentDatabasePaths } from "../state/agent-database-path-discovery.js";
+ import {
+   migrateCronDefaultStoreIdentity,
+   resolveLegacyCronDefaultStoreKey,
+@@ -15,8 +14,6 @@ import { resolveOpenClawRegisteredAgentDatabasePath } from "../state/openclaw-st
+ import { resolveClientCredentialStorePath } from "./client-credential-paths.js";
+ import type { ClientCredentialRehearsalBinding } from "./client-credential-restore-contract.js";
+ import { resolveDatabaseFamilyEngines } from "./database-engine/registry.js";
+-import { resolveStatePortRoots } from "./database-engine/state-port.js";
+-import { resolveUserPath } from "./home-dir.js";
+ import { executeSqliteQuerySync, getNodeSqliteKysely } from "./kysely-sync.js";
+ import { openNodeSqliteDatabase } from "./node-sqlite.js";
+ import { normalizeWindowsPathPreservingCase } from "./path-guards.js";
+@@ -24,14 +21,17 @@ import { resolvePrivateSqliteSnapshotStagingRoot } from "./sqlite-private-direct
+ import { tryInspectSqliteReadOnlyInProcess } from "./sqlite-readonly-inspection.js";
+ import { retainSnapshotWork } from "./sqlite-readonly-location-cleanup.js";
+ import { createSqliteSnapshotStagingDirectory } from "./sqlite-snapshot-staging.js";
++import {
++  NativeCodexProjectionSchema,
++  copyNativeCodexProjection,
++  validateNativeCodexProjection,
++} from "./update-candidate-native-projection.js";
+ import {
+   StateDatabaseDiscoverySchema,
+   UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME,
+-  queueStateDatabaseSpelling,
+   resolveUpdateCandidateStateIdentity,
+   resolveUpdateCandidateStatePath,
+   type StateDatabaseDiscovery,
+-  type UpdateStateDatabaseOwner,
+ } from "./update-candidate-paths.js";
+ import {
+   UpdateCandidatePluginCodeLinkReceiptSchema,
+@@ -42,6 +42,7 @@ import {
+   createUpdateStateSnapshotReporter,
+   type UpdateStateInspectionProgress,
+ } from "./update-candidate-state.diagnostics.js";
++import { collectStateDatabasePaths } from "./update-candidate-state.discovery.js";
+ import {
+   parseUpdateStateInspectionWorker,
+   runUpdateStateInspectionWorker,
+@@ -62,10 +63,10 @@ import {
+ } from "./update-candidate-state.sizes.js";
+ import {
+   publishStateDatabaseVersions,
+-  resolveAgentDirOverrideDatabasePaths,
+   UpdateStateSchemaVersionsSchema,
+   type UpdateStateSchemaVersion,
+ } from "./update-candidate-state.versions.js";
++export { collectStateDatabasePaths } from "./update-candidate-state.discovery.js";
+ 
+ export {
+   readUpdateDatabaseGenerationsIsolated,
+@@ -73,6 +74,7 @@ export {
+ } from "./update-candidate-state.inspection.js";
+ export type { UpdateStateSchemaVersion } from "./update-candidate-state.versions.js";
+ export const UpdateCandidateStateSnapshotSchema = z.object({
++  nativeCodexHomes: NativeCodexProjectionSchema.shape.homes.optional(),
+   versions: UpdateStateSchemaVersionsSchema,
+   pluginPaths: z.record(z.string(), z.string()),
+   pluginCodeLinks: UpdateCandidatePluginCodeLinkReceiptSchema.optional(),
+@@ -99,64 +101,6 @@ export const UpdateStateSchemaInspectionPlanSchema = z.object({
+ });
+ type UpdateStateSchemaInspectionPlan = z.infer<typeof UpdateStateSchemaInspectionPlanSchema>;
+ 
+-export async function collectStateDatabasePaths(
+-  input: StateInput,
+-  options: { includeUnconfiguredAgents?: boolean } = {},
+-): Promise<Map<string, StateDatabaseDiscovery>> {
+-  const shared = path.resolve(input.stateDir, "state", "openclaw.sqlite");
+-  // Every discovery source queues one projection identity per database: with an
+-  // extended-length state root, directory enumeration and a registry
+-  // registration spell the same file differently, and queuing both copies
+-  // breaks the snapshot with a duplicate destination. Each identity keeps
+-  // every raw spelling so the published versions response matches the mixed
+-  // alias baselines released updaters captured.
+-  const stateRoot = path.resolve(input.stateDir);
+-  const files = new Map<string, StateDatabaseDiscovery>();
+-  const queue = (file: string, owner?: UpdateStateDatabaseOwner) => {
+-    queueStateDatabaseSpelling(files, stateRoot, file, owner);
+-  };
+-  queue(shared, { role: "global" });
+-  for (const file of resolveStatePortRoots({ ...input, env: input.env ?? process.env })) {
+-    // Only the selected installation owns the published global recovery identity.
+-    // Retained custom roots use the existing exact, opaque capture contract.
+-    if (file !== shared && (await updateStateDatabaseExists(file))) {
+-      queue(file);
+-    }
+-  }
+-  // Published owners describe shared/agent schemas; local stores retain exact opaque contents.
+-  queue(resolveClientCredentialStorePath({ OPENCLAW_STATE_DIR: stateRoot }));
+-  queue(resolveDaemonRuntimePinStorePath({ OPENCLAW_STATE_DIR: stateRoot }));
+-  const directories =
+-    options.includeUnconfiguredAgents !== false
+-      ? (await listDefaultAgentDatabasePaths(input.stateDir)).map((entry) => entry.agentId)
+-      : [];
+-  const configured = Object.entries(input.config.agents?.entries ?? {});
+-  for (const file of resolveAgentDirOverrideDatabasePaths(input.env)) {
+-    queue(file);
+-  }
+-  const projected = (input.config.agents?.list ?? []).map((agent) => [agent.id, agent] as const);
+-  for (const [id, agent] of [...configured, ...projected]) {
+-    directories.push(id);
+-    if (agent.agentDir) {
+-      queue(path.join(resolveUserPath(agent.agentDir, input.env), "openclaw-agent.sqlite"), {
+-        role: "agent",
+-        agentId: id,
+-      });
+-    }
+-  }
+-  for (const id of new Set(["main", ...directories])) {
+-    queue(path.resolve(input.stateDir, "agents", id, "agent", "openclaw-agent.sqlite"), {
+-      role: "agent",
+-      agentId: id,
+-    });
+-  }
+-  return new Map(
+-    [...files.entries()].toSorted(([, a], [, b]) =>
+-      a.spellings[0] < b.spellings[0] ? -1 : a.spellings[0] > b.spellings[0] ? 1 : 0,
+-    ),
+-  );
+-}
+-
+ /** Read registrations and plugin ownership from one shared generation before budgeting. */
+ export async function readUpdateCandidateStateInventoryInProcess(
+   input: StateInput & {
+@@ -165,6 +109,10 @@ export async function readUpdateCandidateStateInventoryInProcess(
+     onProgress?: (progress: UpdateStateInspectionProgress) => void;
+   },
+ ): Promise<z.infer<typeof UpdateCandidateSnapshotInventorySchema>> {
++  const nativeProjection = await validateNativeCodexProjection(
++    input.nativeCodexProjection,
++    input.targetStateDir,
++  );
+   await fs.mkdir(input.targetStateDir, { recursive: true, mode: 0o700 });
+   const planPath = path.join(input.targetStateDir, UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME);
+   await fs.writeFile(planPath, "", { mode: 0o600, flag: "wx" });
+@@ -196,11 +144,28 @@ export async function readUpdateCandidateStateInventoryInProcess(
+       onProgress,
+     });
+     const coldArchives = await import("./update-candidate-cold-archives.worker.js");
+-    await fs.writeFile(planPath, JSON.stringify(plugins));
++    await fs.writeFile(
++      planPath,
++      JSON.stringify({
++        ...plugins,
++        ...(nativeProjection ? { nativeCodexProjection: nativeProjection } : {}),
++      }),
++    );
+     const cold = await coldArchives.measureColdArchiveBytes(files, input.targetStateDir);
+     return {
+       databases: files,
+-      pluginBytes: plugins.bytes + cold.bytes,
++      pluginBytes:
++        plugins.bytes +
++        cold.bytes +
++        (nativeProjection?.roots.reduce(
++          (total, root) =>
++            total +
++            root.entries.reduce(
++              (bytes, entry) => bytes + (entry.kind === "file" ? entry.bytes : 0),
++              0,
++            ),
++          0,
++        ) ?? 0),
+       pluginPlan: UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME,
+       warnings: [...plugins.warnings, ...cold.warnings],
+     };
+@@ -528,9 +493,22 @@ export async function snapshotUpdateCandidateState(
+   const { AGENT_FTS_SCHEMAS } = await import("../state/openclaw-agent-fts-schema.js");
+   const { copyUpdateCandidatePlugins, UpdateCandidatePluginPlanSchema } =
+     await import("./update-candidate-plugins.js");
+-  const plugins = UpdateCandidatePluginPlanSchema.parse(
+-    JSON.parse(await fs.readFile(sourceInput.pluginPlanPath, "utf8")),
+-  );
++  const { nativeCodexProjection: admittedNative, ...plugins } =
++    UpdateCandidatePluginPlanSchema.extend({
++      nativeCodexProjection: NativeCodexProjectionSchema.optional(),
++    }).parse(JSON.parse(await fs.readFile(sourceInput.pluginPlanPath, "utf8")));
++  if (
++    JSON.stringify(admittedNative) !==
++    JSON.stringify(
++      sourceInput.nativeCodexProjection
++        ? NativeCodexProjectionSchema.parse(sourceInput.nativeCodexProjection)
++        : undefined,
++    )
++  ) {
++    throw new Error("Native projection invocation changed after snapshot inventory");
++  }
++  // Reject overlap before the existing OpenClaw/plugin snapshot writes too.
++  await validateNativeCodexProjection(admittedNative, sourceInput.targetStateDir);
+   const admittedDatabases = new Set(sourceInput.databaseInventory);
+   const sourceRoot = path.resolve(sourceInput.stateDir);
+   // Released parents omit both selectors. The physical database root cannot prove
+@@ -737,9 +715,12 @@ export async function snapshotUpdateCandidateState(
+     ...input,
+     onCodeLink: (fact) => pluginCodeLinks.push(fact),
+   });
++  input.onProgress?.({ phase: "stopped native Codex projection", path: sourceRoot });
++  const nativeCodexHomes = await copyNativeCodexProjection(input, admittedNative);
+   return {
+     versions,
+     pluginPaths,
++    ...(nativeCodexHomes ? { nativeCodexHomes } : {}),
+     pluginCodeLinks: await sealUpdateCandidatePluginCodeLinks(
+       input.pluginPlanPath,
+       pluginCodeLinks,

@@ -1,0 +1,181 @@
+diff --git a/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts b/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
+index e118576e0f78b8a5d9a959d98dd8cf1802457ee5..c8adb233e8b76e78df6b8ce28944af18f2280f45 100644
+--- a/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
++++ b/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
+@@ -127,15 +127,9 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+     },
+     continueAfterAttempt,
+     mergeToolMedia: pendingToolMedia.merge,
+-    applyDeliveryState: <T extends Parameters<typeof copyAttemptDeliveryState>[0]>(
+-      attempt: T,
+-    ): T =>
+-      delivered
+-        ? Object.assign(
+-            attempt,
+-            copyAttemptDeliveryState(normalizeEmbeddedRunAttemptResult(attempt), delivered),
+-          )
+-        : attempt,
++    get previousGenerationDelivery() {
++      return delivered;
++    },
+     withDeliveryCallbacks: (
+       params: RunEmbeddedAgentParamsWithSessionFile,
+     ): RunEmbeddedAgentParamsWithSessionFile => {
+diff --git a/src/agents/embedded-agent-runner/run-loop.ts b/src/agents/embedded-agent-runner/run-loop.ts
+index e6c91b869f0ac98d53ee0424690a299f74b95db1..6e3f287a921a39057a657bb1d066ec1c98901d00 100644
+--- a/src/agents/embedded-agent-runner/run-loop.ts
++++ b/src/agents/embedded-agent-runner/run-loop.ts
+@@ -206,7 +206,7 @@ export async function runPreparedEmbeddedLoop(
+     });
+     let authRetryPending = false;
+     let accumulatedReplayState = createEmbeddedRunReplayState();
+-    const attemptCarryover = createAttemptCarryover();
++    const attemptCarryover = createAttemptCarryover(refresh.previousGenerationDelivery);
+     while (true) {
+       // Every retry keeps its exact admission; only transcript mutation requires a writer claim.
+       abortSignal?.throwIfAborted();
+@@ -319,9 +319,10 @@ export async function runPreparedEmbeddedLoop(
+               isTurnTainted: turnTaintState.isTainted,
+               allocateToolOutcomeOrdinal: terminalToolPresentation.allocateOrdinal,
+             },
+-            async (attempt, captureContext) => {
++            async (rawAttempt, captureContext) => {
++              // Settled-turn decisions can inspect prior sends before the backend returns this result.
++              const attempt = attemptCarryover.preview(rawAttempt);
+               const assistant = resolveCurrentAttemptAssistant(attempt);
+-              refresh.applyDeliveryState(attempt);
+               attempt.sourceReplyDeliveryState = resolveSourceReplyDelivery(
+                 attempt,
+                 params.replyOperation?.sourceReplyDelivered ? "delivered" : "missing",
+@@ -353,6 +354,7 @@ export async function runPreparedEmbeddedLoop(
+                   hasTerminalToolPresentation: Boolean(terminalToolPresentation.read()),
+                 },
+                 captureContext,
++                rawAttempt,
+               );
+             },
+           );
+@@ -382,7 +384,7 @@ export async function runPreparedEmbeddedLoop(
+         if (dispatchedAttempt.rawAttempt.hasSuccessfulModelResponse) {
+           recordRunModelProgress(runRetryBudget);
+         }
+-        const rawAttempt = refresh.applyDeliveryState(dispatchedAttempt.rawAttempt);
++        const rawAttempt = dispatchedAttempt.rawAttempt;
+         attemptCarryover.apply(rawAttempt);
+         // Attempt subscriptions reset on retry; the reply owner retains final source
+         // delivery and clears it when a newly admitted steered input needs an answer.
+diff --git a/src/agents/embedded-agent-runner/run.compaction-delivery.integration.test.ts b/src/agents/embedded-agent-runner/run.compaction-delivery.integration.test.ts
+index edf5f11f3da99d95d769918f47af76751dc1c9b2..5078fe27def1bbc40f01b7cbea7db7c513ab2718 100644
+--- a/src/agents/embedded-agent-runner/run.compaction-delivery.integration.test.ts
++++ b/src/agents/embedded-agent-runner/run.compaction-delivery.integration.test.ts
+@@ -96,7 +96,8 @@ async function yieldedChild(parentRunId: string): Promise<Partial<EmbeddedRunAtt
+ beforeAll(async () => {
+   runEmbeddedAgent = await loadSharedRunIntegrationHarness();
+   ({ createReplyOperation } = await import("../../sessions/session-controller.js"));
+-  ({ shouldContinueInteractiveAcceptedSessionSpawns } = await import("./run/attempt-terminal-evidence.js"));
++  ({ shouldContinueInteractiveAcceptedSessionSpawns } =
++    await import("./run/attempt-terminal-evidence.js"));
+   ({ buildWaitingStatusPayload } = await import("../../auto-reply/reply/waiting-status.js"));
+ });
+ 
+@@ -129,11 +130,15 @@ afterEach(async () => {
+ afterAll(cleanupSharedRunIntegrationSessions);
+ 
+ describe("committed progress across compaction recovery", () => {
+-  it.each([false, true])(
+-    "keeps one progress card and an owed child final across two attempts (plugin refresh: %s)",
+-    async (refreshFirst) => {
++  it.each([
++    { refreshFirst: false, sameText: false },
++    { refreshFirst: true, sameText: false },
++    { refreshFirst: true, sameText: true },
++  ])(
++    "preserves each progress send and the owed child final (refresh=$refreshFirst, repeated text=$sameText)",
++    async ({ refreshFirst, sameText }) => {
+       const firstText = "I am checking the requested source.";
+-      const secondText = "The source check is underway.";
++      const secondText = sameText ? firstText : "The source check is underway.";
+       if (refreshFirst) {
+         mockedRunEmbeddedAttempt.mockImplementationOnce(async (params) => {
+           params.registerPluginRuntimeRefreshConsumer?.(() => true);
+@@ -272,6 +277,17 @@ describe("committed progress across compaction recovery", () => {
+     },
+   );
+ 
++  it("previews settled sends without recording them twice when the backend returns its result", () => {
++    const carryover = createAttemptCarryover();
++    carryover.apply(session.makeAttemptResult(progress("Earlier")));
++    const attempt = session.makeAttemptResult(progress("Current"));
++    const preview = carryover.preview(attempt);
++    expect(preview.messagingToolSentTexts).toEqual(["Earlier", "Current"]);
++    expect(attempt.messagingToolSentTexts).toEqual(["Current"]);
++    carryover.apply(attempt);
++    expect(attempt.messagingToolSentTexts).toEqual(["Earlier", "Current"]);
++  });
++
+   it("retains a completed final when later progress fills the bounded delivery history", () => {
+     const carryover = createAttemptCarryover();
+     carryover.apply(session.makeAttemptResult({ sourceReplyDeliveryState: "delivered" }));
+diff --git a/src/agents/embedded-agent-runner/run/attempt-result.ts b/src/agents/embedded-agent-runner/run/attempt-result.ts
+index 3f46a50ab21628af0f10eda4ee83c041cae05c14..4d7234d34724a75f7d87675a82756cc9186751dc 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-result.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-result.ts
+@@ -44,10 +44,14 @@ import type { EmbeddedRunAttemptResult } from "./types.js";
+ type EmbeddedAttemptSubscription = ReturnType<typeof subscribeEmbeddedAgentSession>;
+ 
+ /** Keeps attempt-owned state available while retry attempts replace their result object. */
+-export function createAttemptCarryover() {
+-  let deliveryState: AttemptDeliveryState | undefined;
++export function createAttemptCarryover(previousGeneration?: AttemptDeliveryState) {
++  let deliveryState = previousGeneration;
+   let modelAttempt: AgentRuntimeModelAttempt | undefined;
+   return {
++    preview(attempt: EmbeddedRunAttemptResult) {
++      const copy = normalizeEmbeddedRunAttemptResult(attempt);
++      return Object.assign(copy, copyAttemptDeliveryState(copy, deliveryState));
++    },
+     apply(attempt: EmbeddedRunAttemptResult): void {
+       modelAttempt = attempt.modelAttempt;
+       deliveryState = copyAttemptDeliveryState(
+diff --git a/src/agents/embedded-agent-runner/run/settled-turn-finalization.test.ts b/src/agents/embedded-agent-runner/run/settled-turn-finalization.test.ts
+index e4c30bacde4aea4a0ecc0645de8fe31a21772e6b..c02942242fb4f42f51ebd8698cfb9516e0b2aa58 100644
+--- a/src/agents/embedded-agent-runner/run/settled-turn-finalization.test.ts
++++ b/src/agents/embedded-agent-runner/run/settled-turn-finalization.test.ts
+@@ -154,11 +154,19 @@ describe("prepareTerminalWithSettledTurnFinalization", () => {
+           assistantTranscriptOwned: true,
+         }),
+       );
++      const preview = { ...attempt };
+       await requestSettledTurnFinalizationContext(
+-        { ...input.terminalBase, ...input.initial, lastRunPromptUsage: input.lastRunPromptUsage },
++        {
++          ...input.terminalBase,
++          ...input.initial,
++          attempt: preview,
++          lastRunPromptUsage: input.lastRunPromptUsage,
++        },
+         input.finalization,
+         capture,
++        attempt,
+       );
++      expect(preview.settledTurnFinalizationContext).toEqual({ source: "unavailable" });
+       const result = await finalize(input);
+       const missing = delivery === "missing";
+       expect(capture).toHaveBeenCalledTimes(missing ? 1 : 0);
+diff --git a/src/agents/embedded-agent-runner/run/settled-turn-finalization.ts b/src/agents/embedded-agent-runner/run/settled-turn-finalization.ts
+index 93c8757e31440aab27256e4d2e94732601c90601..af72f31faf42f8cbfb51830c02af96a194604d3a 100644
+--- a/src/agents/embedded-agent-runner/run/settled-turn-finalization.ts
++++ b/src/agents/embedded-agent-runner/run/settled-turn-finalization.ts
+@@ -153,10 +153,11 @@ export async function requestSettledTurnFinalizationContext(
+   captureContext: () => Promise<
+     EmbeddedRunAttemptWithReceiptEvidence["settledTurnFinalizationContext"]
+   >,
++  captureTarget = input.attempt,
+ ): Promise<void> {
+   const { prompt } = await prepareSettledTurnFinalization(input, options);
+   if (prompt) {
+-    input.attempt.settledTurnFinalizationContext = await captureContext();
++    captureTarget.settledTurnFinalizationContext = await captureContext();
+   }
+ }
+ 

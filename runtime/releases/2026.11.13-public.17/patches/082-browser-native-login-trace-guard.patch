@@ -1,0 +1,95 @@
+diff --git a/extensions/browser/src/browser/pw-session-contracts.ts b/extensions/browser/src/browser/pw-session-contracts.ts
+index bb47870213e3b46b607d08a2336fca0511bfc610..528780363ef6ebb041f388c8bc9a6729a8db941d 100644
+--- a/extensions/browser/src/browser/pw-session-contracts.ts
++++ b/extensions/browser/src/browser/pw-session-contracts.ts
+@@ -131,6 +131,7 @@ export type RoleRefsCacheEntry = {
+ 
+ export type ContextState = {
+   traceActive: boolean;
++  traceStartPending?: Promise<void>;
+ };
+ 
+ export const pageStates = new WeakMap<Page, PageState>();
+diff --git a/extensions/browser/src/browser/pw-tools-core.trace.test.ts b/extensions/browser/src/browser/pw-tools-core.trace.test.ts
+index 153e0f2404f4f478dbf22331a4ef2df890aa927f..4636029ea1424f3fd62d3c948244ceec400a96f2 100644
+--- a/extensions/browser/src/browser/pw-tools-core.trace.test.ts
++++ b/extensions/browser/src/browser/pw-tools-core.trace.test.ts
+@@ -76,3 +76,23 @@ it("preserves trace state when Playwright stop itself rejects", async () => {
+   await expect(stopTrace("stop-failure.zip")).rejects.toBe(stopError);
+   expectStopped(true);
+ });
++
++it("refuses native tracing while a sibling tab contains an ordinary password form", async () => {
++  const start = vi.fn();
++  const form = { locator: vi.fn(() => ({ count: async () => 1 })) };
++  const page = {
++    frames: () => [],
++    context: () => ({
++      pages: () => [{ frames: () => [form] }],
++      tracing: { start, stop: traceTestState.stop },
++    }),
++  };
++  sessionMocks.getPageForTargetId.mockResolvedValueOnce(page);
++  traceTestState.traceState.traceActive = false;
++
++  const { traceStartViaPlaywright } = await import("./pw-tools-core.trace.js");
++  await expect(traceStartViaPlaywright(target)).rejects.toThrow("sign-in form");
++  expect(form.locator).toHaveBeenCalledWith('input[type="password" i]');
++  expect(start).not.toHaveBeenCalled();
++  expect(traceTestState.traceState.traceActive).toBe(false);
++});
+diff --git a/extensions/browser/src/browser/pw-tools-core.trace.ts b/extensions/browser/src/browser/pw-tools-core.trace.ts
+index fc43f0a332d1ca86ab5f82f018b8cf32ca2c90fe..5615476d1cb13b5434db15cc8b10b099bd413cb8 100644
+--- a/extensions/browser/src/browser/pw-tools-core.trace.ts
++++ b/extensions/browser/src/browser/pw-tools-core.trace.ts
+@@ -15,12 +15,37 @@ export async function traceStartViaPlaywright(opts: {
+   if (ctxState.traceActive) {
+     throw new Error("Trace already running. Stop the current trace before starting a new one.");
+   }
+-  await context.tracing.start({
+-    screenshots: opts.screenshots ?? true,
+-    snapshots: opts.snapshots ?? true,
+-    sources: opts.sources ?? false,
+-  });
++  // Trace captures every page in this context. Reserve the shared context before
++  // inspecting even a sibling frame, so another caller cannot begin collection.
+   ctxState.traceActive = true;
++  const pending = (async () => {
++    try {
++      for (const currentPage of new Set([page, ...context.pages()])) {
++        for (const frame of currentPage.frames()) {
++          if (await frame.locator('input[type="password" i]').count()) {
++            throw new Error("Close the sign-in form before starting a browser trace.");
++          }
++        }
++      }
++    } catch (error) {
++      ctxState.traceActive = false;
++      throw error;
++    }
++    await context.tracing.start({
++      screenshots: opts.screenshots ?? true,
++      snapshots: opts.snapshots ?? true,
++      sources: opts.sources ?? false,
++    });
++  })();
++  ctxState.traceStartPending = pending;
++  try {
++    await pending;
++  } finally {
++    if (ctxState.traceStartPending === pending) {
++      delete ctxState.traceStartPending;
++    }
++    // A rejected native start can leave collection armed. Only a completed stop releases it.
++  }
+ }
+ 
+ export async function traceStopViaPlaywright(opts: {
+@@ -31,6 +56,7 @@ export async function traceStopViaPlaywright(opts: {
+   const page = await getPageForTargetId(opts);
+   const context = page.context();
+   const ctxState = ensureContextState(context);
++  await ctxState.traceStartPending?.catch(() => undefined);
+   if (!ctxState.traceActive) {
+     throw new Error("No active trace. Start a trace before stopping it.");
+   }

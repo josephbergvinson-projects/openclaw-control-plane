@@ -1,0 +1,1006 @@
+diff --git a/src/agents/agent-tools.assembly.ts b/src/agents/agent-tools.assembly.ts
+index 28c7fe898428ac97720e780b2fe9cac09009f6e9..83dc887391339c767608d7560049a5f7403c1ef4 100644
+--- a/src/agents/agent-tools.assembly.ts
++++ b/src/agents/agent-tools.assembly.ts
+@@ -247,7 +247,6 @@ export function* assembleOpenClawCodingTools(
+             skillsSnapshot: options?.skillsSnapshot,
+             skillReadResources,
+             skillInstructionPaths: options?.skillUsagePaths?.map((entry) => entry.readPath),
+-            skillInstructionDeliveryCache: options?.skillInstructionDeliveryCache,
+             memoryWriteProvenance,
+             execDefaults: {
+               ...options?.exec,
+diff --git a/src/agents/agent-tools.create-openclaw-coding-tools.test.ts b/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
+index d1a1b61f4c0c02ac763e82367d6e71e290bce34d..56a163911cc155e04a1ddad9cbb706d7fe08a34c 100644
+--- a/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
++++ b/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
+@@ -84,7 +84,6 @@ function skillReadTool(execute: Parameters<typeof wrapReadToolWithSkillContent>[
+       execute,
+     },
+     [{ filePath: skillLocator }],
+-    { instructionDeliveryCache: new Map<string, Promise<boolean>>() },
+   );
+ }
+ 
+@@ -1093,26 +1092,14 @@ describe("createOpenClawCodingTools read behavior", () => {
+     }
+   });
+ 
+-  it("deduplicates sequential and concurrent successful skill reads within one attempt", async () => {
+-    const locator = skillLocator;
+-    let releaseRead = (): void => undefined;
+-    const pendingRead = new Promise<AgentToolResult<ReadToolDetails>>((resolve) => {
+-      releaseRead = () => resolve(fullSkillResult);
+-    });
+-    const execute = vi.fn(() => pendingRead);
++  it("returns the requested instructions to each caller even when an earlier read was discarded", async () => {
++    const execute = vi.fn(async () => fullSkillResult);
+     const tool = skillReadTool(execute);
++    const read = (id: string) => tool.execute(id, { path: skillLocator });
+ 
+-    const first = tool.execute("first-skill-read", { path: locator });
+-    const concurrent = tool.execute("concurrent-skill-read", { path: locator });
+-    expect(execute).toHaveBeenCalledTimes(1);
+-    releaseRead();
+-
+-    expect(extractToolText(await first)).toBe("# Pond\ncomplete instructions");
+-    expect(extractToolText(await concurrent)).toContain("already served whole");
+-    expect(
+-      extractToolText(await tool.execute("sequential-skill-read", { path: locator })),
+-    ).toContain("already served whole");
+-    expect(execute).toHaveBeenCalledTimes(1);
++    const concurrent = await Promise.all([read("first"), read("second")]);
++    expect(concurrent.map(extractToolText)).toEqual([skillContent, skillContent]);
++    expect(extractToolText(await read("retry-after-trim"))).toBe(skillContent);
+   });
+ 
+   it("retries skill reads after failures, oversized pages, and optional misses", async () => {
+diff --git a/src/agents/agent-tools.options.ts b/src/agents/agent-tools.options.ts
+index 894e88d7503e1e1c67c71e3a1bfc9facf6392f75..d8714dc536d2c80d200ccfa1e71edffe16cdadc4 100644
+--- a/src/agents/agent-tools.options.ts
++++ b/src/agents/agent-tools.options.ts
+@@ -7,7 +7,6 @@ import type { InputProvenance } from "../sessions/input-provenance.js";
+ import type { SkillSnapshot, SkillUsagePath } from "../skills/types.js";
+ import type { OperationalRunInstanceRef } from "./admitted-run-context.js";
+ import type { MemoryFlushToolRunContext } from "./agent-tools.memory-flush.types.js";
+-import type { SkillInstructionDeliveryCache } from "./agent-tools.read.js";
+ import type { ExecToolDefaults } from "./bash-tools.exec-types.js";
+ import type { ProcessToolDefaults } from "./bash-tools.process.js";
+ import type {
+@@ -100,7 +99,6 @@ export type OpenClawCodingToolsOptions = {
+   /** Mutable proof that the cron cap reached the final executable surface. */
+   cronCreatorToolAllowlistCaptureRef?: CronToolsAllowCaptureRef;
+   /** Attempt-local full skill reads that remain visible in the model context. */
+-  skillInstructionDeliveryCache?: SkillInstructionDeliveryCache;
+   /** Keep the message tool available even when the selected profile omits it. */
+   forceMessageTool?: boolean;
+   /** If false, build plugin tools only while preserving the shared policy pipeline. */
+diff --git a/src/agents/agent-tools.read.ts b/src/agents/agent-tools.read.ts
+index 2e16fb63d9b879d93cb3cc3d4c4ac17e44452e8a..b66a67df129ffdd460c6360d2af4dadcbf146bcc 100644
+--- a/src/agents/agent-tools.read.ts
++++ b/src/agents/agent-tools.read.ts
+@@ -64,10 +64,7 @@ import {
+ } from "./sessions/tools/read-page.js";
+ import type { ReadToolContinuation } from "./sessions/tools/tool-contracts.js";
+ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "./sessions/tools/truncate.js";
+-import {
+-  createAlreadyDeliveredSkillResult,
+-  rememberSkillInstructionDelivery,
+-} from "./skill-instruction-result.js";
++import { rememberSkillInstructionDelivery } from "./skill-instruction-result.js";
+ import { sanitizeToolResultImages } from "./tool-images.js";
+ import {
+   resolveToolResultBudget,
+@@ -101,8 +98,6 @@ type SkillReadContent = {
+   readContent?: string;
+ };
+ 
+-export type SkillInstructionDeliveryCache = Map<string, Promise<boolean>>;
+-
+ /** Erase a schema-specific session tool only after its input passes that owned schema. */
+ function eraseSessionFileTool<TParameters extends TSchema, TDetails>(
+   tool: AgentTool<TParameters, TDetails>,
+@@ -761,7 +756,6 @@ export function wrapReadToolWithSkillContent(
+     cwd?: string;
+     containerWorkdir?: string;
+     instructionPaths?: readonly string[];
+-    instructionDeliveryCache?: SkillInstructionDeliveryCache;
+   },
+ ): AnyAgentTool<ReadToolDetails> {
+   const cwd = options?.cwd ?? process.cwd();
+@@ -791,7 +785,6 @@ export function wrapReadToolWithSkillContent(
+   if (instructionContent.size === 0) {
+     return tool;
+   }
+-  const instructionDeliveryCache = options?.instructionDeliveryCache;
+   const readContent = (filePath: string): string => {
+     const content = instructionContent.get(filePath);
+     if (content === undefined) {
+@@ -813,36 +806,6 @@ export function wrapReadToolWithSkillContent(
+       if (!normalizedPath || !instructionPath || !instructionContent.has(instructionPath)) {
+         return tool.execute(toolCallId, args, signal, onUpdate);
+       }
+-      for (;;) {
+-        const priorDelivery = instructionDeliveryCache?.get(instructionPath);
+-        if (!priorDelivery) {
+-          break;
+-        }
+-        const delivered = await priorDelivery;
+-        if (instructionDeliveryCache?.get(instructionPath) !== priorDelivery) {
+-          continue;
+-        }
+-        if (delivered) {
+-          return createAlreadyDeliveredSkillResult(priorDelivery);
+-        }
+-        instructionDeliveryCache?.delete(instructionPath);
+-      }
+-      let settleDelivery = (_delivered: boolean): void => undefined;
+-      let delivery: Promise<boolean> | undefined;
+-      if (instructionDeliveryCache) {
+-        delivery = new Promise<boolean>((resolve) => {
+-          settleDelivery = resolve;
+-        });
+-        // The resolved promise covers sequential and concurrent reads without
+-        // changing prior transcript bytes. The compaction owner clears it.
+-        instructionDeliveryCache.set(instructionPath, delivery);
+-      }
+-      const resetDelivery = () => {
+-        settleDelivery(false);
+-        if (delivery && instructionDeliveryCache?.get(instructionPath) === delivery) {
+-          instructionDeliveryCache.delete(instructionPath);
+-        }
+-      };
+       const instructionTool =
+         typeof instructionContent.get(instructionPath) === "string"
+           ? (virtualRead ??= createOpenClawReadTool(
+@@ -864,28 +827,15 @@ export function wrapReadToolWithSkillContent(
+       // ones page through the normal read continuation, whose notice fits the budget.
+       const readArgs: Record<string, unknown> = { ...record, path: normalizedPath };
+       const { offset, limit, cursor, ...instructionArgs } = readArgs;
+-      try {
+-        const result = await instructionTool.execute(toolCallId, instructionArgs, signal, onUpdate);
+-        const details = result.details;
+-        const detailsKind = details.kind;
+-        if (detailsKind === "truncated") {
+-          resetDelivery();
+-          const windowed = offset !== undefined || limit !== undefined || cursor !== undefined;
+-          return windowed ? await instructionTool.execute(toolCallId, readArgs, signal) : result;
+-        }
+-        if (detailsKind !== "text") {
+-          resetDelivery();
+-          return result;
+-        }
+-        if (!signal?.aborted) {
+-          rememberSkillInstructionDelivery(result, details.content, delivery);
+-        }
+-        settleDelivery(true);
+-        return result;
+-      } catch (error) {
+-        resetDelivery();
+-        throw error;
++      const result = await instructionTool.execute(toolCallId, instructionArgs, signal, onUpdate);
++      if (result.details.kind === "truncated") {
++        const windowed = offset !== undefined || limit !== undefined || cursor !== undefined;
++        return windowed ? await instructionTool.execute(toolCallId, readArgs, signal) : result;
++      }
++      if (result.details.kind === "text" && !signal?.aborted) {
++        rememberSkillInstructionDelivery(result, result.details.content);
+       }
++      return result;
+     },
+   };
+ }
+diff --git a/src/agents/code-mode-bridge.ts b/src/agents/code-mode-bridge.ts
+index 7b03cb038073da8fb3b73ef9bb69a454e0163196..9dbcf8aa3b74d06e4535a9dfb0bb8ecbac8f0b2b 100644
+--- a/src/agents/code-mode-bridge.ts
++++ b/src/agents/code-mode-bridge.ts
+@@ -518,7 +518,8 @@ export async function runBridgeRequest(params: {
+           );
+         }
+         if (params.request.method === "skillsRead") {
+-          const { name, location, locationNote, relativePath, content } = result.details;
++          const { name, location, locationNote, relativePath, content, catalogRevision } =
++            result.details;
+           if (
+             typeof name !== "string" ||
+             typeof location !== "string" ||
+@@ -528,7 +529,16 @@ export async function runBridgeRequest(params: {
+           ) {
+             throw new ToolInputError("Installed skill instructions are unavailable.");
+           }
+-          value = formatSkillInstructions({ name, location, locationNote, relativePath, content });
++          value = formatSkillInstructions({
++            name,
++            location,
++            locationNote,
++            relativePath,
++            content,
++            ...(typeof catalogRevision === "string" && /^[a-f0-9]{24}$/u.test(catalogRevision)
++              ? { catalogRevision }
++              : {}),
++          });
+         } else {
+           value = result.details;
+         }
+diff --git a/src/agents/core-coding-tools.ts b/src/agents/core-coding-tools.ts
+index 9000dc89d96de31f40958dd28398625f7d7a858d..3a032298a11873ecebeedb1fd3eccd3762fb14f1 100644
+--- a/src/agents/core-coding-tools.ts
++++ b/src/agents/core-coding-tools.ts
+@@ -20,7 +20,6 @@ import {
+   createSandboxedReadTool,
+   createSandboxedWriteTool,
+   resolveAdaptiveReadMaxBytes,
+-  type SkillInstructionDeliveryCache,
+   wrapReadToolWithSkillContent,
+   wrapToolWorkspaceRootGuardWithOptions,
+   wrapSandboxFileToolPath,
+@@ -187,7 +186,6 @@ type CoreCodingToolsOptions = {
+   skillsSnapshot?: SkillSnapshot;
+   skillReadResources?: SkillSnapshot["resolvedSkills"];
+   skillInstructionPaths?: readonly string[];
+-  skillInstructionDeliveryCache?: SkillInstructionDeliveryCache;
+   modelContextWindowTokens?: number;
+   imageSanitization?: ImageSanitizationLimits;
+   modelHasVision?: boolean;
+@@ -373,7 +371,6 @@ export function createCoreCodingTools(options: CoreCodingToolsOptions): AnyAgent
+             cwd: options.codingRoot,
+             containerWorkdir: sandbox?.containerWorkdir,
+             instructionPaths: options.skillInstructionPaths,
+-            instructionDeliveryCache: options.skillInstructionDeliveryCache,
+           },
+         ),
+         "bounded-read",
+diff --git a/src/agents/embedded-agent-runner/prepared-compaction-runtime.ts b/src/agents/embedded-agent-runner/prepared-compaction-runtime.ts
+index 491e34a9570ff19fbabaf98429745077fd458407..f15d2ef4e5db2d8f33ca122744d483fb1602fa9f 100644
+--- a/src/agents/embedded-agent-runner/prepared-compaction-runtime.ts
++++ b/src/agents/embedded-agent-runner/prepared-compaction-runtime.ts
+@@ -291,7 +291,6 @@ export async function buildPreparedCompactionRuntime(
+         (await ensureAuthProfileStoreWithoutExternalProfilesAsync(agentDir)))
+       : undefined;
+     params.abortSignal?.throwIfAborted();
+-    const skillInstructionDeliveryCache = new Map<string, Promise<boolean>>();
+     const toolsRaw = toolsEnabled
+       ? await createOpenClawCodingToolsInternalAsync(
+           {
+@@ -315,7 +314,6 @@ export async function buildPreparedCompactionRuntime(
+             modelHasVision: effectiveModel.input?.includes("image") ?? false,
+             modelCompat: extractModelCompat(effectiveModel),
+             skillUsagePaths,
+-            skillInstructionDeliveryCache,
+             conversationCapabilityProfile: runtimeCapabilityProfile,
+             preparedModelRuntime: params.preparedModelRuntime,
+             modelAuthMode: await resolveModelAuthModeAsync(
+diff --git a/src/agents/embedded-agent-runner/run/attempt-execution-phase.test-support.ts b/src/agents/embedded-agent-runner/run/attempt-execution-phase.test-support.ts
+index 9de44d7ccb15153e3375b0cd6bd388d399d45725..db1b5f32ff59889a34a1b41d44c857bf46721d31 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-execution-phase.test-support.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-execution-phase.test-support.ts
+@@ -105,7 +105,6 @@ export async function createFixture(
+     terminal: { kind: "ok" as const },
+     trajectoryEndRecorded: false,
+   };
+-  const skillInstructionDeliveryCache = new Map([["skill", Promise.resolve(true)]]);
+   const sessionRuntime = {
+     agentSession: {
+       activeSession,
+@@ -158,7 +157,6 @@ export async function createFixture(
+       systemPrompt: { runtimeChannel: "telegram" },
+       toolBase: {
+         bindRunAbortDeadline: vi.fn(),
+-        skillInstructionDeliveryCache,
+         nestedToolActivityState: createAttemptNestedToolActivityState(),
+       },
+       toolCatalog: {
+@@ -255,7 +253,6 @@ export async function createFixture(
+     runAbort,
+     sessionManager,
+     setContextReplacementHook,
+-    skillInstructionDeliveryCache,
+     setToolSearchCatalogExecutor,
+     state,
+     streamResult,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-execution-phase.test.ts b/src/agents/embedded-agent-runner/run/attempt-execution-phase.test.ts
+index 65f8262e38ee967c51db3c464f83e449d601948b..6bbdd0eb3d5c5f23c89b66f66c3e3a0d57e637ed 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-execution-phase.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-execution-phase.test.ts
+@@ -442,7 +442,6 @@ describe("runEmbeddedAttemptExecutionPhase", () => {
+           ends.push(event);
+           if (event.outcome.status === "completed") {
+             expect(events).toHaveLength(1);
+-            expect(fixture.skillInstructionDeliveryCache.size).toBe(0);
+           }
+         }
+       });
+@@ -525,7 +524,6 @@ describe("runEmbeddedAttemptExecutionPhase", () => {
+           },
+         ]);
+         expect(events).toHaveLength(owner === "active" ? 1 : 0);
+-        expect(fixture.skillInstructionDeliveryCache.size).toBe(owner === "active" ? 0 : 1);
+         if (owner !== "active") {
+           expect(sessionManager.getEntries()).toEqual(entriesBefore);
+           expect(session.messages).toEqual(messagesBefore);
+@@ -540,13 +538,12 @@ describe("runEmbeddedAttemptExecutionPhase", () => {
+     },
+   );
+ 
+-  it("publishes the replacement fact and invalidates the skill cache before attempt cleanup throws", async () => {
++  it("publishes the replacement fact before attempt cleanup throws", async () => {
+     const fixture = await createFixture({ exerciseTerminalMerges: false });
+     const events: EmbeddedContextAccountingEvent[] = [];
+     fixture.input.attempt.onContextAccountingEvent = (event) => events.push(event);
+     const cleanupError = new Error("attempt cleanup failed after compaction committed");
+     let eventsBeforeCleanup: EmbeddedContextAccountingEvent[] | undefined;
+-    let cacheSizeBeforeCleanup: number | undefined;
+     mocks.runSettledPhase.mockImplementationOnce(async () => {
+       const replacementHook = fixture.setContextReplacementHook.mock.calls[0]?.[0];
+       if (typeof replacementHook !== "function") {
+@@ -554,14 +551,12 @@ describe("runEmbeddedAttemptExecutionPhase", () => {
+       }
+       replacementHook(40, 120);
+       eventsBeforeCleanup = [...events];
+-      cacheSizeBeforeCleanup = fixture.skillInstructionDeliveryCache.size;
+       throw cleanupError;
+     });
+ 
+     await expect(runEmbeddedAttemptExecutionPhase(fixture.input)).rejects.toBe(cleanupError);
+ 
+     expect(eventsBeforeCleanup).toEqual([{ kind: "compaction", tokensAfter: 40 }]);
+-    expect(cacheSizeBeforeCleanup).toBe(0);
+   });
+ 
+   it("does not start a prompt after external cancellation", async () => {
+diff --git a/src/agents/embedded-agent-runner/run/attempt-execution-phase.ts b/src/agents/embedded-agent-runner/run/attempt-execution-phase.ts
+index 8a197d6ef157c62ad96f987652ac92ccdba1cb1e..72979ed0b9cf1cbf48e97ae9dbe92968858506e7 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-execution-phase.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-execution-phase.ts
+@@ -52,7 +52,6 @@ export async function runEmbeddedAttemptExecutionPhase(
+   }
+   activeSession[agentSessionSetContextReplacementHook]((tokensAfter) => {
+     declarePromptHistoryRewrite({ ...attempt, reason: "compaction" });
+-    toolBase.skillInstructionDeliveryCache.clear();
+     attempt.onContextAccountingEvent?.({ kind: "compaction", tokensAfter });
+   }, assertActive);
+   let repairedRejectedProviderReplay = false;
+diff --git a/src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts
+index f53f8be989c914340f1df097c759b33ae1333222..53d9a37c3ae6563fc83408d5ca1ac7a25971d508 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts
+@@ -97,6 +97,7 @@ export async function prepareEmbeddedAttemptSystemPrompt(params: {
+   isRawModelRun: boolean;
+   modelToolsEnabled: boolean;
+   skillsPrompt: string;
++  skillCatalogRevision?: string;
+   codeModeActive?: boolean;
+   getUsageRanking?: () => ToolUsageRankingSnapshot | undefined;
+   webSearchUnconfigured?: () => boolean;
+@@ -440,6 +441,7 @@ export async function prepareEmbeddedAttemptSystemPrompt(params: {
+       reasoningTagHint,
+       // Finite caps can still read skills; the renderer gates on the callable tools.
+       skillsPrompt: params.skillsPrompt,
++      skillCatalogRevision: params.skillCatalogRevision,
+       codeModeActive: params.codeModeActive,
+       webSearchUnconfigured: params.webSearchUnconfigured?.(),
+       docsPath: openClawReferences.docsPath ?? undefined,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
+index 208d28748cf35803352e813261aeded99555c61e..6d7c1434fff3822357fe3c1d6c25c4b1d87e35ac 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
+@@ -188,7 +188,6 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+   // Compaction summaries omit screenshot image blocks. Frames are bound to this
+   // generation so retained tool-result text cannot authorize stale coordinates.
+   const computerContextEpoch: ComputerContextEpoch = { value: 0 };
+-  const skillInstructionDeliveryCache = new Map<string, Promise<boolean>>();
+   const toolSearchCatalogRef = toolSurfaceRuntime.toolSearchCatalogRef;
+   const nestedToolActivityState = createAttemptNestedToolActivityState();
+   const codeModeSkills = toolPolicyRestrictsTools({ allow: attempt.toolsAllow })
+@@ -379,7 +378,6 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+         toolSearchCatalogExecutor: params.toolSearchCatalogExecutor,
+         toolConstructionPlan: toolConstructionPlan.codingToolConstructionPlan,
+         computerContextEpoch,
+-        skillInstructionDeliveryCache,
+         registerRunCleanup: (cleanup) => generationCleanups.push(cleanup),
+         inboundEventKind: attempt.currentInboundEventKind,
+         inputProvenance: attempt.inputProvenance,
+@@ -519,7 +517,6 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+       codeModeControlsEnabledForRun,
+       codeModeSkills,
+       computerContextEpoch,
+-      skillInstructionDeliveryCache,
+       cronCreatorToolAllowlist,
+       cronCreatorToolAllowlistCaptureRef,
+       effectiveToolsAllow,
+diff --git a/src/agents/embedded-agent-runner/run/attempt.tool-search-run-plan.test.ts b/src/agents/embedded-agent-runner/run/attempt.tool-search-run-plan.test.ts
+index 493361c6560f04dd2491a5f6404f65696453cfbf..cb20b6abb5629fb2e180b8ad649d70e12a661c25 100644
+--- a/src/agents/embedded-agent-runner/run/attempt.tool-search-run-plan.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt.tool-search-run-plan.test.ts
+@@ -119,7 +119,6 @@ async function plan(
+       codeModeControlsEnabledForRun: surface.codeModeControlsEnabled,
+       codeModeSkills: [],
+       computerContextEpoch: { value: 0 },
+-      skillInstructionDeliveryCache: new Map<string, Promise<boolean>>(),
+       cronCreatorToolAllowlist: [],
+       cronCreatorToolAllowlistCaptureRef: {},
+       effectiveToolsAllow: options.effectiveToolsAllow,
+diff --git a/src/agents/embedded-agent-runner/run/attempt.ts b/src/agents/embedded-agent-runner/run/attempt.ts
+index e02ed6cb880716b84cfe16e6a8f4f56293fc3a73..75670dc6da625395c856fefb5bf0126206edc0da 100644
+--- a/src/agents/embedded-agent-runner/run/attempt.ts
++++ b/src/agents/embedded-agent-runner/run/attempt.ts
+@@ -27,6 +27,7 @@ import {
+ import { resolveAgentDir } from "../../agent-scope.js";
+ import { captureAgentPluginRuntimeRefresh } from "../../plugin-runtime-refresh.js";
+ import { recordAgentCleanupFailure, runOwnedAgentCleanup } from "../../run-cleanup-timeout.js";
++import { getSkillCatalogRevision } from "../../skill-instruction-result.js";
+ import { withRuntimeToolSchemaQuarantine } from "../../tool-schema-quarantine.js";
+ import {
+   clearToolSearchCatalog,
+@@ -238,6 +239,7 @@ async function runEmbeddedAttemptOwned(
+       skillsPrompt,
+       skillsSnapshotForRun,
+     } = preparedSkills;
++    const skillCatalogRevision = getSkillCatalogRevision(installedSkills);
+     if (params.skillsSnapshot?.librarySelections?.length && sandbox?.enabled) {
+       const remapped = remapSkillReferencePaths(params.prompt, skillUsagePaths);
+       if (remapped !== params.prompt) {
+@@ -392,6 +394,7 @@ async function runEmbeddedAttemptOwned(
+           isRawModelRun,
+           modelToolsEnabled: toolsEnabled,
+           skillsPrompt,
++          skillCatalogRevision,
+           codeModeActive: codeModeControlsEnabledForRun,
+           webSearchUnconfigured: () => preparedToolBase.webSearchUnconfigured,
+           toolSearchCatalogRef,
+diff --git a/src/agents/embedded-agent-runner/skill-runtime.workspace.test.ts b/src/agents/embedded-agent-runner/skill-runtime.workspace.test.ts
+index 8c3143c09ffd3d40bfe533afb915a038503c3499..4a0d172b78ce35dab8aba9b07e2c854827d2c9b4 100644
+--- a/src/agents/embedded-agent-runner/skill-runtime.workspace.test.ts
++++ b/src/agents/embedded-agent-runner/skill-runtime.workspace.test.ts
+@@ -14,6 +14,7 @@ import { writeSkill } from "../../skills/test-support/e2e-test-helpers.js";
+ import type { SkillEntry } from "../../skills/types.js";
+ import { readCodeModeSkill } from "../code-mode-skills.js";
+ import { createCoreCodingTools } from "../core-coding-tools.js";
++import { getSkillCatalogRevision } from "../skill-instruction-result.js";
+ import { getTextContent } from "../test-helpers/agent-tools-fs-helpers.js";
+ import { createInstalledSkillTools } from "../tools/installed-skill-tools.js";
+ import { registerAgentWorkspaceAccess } from "../workspace-access.js";
+@@ -174,10 +175,15 @@ it("keeps Code Mode file ownership despite an unavailable same-name pin", async
+     expect((await search.execute("search", { query: "pinned" })).details).toMatchObject({
+       skills: [{ name: "pinned" }],
+     });
++    const revision = expectDefined(
++      getSkillCatalogRevision(prepared.installedSkills),
++      "admitted skill catalog revision",
++    );
+     expect(getTextContent(await read.execute("read", { name: "pinned" }))).toBe(
+       `Skill location: ${path.join(library, "skills/pinned/SKILL.md")}\n` +
+         "Resolve relative resource paths from the directory containing this SKILL.md.\n\n" +
+-        libraryBody,
++        libraryBody +
++        `\n\nSkill catalog revision: ${revision}`,
+     );
+     const skill = prepared.codeModeSkills.find((entry) => entry.name === "guide")!;
+     expect(await readCodeModeSkill(skill)).toBe(header + "current host body");
+diff --git a/src/agents/installed-skill-catalog.ts b/src/agents/installed-skill-catalog.ts
+index 62ce1eae3e2274bb7d9bc4d17ca0eaacbd0e4bfc..6d8135daccbde5ae5567c382cd5016a430431ab5 100644
+--- a/src/agents/installed-skill-catalog.ts
++++ b/src/agents/installed-skill-catalog.ts
+@@ -1,10 +1,14 @@
+ import { isUtf8 } from "node:buffer";
++import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
+ import { openLocalFileSafely, readLocalFileSafely } from "../infra/fs-safe.js";
+ import { LruCache } from "../infra/lru-cache.js";
+ import { readCodeModeSkill, type CodeModeSkill } from "./code-mode-skills.js";
+-import type { SkillInstructionResult } from "./skill-instruction-result.js";
++import {
++  getSkillCatalogRevision,
++  type SkillInstructionResult,
++} from "./skill-instruction-result.js";
+ import { getTextLexicalIndex, prepareTextLexicalDocument } from "./tool-search-index.js";
+ import { scoreLexical, tokenizeDocument } from "./tool-search-ranking.js";
+ import { ToolInputError } from "./tools/common.js";
+@@ -414,9 +418,17 @@ export async function readInstalledSkill(
+       `Skill ${JSON.stringify(name)} exceeds the ${MAX_SKILL_INSTRUCTION_BYTES}-byte instruction limit.`,
+     );
+   }
++  const catalogRevision =
++    relativePath === undefined &&
++    skill.instructionDelivery !== "forwarded" &&
++    skill.catalogRevision &&
++    (content === skill.source.readContent || sha256Hex(content) === skill.catalogRevision)
++      ? getSkillCatalogRevision(skills)
++      : undefined;
+   return {
+     name: skill.name,
+     location: skill.location,
++    ...(catalogRevision ? { catalogRevision } : {}),
+     ...(relativePath !== undefined ? { relativePath } : {}),
+     ...(skill.locationNote ? { locationNote: skill.locationNote } : {}),
+     content,
+diff --git a/src/agents/skill-instruction-result.ts b/src/agents/skill-instruction-result.ts
+index f19e242cf2b15a498c6d711a7f01f860af28ef8b..1f76b6a440b2da20214b2aba4642c3e03f2defb7 100644
+--- a/src/agents/skill-instruction-result.ts
++++ b/src/agents/skill-instruction-result.ts
+@@ -2,36 +2,12 @@ import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+ import { hasDiagnosticTracePropagationConsumer } from "../infra/diagnostic-trace-propagation.js";
+ 
+ // Private result metadata never changes model-facing content or serialized tool details.
+-// The delivery promise shares the same lifetime as the existing whole-read cache.
+ const deliveredFingerprints = new WeakMap<object, string>();
+ 
+-export function rememberSkillInstructionDelivery(
+-  result: object,
+-  content: string,
+-  delivery?: object,
+-): void {
+-  if (!hasDiagnosticTracePropagationConsumer()) {
+-    return;
++export function rememberSkillInstructionDelivery(result: object, content: string): void {
++  if (hasDiagnosticTracePropagationConsumer()) {
++    deliveredFingerprints.set(result, sha256Hex(content));
+   }
+-  const fingerprint = sha256Hex(content);
+-  deliveredFingerprints.set(result, fingerprint);
+-  if (delivery) {
+-    deliveredFingerprints.set(delivery, fingerprint);
+-  }
+-}
+-
+-export function createAlreadyDeliveredSkillResult(delivery: object) {
+-  const text =
+-    "Skill instructions were already served whole earlier in the current model context. Reuse that content; the full document will be served again if compaction removes it.";
+-  const result = {
+-    content: [{ type: "text" as const, text }],
+-    details: { kind: "text" as const, content: text },
+-  };
+-  const fingerprint = deliveredFingerprints.get(delivery);
+-  if (fingerprint) {
+-    deliveredFingerprints.set(result, fingerprint);
+-  }
+-  return result;
+ }
+ 
+ export function getSkillInstructionFingerprint(result: unknown): string | undefined {
+@@ -40,8 +16,33 @@ export function getSkillInstructionFingerprint(result: unknown): string | undefi
+     : undefined;
+ }
+ 
++/** One source revision for the admitted, locally attested instructions. No file reads. */
++export function getSkillCatalogRevision(
++  skills: readonly {
++    name: string;
++    location: string;
++    catalogRevision?: string;
++    instructionDelivery?: "local" | "forwarded";
++  }[],
++): string | undefined {
++  const names = new Set<string>();
++  const sources: string[] = [];
++  for (const skill of skills) {
++    // readInstalledSkill selects the first placement of each name.
++    if (names.has(skill.name)) {
++      continue;
++    }
++    names.add(skill.name);
++    if (skill.catalogRevision && skill.instructionDelivery !== "forwarded") {
++      sources.push(JSON.stringify([skill.name, skill.location, skill.catalogRevision]));
++    }
++  }
++  return sources.length ? sha256Hex(sources.toSorted().join("\n")).slice(0, 24) : undefined;
++}
++
+ export type SkillInstructionResult = {
+   name: string;
++  catalogRevision?: string;
+   relativePath?: string;
+   location: string;
+   locationNote?: string;
+@@ -60,5 +61,9 @@ export function formatSkillInstructions(result: SkillInstructionResult): string
+   if (result.locationNote) {
+     context.push(result.locationNote);
+   }
+-  return `${context.join("\n")}\n\n${result.content}`;
++  // A prefix-only projection must never retain the whole-read revision.
++  const footer = result.catalogRevision
++    ? `\n\nSkill catalog revision: ${result.catalogRevision}`
++    : "";
++  return `${context.join("\n")}\n\n${result.content}${footer}`;
+ }
+diff --git a/src/agents/system-prompt-skills.test.ts b/src/agents/system-prompt-skills.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ec932c787e875d151a3e571e96306fa5e064402
+--- /dev/null
++++ b/src/agents/system-prompt-skills.test.ts
+@@ -0,0 +1,45 @@
++import { expect, it, vi } from "vitest";
++import { buildAgentSystemPrompt } from "./system-prompt.js";
++
++const SKILLS =
++  "<available_skills>\n  <skill>\n    <name>demo</name>\n    <location>/skills/demo/SKILL.md</location>\n  </skill>\n</available_skills>";
++
++it.each([
++  { codeModeActive: true, search: true, listed: false },
++  { codeModeActive: true, search: false, listed: true },
++  { codeModeActive: false, search: true, listed: true },
++])("keeps skill discovery without redundant Code Mode catalogs: %j", (scenario) => {
++  const onRenderedSkillsPrompt = vi.fn();
++  const prompt = buildAgentSystemPrompt({
++    workspaceDir: "/tmp/openclaw",
++    codeModeActive: scenario.codeModeActive,
++    toolNames: scenario.codeModeActive ? ["exec", "wait"] : ["read"],
++    capabilityToolNames: ["skills_read", ...(scenario.search ? ["skills_search"] : [])],
++    skillsPrompt: SKILLS,
++    skillCatalogRevision: "fdb33dce97e0828185d1fa46",
++    onRenderedSkillsPrompt,
++  });
++  expect(prompt.includes("<available_skills>")).toBe(scenario.listed);
++  expect(onRenderedSkillsPrompt).toHaveBeenCalledWith(scenario.listed ? SKILLS : "");
++  expect(prompt).toContain(
++    "Reuse a complete read from this task with the current catalog revision",
++  );
++  expect(prompt).toContain("## Skill catalog revision\nfdb33dce97e0828185d1fa46");
++  if (!scenario.listed) {
++    expect(prompt).toContain("search with `skills.search(query)` inside `exec`");
++    expect(prompt).toContain('use `skills.read("<name>")` inside `exec`');
++  }
++});
++
++it("keeps CLI-backend skills when the external harness owns file tools", () => {
++  const prompt = buildAgentSystemPrompt({
++    workspaceDir: "/tmp/openclaw",
++    promptSurface: "cli_backend",
++    toolNames: [],
++    skillsPrompt: SKILLS,
++  });
++  expect(prompt).toContain("## Skills");
++  expect(prompt).toContain("<name>demo</name>");
++  expect(prompt).toContain("read exact <location>");
++  expect(prompt).not.toContain("## Skill catalog revision");
++});
+diff --git a/src/agents/system-prompt-skills.ts b/src/agents/system-prompt-skills.ts
+index 94292571612b29fcafb69645d95de88b4ca3e5ab..e77e481f3ff1842b80ea963da7b0c1722ed59aeb 100644
+--- a/src/agents/system-prompt-skills.ts
++++ b/src/agents/system-prompt-skills.ts
+@@ -4,6 +4,7 @@ import { TOOL_CALL_RAW_TOOL_NAME } from "./tool-catalog.js";
+ 
+ export function buildSkillsSection(params: {
+   skillsPrompt?: string;
++  skillCatalogRevision?: string;
+   readToolName: string;
+   codeModeActive?: boolean;
+   promptSurface: AgentPromptSurfaceKind;
+@@ -38,6 +39,12 @@ export function buildSkillsSection(params: {
+     : dispatchDeferredSkills && !visibleTools.has("skills_search")
+       ? `by calling \`${TOOL_CALL_RAW_TOOL_NAME}\` with \`{"id":"skills_search","args":{"query":"<query>"}}\``
+       : "with `skills_search`";
++  const loadSkill =
++    params.codeModeActive && installedSkillRead
++      ? 'use `skills.read("<name>")` inside `exec`'
++      : installedSkillRead
++        ? readCall
++        : `read exact <location> with \`${params.readToolName}\``;
+   return {
+     skillsPrompt,
+     section: [
+@@ -45,21 +52,22 @@ export function buildSkillsSection(params: {
+       ...(hasListedSkills
+         ? ["Scan <available_skills> for a matching workflow."]
+         : ["No skill entries are listed in this prompt."]),
+-      params.codeModeActive && installedSkillRead
+-        ? 'Known name or clear match: use `skills.read("<name>")` inside `exec`; read the complete instructions before task actions and follow them.'
+-        : installedSkillRead
+-          ? `Known name or clear match: ${readCall}; read the complete instructions before task actions and follow them.`
+-          : `Clear match: read exact <location> with \`${params.readToolName}\`; obey.`,
++      installedSkillRead && params.skillCatalogRevision
++        ? `Follow the named or most specific matching skill. Reuse a complete read from this task with the current catalog revision. For missing, partial, edited or older instructions, ${loadSkill} before acting.`
++        : `For the named or most specific matching skill, ${loadSkill} before acting and follow its instructions.`,
+       ...(installedSkillSearch
+         ? [
+-            `Before work involving files, specialized tools, or a reusable workflow, ${hasListedSkills ? "use a listed match or search" : "search"} ${searchCall} for an applicable skill. Read the best match before implementing the workflow yourself.`,
+-            "Search by the task goal and distinctive terms. Simple conversation or a self-contained answer does not need a search. Search covers installed skills; it does not install skills.",
++            `For files, specialized tools, or a reusable workflow without a known match, search ${searchCall} by goal and distinctive terms.`,
++            "Search covers installed skills. Simple conversation and self-contained answers need no search.",
+           ]
+         : []),
+-      "Several: most specific. No relevant skill: read none.",
++      "No relevant skill: read none.",
+       "Up-front max one. Never invent paths.",
+       "External writes: batch safely; no tight loops; honor 429/Retry-After.",
+       ...(skillsPrompt ? [skillsPrompt] : []),
++      ...(installedSkillRead && params.skillCatalogRevision
++        ? ["", "## Skill catalog revision", params.skillCatalogRevision]
++        : []),
+       "",
+     ],
+   };
+diff --git a/src/agents/system-prompt.test.ts b/src/agents/system-prompt.test.ts
+index 5be71eb0a67d12e8b3abceecc475e32cdb6b493c..13b0d8967a84f3508289df2c6a7299c255cec769 100644
+--- a/src/agents/system-prompt.test.ts
++++ b/src/agents/system-prompt.test.ts
+@@ -507,36 +507,6 @@ describe("buildAgentSystemPrompt", () => {
+     },
+   );
+ 
+-  it.each([
+-    { codeModeActive: true, search: true, listed: false },
+-    { codeModeActive: true, search: false, listed: true },
+-    { codeModeActive: false, search: true, listed: true },
+-  ])("keeps skill discovery without redundant Code Mode catalogs: %j", (scenario) => {
+-    const onRenderedSkillsPrompt = vi.fn();
+-    const prompt = renderPrompt({
+-      codeModeActive: scenario.codeModeActive,
+-      toolNames: scenario.codeModeActive ? ["exec", "wait"] : ["read"],
+-      capabilityToolNames: ["skills_read", ...(scenario.search ? ["skills_search"] : [])],
+-      skillsPrompt: SKILLS,
+-      onRenderedSkillsPrompt,
+-    });
+-    expect(prompt.includes("<available_skills>")).toBe(scenario.listed);
+-    expect(onRenderedSkillsPrompt).toHaveBeenCalledWith(scenario.listed ? SKILLS : "");
+-    expect(prompt).toContain("read the complete instructions before task actions");
+-    if (!scenario.listed) {
+-      expect(prompt).toContain("search with `skills.search(query)` inside `exec`");
+-      expect(prompt).toContain('use `skills.read("<name>")` inside `exec`');
+-    }
+-  });
+-
+-  it("keeps CLI-backend skills when the external harness owns file tools", () => {
+-    const prompt = renderPrompt({
+-      promptSurface: "cli_backend",
+-      toolNames: [],
+-      skillsPrompt: SKILLS,
+-    });
+-    expectPromptText(prompt, ["## Skills", "<name>demo</name>", "read exact <location>"]);
+-  });
+   it("removes shipped heartbeat prompt quotes from workspace context without dropping user guidance", () => {
+     const heartbeatPrompts = [
+       "Read HEARTBEAT.md if it exists (workspace context). Follow it strictly. Do not infer or repeat old tasks from prior chats. If nothing needs attention, reply HEARTBEAT_OK.",
+diff --git a/src/agents/system-prompt.ts b/src/agents/system-prompt.ts
+index 623fd0242cfb87fa711eace939a00fa5a70de1b0..5c1781a1f8526b4cdccffbe6b65ed554a7817ce4 100644
+--- a/src/agents/system-prompt.ts
++++ b/src/agents/system-prompt.ts
+@@ -286,6 +286,7 @@ export function buildAgentSystemPrompt(params: {
+   bootstrapCompleted?: boolean;
+   bootstrapTruncationNotice?: string;
+   skillsPrompt?: string;
++  skillCatalogRevision?: string;
+   /** Records the catalog selected by the renderer without changing prompt bytes. */
+   onRenderedSkillsPrompt?: (skillsPrompt: string) => void;
+   codeModeActive?: boolean;
+@@ -493,6 +494,7 @@ export function buildAgentSystemPrompt(params: {
+   });
+   const { section: skillsSection, skillsPrompt: renderedSkillsPrompt } = buildSkillsSection({
+     skillsPrompt,
++    skillCatalogRevision: params.skillCatalogRevision,
+     readToolName,
+     codeModeActive: params.codeModeActive,
+     promptSurface,
+diff --git a/src/agents/tools/installed-skill-catalog.test.ts b/src/agents/tools/installed-skill-catalog.test.ts
+index 47011fbb347b019c1e915b30202641d3c4383438..299f57ee4eb28c91d4ba64709cd4cc97578a5c03 100644
+--- a/src/agents/tools/installed-skill-catalog.test.ts
++++ b/src/agents/tools/installed-skill-catalog.test.ts
+@@ -12,6 +12,7 @@ import {
+   type InstalledSkill,
+ } from "../installed-skill-catalog.js";
+ import { prepareInstalledSkillCatalog } from "../installed-skill-runtime.js";
++import { getSkillCatalogRevision } from "../skill-instruction-result.js";
+ import { getTextLexicalIndex } from "../tool-search-index.js";
+ import * as lexical from "../tool-search-index.js";
+ import * as ranking from "../tool-search-ranking.js";
+@@ -29,6 +30,39 @@ function skill(name: string, description: string, content?: string): InstalledSk
+   };
+ }
+ 
++it("binds a whole instruction read to the admitted catalog when its bytes are current", async () => {
++  const original = {
++    ...skill("example", "Guide", "Original instructions"),
++    catalogRevision: "first",
++  };
++  const updated = {
++    ...skill("example", "Guide", "Revised instructions"),
++    catalogRevision: "second",
++  };
++  const first = await readInstalledSkill([original], "example");
++  const next = await readInstalledSkill([updated], "example");
++  expect(first.catalogRevision).toBe(getSkillCatalogRevision([original]));
++  expect(next.catalogRevision).toBe(getSkillCatalogRevision([updated]));
++  expect(next.catalogRevision).toMatch(/^[a-f0-9]{24}$/u);
++  expect(next.catalogRevision).not.toBe(first.catalogRevision);
++
++  const forwarded = { ...updated, instructionDelivery: "forwarded" as const };
++  expect(getSkillCatalogRevision([forwarded])).toBeUndefined();
++  const other = { ...updated, name: "other" };
++  expect(getSkillCatalogRevision([original, other])).toBe(
++    getSkillCatalogRevision([other, original]),
++  );
++  expect(getSkillCatalogRevision([forwarded, original])).toBeUndefined();
++  expect(getSkillCatalogRevision([original, forwarded])).toBe(first.catalogRevision);
++  expect((await readInstalledSkill([forwarded], "example")).catalogRevision).toBeUndefined();
++  const liveSource = {
++    ...original,
++    source: { filePath: original.location },
++    reader: async () => "Changed after admission",
++  };
++  expect((await readInstalledSkill([liveSource], "example")).catalogRevision).toBeUndefined();
++});
++
+ function installed(discoverySkills: Skill[]) {
+   return prepareInstalledSkillCatalog({
+     snapshot: {
+diff --git a/src/agents/tools/installed-skill-tools.test.ts b/src/agents/tools/installed-skill-tools.test.ts
+index 9dd8bd5293bc55c850bc4d850fafca091e8b0b3d..b852e63010d9ac44c95518bd189d01bd5d2fcaa8 100644
+--- a/src/agents/tools/installed-skill-tools.test.ts
++++ b/src/agents/tools/installed-skill-tools.test.ts
+@@ -215,7 +215,7 @@ it.each([true, false])(
+     const lines = Array.from({ length: 6000 }, (_, index) => `step ${index}: "quoted" detail`);
+     const content = [...lines, "FINAL CANARY"].join("\n");
+     const source = { filePath: guideMetadata.location, readContent: content };
+-    const tools = createInstalledSkillTools([skill({ source })], {
++    const tools = createInstalledSkillTools([skill({ source, catalogRevision: "oversized" })], {
+       modelContextWindowTokens: 128_000,
+     });
+     finalizeAgentToolAvailability(withRead ? [...tools, fakeTool("read", "Read files")] : tools);
+@@ -229,10 +229,14 @@ it.each([true, false])(
+     expect(text).toContain(`\n${lines[shown - 1]}\n\n[Skill instructions incomplete:`);
+     expect(text).toContain(next);
+     expect(text).not.toContain("FINAL CANARY");
++    expect(text).not.toContain("Skill catalog revision:");
+     // Deferred dispatch wraps this text as a JSON string; that form must still fit.
+     expect(JSON.stringify(text).length).toBeLessThan(
+       resolveLiveToolResultMaxChars({ contextWindowTokens: 128_000 }),
+     );
+-    expect(result.details).toMatchObject({ content });
++    expect(result.details).toMatchObject({
++      content,
++      catalogRevision: expect.stringMatching(/^[a-f0-9]{24}$/u),
++    });
+   },
+ );
+diff --git a/src/agents/tools/installed-skill-tools.ts b/src/agents/tools/installed-skill-tools.ts
+index 7312c99c44a61e307bcdfbdd562a8b12a272884a..623022d5304db94217f776c76c2fc2a66975de1b 100644
+--- a/src/agents/tools/installed-skill-tools.ts
++++ b/src/agents/tools/installed-skill-tools.ts
+@@ -61,7 +61,11 @@ export function formatSkillInstructionsForModel(
+     return { text, whole: true };
+   }
+   const lines = instructions.content.split("\n");
+-  const header = formatSkillInstructions({ ...instructions, content: "" });
++  const header = formatSkillInstructions({
++    ...instructions,
++    catalogRevision: undefined,
++    content: "",
++  });
+   const render = (shown: number) => {
+     const notice = readCallable
+       ? `[Skill instructions incomplete: showing lines 1-${shown} of ${lines.length}. Before acting, read the rest with read(${JSON.stringify({ path: instructions.location, offset: shown + 1 })}) and follow each continuation until the end.]`
+diff --git a/src/agents/tools/installed-skill-usage.test.ts b/src/agents/tools/installed-skill-usage.test.ts
+index dd425c1e8f93e0e7932bb2b71151125c5a2ca6eb..aaa85e6d9376e7085f5340008bd383bdf9c3d865 100644
+--- a/src/agents/tools/installed-skill-usage.test.ts
++++ b/src/agents/tools/installed-skill-usage.test.ts
+@@ -64,7 +64,6 @@ it.each(["read", "skills_read"])(
+     const second = "# Pond\nRead the pond gauge twice.\n";
+     const firstHash = "4df1c26d46f273f2b411308b178053937c8821a807f8e8497b30ba09335ccd49";
+     const secondHash = "c15c4770556dcf52994a4ee9258fb7b3ad2a9fa9fb9ea1257ed7be3f90d5c28f";
+-    const cache = new Map<string, Promise<boolean>>();
+     const skill = createCanonicalFixtureSkill({
+       name: "pond",
+       description: "Pond",
+@@ -90,7 +89,6 @@ it.each(["read", "skills_read"])(
+               },
+             },
+             [{ filePath }],
+-            { instructionDeliveryCache: cache },
+           )
+         : createInstalledSkillTools([
+             {
+@@ -125,13 +123,12 @@ it.each(["read", "skills_read"])(
+       await tool.execute("support-only-edit", args);
+       await fs.writeFile(filePath, second);
+       await tool.execute("changed-source", args);
+-      cache.clear();
+       await tool.execute("fresh-delivery", args);
+       await waitForDiagnosticEventsDrained();
+       expect(events.map((event) => event.skillFingerprint)).toEqual([
+         firstHash,
+         firstHash,
+-        toolName === "read" ? firstHash : secondHash,
++        secondHash,
+         secondHash,
+       ]);
+       expect(JSON.stringify(events)).not.toContain(first);
+diff --git a/src/skills/loading/skill-contract.ts b/src/skills/loading/skill-contract.ts
+index 1d05b3420e7b33fc463d54edf87da073cee34e9d..419aeae1f303c51c3db6c9edc4ddfb41ff06c9b3 100644
+--- a/src/skills/loading/skill-contract.ts
++++ b/src/skills/loading/skill-contract.ts
+@@ -102,7 +102,6 @@ export function compactSkillsPromptForContext(prompt: string, contextTokenBudget
+ 
+ function formatSkillCatalog(
+   skills: Skill[],
+-  loadingInstructions: string,
+   descriptionForSkill: (skill: Skill) => string | undefined,
+ ): string {
+   if (skills.length === 0) {
+@@ -118,7 +117,7 @@ function formatSkillCatalog(
+   const shareInstructions = sharedNotes.size > 1;
+   const lines = [
+     "\n\nThe following skills provide specialized instructions for specific tasks.",
+-    loadingInstructions,
++    "Use the listed location to load a matching skill.",
+     "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
+     ...(shareInstructions ? [NODE_SKILL_LOADING_INSTRUCTIONS] : []),
+     "",
+@@ -147,11 +146,7 @@ function formatSkillCatalog(
+ 
+ /** Render the full catalog without importing the session runtime or reapplying visibility. */
+ export function formatSkillsForPromptCore(skills: Skill[]): string {
+-  return formatSkillCatalog(
+-    skills,
+-    "Read a skill's file at its listed location when the task matches its description.",
+-    (skill) => skill.description,
+-  );
++  return formatSkillCatalog(skills, (skill) => skill.description);
+ }
+ 
+ /** Compact prompt catalog with descriptions bounded independently from identities. */
+@@ -166,14 +161,9 @@ export function formatSkillsCompactForPrompt(
+     0,
+     Math.floor(opts?.descriptionMaxChars ?? COMPACT_DESCRIPTION_MAX_CHARS),
+   );
+-  return formatSkillCatalog(
+-    skills,
++  return formatSkillCatalog(skills, (skill) =>
+     descriptionMaxChars > 0
+-      ? "Read a skill's file at its listed location when the task matches its name or description."
+-      : "Read a skill's file at its listed location when the task matches its name.",
+-    (skill) =>
+-      descriptionMaxChars > 0
+-        ? truncateSkillDescription(skill.description, descriptionMaxChars) || undefined
+-        : undefined,
++      ? truncateSkillDescription(skill.description, descriptionMaxChars) || undefined
++      : undefined,
+   );
+ }
+diff --git a/src/skills/loading/workspace-skill-snapshot.test.ts b/src/skills/loading/workspace-skill-snapshot.test.ts
+index e01b61e67eb67c2bd097c3a22883eafb3a6795a4..701fa8f0f8a816b5c62dafca8622d1c3c7bbe4c9 100644
+--- a/src/skills/loading/workspace-skill-snapshot.test.ts
++++ b/src/skills/loading/workspace-skill-snapshot.test.ts
+@@ -5,6 +5,7 @@ import { readCodeModeSkill, resolveCodeModeSkills } from "../../agents/code-mode
+ import { prepareRuntimeSkillEntries } from "../../agents/embedded-agent-runner/skills-prompt.js";
+ import { readInstalledSkill, searchInstalledSkills } from "../../agents/installed-skill-catalog.js";
+ import { prepareInstalledSkillCatalog } from "../../agents/installed-skill-runtime.js";
++import { getSkillCatalogRevision } from "../../agents/skill-instruction-result.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { withEnvAsync, createPathResolutionEnv } from "../../test-utils/env.js";
+ import { createFixtureSuite } from "../../test-utils/fixture-suite.js";
+@@ -136,7 +137,10 @@ describe("buildSkillSnapshot", () => {
+     }
+ 
+     const location = path.resolve("skills/create-blobster/SKILL.md");
++    const catalogRevision = getSkillCatalogRevision(installed);
++    expect(catalogRevision).toMatch(/^[a-f0-9]{24}$/u);
+     expect(await readInstalledSkill(installed, "create-blobster")).toEqual({
++      catalogRevision,
+       name: "create-blobster",
+       location,
+       content: await fs.readFile(location, "utf8"),
+@@ -163,7 +167,10 @@ describe("buildSkillSnapshot", () => {
+     }
+ 
+     const location = path.resolve("skills/creative-project/SKILL.md");
++    const catalogRevision = getSkillCatalogRevision(installed);
++    expect(catalogRevision).toMatch(/^[a-f0-9]{24}$/u);
+     expect(await readInstalledSkill(installed, "creative-project")).toEqual({
++      catalogRevision,
+       name: "creative-project",
+       location,
+       content: await fs.readFile(location, "utf8"),
+diff --git a/src/skills/types.ts b/src/skills/types.ts
+index 34f3735a47e0eb2c46ddd0f459a8426937638852..c563ec2c018b2c6589f0b1411ce813119ee8327c 100644
+--- a/src/skills/types.ts
++++ b/src/skills/types.ts
+@@ -131,7 +131,7 @@ export type SkillEligibilityContext = {
+   };
+ };
+ 
+-export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 9;
++export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 10;
+ 
+ export type SkillSnapshot = {
+   librarySelections?: import("../../packages/gateway-protocol/src/schema/skill-library.js").SkillLibrarySelection[];

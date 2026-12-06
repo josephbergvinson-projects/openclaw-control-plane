@@ -1,0 +1,389 @@
+diff --git a/extensions/discord/src/channel.test.ts b/extensions/discord/src/channel.test.ts
+index 34fd389f2ac41dfebe6f158f5f5e76777a4484f5..e1d0c2dd4c7a1e402dd0110fbc341994755c2795 100644
+--- a/extensions/discord/src/channel.test.ts
++++ b/extensions/discord/src/channel.test.ts
+@@ -838,3 +838,12 @@ describe("discordPlugin messaging target resolver", () => {
+     await expect(resolveTarget("general", "channel:general")).resolves.toBeNull();
+   });
+ });
++
++it("offers comparison formatting for the selected Discord table mode", () => {
++  const hints = discordPlugin.agentPrompt?.messageToolHints;
++  for (const mode of ["bullets", "code"] as const) {
++    const cfg = { channels: { discord: { markdown: { tables: mode } } } };
++    const rendered = hints?.({ cfg }).join("\n");
++    expect(rendered?.includes("unfenced Markdown table")).toBe(mode === "bullets");
++  }
++});
+diff --git a/extensions/discord/src/channel.ts b/extensions/discord/src/channel.ts
+index 75e9f7a8e5387ce035eb2072c4e6ef03143c60c9..286b4fd9fcda075f3039f67cdafba0dc20f268b1 100644
+--- a/extensions/discord/src/channel.ts
++++ b/extensions/discord/src/channel.ts
+@@ -19,6 +19,7 @@ import {
+   createRuntimeDirectoryLiveAdapter,
+ } from "openclaw/plugin-sdk/directory-runtime";
+ import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
++import { resolveMarkdownTableMode } from "openclaw/plugin-sdk/markdown-table-runtime";
+ import { createRuntimeConfigReader } from "openclaw/plugin-sdk/runtime-config-snapshot";
+ import { sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
+ import {
+@@ -180,7 +181,12 @@ export const discordPlugin: ChannelPlugin<ResolvedDiscordAccount, DiscordProbe,
+       },
+       agentPrompt: {
+         questionInputMode: "buttons",
+-        messageToolHints: () => [
++        messageToolHints: ({ cfg, accountId }) => [
++          ...(resolveMarkdownTableMode({ cfg, channel: "discord", accountId }) === "bullets"
++            ? [
++                "- For Discord comparisons, use an unfenced Markdown table or short bullets. Keep code fences for literal code or requested fixed-width text.",
++              ]
++            : []),
+           "- Discord mentions: use supported mention syntax: users `<@USER_ID>`, channels `<#CHANNEL_ID>`, and roles `<@&ROLE_ID>`. Plain `@name` text only pings when a configured `mentionAliases` entry rewrites it; do not use the legacy `<@!USER_ID>` nickname form.",
+           "- Discord components: set `components` when sending messages to include buttons, selects, or v2 containers.",
+           "- Forms: add `components.modal` (title, fields). OpenClaw adds a trigger button and routes submissions as new messages.",
+diff --git a/extensions/discord/src/monitor/reply-delivery.test.ts b/extensions/discord/src/monitor/reply-delivery.test.ts
+index c6b35c751b4a01d45bedd47c1837c0c9bc216747..2b7ae9f8428a7175a6f71fd1fc67ee52cd9bae79 100644
+--- a/extensions/discord/src/monitor/reply-delivery.test.ts
++++ b/extensions/discord/src/monitor/reply-delivery.test.ts
+@@ -3,6 +3,7 @@ import { createSubscribedSessionHarness } from "openclaw/plugin-sdk/agent-runtim
+ import { isChannelPartialDeliveryError } from "openclaw/plugin-sdk/channel-inbound";
+ import { createMessageReceiptFromOutboundResults } from "openclaw/plugin-sdk/channel-outbound";
+ import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
++import { setReplyPayloadMetadata } from "openclaw/plugin-sdk/reply-payload-testing";
+ import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+ import type { RequestClient } from "../internal/discord.js";
+ 
+@@ -299,6 +300,45 @@ find /tmp -type f
+   expect(firstDeliverParams().payloads).toEqual([{ ...payload, text }]);
+ });
+ 
++it("preserves public analysis titles only when their native final text still matches", async () => {
++  const text = "Analysis: Revenue grew.\n> Reasoning: Both product lines gained units.";
++  const payload = setReplyPayloadMetadata({ text }, { providerFinalAnswerText: text });
++  await deliver([payload], { accountId: "default", kind: "final" });
++  expect(firstDeliverParams().payloads).toEqual([{ text }]);
++});
++
++it("filters a private tag after a published heading through both transport passes", async () => {
++  const { sanitizeDiscordFrontChannelReplyPayloads } = await import("./reply-safety.js");
++  const text =
++    "Analysis: Revenue grew.\n<think>Private synthetic fragment</think>\nPublished conclusion.";
++  const payload = setReplyPayloadMetadata({ text }, { providerFinalAnswerText: text });
++  const filtered = sanitizeDiscordFrontChannelReplyPayloads([payload], { kind: "final" });
++  await deliver(filtered, { kind: "final", accountId: "default" });
++  expect(firstDeliverParams().payloads).toEqual([
++    { text: expect.stringMatching(/^Analysis: Revenue grew\.\n{1,2}Published conclusion\.$/) },
++  ]);
++});
++
++it("retains the filtered final body through both transport passes", async () => {
++  const { sanitizeDiscordFrontChannelReplyPayloads } = await import("./reply-safety.js");
++  const text = "Analysis: Revenue grew.\n\n\nSee appendix.";
++  const payload = setReplyPayloadMetadata({ text }, { providerFinalAnswerText: text });
++  const filtered = sanitizeDiscordFrontChannelReplyPayloads([payload], { kind: "final" });
++  await deliver(filtered, { kind: "final", accountId: "default" });
++  expect(firstDeliverParams().payloads).toEqual([
++    { text: "Analysis: Revenue grew.\n\nSee appendix." },
++  ]);
++});
++
++it("keeps legacy private sections hidden even when a metadata-bearing payload was rewritten", async () => {
++  const payload = setReplyPayloadMetadata(
++    { text: "Reasoning:\nPrivate deliberation\nFinal:\nPublish the report." },
++    { providerFinalAnswerText: "Analysis: Public title." },
++  );
++  await deliver([payload], { accountId: "default", kind: "final" });
++  expect(firstDeliverParams().payloads).toEqual([{ text: "Publish the report." }]);
++});
++
+ it("passes media roots and explicit off-mode payload reply tags to shared outbound", async () => {
+   const replies = [{ text: "explicit reply", replyToId: "reply-explicit-1", replyToTag: true }];
+ 
+diff --git a/extensions/discord/src/monitor/reply-safety.ts b/extensions/discord/src/monitor/reply-safety.ts
+index 8f7ea546919a25879b056459df510cc1c2e51e8f..285534d6433356bbf24b5e793c8fb016516316f7 100644
+--- a/extensions/discord/src/monitor/reply-safety.ts
++++ b/extensions/discord/src/monitor/reply-safety.ts
+@@ -1,5 +1,8 @@
+ import type { ReplyPayload } from "openclaw/plugin-sdk/reply-dispatch-runtime";
+-import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
++import {
++  copyReplyPayloadMetadata,
++  resolveSendableOutboundReplyParts,
++} from "openclaw/plugin-sdk/reply-payload";
+ import {
+   sanitizeAssistantVisibleText,
+   sanitizeAssistantVisibleTextWithProfile,
+@@ -10,6 +13,10 @@ import { stripPlainTextToolCallBlocks } from "openclaw/plugin-sdk/tool-payload";
+ const DISCORD_INTERNAL_CHANNEL_LINE_RE =
+   /^(?:>\s*)?(?:analysis|commentary|thinking|reasoning)\s*[:=]/i;
+ 
++// The process dispatcher and transport each sanitize. Preserve only the exact previously
++// filtered body of a verified final across that second pass.
++const sanitizedProviderFinals = new WeakMap<ReplyPayload, string>();
++
+ function hasNonEmptyRecord(value: unknown): value is Record<string, unknown> {
+   return Boolean(
+     value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0,
+@@ -31,16 +38,30 @@ function collapseExcessBlankLines(text: string): string {
+   return text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
+ }
+ 
+-function stripDiscordInternalChannelLines(text: string): string {
++function stripDiscordInternalChannelLines(text: string, providerFinal: boolean): string {
+   let inFence = false;
++  let hiddenSection = false;
+   const kept: string[] = [];
+   for (const line of text.split(/\r?\n/)) {
++    const trimmed = line.trim();
++    if (hiddenSection) {
++      if (/^(?:>\s*)?(?:final(?:_answer)?|answer)\s*[:=]\s*$/i.test(trimmed)) {
++        hiddenSection = false;
++      }
++      continue;
++    }
+     if (/^\s*```/.test(line)) {
+       inFence = !inFence;
+       kept.push(line);
+       continue;
+     }
+-    if (!inFence && DISCORD_INTERNAL_CHANNEL_LINE_RE.test(line.trim())) {
++    if (!inFence && DISCORD_INTERNAL_CHANNEL_LINE_RE.test(trimmed)) {
++      if (providerFinal && /^(?:>\s*)?(?:analysis|reasoning)\s*:/i.test(trimmed)) {
++        kept.push(line);
++        continue;
++      }
++      // An unphased legacy header can introduce a private multi-line block.
++      hiddenSection = /[:=]\s*$/.test(trimmed);
+       continue;
+     }
+     kept.push(line);
+@@ -48,7 +69,7 @@ function stripDiscordInternalChannelLines(text: string): string {
+   return kept.join("\n");
+ }
+ 
+-function sanitizeDiscordFrontChannelText(text: string): string {
++function sanitizeDiscordFrontChannelText(text: string, providerFinal: boolean): string {
+   const withoutToolCallBlocks = stripPlainTextToolCallBlocks(text, {
+     resolveProtectedRanges: findCodeRegions,
+   });
+@@ -56,7 +77,10 @@ function sanitizeDiscordFrontChannelText(text: string): string {
+   const withoutResidualToolCallBlocks = stripPlainTextToolCallBlocks(withoutAssistantScaffolding, {
+     resolveProtectedRanges: findCodeRegions,
+   });
+-  const withoutChannelLines = stripDiscordInternalChannelLines(withoutResidualToolCallBlocks);
++  const withoutChannelLines = stripDiscordInternalChannelLines(
++    withoutResidualToolCallBlocks,
++    providerFinal,
++  );
+   return collapseExcessBlankLines(withoutChannelLines).trim();
+ }
+ 
+@@ -67,16 +91,29 @@ export function sanitizeDiscordFrontChannelReplyPayloads(
+   const preserveVerboseToolProgress = options.kind === "tool";
+   const safePayloads: ReplyPayload[] = [];
+   for (const payload of payloads) {
++    const providerFinal =
++      options.kind === "final" &&
++      !payload.isReasoning &&
++      !payload.isCommentary &&
++      typeof payload.text === "string" &&
++      (resolveSendableOutboundReplyParts(payload, { includeTextSource: true })
++        .isProviderFinalAnswerText === true ||
++        sanitizedProviderFinals.get(payload) === payload.text);
+     const safeText =
+       typeof payload.text === "string"
+         ? preserveVerboseToolProgress
+           ? collapseExcessBlankLines(
+               sanitizeAssistantVisibleTextWithProfile(payload.text, "tool-progress"),
+             ).trim()
+-          : sanitizeDiscordFrontChannelText(payload.text)
++          : sanitizeDiscordFrontChannelText(payload.text, providerFinal)
+         : payload.text;
+     const nextPayload =
+-      safeText === payload.text ? payload : { ...payload, text: safeText || undefined };
++      safeText === payload.text
++        ? payload
++        : copyReplyPayloadMetadata(payload, { ...payload, text: safeText || undefined });
++    if (providerFinal && safeText && nextPayload !== payload) {
++      sanitizedProviderFinals.set(nextPayload, safeText);
++    }
+     const nextParts = resolveSendableOutboundReplyParts(nextPayload);
+     if (
+       !nextParts.hasContent &&
+diff --git a/src/agents/embedded-agent-runner/run/payloads.test.ts b/src/agents/embedded-agent-runner/run/payloads.test.ts
+index ff28c1f402e38bcefa069df758bb7e6caba78613..8d209c541e6a7100c301bcc99ae4bb0e75270404 100644
+--- a/src/agents/embedded-agent-runner/run/payloads.test.ts
++++ b/src/agents/embedded-agent-runner/run/payloads.test.ts
+@@ -1,3 +1,4 @@
++import { expectDefined } from "@openclaw/normalization-core";
+ import type { AssistantMessage } from "openclaw/plugin-sdk/llm";
+ import { describe, expect, it } from "vitest";
+ import { getReplyPayloadMetadata } from "../../../auto-reply/reply-payload.js";
+@@ -129,6 +130,45 @@ describe("buildEmbeddedRunPayloads tool-error warnings", () => {
+     ).toEqual([]);
+   });
+ 
++  it("records exact explicit final text but not unphased text or a reasoning item", () => {
++    const text = "Analysis: Revenue grew.";
++    for (const phase of ["final_answer", undefined] as const) {
++      const payloads = buildPayloads({
++        lastAssistant: {
++          role: "assistant",
++          stopReason: "stop",
++          content: [
++            { type: "thinking", thinking: "Private deliberation" },
++            signedText(text, "item_answer", phase),
++          ],
++        } as AssistantMessage,
++      });
++      expectSinglePayloadText(payloads, text);
++      expect(
++        getReplyPayloadMetadata(expectDefined(payloads[0], "terminal payload"))
++          ?.providerFinalAnswerText,
++      ).toBe(phase ? text : undefined);
++    }
++  });
++
++  it("omits a native reasoning item inserted after public output starts", () => {
++    const payloads = buildPayloads({
++      lastAssistant: {
++        role: "assistant",
++        stopReason: "stop",
++        content: [
++          signedText("Analysis: Public finding.\n", "item_first", "final_answer"),
++          { type: "thinking", thinking: "Private synthetic fragment" },
++          signedText("Published conclusion.", "item_last", "final_answer"),
++        ],
++      } as AssistantMessage,
++    });
++    expect(payloads).toHaveLength(1);
++    expect(payloads[0]?.text).toContain("Analysis: Public finding.");
++    expect(payloads[0]?.text).toContain("Published conclusion.");
++    expect(payloads[0]?.text).not.toContain("Private synthetic fragment");
++  });
++
+   it("keeps strict reasoning-tag stripping for legacy string fallback text", () => {
+     const payloads = buildPayloads({
+       lastAssistant: {
+diff --git a/src/agents/embedded-agent-runner/run/payloads.ts b/src/agents/embedded-agent-runner/run/payloads.ts
+index f2a4f646d704db85b98c872602ab4a175dd83ae7..7d6c364905d9c6000b79cdbadffbb42f2d275246 100644
+--- a/src/agents/embedded-agent-runner/run/payloads.ts
++++ b/src/agents/embedded-agent-runner/run/payloads.ts
+@@ -325,6 +325,12 @@ export function buildEmbeddedRunPayloads(params: {
+     }
+     hasUserFacingReply ||= Boolean(errorText);
+     if (!suppressAssistantArtifacts && !runAborted && !lastAssistantNeedsErrorSurface) {
++      const providerFinalText = assistantForPayload
++        ? readAssistantTextBlocksForPhase(assistantForPayload, "final_answer")
++            .map((block) => block.text)
++            .join("")
++            .trim()
++        : undefined;
+       const fallbackAnswerText = assistantForPayload
+         ? extractAssistantVisibleText(assistantForPayload)
+         : "";
+@@ -448,6 +454,9 @@ export function buildEmbeddedRunPayloads(params: {
+             ? readAgentAssistantSource(assistantForPayload)
+             : undefined;
+         setReplyPayloadMetadata(replyPayload, {
++          ...(cleanedText && cleanedText === providerFinalText
++            ? { providerFinalAnswerText: cleanedText }
++            : {}),
+           ...(assistantMessageIndex !== undefined ? { assistantMessageIndex } : {}),
+           ...(assistantTranscriptSource ? { assistantTranscriptSource } : {}),
+         });
+diff --git a/src/auto-reply/reply-payload.ts b/src/auto-reply/reply-payload.ts
+index b32e5b0d2afa927fb7e28f1bc55fc6032d3c102c..406b37088dfdc7b5325094d492b102acb4120507 100644
+--- a/src/auto-reply/reply-payload.ts
++++ b/src/auto-reply/reply-payload.ts
+@@ -250,6 +250,8 @@ export type ReplyPayloadMetadata = {
+   /** The model failed after a committed recovery compaction in the same turn. */
+   postCompactionModelFailure?: true;
+   assistantMessageIndex?: number;
++  /** Visible text selected from the native provider’s explicit final_answer blocks. */
++  providerFinalAnswerText?: string;
+   /** Shares the occurrence receipt so deferred delivery observes its eventual commit. */
+   assistantTranscriptSource?: Readonly<AgentAssistantSourceReceipt>;
+   /** First index of this block's physical assistant message; each content item advances the index. */
+diff --git a/src/infra/outbound/reply-payload-parts.ts b/src/infra/outbound/reply-payload-parts.ts
+index fe19578d35e2e548196c419ccd4787e1a366897f..5fa0a7eaf774f3e4c9f35c06f6afba6e72995532 100644
+--- a/src/infra/outbound/reply-payload-parts.ts
++++ b/src/infra/outbound/reply-payload-parts.ts
+@@ -1,4 +1,5 @@
+ import { normalizeStringEntries } from "../../../packages/normalization-core/src/string-normalization.js";
++import { getReplyPayloadMetadata } from "../../auto-reply/reply-payload.js";
+ import type { ReplyPayload } from "../../shared/reply-payload.types.js";
+ 
+ /** Derived sendability facts for text/media outbound payload delivery. */
+@@ -41,7 +42,7 @@ export function hasOutboundText(payload: { text?: string }, options?: { trim?: b
+ /** Normalize reply payload text/media into a trimmed, sendable shape for delivery paths. */
+ export function resolveSendableOutboundReplyParts(
+   payload: { text?: string; mediaUrls?: string[]; mediaUrl?: string },
+-  options?: { text?: string },
++  options?: { text?: string; includeTextSource?: boolean },
+ ) {
+   const text = options?.text ?? payload.text ?? "";
+   const trimmedText = text.trim();
+@@ -49,6 +50,12 @@ export function resolveSendableOutboundReplyParts(
+   const mediaCount = mediaUrls.length;
+   const hasText = Boolean(trimmedText);
+   const hasMedia = mediaCount > 0;
++  // A different body projected by a caller cannot inherit the source's public phase.
++  const providerFinal =
++    options?.includeTextSource &&
++    hasText &&
++    text === payload.text &&
++    getReplyPayloadMetadata(payload)?.providerFinalAnswerText === text;
+   return {
+     text,
+     trimmedText,
+@@ -57,5 +64,6 @@ export function resolveSendableOutboundReplyParts(
+     hasText,
+     hasMedia,
+     hasContent: hasText || hasMedia,
++    ...(providerFinal ? { isProviderFinalAnswerText: true as const } : {}),
+   };
+ }
+diff --git a/src/plugin-sdk/reply-payload.test.ts b/src/plugin-sdk/reply-payload.test.ts
+index 55dd391742bd4a4270e0ffd014c3365b1c00f65b..973833067152ca97bf7a45b9428bd0eba56cca32 100644
+--- a/src/plugin-sdk/reply-payload.test.ts
++++ b/src/plugin-sdk/reply-payload.test.ts
+@@ -1,4 +1,5 @@
+ import { expect, it, vi } from "vitest";
++import { setReplyPayloadMetadata } from "../auto-reply/reply-payload.js";
+ import {
+   buildTtsSupplementMediaPayload,
+   createNormalizedOutboundDeliverer,
+@@ -11,6 +12,7 @@ import {
+   markReplyPayloadAsTtsSupplement,
+   resolveAskUserQuestionOptionIndex,
+   resolveAskUserQuestionOptionIndices,
++  resolveSendableOutboundReplyParts,
+   sendPayloadMediaSequence,
+   sendPayloadMediaSequenceOrFallback,
+   sendTextMediaPayload,
+@@ -24,6 +26,24 @@ const sendTextResult = () => vi.fn(async ({ text }: { text: string }) => sent(te
+ const image = "https://example.com/image.png";
+ const mediaPair = ["https://a", "https://b"];
+ 
++it("reports exact provider final provenance only when the caller requests it", () => {
++  const text = "Analysis: A published conclusion.";
++  const payload = setReplyPayloadMetadata({ text }, { providerFinalAnswerText: text });
++  expect(resolveSendableOutboundReplyParts(payload)).not.toHaveProperty(
++    "isProviderFinalAnswerText",
++  );
++  expect(
++    resolveSendableOutboundReplyParts(payload, { includeTextSource: true })
++      .isProviderFinalAnswerText,
++  ).toBe(true);
++  expect(
++    resolveSendableOutboundReplyParts(payload, { includeTextSource: true, text: "Changed." }),
++  ).not.toHaveProperty("isProviderFinalAnswerText");
++  expect(
++    resolveSendableOutboundReplyParts({ text }, { includeTextSource: true }),
++  ).not.toHaveProperty("isProviderFinalAnswerText");
++});
++
+ it("reads bounded owner order and matches presented values case-insensitively", () => {
+   const questionId = "ask_0123456789abcdef0123456789abcdef";
+   const questionOptionIndices = resolveAskUserQuestionOptionIndices({
