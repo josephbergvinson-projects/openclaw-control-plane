@@ -4,7 +4,6 @@ import contextlib
 import io
 import json
 import sys
-import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -32,23 +31,17 @@ def identity(account: str = ACCOUNT, **overrides: object) -> dict:
 @contextlib.contextmanager
 def configured_google_fixture():
     """Use the routing suite's synthetic registry without changing other tests."""
-    from routing_test_support import fixture_root
+    from routing_test_support import fixture_root, routing_bindings
     from scripts import routing_operator_bindings as bindings
-    from scripts.operator_contract import OperatorContract
 
-    with patch.dict(os.environ), patch.object(bindings, "_CONTRACT"), \
-            patch.object(bindings, "_CONFIG_SELECTION"):
-        root = fixture_root()
-    config = root / "operator.json"
-    contract = OperatorContract(json.loads(config.read_text()), workspace=root)
-    binary = Path(contract.require_path("paths.gog_binary"))
-    with patch.object(bindings, "_CONTRACT", contract), \
-            patch.object(bindings, "_CONFIG_SELECTION", str(config)), \
-            patch.object(resolver, "ROOT", root), \
-            patch.object(resolver, "TRUSTED_GOG_BIN", binary), \
-            patch.object(resolver, "GOG_AUTH_LIST_PROBE_ARGV",
-                         (str(binary), "auth", "list", "--check", "--json")):
-        yield root
+    root = fixture_root()
+    with routing_bindings(root):
+        binary = Path(bindings.binding("paths.gog_binary"))
+        with patch.object(resolver, "ROOT", root), \
+                patch.object(resolver, "TRUSTED_GOG_BIN", binary), \
+                patch.object(resolver, "GOG_AUTH_LIST_PROBE_ARGV",
+                             (str(binary), "auth", "list", "--check", "--json")):
+            yield root
 
 
 class GoogleCapabilityProbeTests(unittest.TestCase):

@@ -1,8 +1,32 @@
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
+import runpy
 import pytest
 from scripts.operator_contract import ContractError, OperatorContract, load_operator_contract
+
+
+def test_routing_fixture_restores_callers_operator_bindings():
+    from scripts import routing_operator_bindings as bindings
+
+    def selection():
+        return (os.environ.get('OPENCLAW_OPERATOR_CONFIG'), bindings._CONTRACT,
+                bindings.selected_config_path(), frozenset(bindings._UNCONFIGURED_DIGESTS))
+
+    caller = selection()
+    # Construct the uncached fixture, as the first collected routing module would.
+    fixture = runpy.run_path(str(Path(__file__).with_name('routing_test_support.py')))
+    root = fixture['fixture_root']()
+    assert selection() == caller
+    setup, teardown = fixture['routing_module_hooks']()
+    setup()
+    try:
+        assert bindings.selected_config_path() == str(root / 'operator.json')
+        assert os.environ['OPENCLAW_OPERATOR_CONFIG'] == bindings.selected_config_path()
+    finally:
+        teardown()
+    assert selection() == caller
 
 
 def test_contract_requires_explicit_operational_paths(tmp_path: Path) -> None:

@@ -22,20 +22,23 @@ from unittest import mock
 
 import yaml
 
-from routing_test_support import fixture_root
+from routing_test_support import fixture_root, routing_bindings, routing_module_hooks
+
+setUpModule, tearDownModule = routing_module_hooks()
 ROOT = fixture_root()
 PROBE = ROOT / "scripts" / "google_search_console_probe.py"
-ACCOUNT = _operator_binding('identifiers.accounts.personal_google')
-DOMAIN = _operator_binding('services.cloudflare.zone_name')
-PROPERTY_URI = f"https://{DOMAIN}/"
-SECRET_MARKER = "never-print-this-keyring-secret"
-TRUSTED_ENV = Path(_operator_binding('paths.gog_env_file'))
-TRUSTED_GOG = Path(_operator_binding('paths.gog_binary'))
+with routing_bindings(ROOT):
+    ACCOUNT = _operator_binding('identifiers.accounts.personal_google')
+    DOMAIN = _operator_binding('services.cloudflare.zone_name')
+    PROPERTY_URI = f"https://{DOMAIN}/"
+    SECRET_MARKER = "never-print-this-keyring-secret"
+    TRUSTED_ENV = Path(_operator_binding('paths.gog_env_file'))
+    TRUSTED_GOG = Path(_operator_binding('paths.gog_binary'))
 
-SPEC = importlib.util.spec_from_file_location("google_search_console_probe", PROBE)
-assert SPEC is not None and SPEC.loader is not None
-PROBE_MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(PROBE_MODULE)
+    SPEC = importlib.util.spec_from_file_location("google_search_console_probe", PROBE)
+    assert SPEC is not None and SPEC.loader is not None
+    PROBE_MODULE = importlib.util.module_from_spec(SPEC)
+    SPEC.loader.exec_module(PROBE_MODULE)
 
 
 class GoogleSearchConsoleProbeTests(unittest.TestCase):

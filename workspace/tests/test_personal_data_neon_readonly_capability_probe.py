@@ -11,7 +11,9 @@ import unittest
 from unittest import mock
 
 
-from routing_test_support import fixture_root
+from routing_test_support import fixture_root, routing_bindings, routing_module_hooks
+
+setUpModule, tearDownModule = routing_module_hooks()
 ROOT = fixture_root()
 SCRIPT = ROOT / "scripts" / 'personal_data_neon_readonly_capability_probe.py'
 spec = importlib.util.spec_from_file_location(
@@ -20,8 +22,8 @@ spec = importlib.util.spec_from_file_location(
 )
 assert spec and spec.loader
 probe = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = probe
-spec.loader.exec_module(probe)
+with routing_bindings(ROOT), mock.patch.dict(sys.modules, {spec.name: probe}):
+    spec.loader.exec_module(probe)
 
 
 API_KEY = "neon-secret-api-key-value"

@@ -19,13 +19,16 @@ from pathlib import Path
 from unittest import mock
 
 
-from routing_test_support import fixture_root
+from routing_test_support import fixture_root, routing_bindings, routing_module_hooks
+
+setUpModule, tearDownModule = routing_module_hooks()
 ROOT = fixture_root()
 SCRIPT = ROOT / "scripts" / "notion_capability_probe.py"
 SPEC = importlib.util.spec_from_file_location("notion_capability_probe", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 probe_module = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(probe_module)
+with routing_bindings(ROOT):
+    SPEC.loader.exec_module(probe_module)
 
 
 class FakeResponse:

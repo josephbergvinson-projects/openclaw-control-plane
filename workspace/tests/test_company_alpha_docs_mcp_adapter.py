@@ -19,7 +19,9 @@ from jsonschema import Draft202012Validator
 
 from scripts import company_alpha_docs_mcp_adapter as adapter
 
-from routing_test_support import fixture_root
+from routing_test_support import fixture_root, routing_module_hooks
+
+setUpModule, tearDownModule = routing_module_hooks()
 ROOT = fixture_root()
 MANIFEST = ROOT / "config" / 'company_alpha_docs_mcp.json'
 FIXTURES = ROOT / "tests" / "fixtures" / 'company_alpha_docs_mcp'
