@@ -13,7 +13,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     from openclaw_cli_common import build_openclaw_env, resolve_openclaw_bin
@@ -236,35 +236,41 @@ def gateway_listener_pid(status_output: str) -> int | None:
     return launchd_pid
 
 
+class HealthResult(NamedTuple):
+    healthy: bool
+    detail: str
+    readiness_note: str = ''
+
+
 def observe_replacement(
     openclaw_bin: str,
     *,
     previous_pid: int,
     timeout_seconds: int = RESTART_OBSERVE_TIMEOUT_SECONDS,
-) -> tuple[bool, str]:
+) -> HealthResult:
     deadline = time.monotonic() + timeout_seconds
     last_summary = 'replacement gateway was not observed'
     while True:
         status_timeout = timeout_within_deadline(deadline, COMMAND_TIMEOUT_SECONDS)
         if status_timeout is None:
-            return False, last_summary
+            return HealthResult(False, last_summary)
         status_rc, status_out = run(
             [openclaw_bin, 'gateway', 'status', '--json'],
             timeout_seconds=status_timeout,
         )
         listener_pid = gateway_listener_pid(status_out) if status_rc == 0 else None
         if listener_pid is not None and listener_pid != previous_pid:
-            healthy, health_summary = probe_health(openclaw_bin, deadline=deadline)
-            if healthy:
-                return True, f'replacement_pid={listener_pid}; {health_summary}'
-            last_summary = f'replacement_pid={listener_pid}; {health_summary}'
+            check = probe_health(openclaw_bin, deadline=deadline)
+            last_summary = f'replacement_pid={listener_pid}; {check.detail}'
+            if check.healthy:
+                return check._replace(detail=last_summary)
         elif listener_pid == previous_pid:
             last_summary = f'restart request acknowledged but gateway pid remains {previous_pid}'
         else:
             last_summary = 'gateway listener identity unavailable after restart request'
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False, last_summary
+            return HealthResult(False, last_summary)
         time.sleep(min(RESTART_OBSERVE_POLL_SECONDS, remaining))
 
 
@@ -278,18 +284,40 @@ def deep_status_healthy(status_output: str) -> bool:
     return 'gateway service' in text and 'running' in text and 'health' in text and 'reachable' in text
 
 
+def component_names(items: Any) -> str:
+    if not isinstance(items, list):
+        return ''
+    for item in items:
+        if not isinstance(item, str) or not item or not item.isascii() or not all(
+            char.isalnum() or char in '-_.' for char in item
+        ):
+            return ''
+    return ', '.join(dict.fromkeys(items))
+
+
 def probe_readyz(
     url: str = READYZ_URL,
     *,
     timeout_seconds: float = READYZ_TIMEOUT_SECONDS,
-) -> tuple[bool, str]:
+) -> HealthResult:
     try:
-        with urllib.request.urlopen(url, timeout=timeout_seconds) as response:
+        try:
+            response = urllib.request.urlopen(url, timeout=timeout_seconds)
+        except urllib.error.HTTPError as error:
+            # The gateway returns its readiness report in the body of a 503.
+            response = error
+        with response:
             status = getattr(response, 'status', 200)
             payload = json.loads(response.read().decode('utf-8'))
     except (OSError, UnicodeError, json.JSONDecodeError, urllib.error.URLError) as exc:
-        return False, f'readyz_failed={type(exc).__name__}:{trim(str(exc))}'
+        return HealthResult(False, f'readyz_failed={type(exc).__name__}:{trim(str(exc))}',
+                            'Readiness could not be verified.')
     failing = payload.get('failing') if isinstance(payload, dict) else None
+    degraded = payload.get('degraded', []) if isinstance(payload, dict) else []
+    degraded_note = ''
+    if degraded:
+        names = component_names(degraded)
+        degraded_note = f'Degraded: {names}.' if names else 'Readiness reports degraded service.'
     healthy = (
         status == 200
         and isinstance(payload, dict)
@@ -298,37 +326,42 @@ def probe_readyz(
         and not failing
     )
     if healthy:
-        return True, 'readyz_ok=true'
-    return False, 'readyz_unhealthy=status_{} payload_{}'.format(
-        status,
-        trim(json.dumps(payload, sort_keys=True)),
-    )
+        return HealthResult(True, 'readyz_ok=true', degraded_note)
+    detail = f'readyz_unhealthy=status_{status} payload_{trim(json.dumps(payload, sort_keys=True))}'
+    if isinstance(payload, dict) and payload.get('ready') is False:
+        names = component_names(failing)
+        note = f'Unavailable: {names}.' if names else 'Readiness reports that the gateway is unavailable.'
+        if degraded_note:
+            note += ' ' + degraded_note
+    else:
+        note = 'Readiness could not be verified.'
+    return HealthResult(False, detail, note)
 
 
 def probe_health(
     openclaw_bin: str,
     *,
     deadline: float | None = None,
-) -> tuple[bool, str]:
+) -> HealthResult:
     details: list[str] = []
     readyz_timeout = timeout_within_deadline(deadline, READYZ_TIMEOUT_SECONDS)
     if readyz_timeout is None:
-        return False, 'health_probe_deadline_exhausted'
-    readyz_healthy, readyz_summary = probe_readyz(timeout_seconds=readyz_timeout)
-    if readyz_healthy:
-        return True, readyz_summary
-    details.append(readyz_summary)
+        return HealthResult(False, 'health_probe_deadline_exhausted')
+    readiness = probe_readyz(timeout_seconds=readyz_timeout)
+    if readiness.healthy:
+        return readiness
+    details.append(readiness.detail)
 
     status_timeout = timeout_within_deadline(deadline, COMMAND_TIMEOUT_SECONDS)
     if status_timeout is None:
         details.append('health_probe_deadline_exhausted')
-        return False, '; '.join(details)
+        return HealthResult(False, '; '.join(details))
     status_rc, status_out = run(
         [openclaw_bin, 'gateway', 'status'],
         timeout_seconds=status_timeout,
     )
     if status_rc == 0 and gateway_status_healthy(status_out):
-        return True, f'gateway_status_ok={trim(status_out)}'
+        return HealthResult(True, f'{readiness.detail}; gateway_status_ok={trim(status_out)}', readiness.readiness_note)
     if status_rc != 0:
         details.append(f'gateway_status_rc={status_rc}')
     if status_out:
@@ -337,18 +370,18 @@ def probe_health(
     deep_timeout = timeout_within_deadline(deadline, COMMAND_TIMEOUT_SECONDS)
     if deep_timeout is None:
         details.append('health_probe_deadline_exhausted')
-        return False, '; '.join(details)
+        return HealthResult(False, '; '.join(details))
     deep_rc, deep_out = run(
         [openclaw_bin, 'status', '--deep'],
         timeout_seconds=deep_timeout,
     )
     if deep_rc == 0 and deep_status_healthy(deep_out):
-        return True, f'status_deep_ok={trim(deep_out)}'
+        return HealthResult(True, f'{readiness.detail}; status_deep_ok={trim(deep_out)}', readiness.readiness_note)
     if deep_rc != 0:
         details.append(f'status_deep_rc={deep_rc}')
     if deep_out:
         details.append(trim(deep_out))
-    return False, '; '.join(details) or 'gateway_health_probe_failed'
+    return HealthResult(False, '; '.join(details) or 'gateway_health_probe_failed')
 
 
 def fail(
@@ -381,9 +414,12 @@ def main() -> int:
             next_step=('restore configured CLI ' + str(OPERATOR.require_path('paths.openclaw_cli')) + ' before retrying'),
         )
 
-    healthy_now, precheck_summary = probe_health(openclaw_bin)
-    if healthy_now:
-        print('OpenClaw gateway check passed. The gateway is responding normally; no restart was needed.')
+    precheck = probe_health(openclaw_bin)
+    if precheck.healthy:
+        if precheck.readiness_note:
+            print(f'OpenClaw gateway is responding. {precheck.readiness_note}')
+        else:
+            print('OpenClaw gateway check passed. The gateway is responding normally; no restart was needed.')
         return 0
 
     try:
@@ -394,16 +430,18 @@ def main() -> int:
             result='restart_contract_unavailable',
             next_step='inspect the upstream gateway restart-handoff path; do not retry the restart blindly',
         )
-    recovered = False
-    postcheck_summary = 'safe restart request was not accepted'
+    postcheck = HealthResult(False, 'safe restart request was not accepted')
     target_pid = restart_request['targetPid']
     if restart_request['requestAccepted'] is True and isinstance(target_pid, int):
-        recovered, postcheck_summary = observe_replacement(
+        postcheck = observe_replacement(
             openclaw_bin,
             previous_pid=target_pid,
         )
-    if restart_rc == 0 and restart_request['requestAccepted'] is True and recovered:
-        print('OpenClaw recovered after a safe gateway restart. The replacement is responding normally.')
+    if restart_rc == 0 and restart_request['requestAccepted'] is True and postcheck.healthy:
+        if postcheck.readiness_note:
+            print(f'The replacement OpenClaw gateway is responding. {postcheck.readiness_note}')
+        else:
+            print('OpenClaw recovered after a safe gateway restart. The replacement is responding normally.')
         return 0
 
     return fail(
@@ -411,8 +449,8 @@ def main() -> int:
             filter(
                 None,
                 [
-                    f'postcheck={postcheck_summary}',
-                    f'precheck={precheck_summary}',
+                    f'postcheck={postcheck.detail}',
+                    f'precheck={precheck.detail}',
                     f'restart_rc={restart_rc}' if restart_rc != 0 else '',
                     'restart_request_accepted={}'.format(
                         str(restart_request['requestAccepted']).lower()

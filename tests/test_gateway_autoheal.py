@@ -79,7 +79,7 @@ class SafeRestartContractTests(unittest.TestCase):
         # Even if a future receipt changes, a completed command is not proof
         # of no effect and must not be retried to manufacture a known shape.
         with patch.object(self.module, "resolve_openclaw_bin", return_value="/example/openclaw"), \
-             patch.object(self.module, "probe_health", return_value=(False, "unhealthy")), \
+             patch.object(self.module, "probe_health", return_value=self.module.HealthResult(False, "unhealthy")), \
              patch.object(self.module, "run", return_value=(0, json.dumps(receipt))) as command, \
              patch.object(self.module, "observe_replacement") as observe, \
              patch.object(self.module, "fail", return_value=1):

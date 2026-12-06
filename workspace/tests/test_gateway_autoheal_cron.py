@@ -113,7 +113,7 @@ class GatewayAutohealCronTests(unittest.TestCase):
 
     def test_healthy_main_is_quiet_and_never_requests_restart(self):
         with mock.patch.object(cron, 'resolve_openclaw_bin', return_value='/fixture/openclaw'), \
-             mock.patch.object(cron, 'probe_health', return_value=(True, 'healthy')), \
+             mock.patch.object(cron, 'probe_health', return_value=cron.HealthResult(True, 'healthy')), \
              mock.patch.object(cron, 'request_safe_restart') as restart, \
              mock.patch.object(cron, 'observe_replacement') as observe:
             buf, details = io.StringIO(), io.StringIO()
@@ -129,21 +129,61 @@ class GatewayAutohealCronTests(unittest.TestCase):
             (0, 'Gateway probe incomplete'),
             (0, 'Gateway service      │ LaunchAgent installed · loaded · running\nHealth\n│ Gateway  │ reachable │ 26ms'),
         ]
-        with mock.patch.object(cron, 'probe_readyz', return_value=(False, 'readyz_failed=fixture')), \
+        with mock.patch.object(cron, 'probe_readyz', return_value=cron.HealthResult(False, 'readyz_failed=fixture')), \
              mock.patch.object(cron, 'run', side_effect=run_results):
-            healthy, summary = cron.probe_health((str(OPERATOR.require_path('paths.openclaw_cli'))))
+            check = cron.probe_health((str(OPERATOR.require_path('paths.openclaw_cli'))))
 
-        self.assertTrue(healthy)
-        self.assertIn('status_deep_ok=', summary)
+        self.assertTrue(check.healthy)
+        self.assertIn('status_deep_ok=', check.detail)
 
     def test_probe_health_accepts_readyz_without_cli_calls(self):
-        with mock.patch.object(cron, 'probe_readyz', return_value=(True, 'readyz_ok=true')), \
+        with mock.patch.object(cron, 'probe_readyz', return_value=cron.HealthResult(True, 'readyz_ok=true')), \
              mock.patch.object(cron, 'run') as runner:
-            healthy, summary = cron.probe_health((str(OPERATOR.require_path('paths.openclaw_cli'))))
+            check = cron.probe_health((str(OPERATOR.require_path('paths.openclaw_cli'))))
 
-        self.assertTrue(healthy)
-        self.assertEqual(summary, 'readyz_ok=true')
+        self.assertTrue(check.healthy)
+        self.assertEqual(check.detail, 'readyz_ok=true')
         runner.assert_not_called()
+
+    def test_rpc_fallback_preserves_failed_readiness_components_in_report(self):
+        details = {"ready": False, "failing": ["whatsapp", "worker"], "degraded": ["discord"]}
+        error = cron.urllib.error.HTTPError(cron.READYZ_URL, 503, 'Unavailable', {}, io.BytesIO(json.dumps(details).encode()))
+        with mock.patch.object(cron, 'resolve_openclaw_bin', return_value='/fixture/openclaw'), \
+             mock.patch.object(cron.urllib.request, 'urlopen', side_effect=error), \
+             mock.patch.object(cron, 'run', return_value=(0, 'Runtime: running\nRPC probe: ok')) as cli, \
+             mock.patch.object(cron, 'request_safe_restart') as restart, redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cron.main(), 0)
+        self.assertEqual(output.getvalue(), 'OpenClaw gateway is responding. Unavailable: whatsapp, worker. Degraded: discord.\n')
+        cli.assert_called_once()
+        restart.assert_not_called()
+
+    def test_ready_gateway_can_report_a_degraded_component_without_fallback(self):
+        response = io.BytesIO(b'{"ready":true,"failing":[],"degraded":["discord"]}')
+        with mock.patch.object(cron.urllib.request, 'urlopen', return_value=response), mock.patch.object(cron, 'run') as cli:
+            check = cron.probe_health('/fixture/openclaw')
+        self.assertTrue(check.healthy)
+        self.assertEqual(check.readiness_note, 'Degraded: discord.')
+        cli.assert_not_called()
+
+    def test_deep_fallback_after_malformed_readiness_reports_its_unknown_status(self):
+        with mock.patch.object(cron.urllib.request, 'urlopen', return_value=io.BytesIO(b'not-json')), \
+             mock.patch.object(cron, 'run', side_effect=[(1, ''), (0, 'Gateway service running. Health: reachable')]):
+            check = cron.probe_health('/fixture/openclaw')
+        self.assertTrue(check.healthy)
+        self.assertEqual(check.readiness_note, 'Readiness could not be verified.')
+
+    def test_confirmed_replacement_keeps_remaining_component_failure_in_report(self):
+        error = cron.urllib.error.HTTPError(cron.READYZ_URL, 503, 'Unavailable', {},
+                                           io.BytesIO(b'{"ready":false,"failing":["whatsapp"]}'))
+        replies = [(1, 'down'), (1, 'down'), (0, gateway_status_output(4343)), (0, 'Runtime: running\nRPC probe: ok')]
+        with mock.patch.object(cron, 'resolve_openclaw_bin', return_value='/fixture/openclaw'), \
+             mock.patch.object(cron.urllib.request, 'urlopen', side_effect=[OSError('down'), error]), \
+             mock.patch.object(cron, 'run', side_effect=replies), \
+             mock.patch.object(cron, 'request_safe_restart',
+                               return_value=(0, '', {'requestAccepted': True, 'targetPid': 4242})), \
+             redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cron.main(), 0)
+        self.assertEqual(output.getvalue(), 'The replacement OpenClaw gateway is responding. Unavailable: whatsapp.\n')
 
     def test_run_returns_bounded_timeout_without_retry(self):
         with mock.patch.object(
@@ -249,8 +289,8 @@ class GatewayAutohealCronTests(unittest.TestCase):
     def test_main_recovers_after_restart_when_postcheck_healthy(self):
         restart_output = safe_restart_output(pid=4242)
         with mock.patch.object(cron, 'resolve_openclaw_bin', return_value=(str(OPERATOR.require_path('paths.openclaw_cli')))), \
-             mock.patch.object(cron, 'probe_health', return_value=(False, 'gateway_status_rc=1')), \
-             mock.patch.object(cron, 'observe_replacement', return_value=(True, 'replacement_pid=4343; readyz_ok=true')) as observer, \
+             mock.patch.object(cron, 'probe_health', return_value=cron.HealthResult(False, 'gateway_status_rc=1')), \
+             mock.patch.object(cron, 'observe_replacement', return_value=cron.HealthResult(True, 'replacement_pid=4343; readyz_ok=true')) as observer, \
              mock.patch.object(cron, 'run', return_value=(0, restart_output)) as runner:
             buf = io.StringIO()
             with redirect_stdout(buf):
@@ -274,7 +314,7 @@ class GatewayAutohealCronTests(unittest.TestCase):
 
     def test_main_rejects_ambiguous_restart_acknowledgement_without_retry(self):
         with mock.patch.object(cron, 'resolve_openclaw_bin', return_value=(str(OPERATOR.require_path('paths.openclaw_cli')))), \
-             mock.patch.object(cron, 'probe_health', side_effect=[(False, 'gateway_status_rc=1'), (False, 'still unhealthy')]), \
+             mock.patch.object(cron, 'probe_health', side_effect=[cron.HealthResult(False, 'gateway_status_rc=1'), cron.HealthResult(False, 'still unhealthy')]), \
              mock.patch.object(cron, 'run', return_value=(0, '{"ok":true}')) as runner:
             buf, details = io.StringIO(), io.StringIO()
             with redirect_stdout(buf), redirect_stderr(details):
@@ -287,12 +327,12 @@ class GatewayAutohealCronTests(unittest.TestCase):
 
     def test_main_does_not_treat_request_acknowledgement_as_completed_recovery(self):
         with mock.patch.object(cron, 'resolve_openclaw_bin', return_value=(str(OPERATOR.require_path('paths.openclaw_cli')))), \
-             mock.patch.object(cron, 'probe_health', return_value=(False, 'gateway_status_rc=1')), \
+             mock.patch.object(cron, 'probe_health', return_value=cron.HealthResult(False, 'gateway_status_rc=1')), \
              mock.patch.object(cron, 'run', return_value=(0, safe_restart_output(result='deferred', pid=4242))), \
              mock.patch.object(
                  cron,
                  'observe_replacement',
-                 return_value=(False, 'restart request acknowledged but gateway pid remains 4242'),
+                 return_value=cron.HealthResult(False, 'restart request acknowledged but gateway pid remains 4242'),
              ) as observer:
             buf, details = io.StringIO(), io.StringIO()
             with redirect_stdout(buf), redirect_stderr(details):
@@ -310,27 +350,27 @@ class GatewayAutohealCronTests(unittest.TestCase):
              mock.patch.object(cron, 'probe_health') as health, \
              mock.patch.object(cron.time, 'monotonic', side_effect=[0.0, 0.0, 421.0]), \
              mock.patch.object(cron.time, 'sleep') as sleeper:
-            recovered, summary = cron.observe_replacement(
+            check = cron.observe_replacement(
                 (str(OPERATOR.require_path('paths.openclaw_cli'))),
                 previous_pid=4242,
             )
 
-        self.assertFalse(recovered)
-        self.assertIn('gateway pid remains 4242', summary)
+        self.assertFalse(check.healthy)
+        self.assertIn('gateway pid remains 4242', check.detail)
         health.assert_not_called()
         sleeper.assert_not_called()
 
     def test_observe_replacement_requires_new_direct_launchd_pid_and_health(self):
         with mock.patch.object(cron, 'run', return_value=(0, gateway_status_output(4343))) as runner, \
-             mock.patch.object(cron, 'probe_health', return_value=(True, 'readyz_ok=true')) as health, \
+             mock.patch.object(cron, 'probe_health', return_value=cron.HealthResult(True, 'readyz_ok=true')) as health, \
              mock.patch.object(cron.time, 'monotonic', return_value=0.0):
-            recovered, summary = cron.observe_replacement(
+            check = cron.observe_replacement(
                 (str(OPERATOR.require_path('paths.openclaw_cli'))),
                 previous_pid=4242,
             )
 
-        self.assertTrue(recovered)
-        self.assertEqual(summary, 'replacement_pid=4343; readyz_ok=true')
+        self.assertTrue(check.healthy)
+        self.assertEqual(check.detail, 'replacement_pid=4343; readyz_ok=true')
         runner.assert_called_once_with(
             [(str(OPERATOR.require_path('paths.openclaw_cli'))), 'gateway', 'status', '--json'],
             timeout_seconds=cron.COMMAND_TIMEOUT_SECONDS,
@@ -358,21 +398,21 @@ class GatewayAutohealCronTests(unittest.TestCase):
             self.assertGreater(timeout_seconds, 0)
             self.assertLessEqual(clock['now'] + timeout_seconds, 5.0)
             clock['now'] += timeout_seconds
-            return False, 'readyz_failed=TimeoutError'
+            return cron.HealthResult(False, 'readyz_failed=TimeoutError', 'Readiness could not be verified.')
 
         with mock.patch.object(cron, 'run', side_effect=bounded_run), \
              mock.patch.object(cron, 'probe_readyz', side_effect=bounded_readyz), \
              mock.patch.object(cron.time, 'monotonic', side_effect=monotonic), \
              mock.patch.object(cron.time, 'sleep') as sleeper:
-            recovered, summary = cron.observe_replacement(
+            check = cron.observe_replacement(
                 (str(OPERATOR.require_path('paths.openclaw_cli'))),
                 previous_pid=4242,
                 timeout_seconds=5,
             )
 
-        self.assertFalse(recovered)
+        self.assertFalse(check.healthy)
         self.assertEqual(clock['now'], 5.0)
-        self.assertIn('health_probe_deadline_exhausted', summary)
+        self.assertIn('health_probe_deadline_exhausted', check.detail)
         self.assertEqual(len(run_calls), 1)
         sleeper.assert_not_called()
 
@@ -396,15 +436,15 @@ class GatewayAutohealCronTests(unittest.TestCase):
              mock.patch.object(cron, 'probe_health') as health, \
              mock.patch.object(cron.time, 'monotonic', side_effect=monotonic), \
              mock.patch.object(cron.time, 'sleep', side_effect=bounded_sleep) as sleeper:
-            recovered, summary = cron.observe_replacement(
+            check = cron.observe_replacement(
                 (str(OPERATOR.require_path('paths.openclaw_cli'))),
                 previous_pid=4242,
                 timeout_seconds=1.25,
             )
 
-        self.assertFalse(recovered)
+        self.assertFalse(check.healthy)
         self.assertEqual(clock['now'], 1.25)
-        self.assertIn('gateway pid remains 4242', summary)
+        self.assertIn('gateway pid remains 4242', check.detail)
         self.assertEqual(runner.call_count, 1)
         health.assert_not_called()
         sleeper.assert_called_once_with(0.25)
@@ -435,14 +475,14 @@ class GatewayAutohealCronTests(unittest.TestCase):
                     + 'from scripts import gateway_autoheal_cron as cron\n'
                     + "with mock.patch.object(cron, 'resolve_openclaw_bin', return_value='/fixture/openclaw'), "
                     + "mock.patch.object(cron, 'probe_health', return_value="
-                    + repr((healthy, 'private-fixture-precheck')) + '), '
+                    + "cron.HealthResult" + repr((healthy, 'private-fixture-precheck')) + '), '
                     + "mock.patch.object(cron, 'request_safe_restart', "
                     + ('side_effect=RuntimeError(' + repr(request_error) + ')' if request_error else
                        'return_value=' + repr((0, 'private-fixture-restart', {
                            'requestAccepted': True, 'targetPid': 4242, 'requestStatus': 'deferred',
                        }))) + ') as restart, '
                     + "mock.patch.object(cron, 'observe_replacement', return_value="
-                    + repr((recovered, 'private-fixture-postcheck')) + ') as observe:\n'
+                    + "cron.HealthResult" + repr((recovered, 'private-fixture-postcheck')) + ') as observe:\n'
                       '    result = cron.main()\n'
                     + '    assert restart.call_count == ' + str(0 if healthy else 1) + '\n'
                     + '    assert observe.call_count == ' + str(0 if healthy or request_error else 1) + '\n'
