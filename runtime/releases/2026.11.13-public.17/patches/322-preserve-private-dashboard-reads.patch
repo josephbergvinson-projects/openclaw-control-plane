@@ -1,0 +1,1273 @@
+diff --git a/config/test-lines-allocations/verified-dashboard-personal-read.txt b/config/test-lines-allocations/verified-dashboard-personal-read.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf2c10d23eca5d734da4ac2137ace1d04817ab26
+--- /dev/null
++++ b/config/test-lines-allocations/verified-dashboard-personal-read.txt
+@@ -0,0 +1 @@
++477
+diff --git a/src/auto-reply/requester-profile.ts b/src/auto-reply/requester-profile.ts
+index 3d46feb542a8e4566adc71dee28af835b8222ff0..c01169d9c9cd659fe2b8d5ce75246e0410f3113c 100644
+--- a/src/auto-reply/requester-profile.ts
++++ b/src/auto-reply/requester-profile.ts
+@@ -3,10 +3,18 @@ import type {
+   OperationalRunInstanceRef,
+ } from "../agents/admitted-run-context.js";
+ import type { DeliveryContext } from "../utils/delivery-context.types.js";
++import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel-constants.js";
+ import type { MsgContext } from "./templating.js";
+ 
+ const REQUESTER_PROFILE = Symbol("openclaw.requesterProfile");
++export type DashboardRequesterSource = Readonly<{
++  kind: "dashboard";
++  agentId: string;
++  sessionKey: string;
++  isPrivate: () => boolean;
++}>;
+ type AdmittedChannelRequester = {
++  source: { kind: "channel" } | DashboardRequesterSource;
+   profileId?: string;
+   senderId?: string;
+   channel?: string;
+@@ -37,6 +45,18 @@ function requesterBinding(context: MsgContext) {
+   ] as const;
+ }
+ 
++function isDashboardDestination(
++  context: MsgContext,
++  source: Pick<DashboardRequesterSource, "sessionKey" | "agentId">,
++): boolean {
++  return (
++    context.AgentId === source.agentId &&
++    context.SessionKey === source.sessionKey &&
++    context.OriginatingChannel === INTERNAL_MESSAGE_CHANNEL &&
++    (context.OriginatingTo ?? source.sessionKey) === source.sessionKey
++  );
++}
++
+ type PreparedRequesterIdentity =
+   | PreparedRequesterProfile
+   | Readonly<{ originallyUnlinked: true; isCurrent: () => boolean }>;
+@@ -45,9 +65,15 @@ class RequesterProfile {
+   readonly #profile: PreparedRequesterIdentity;
+   readonly #binding: ReturnType<typeof requesterBinding>;
+   readonly #deliverySpace: AdmittedChannelRequester["deliverySpace"];
++  readonly #dashboard?: DashboardRequesterSource;
+   #run?: OperationalRunInstanceRef;
+ 
+-  constructor(context: MsgContext, profile: PreparedRequesterIdentity) {
++  constructor(
++    context: MsgContext,
++    profile: PreparedRequesterIdentity,
++    dashboard?: DashboardRequesterSource,
++  ) {
++    this.#dashboard = dashboard;
+     this.#profile = Object.freeze({ ...profile });
+     this.#binding = requesterBinding(context);
+     if (
+@@ -84,9 +110,12 @@ class RequesterProfile {
+ 
+   static transferDirect(context: MsgContext, carrier: object): void {
+     const value: unknown = Reflect.get(context, REQUESTER_PROFILE);
+-    const identity = RequesterProfile.read(value, context);
+     if (
+-      !identity ||
++      typeof value !== "object" ||
++      value === null ||
++      !(#profile in value) ||
++      !RequesterProfile.read(value, context) ||
++      (value.#dashboard && !isDashboardDestination(context, value.#dashboard)) ||
+       context.SenderIsBot === true ||
+       context.InternalTurnSource !== undefined ||
+       (context.InputProvenance && context.InputProvenance.kind !== "external_user")
+@@ -126,6 +155,7 @@ class RequesterProfile {
+       accountId,
+       channel,
+       deliverySpace: value.#deliverySpace,
++      source: value.#dashboard ?? { kind: "channel" },
+       assertCurrent() {
+         assertRunCurrent();
+         if (!identity.isCurrent()) {
+@@ -141,6 +171,24 @@ export function bindRequesterProfile(context: MsgContext, profile: PreparedReque
+   Object.assign(context, { [REQUESTER_PROFILE]: new RequesterProfile(context, profile) });
+ }
+ 
++/** Only the gateway's authenticated UI ingress supplies a private session destination. */
++export function bindDashboardRequesterProfile(
++  context: MsgContext,
++  profile: PreparedRequesterProfile,
++  isPrivate: () => boolean,
++): void {
++  const destination = { agentId: context.AgentId ?? "", sessionKey: context.SessionKey ?? "" };
++  const local = isDashboardDestination(context, destination);
++  const dashboard = Object.freeze({
++    kind: "dashboard" as const,
++    ...destination,
++    isPrivate: () => local && isPrivate(),
++  });
++  Object.assign(context, {
++    [REQUESTER_PROFILE]: new RequesterProfile(context, profile, dashboard),
++  });
++}
++
+ export function getRequesterProfile(context: MsgContext): PreparedRequesterProfile | undefined {
+   const identity = RequesterProfile.read(Reflect.get(context, REQUESTER_PROFILE), context);
+   return identity && "id" in identity ? identity : undefined;
+diff --git a/src/config/sessions/transcript-store-identity.ts b/src/config/sessions/transcript-store-identity.ts
+index 1bec9777fae930ed696053772e5442b87ff2b446..7f769ea2877c9fc6988485a923a8e473d8fdec3d 100644
+--- a/src/config/sessions/transcript-store-identity.ts
++++ b/src/config/sessions/transcript-store-identity.ts
+@@ -32,3 +32,13 @@ export function sameSessionTranscriptStorePath(
+     leftIdentity.key === rightIdentity.key && leftIdentity.birthtime === rightIdentity.birthtime
+   );
+ }
++
++/** A recovered physical locator may name the admitted database behind the configured store path. */
++export function matchesPreparedTranscriptStore(
++  path: string,
++  session: { storePath?: string; readSource?: { path?: string } },
++): boolean {
++  return (
++    path === session.storePath || sameSessionTranscriptStorePath(path, session.readSource?.path)
++  );
++}
+diff --git a/src/gateway/queued-chat-input-admission.ts b/src/gateway/queued-chat-input-admission.ts
+index b0cab9f2c8e2f5d060c53c5d11061496a41ceb22..b6625a7194f629a12b1b1168954d2c8fba427126 100644
+--- a/src/gateway/queued-chat-input-admission.ts
++++ b/src/gateway/queued-chat-input-admission.ts
+@@ -17,6 +17,8 @@ type QueuedChatInputAdmission = {
+   target: QueuedChatInputTarget;
+   requestFingerprint: string;
+   requesterProfile?: PreparedRequesterProfile;
++  /** The current restored gateway handshake and its original recorded human UI input agree. */
++  originalDashboardInput?: true;
+ };
+ 
+ /** Original accepted bytes retain queue custody; authority is freshly admitted by the caller. */
+diff --git a/src/gateway/queued-chat-inputs.metadata.test.ts b/src/gateway/queued-chat-inputs.metadata.test.ts
+index 8347658c3bfb2afef875f57f534ee6e96cdf3fcd..255047e6290b6584dadbd74427f2efbd67952a20 100644
+--- a/src/gateway/queued-chat-inputs.metadata.test.ts
++++ b/src/gateway/queued-chat-inputs.metadata.test.ts
+@@ -1,9 +1,17 @@
++import "./test-helpers.mocks.js";
+ import { beforeEach, expect, it, vi } from "vitest";
++import { createOperationalRunInstanceRef } from "../agents/admitted-run-context.js";
+ import type { dispatchInboundMessage } from "../auto-reply/dispatch.js";
+-import { getRequesterProfile } from "../auto-reply/requester-profile.js";
++import {
++  admitChannelRequester,
++  getRequesterProfile,
++  readAdmittedChannelRequester,
++  transferRequesterProfile,
++} from "../auto-reply/requester-profile.js";
+ import { getRuntimeConfig } from "../config/config.js";
+ import { resolveStateDir } from "../config/paths.js";
+ import { setRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
++import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
+ import {
+   appendTranscriptMessage,
+   listSessionPendingInputs,
+@@ -16,6 +24,10 @@ import { setDisplayName, setUserProfileRole } from "../state/user-profile-writes
+ import { ensureProfileForEmail } from "../state/user-profiles.js";
+ import { createTestGatewayScheduler } from "../test-utils/gateway-scheduler-clock.js";
+ import { useUserProfileCatalogForTest } from "../test-utils/user-profile-catalog.js";
++import {
++  invalidateGatewayDeviceRevocation,
++  readGatewayDeviceRevocationGuard,
++} from "./device-revocation.js";
+ import { prepareGatewayRecipientProfile } from "./expected-profile.js";
+ import { createMentionInbox } from "./mention-inbox.js";
+ import { readMentionInbox } from "./mention-inbox.test-support.js";
+@@ -25,12 +37,24 @@ import {
+   persistDevices,
+ } from "./operator-run-recovery.test-support.js";
+ import { continueSessionQueuedInputs } from "./queued-chat-inputs.js";
++import { handleChatSend } from "./server-methods/chat-send-handler.js";
+ import {
+   setClientProfile,
++  setNativeIosClient,
+   useBrowserFollowupFixture,
+ } from "./server-methods/chat-send-pending-inputs.test-support.js";
+ import { GatewayRequestEntryLifetime } from "./server-request-entry.js";
++import {
++  createDispatchTestHarness,
++  createOperatorWsClient,
++} from "./server/ws-connection/authenticated-request-dispatch.test-support.js";
++import {
++  hasCurrentGatewayPolicyClientSource,
++  invalidateGatewayPolicyClient,
++} from "./server/ws-policy-close.js";
+ import { persistRunningSessionsForRestart } from "./session-restart-resume.js";
++import { bindSessionRowProjection } from "./session-row-projection-access.js";
++import { createSessionRowProjection } from "./session-row-projection.js";
+ import { dispatchInboundMessageMock, installGatewayTestHooks } from "./test-helpers.js";
+ 
+ installGatewayTestHooks();
+@@ -49,10 +73,11 @@ function expectStarted(response: Awaited<ReturnType<Fixture["send"]>>) {
+   );
+ }
+ 
+-async function createFixture() {
++async function createFixture(options: Parameters<typeof createBrowserFollowupFixture>[0] = {}) {
+   const profile = ensureProfileForEmail("queued-metadata-author@example.test");
+   setDisplayName(profile.id, "Queued author");
+   const fixture = await createBrowserFollowupFixture({
++    ...options,
+     preserveContent: true,
+     createdActor: { type: "human", source: "profile", id: profile.id },
+   });
+@@ -112,12 +137,16 @@ async function retireOriginalInputs(fixture: Fixture) {
+ }
+ 
+ it("retains each accepted input's scope ceiling when the same person sends through another source", async () => {
+-  const created = await createFixture();
++  const created = await createFixture({
++    sessionKey: "agent:main:dashboard:private-restart",
++    storePath: resolveSessionStorePathCore(undefined, { agentId: "main" }),
++  });
+   await using fixture = created.fixture;
+   const entryLifetime = new GatewayRequestEntryLifetime();
+   fixture.context.requestEntryLifetime = entryLifetime;
+   fixture.client.connect.scopes = ["operator.read", "operator.write"];
+   expectStarted(await fixture.send(undefined, {}));
++  setNativeIosClient(fixture.client);
+   fixture.client.connect.scopes = ["operator.admin"];
+   expectStarted(
+     await fixture.send(
+@@ -137,12 +166,36 @@ it("retains each accepted input's scope ceiling when the same person sends throu
+   });
+   const retained = await retireOriginalInputs(fixture);
+   fixture.context.requestEntryLifetime = new GatewayRequestEntryLifetime();
++  const projection = await createSessionRowProjection({
++    cfg: getRuntimeConfig(),
++    modelCatalog: [],
++  });
++  using _projection = { [Symbol.dispose]: () => projection.dispose() };
++  bindSessionRowProjection(fixture.context, () => projection);
++  expect(
++    projection.readCapabilityEntry({
++      agentId: fixture.scope.agentId,
++      key: fixture.scope.sessionKey,
++      storePath: fixture.scope.storePath,
++    })?.entry?.sessionId,
++  ).toBe(fixture.scope.sessionId);
+   const dispatchedScopes: string[][] = [];
++  const privateDashboardReads: boolean[] = [];
+   dispatchInboundMessageMock.mockImplementation(async (input) => {
+     const authority = input.replyOptions?.operatorAuthority;
+     expect(authority).toBeDefined();
+     authority?.assertCurrent();
+     dispatchedScopes.push([...(authority?.scopes ?? [])]);
++    const originalInput = {};
++    transferRequesterProfile(input.ctx, {}, originalInput);
++    const run = createOperationalRunInstanceRef(input.ctx.MessageSid!);
++    admitChannelRequester(originalInput, run, () => () => {}, false);
++    const admitted = readAdmittedChannelRequester(run);
++    privateDashboardReads.push(
++      admitted?.profileId === created.profile.id &&
++        admitted.source.kind === "dashboard" &&
++        admitted.source.isPrivate(),
++    );
+     await input.replyOptions?.userTurnTranscriptRecorder?.persistApproved();
+     return {};
+   });
+@@ -152,6 +205,7 @@ it("retains each accepted input's scope ceiling when the same person sends throu
+   });
+   await fixture.finishDispatch();
+   expect(dispatchedScopes).toEqual([["operator.read", "operator.write"], ["operator.admin"]]);
++  expect(privateDashboardReads).toEqual([true, true]);
+ });
+ 
+ it.each(["missing source", "different run", "revoked device"] as const)(
+@@ -313,3 +367,112 @@ it("publishes a retained human mention once as its freshly admitted queued princ
+     await inbox.dispose();
+   }
+ });
++
++it.each(
++  (["openclaw-control-ui", "openclaw-macos", "openclaw-ios"] as const).flatMap((id) =>
++    (["transport", "device"] as const).map((removal) => [id, removal] as const),
++  ),
++)(
++  "retains a %s personal read across disconnect and stops at %s revocation",
++  async (id, removal) => {
++    const { fixture: source, profile } = await createFixture({
++      active: false,
++      sessionKey: "agent:main:dashboard:private-fresh",
++      storePath: resolveSessionStorePathCore(undefined, { agentId: "main" }),
++    });
++    await using fixture = source;
++    fixture.client.connect.client = {
++      ...fixture.client.connect.client,
++      id,
++      mode: id === "openclaw-control-ui" ? "webchat" : "ui",
++    };
++    const socket = new AbortController();
++    fixture.client.connectionSignal = socket.signal;
++    const physical = Object.assign(
++      createOperatorWsClient({ socket: { close() {} } }),
++      fixture.client,
++    );
++    const deviceId = physical.connect.device!.id;
++    const ws = createDispatchTestHarness({
++      connId: physical.connId,
++      buildRequestContext: () => fixture.context,
++      extraHandlers: { "chat.send": handleChatSend },
++    });
++    ws.clients.add(physical);
++    const projection = await createSessionRowProjection({
++      cfg: getRuntimeConfig(),
++      modelCatalog: [],
++    });
++    using _projection = { [Symbol.dispose]: () => projection.dispose() };
++    bindSessionRowProjection(fixture.context, () => projection);
++    const observations: Array<
++      [stage: string, allowed: boolean, deviceCurrent: boolean | undefined]
++    > = [];
++    dispatchInboundMessageMock.mockImplementation(async (input) => {
++      const original = {};
++      transferRequesterProfile(input.ctx, {}, original);
++      const run = createOperationalRunInstanceRef(input.ctx.MessageSid!);
++      admitChannelRequester(
++        original,
++        run,
++        () => () => {},
++        Boolean(input.replyOptions?.operatorAuthority),
++      );
++      const check = (stage: string) => {
++        const admitted = readAdmittedChannelRequester(run);
++        let allowed = false;
++        try {
++          admitted?.assertCurrent();
++          allowed =
++            admitted?.profileId === profile.id &&
++            admitted.source.kind === "dashboard" &&
++            admitted.source.isPrivate();
++        } catch {}
++        const authority = input.replyOptions?.operatorAuthority;
++        observations.push([
++          stage,
++          allowed,
++          readGatewayDeviceRevocationGuard(authority?.assertCurrent)?.(),
++        ]);
++      };
++      check("dispatch");
++      await input.replyOptions?.userTurnTranscriptRecorder?.persistApproved();
++      check("recorded");
++      ws.clients.delete(physical);
++      socket.abort();
++      check("disconnected");
++      if (removal === "transport") {
++        invalidateGatewayPolicyClient(physical, {
++          reason: "device revoked",
++          message: "revoked",
++          code: 4001,
++        });
++      } else {
++        // device.pair.remove publishes this revocation even after the source socket has gone away.
++        persistDevices(resolveStateDir(), [], "both");
++        invalidateGatewayDeviceRevocation(fixture.context, deviceId, "operator");
++        expect(hasCurrentGatewayPolicyClientSource(physical)).toBe(true);
++      }
++      check("revoked");
++      return {};
++    });
++    const idempotencyKey = fixture.params.idempotencyKey;
++    const dispatch = ws.dispatcher.dispatch(
++      { type: "req", id: idempotencyKey, method: "chat.send", params: fixture.params },
++      physical,
++    );
++    expect(await ws.awaitResponseFrame(idempotencyKey)).toMatchObject({
++      ok: true,
++      payload: { status: "started" },
++    });
++    await dispatch;
++    await fixture.finishDispatch();
++    expect(observations).toEqual([
++      ["dispatch", true, true],
++      ["recorded", true, true],
++      ["disconnected", true, true],
++      ["revoked", false, false],
++    ]);
++    expect(dispatchInboundMessageMock).toHaveBeenCalledOnce();
++  },
++);
+diff --git a/src/gateway/queued-chat-inputs.ts b/src/gateway/queued-chat-inputs.ts
+index b92ed0a08d53917cbdc3710de42b45f9c303a7df..2cac659c080b92dbb0a216e285917981d09cdbb2 100644
+--- a/src/gateway/queued-chat-inputs.ts
++++ b/src/gateway/queued-chat-inputs.ts
+@@ -1,4 +1,5 @@
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
++import { isNativeAppUiClient } from "../../packages/gateway-protocol/src/client-info.js";
+ import { readMessageClientSources } from "../chat/message-client-source.js";
+ import { readTranscriptSenderIdentity } from "../chat/sender-identity.js";
+ import { readSessionQueuedInputPage } from "../config/sessions/session-pending-input-history.js";
+@@ -9,7 +10,7 @@ import type { InternalSessionEntry } from "../config/sessions/types.js";
+ import { MEDIA_ONLY_USER_TEXT } from "../sessions/user-turn-media.js";
+ import { extractTextFromChatContent } from "../shared/chat-content.js";
+ import { getResidentUserProfileDisplay } from "../state/user-profile-list.js";
+-import { isBrowserCopilotClient } from "../utils/message-channel.js";
++import { isBrowserCopilotClient, isBrowserOperatorUiClient } from "../utils/message-channel.js";
+ import { restoreGatewayQueuedOperatorRecovery } from "./operator-run-recovery.js";
+ import { queuedChatInputAdmission } from "./queued-chat-input-admission.js";
+ import { dispatchGatewayRequestInProcess } from "./server-in-process-dispatch.js";
+@@ -69,7 +70,8 @@ export async function continueSessionQueuedInputs(
+     let admitted: Awaited<ReturnType<typeof restoreGatewayQueuedOperatorRecovery>> | undefined;
+     try {
+       // A paired browser's process-local tab/profile capability cannot survive restart.
+-      if (readMessageClientSources(message).some(isBrowserCopilotClient)) {
++      const originalClients = readMessageClientSources(message);
++      if (originalClients.some(isBrowserCopilotClient)) {
+         throw new Error("Browser-bound queued input requires a fresh browser send");
+       }
+       if (sender?.type !== "profile") {
+@@ -104,6 +106,15 @@ export async function continueSessionQueuedInputs(
+             requestFingerprint: row.request_hash.startsWith("request:")
+               ? row.request_hash.slice(8)
+               : row.request_hash,
++            originalDashboardInput:
++              retained.source.kind === "gateway" &&
++              originalClients.length === 1 &&
++              ((retained.source.snapshot.sourceIngress === "control-ui" &&
++                isBrowserOperatorUiClient(originalClients[0])) ||
++                (retained.source.snapshot.sourceIngress === "internal" &&
++                  isNativeAppUiClient(originalClients[0])))
++                ? true
++                : undefined,
+             requesterProfile: {
+               id: authority.profileId,
+               displayName: profile.displayName,
+diff --git a/src/gateway/server-methods/chat-send-input-dispatch.ts b/src/gateway/server-methods/chat-send-input-dispatch.ts
+index dbd3325b32932975e7d0a9abd54b0fe7b0db76e1..9f7f3782d7671686327fe30d2083077912fcb3e9 100644
+--- a/src/gateway/server-methods/chat-send-input-dispatch.ts
++++ b/src/gateway/server-methods/chat-send-input-dispatch.ts
+@@ -31,6 +31,7 @@ import { readQueuedChatInputAdmission } from "../queued-chat-input-admission.js"
+ import { chatAbortPendingInputEndCause } from "../server-chat-state.js";
+ import { deriveGatewaySessionLifecycleSnapshot } from "../session-lifecycle-projection.js";
+ import { recordSessionOperatorSource } from "../session-operator-sources.js";
++import { getSessionRowProjection } from "../session-row-projection-access.js";
+ import { resolveSessionChildController } from "../session-utils-core.js";
+ import { invalidateSkillAuthoringForOtherRequester } from "../skill-library-authoring.js";
+ import { startChatDispatch } from "./chat-send-agent-dispatch.js";
+@@ -292,6 +293,7 @@ export async function handleChatSendWithStorage(
+       client,
+       logGateway: context.logGateway,
+       getConfig: context.getRuntimeConfig,
++      getSessionProjection: () => getSessionRowProjection(context),
+       assertInputCurrent: assertInputAdmissionCurrent,
+       userTurn,
+     });
+diff --git a/src/gateway/server-methods/chat-send-pending-inputs.test-support.ts b/src/gateway/server-methods/chat-send-pending-inputs.test-support.ts
+index 04d617c2ea5e1781a9eca46de32ce228eb8cd26a..ec9002e90cdf46484060fce29a7f14ccee3fa53d 100644
+--- a/src/gateway/server-methods/chat-send-pending-inputs.test-support.ts
++++ b/src/gateway/server-methods/chat-send-pending-inputs.test-support.ts
+@@ -70,6 +70,7 @@ export function useBrowserFollowupFixture() {
+     options: {
+       active?: boolean;
+       sessionKey?: string;
++      storePath?: string;
+       createdActor?: SessionCreatedActor;
+       sandbox?: "required";
+       preserveContent?: boolean;
+@@ -83,7 +84,8 @@ export function useBrowserFollowupFixture() {
+       await loadOrCreateProcessDeviceIdentityAsync();
+     }
+     const active = options.active !== false;
+-    const storePath = path.join(temporaryDirs.make("openclaw-chat-custody-"), "sessions.json");
++    const storePath =
++      options.storePath ?? path.join(temporaryDirs.make("openclaw-chat-custody-"), "sessions.json");
+     testState.sessionStorePath = storePath;
+     const memoryIncognito = options.storage === "memory";
+     const scope = {
+diff --git a/src/gateway/server-methods/chat-send-personal-read.test.ts b/src/gateway/server-methods/chat-send-personal-read.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf694455e137ddbe3f1de3d17d4ba3ed835bb196
+--- /dev/null
++++ b/src/gateway/server-methods/chat-send-personal-read.test.ts
+@@ -0,0 +1,308 @@
++import { expect, it, vi } from "vitest";
++import {
++  GATEWAY_CLIENT_IDS,
++  GATEWAY_CLIENT_MODES,
++} from "../../../packages/gateway-protocol/src/client-info.js";
++import { createOperationalRunInstanceRef } from "../../agents/admitted-run-context.js";
++import { resolveOpenClawPluginToolInputs } from "../../agents/openclaw-tools.plugin-context.js";
++import { withGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
++import {
++  admitChannelRequester,
++  transferRequesterProfile,
++} from "../../auto-reply/requester-profile.js";
++import type { MsgContext } from "../../auto-reply/templating.js";
++import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import {
++  makePersonalChannelTool,
++  makeVerifiedRequesterTool,
++} from "../../plugins/tool-verified-requester.test-support.js";
++import { buildPersistedUserTurnMessage } from "../../sessions/user-turn-transcript.js";
++import {
++  hasMultipleResidentSessionSharingIdentities,
++  listResidentUserProfileDisplayFacts,
++  prepareUserProfileCatalog,
++} from "../../state/user-profile-list.js";
++import { ensureGatewayOwnerProfile, ensureProfileForEmail } from "../../state/user-profiles.js";
++import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
++import { queuedChatInputAdmission } from "../queued-chat-input-admission.js";
++import { createSyntheticPluginRuntimeClient } from "../server-plugin-runtime-client.js";
++import { gatewayConnect, gatewayProfile } from "../server/client-fixtures.test-support.js";
++import { resolveChatSendOriginatingRoute } from "./chat-origin-routing.js";
++import { isPrivateDashboardSession } from "./chat-send-personal-read.js";
++import { prepareTurn } from "./chat-send-user-turn-family.test-support.js";
++import { createClientInfo } from "./chat-send-user-turn.test-support.js";
++import type { GatewayClient } from "./types.js";
++
++const sessionKey = "agent:main:personal-fixture";
++const clientInfo = createClientInfo({
++  id: GATEWAY_CLIENT_IDS.CONTROL_UI,
++  mode: GATEWAY_CLIENT_MODES.UI,
++});
++function dashboardClient(subject: string): GatewayClient {
++  return {
++    connect: { ...gatewayConnect(["operator.write"]), client: clientInfo },
++    authenticatedUserId: "fixture@example.invalid",
++    authenticatedUserProfile: gatewayProfile(subject),
++  };
++}
++function invoke(
++  ctx: MsgContext,
++  subject: string,
++  opts: {
++    callerSession?: string;
++    detached?: boolean;
++    read?: () => Promise<string>;
++    afterRead?: () => Promise<void>;
++    delivery?: { to: string; nativeChannelId: string };
++    originConversation?: string;
++    enrolled?: boolean;
++  } = {},
++) {
++  const direct = {};
++  transferRequesterProfile(ctx, {}, direct);
++  const run = createOperationalRunInstanceRef("dashboard-read");
++  admitChannelRequester(direct, run, () => () => {}, false);
++  const key = opts.callerSession ?? ctx.SessionKey ?? "";
++  return withGatewayToolCallerIdentity(
++    {
++      agentId: "main",
++      sessionKey: key,
++      operationalRunInstance: opts.detached
++        ? createOperationalRunInstanceRef("dashboard-read")
++        : run,
++      receiptAuthority: () => true,
++      requesterOrigin: {
++        sessionKey: key,
++        messageProvider: ctx.OriginatingChannel,
++        senderId: ctx.SenderId,
++        conversationId: opts.originConversation,
++        operatorProfileId: subject,
++      },
++    },
++    async () => {
++      if (opts.enrolled) {
++        const config: OpenClawConfig = {
++          agents: {
++            entries: {
++              main: {
++                tools: {
++                  personalChannel: {
++                    profileId: subject,
++                    channel: "discord",
++                    guildId: "123456789012345678",
++                  },
++                },
++              },
++            },
++          },
++        };
++        const { context } = resolveOpenClawPluginToolInputs({
++          options: {
++            config,
++            runSessionKey: key,
++            agentChannel: ctx.OriginatingChannel,
++            agentTo: ctx.OriginatingTo,
++          },
++        });
++        const personal = makePersonalChannelTool(
++          context,
++          opts.read ?? (async () => "fixture result"),
++        );
++        return await personal.tool.execute("read", {});
++      }
++      const { tool } = makeVerifiedRequesterTool(
++        subject,
++        opts.read ?? (async () => "fixture result"),
++        true,
++        opts.afterRead,
++        opts.delivery,
++      );
++      return await tool.execute("read", {});
++    },
++  );
++}
++const unavailable = /Verified requester unavailable/;
++it("carries the original signed-in UI human to a private read without a channel sender or administrator scope", async () => {
++  await withOpenClawTestState({ scenario: "minimal" }, async () => {
++    const owner = ensureGatewayOwnerProfile("Local Owner");
++    const subject = ensureProfileForEmail("private@example.test").id;
++    using catalog = { [Symbol.dispose]: (await prepareUserProfileCatalog()).release };
++    expect(
++      listResidentUserProfileDisplayFacts()
++        .map(({ id }) => id)
++        .toSorted(),
++    ).toEqual([owner.id, subject].toSorted());
++    expect(hasMultipleResidentSessionSharingIdentities()).toBe(false);
++    const client = dashboardClient(subject);
++    const turn = (key = sessionKey) =>
++      prepareTurn({ client, request: { clientInfo }, session: { sessionKey: key } }).ctx;
++    for (const id of [
++      GATEWAY_CLIENT_IDS.CONTROL_UI,
++      GATEWAY_CLIENT_IDS.MACOS_APP,
++      GATEWAY_CLIENT_IDS.IOS_APP,
++    ]) {
++      const info = createClientInfo({ id, mode: GATEWAY_CLIENT_MODES.UI });
++      const physical = prepareTurn({
++        client: { ...client, connect: { ...client.connect, client: info } },
++        request: { clientInfo: info },
++        session: { sessionKey, storePath: "fixture" },
++        admission: {
++          originatingRoute: resolveChatSendOriginatingRoute({ client: info, sessionKey }),
++        },
++      }).ctx;
++      expect(physical.OriginatingTo).toBe(sessionKey);
++      await expect(invoke(physical, subject, { enrolled: true })).resolves.toMatchObject({
++        details: "fixture result",
++      });
++    }
++    const record = {
++      agentId: "main",
++      sessionKey,
++      sessionId: "resume-fixture",
++      storePath: "fixture",
++      runId: "resume",
++      message: buildPersistedUserTurnMessage({ text: "fixture", timestamp: 1 }),
++      requestHash: "request:fixture",
++    };
++    const resumed = (originalDashboardInput?: true, key = sessionKey) =>
++      queuedChatInputAdmission.run(
++        {
++          target: record,
++          requestFingerprint: "fixture",
++          originalDashboardInput,
++          requesterProfile: { id: subject, displayName: null, isCurrent: () => true },
++        },
++        () => {
++          const surface = createSyntheticPluginRuntimeClient();
++          return prepareTurn({
++            client: surface,
++            session: {
++              ...record,
++              sessionKey: key,
++              clientRunId: record.runId,
++              entry: { sessionId: record.sessionId, updatedAt: 1 },
++            },
++            getSessionProjection: () => ({
++              readCapabilityEntry: () => ({ entry: { sessionId: record.sessionId, updatedAt: 1 } }),
++              readMembership: () => new Set(),
++            }),
++            admission: {
++              originatingRoute: resolveChatSendOriginatingRoute({
++                client: surface.connect.client,
++                sessionKey: key,
++              }),
++            },
++          }).ctx;
++        },
++      );
++    await expect(invoke(resumed(true), subject, { enrolled: true })).resolves.toMatchObject({
++      details: "fixture result",
++    });
++    await expect(invoke(resumed(), subject)).rejects.toThrow(unavailable);
++    await expect(invoke(resumed(true, "agent:main:other"), subject)).rejects.toThrow(unavailable);
++    const ctx = turn();
++    expect(ctx.SenderId).toBeUndefined();
++    await expect(invoke(ctx, subject)).resolves.toMatchObject({
++      content: [{ text: "fixture result" }],
++    });
++    for (const [input, expected, opts] of [
++      [turn(), "other-person", {}],
++      [turn(), subject, { callerSession: "agent:main:other" }],
++      [turn(), subject, { detached: true }],
++      [turn(), subject, { originConversation: "other-session" }],
++      [turn(), subject, { delivery: { to: "channel:example", nativeChannelId: "example" } }],
++      [turn("agent:main:discord:channel:fixture"), subject, {}],
++      [turn("unknown"), subject, {}],
++    ] as const) {
++      await expect(invoke(input, expected, opts)).rejects.toThrow(unavailable);
++    }
++    const redirected = prepareTurn({
++      client,
++      request: { clientInfo },
++      session: { sessionKey },
++      admission: {
++        originatingRoute: {
++          originatingChannel: "webchat",
++          originatingTo: "other",
++          explicitDeliverRoute: true,
++        },
++      },
++    }).ctx;
++    delete redirected.OriginatingTo;
++    delete redirected.ExplicitDeliverRoute;
++    await expect(invoke(redirected, subject)).rejects.toThrow(unavailable);
++    for (const ctx of [
++      { ...turn(), InternalTurnSource: "progress-card-refresh" as const },
++      { ...turn(), SenderIsBot: true },
++    ]) {
++      await expect(invoke(ctx, subject)).rejects.toThrow(unavailable);
++    }
++    const read = vi.fn(async () => "private");
++    await expect(
++      invoke(turn(), subject, {
++        read,
++        afterRead: async () => {
++          client.invalidated = true;
++        },
++      }),
++    ).rejects.toThrow(unavailable);
++    expect(read).toHaveBeenCalledOnce();
++    delete client.authenticatedUserId;
++    await expect(invoke(turn(), subject)).rejects.toThrow(unavailable);
++  });
++});
++it("checks other human viewers against this conversation's session role and membership", async () => {
++  await withOpenClawTestState({ scenario: "minimal" }, async () => {
++    const subject = ensureProfileForEmail("private@example.test").id;
++    const other = ensureProfileForEmail("collaborator@example.test").id;
++    using catalog = { [Symbol.dispose]: (await prepareUserProfileCatalog()).release };
++    const entry: SessionEntry = {
++      sessionId: "fixture",
++      updatedAt: 1,
++      chatType: "direct",
++      createdActor: { type: "human", source: "profile", id: subject },
++    };
++    const membership = new Set<string>();
++    const projection = { readCapabilityEntry: () => ({ entry }), readMembership: () => membership };
++    const cfg: OpenClawConfig = {
++      gateway: {
++        roles: {
++          default: "colleague",
++          definitions: {
++            colleague: {
++              agents: ["company"],
++              sessions: { others: "none" },
++              scopes: ["operator.read"],
++            },
++          },
++        },
++      },
++    };
++    const privateNow = () =>
++      isPrivateDashboardSession({
++        session: { agentId: "main", sessionKey, storePath: "fixture", entry },
++        cfg,
++        subject,
++        projection,
++      });
++    const role = cfg.gateway!.roles!.definitions.colleague!;
++    expect(privateNow()).toBe(true);
++    entry.publicShare = { id: "c".repeat(48), sessionId: entry.sessionId, createdAt: 1 };
++    expect(privateNow()).toBe(false);
++    entry.publicShare.sessionId = "earlier-generation";
++    expect(privateNow()).toBe(true);
++    delete entry.publicShare;
++    role.sessions.others = "view";
++    expect(privateNow()).toBe(false);
++    role.sessions.others = "none";
++    membership.add(other);
++    expect(privateNow()).toBe(true);
++    role.sessions.others = "suggest";
++    expect(privateNow()).toBe(false);
++    entry.visibility = "draft";
++    expect(privateNow()).toBe(true);
++    role.scopes = ["operator.admin"];
++    expect(privateNow()).toBe(false);
++  });
++});
+diff --git a/src/gateway/server-methods/chat-send-personal-read.ts b/src/gateway/server-methods/chat-send-personal-read.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e376cbf0818b11f00fc5678315c027704801f141
+--- /dev/null
++++ b/src/gateway/server-methods/chat-send-personal-read.ts
+@@ -0,0 +1,103 @@
++import { GATEWAY_OWNER_PROFILE_ID } from "../../../packages/gateway-protocol/src/schema/user-profile-constants.js";
++import { resolveSessionPublicShare } from "../../config/sessions/session-public-share.js";
++import type { SessionEntry } from "../../config/sessions/types.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { parseAgentSessionKey } from "../../routing/session-key.js";
++import {
++  deriveSessionChatTypeFromKey,
++  parseCanonicalSessionPeerShape,
++} from "../../sessions/session-chat-type-shared.js";
++import { operatorScopeSatisfied } from "../../shared/operator-scope-compat.js";
++import {
++  hasMultipleResidentSessionSharingIdentities,
++  listResidentUserProfileDisplayFacts,
++  readResidentUserProfileIdentity,
++} from "../../state/user-profile-list.js";
++import { INTERNAL_MESSAGE_CHANNEL } from "../../utils/message-channel-constants.js";
++import { resolveOperatorRolePolicyForAssignment } from "../operator-role-policy.js";
++import type { SessionRowProjection } from "../session-row-projection.js";
++import { createProfileSessionEntryFilter } from "../session-sharing-read.js";
++
++export type DashboardSessionAudienceProjection = Pick<
++  SessionRowProjection,
++  "readCapabilityEntry" | "readMembership"
++>;
++
++type DashboardSession = {
++  agentId: string;
++  sessionKey: string;
++  storePath?: string;
++  entry?: SessionEntry;
++};
++
++/** Check the original transcript's audience at the point of disclosure. */
++export function isPrivateDashboardSession(params: {
++  session: DashboardSession;
++  subject: string;
++  cfg?: OpenClawConfig;
++  projection?: DashboardSessionAudienceProjection;
++}): boolean {
++  const { session, subject, cfg, projection } = params;
++  const { sessionKey, agentId, storePath } = session;
++  const parsed = parseAgentSessionKey(sessionKey);
++  const channel = parsed && parseCanonicalSessionPeerShape(parsed.rest)?.channel;
++  if (
++    parsed?.agentId !== agentId ||
++    (channel && channel !== INTERNAL_MESSAGE_CHANNEL) ||
++    ["group", "channel"].includes(deriveSessionChatTypeFromKey(sessionKey))
++  ) {
++    return false;
++  }
++  const query = storePath ? { agentId, key: sessionKey, storePath } : undefined;
++  const current = query && projection?.readCapabilityEntry(query);
++  // A first dashboard send can precede the session row's first publication.
++  if (query && session.entry && current?.entry?.sessionId !== session.entry.sessionId) {
++    return false;
++  }
++  const entry = current ? current.entry : session.entry;
++  if (
++    resolveSessionPublicShare(entry) ||
++    entry?.delivery?.kind === "external" ||
++    entry?.chatType === "group" ||
++    entry?.chatType === "channel"
++  ) {
++    return false;
++  }
++  if (!hasMultipleResidentSessionSharingIdentities()) {
++    return true;
++  }
++  if (!cfg) {
++    return false;
++  }
++  const membership = query && projection?.readMembership(query);
++  return listResidentUserProfileDisplayFacts().every(({ id }) => {
++    const person = readResidentUserProfileIdentity(id);
++    if (!person || person.profileId === subject || person.profileId === GATEWAY_OWNER_PROFILE_ID) {
++      return true;
++    }
++    const role = resolveOperatorRolePolicyForAssignment(
++      person.profileId,
++      person.role,
++      cfg,
++      person.githubLogin ?? null,
++    );
++    if (role?.scopes.includes("operator.admin")) {
++      return false;
++    }
++    if (role && !operatorScopeSatisfied("operator.sessions.read", role.scopes)) {
++      return true;
++    }
++    const canRead = createProfileSessionEntryFilter({
++      profileId: person.profileId,
++      sessionCap: role?.sessions.others,
++    });
++    // A selector still preparing invite facts cannot rule out the viewer.
++    return !canRead(
++      sessionKey,
++      entry ?? {},
++      membership
++        ? [...person.aliases, person.profileId].some((alias) => membership.has(alias))
++        : true,
++    );
++  });
++}
+diff --git a/src/gateway/server-methods/chat-send-pre-admission.ts b/src/gateway/server-methods/chat-send-pre-admission.ts
+index caa03666b9b7b6b47301948491c069d863df8fd8..3838722b099c9e1cc56552e6f90ff207f227a7b4 100644
+--- a/src/gateway/server-methods/chat-send-pre-admission.ts
++++ b/src/gateway/server-methods/chat-send-pre-admission.ts
+@@ -1,7 +1,7 @@
+ import { ErrorCodes, errorShape } from "../../../packages/gateway-protocol/src/index.js";
+ import { resolveSessionWorkStartError } from "../../config/sessions.js";
+ import { isSessionTranscriptProjectionUnavailableError } from "../../config/sessions/session-transcript-projection-error.js";
+-import { sameSessionTranscriptStorePath } from "../../config/sessions/transcript-store-identity.js";
++import { matchesPreparedTranscriptStore } from "../../config/sessions/transcript-store-identity.js";
+ import { resolveSendPolicy } from "../../sessions/send-policy.js";
+ import { captureSessionTarget } from "../../sessions/session-controller.lifecycle.js";
+ import {
+@@ -170,15 +170,17 @@ function respondUnconsumedQueuedRetry(
+   { context, respond, session }: ChatSendRetryParams,
+   inputId: string,
+ ): boolean {
+-  const { agentId, clientRunId, entry, sessionKey, storePath } = session;
+-  const matchesStore = (path: string) =>
+-    path === storePath || sameSessionTranscriptStorePath(path, session.readSource?.path);
++  const { agentId, clientRunId, entry, sessionKey } = session;
+   const matchesSession = (target: { agentId?: string; sessionKey: string; sessionId: string }) =>
+     target.agentId === agentId &&
+     target.sessionKey === sessionKey &&
+     target.sessionId === entry?.sessionId;
+   const queued = readQueuedChatInputAdmission(clientRunId)?.target;
+-  if (queued && matchesSession(queued) && matchesStore(queued.storePath)) {
++  if (
++    queued &&
++    matchesSession(queued) &&
++    matchesPreparedTranscriptStore(queued.storePath, session)
++  ) {
+     // Only internal graceful replay can readmit the exact retained queued input.
+     return false;
+   }
+@@ -188,7 +190,7 @@ function respondUnconsumedQueuedRetry(
+     source &&
+     sourcePath &&
+     !source.input.abortSignal.aborted &&
+-    matchesStore(sourcePath) &&
++    matchesPreparedTranscriptStore(sourcePath, session) &&
+     matchesSession(getRpcSourceIdentity(source));
+   const recovery = entry?.resumeAfterRestart;
+   if (
+diff --git a/src/gateway/server-methods/chat-send-user-turn-family.test-support.ts b/src/gateway/server-methods/chat-send-user-turn-family.test-support.ts
+index efe959adaebefda967e559f39470fc7339d58c13..631081b1117a5edaf567c2faf78225306e1d4d29 100644
+--- a/src/gateway/server-methods/chat-send-user-turn-family.test-support.ts
++++ b/src/gateway/server-methods/chat-send-user-turn-family.test-support.ts
+@@ -12,7 +12,10 @@ import {
+ 
+ type TurnParams = Parameters<typeof prepareChatSendUserTurn>[0];
+ type TurnOptions = Partial<
+-  Pick<TurnParams, "client" | "logGateway" | "admission" | "assertInputCurrent">
++  Pick<
++    TurnParams,
++    "client" | "logGateway" | "admission" | "assertInputCurrent" | "getSessionProjection"
++  >
+ > & {
+   attachments?: Partial<TurnParams["attachments"]>;
+   request?: Partial<TurnParams["request"]>;
+diff --git a/src/gateway/server-methods/chat-send-user-turn.ts b/src/gateway/server-methods/chat-send-user-turn.ts
+index 3e527fe1e754ef59d5ba984361ae34066ab1fc72..a8a5895ad7ec9f2f0747c6c0390e46b440d794ab 100644
+--- a/src/gateway/server-methods/chat-send-user-turn.ts
++++ b/src/gateway/server-methods/chat-send-user-turn.ts
+@@ -4,8 +4,13 @@ import {
+   isNativeAppUiClient,
+ } from "../../../packages/gateway-protocol/src/client-info.js";
+ import { resolveAgentDir, resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
+-import { bindRequesterProfile } from "../../auto-reply/requester-profile.js";
++import {
++  bindDashboardRequesterProfile,
++  bindRequesterProfile,
++  type PreparedRequesterProfile,
++} from "../../auto-reply/requester-profile.js";
+ import type { RuntimeMsgContext as MsgContext } from "../../auto-reply/templating.js";
++import { matchesPreparedTranscriptStore } from "../../config/sessions/transcript-store-identity.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import {
+   DEFAULT_ECHO_TRANSCRIPT_FORMAT,
+@@ -28,19 +33,25 @@ import {
+   discardPreparedInboundMedia,
+   persistInboundImagesForTranscript,
+ } from "../chat-attachments.js";
++import { readGatewayDeviceRevocationGuard } from "../device-revocation.js";
+ import { transferGatewayLocalUserIngress } from "../local-user-ingress.js";
+ import { resolveCreatorSandbox } from "../operator-role-policy.js";
+ import { readQueuedChatInputAdmission } from "../queued-chat-input-admission.js";
++import { hasCurrentGatewayPolicyClientSource } from "../server/ws-policy-close.js";
+ import { resolveOperatorSessionCreation } from "../session-creation-provenance.js";
+ import { resolveGatewayInputParticipant } from "../session-input-participant.js";
+ import { prepareSkillLibrarySessionCreation } from "../skill-library-session.js";
+ import { captureGatewayUiCommandTarget } from "../ui-command-target.js";
+ import type { AdmittedChatSend } from "./chat-send-admission.js";
+ import type { PreparedChatSendAttachments } from "./chat-send-attachments.js";
++import {
++  isPrivateDashboardSession,
++  type DashboardSessionAudienceProjection,
++} from "./chat-send-personal-read.js";
+ import type { NormalizedChatSendRequest } from "./chat-send-request.js";
+ import type { PreparedChatSendSession } from "./chat-send-session.js";
+ import { resolveChatSendCallerContext } from "./gateway-client-identity.js";
+-import { isSyntheticGatewayCaller } from "./gateway-personal-caller.js";
++import { isSyntheticGatewayCaller, isSyntheticGatewayClient } from "./gateway-personal-caller.js";
+ import type { GatewayRequestContext, GatewayRequestHandlerOptions } from "./types.js";
+ 
+ const audioPreflightLoader = createLazyImportLoader(
+@@ -164,13 +175,19 @@ export function prepareChatSendUserTurn(params: {
+     | "toolBindings"
+   >;
+   session: Pick<PreparedChatSendSession, "agentId" | "clientRunId" | "sessionKey"> &
+-    Partial<Pick<PreparedChatSendSession, "cfg">>;
++    Partial<Pick<PreparedChatSendSession, "cfg" | "entry" | "readSource" | "storePath">>;
+   admission: Pick<AdmittedChatSend, "originatingRoute"> &
+-    Partial<Pick<AdmittedChatSend, "assertWorkAdmissionCurrent" | "assertClientUploadAllowed">>;
++    Partial<
++      Pick<
++        AdmittedChatSend,
++        "assertWorkAdmissionCurrent" | "assertClientUploadAllowed" | "operatorAuthority"
++      >
++    >;
+   attachments: PreparedChatSendAttachments;
+   client: GatewayRequestHandlerOptions["client"];
+   logGateway: GatewayRequestContext["logGateway"];
+   getConfig?: () => OpenClawConfig;
++  getSessionProjection?: () => DashboardSessionAudienceProjection | undefined;
+   assertInputCurrent?: () => void;
+   userTurn: {
+     baseInput: UserTurnInput;
+@@ -290,12 +307,22 @@ export function prepareChatSendUserTurn(params: {
+     GatewayRunToolBindings: request.toolBindings,
+     GatewayUiCommandTarget: gatewayUiCommandTarget,
+   };
+-  const recoveredRequester = readQueuedChatInputAdmission(session.clientRunId)?.requesterProfile;
++  const bindDashboard = (profile: PreparedRequesterProfile) =>
++    bindDashboardRequesterProfile(ctx, profile, () =>
++      isPrivateDashboardSession({
++        session,
++        subject: profile.id,
++        cfg: params.getConfig?.() ?? session.cfg,
++        projection: params.getSessionProjection?.(),
++      }),
++    );
++  const queued = readQueuedChatInputAdmission(session.clientRunId);
++  const recoveredRequester = queued?.requesterProfile;
+   const requester = client?.authenticatedUserProfile;
+   const externalInput =
+     !request.systemInputProvenance || request.systemInputProvenance.kind === "external_user";
+   if (recoveredRequester && externalInput) {
+-    bindRequesterProfile(ctx, {
++    const profile = {
+       ...recoveredRequester,
+       isCurrent: () => {
+         try {
+@@ -305,7 +332,18 @@ export function prepareChatSendUserTurn(params: {
+           return false;
+         }
+       },
+-    });
++    };
++    if (
++      queued?.originalDashboardInput &&
++      queued.target.agentId === session.agentId &&
++      queued.target.sessionKey === session.sessionKey &&
++      matchesPreparedTranscriptStore(queued.target.storePath, session) &&
++      queued.target.sessionId === session.entry?.sessionId
++    ) {
++      bindDashboard(profile);
++    } else {
++      bindRequesterProfile(ctx, profile);
++    }
+   } else if (
+     client &&
+     requester &&
+@@ -316,19 +354,26 @@ export function prepareChatSendUserTurn(params: {
+   ) {
+     const authenticatedUserId = client.authenticatedUserId;
+     const { profileId, displayName } = requester;
+-    bindRequesterProfile(ctx, {
++    const originalAuthority = admission.operatorAuthority;
++    const deviceCurrent = readGatewayDeviceRevocationGuard(originalAuthority?.assertCurrent);
++    bindDashboard({
+       id: profileId,
+       displayName,
+       isCurrent: () => {
+         try {
+           admission.assertWorkAdmissionCurrent?.();
++          if (originalAuthority) {
++            if (originalAuthority.profileId !== profileId || deviceCurrent?.() === false)
++              return false;
++            originalAuthority.assertCurrent();
++          }
+         } catch {
+           return false;
+         }
+         return (
+-          !client.invalidated &&
+-          !client.connectionSignal?.aborted &&
+-          !isSyntheticGatewayCaller(client) &&
++          hasCurrentGatewayPolicyClientSource(client) &&
++          (Boolean(originalAuthority) || !client.connectionSignal?.aborted) &&
++          !isSyntheticGatewayClient(client) &&
+           Boolean(client.authenticatedUserId || client.internal?.authenticatedOperator) &&
+           client.authenticatedUserId === authenticatedUserId &&
+           client.authenticatedUserProfile?.profileId === profileId
+diff --git a/src/gateway/server-methods/gateway-personal-caller.ts b/src/gateway/server-methods/gateway-personal-caller.ts
+index 691d1034042919dbbbc27720bf68ad9df59703a7..83a99586a6c23f66f9a3089b894bb8ed3478b8e0 100644
+--- a/src/gateway/server-methods/gateway-personal-caller.ts
++++ b/src/gateway/server-methods/gateway-personal-caller.ts
+@@ -3,15 +3,18 @@ import { getGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-
+ import type { GatewayClient } from "./client-types.js";
+ import type { GatewayRequestContext } from "./types.js";
+ 
+-export function isSyntheticGatewayCaller(client: GatewayClient | null): boolean {
++export function isSyntheticGatewayClient(client: GatewayClient | null): boolean {
+   return Boolean(
+     client?.internal?.syntheticClient ||
+     client?.internal?.agentToolCaller ||
+-    client?.internal?.agentRuntimeIdentity ||
+-    getGatewayToolCallerIdentity(),
++    client?.internal?.agentRuntimeIdentity,
+   );
+ }
+ 
++export function isSyntheticGatewayCaller(client: GatewayClient | null): boolean {
++  return isSyntheticGatewayClient(client) || Boolean(getGatewayToolCallerIdentity());
++}
++
+ /** Creation-only defaults require a direct profiled operator, not a delegated transport. */
+ export function isAttendedSessionCreator(client: GatewayClient | null): boolean {
+   return Boolean(
+diff --git a/src/gateway/server/ws-policy-close.ts b/src/gateway/server/ws-policy-close.ts
+index ab125fddfac0f443397cba2512301d728687aaf3..a8264d8bf76e1fa5711200d33e33edb556c938bc 100644
+--- a/src/gateway/server/ws-policy-close.ts
++++ b/src/gateway/server/ws-policy-close.ts
+@@ -30,7 +30,9 @@ const responses = new WeakMap<RespondFn, PolicyResponse>();
+ const clients = new WeakMap<GatewayPolicyClient, PolicyClientState>();
+ const invalidationListeners = new WeakMap<GatewayPolicyClient, Set<() => void>>();
+ 
+-export function hasCurrentGatewayPolicyClientSource(client: GatewayPolicyClient): boolean {
++export function hasCurrentGatewayPolicyClientSource(
++  client: Pick<GatewayPolicyClient, "invalidated" | "sourceInvalidated">,
++): boolean {
+   return !(client.sourceInvalidated ?? client.invalidated ?? false);
+ }
+ 
+diff --git a/src/plugins/tool-types.ts b/src/plugins/tool-types.ts
+index 1be11bd4c529d0f8efa0d79fa61047846bf59ade..e51aea7bec31bb008ffc4010a53dc073663ebe77 100644
+--- a/src/plugins/tool-types.ts
++++ b/src/plugins/tool-types.ts
+@@ -58,7 +58,7 @@ export type OpenClawPluginToolAuthQuery = {
+ /** Trusted execution context passed to plugin-owned agent tool factories. */
+ type OpenClawPluginToolContextBase = {
+   config?: OpenClawConfig;
+-  /** Optional verified read on this agent's enrolled personal channel. Valid only within the current invocation. */
++  /** Verified personal read in the enrolled channel or the requester’s private dashboard session, scoped to this invocation. */
+   withPersonalChannelRequester?: <T>(read: (assertCurrent: () => void) => Promise<T>) => Promise<T>;
+   /** Active runtime-resolved config snapshot when one is available. */
+   runtimeConfig?: OpenClawConfig;
+diff --git a/src/plugins/tool-verified-requester.ts b/src/plugins/tool-verified-requester.ts
+index 501adee3f2a5dfabc8a452385e25b66de47400d5..95675020930588b1deac2b1b9f798a52bff004dc 100644
+--- a/src/plugins/tool-verified-requester.ts
++++ b/src/plugins/tool-verified-requester.ts
+@@ -5,9 +5,13 @@ import {
+   getGatewayToolCallerIdentity,
+   resolveGatewayPersonalToolParticipant,
+ } from "../agents/tools/gateway-caller-context.js";
+-import { readAdmittedChannelRequester } from "../auto-reply/requester-profile.js";
++import {
++  readAdmittedChannelRequester,
++  type DashboardRequesterSource,
++} from "../auto-reply/requester-profile.js";
+ import { channelRouteTargetsMatchExact } from "../plugin-sdk/channel-route.js";
+ import { DEFAULT_ACCOUNT_ID } from "../routing/account-id.js";
++import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel-constants.js";
+ import type { OpenClawPluginToolContext } from "./tool-types.js";
+ 
+ type Invocation = { owner: () => void; active: boolean; checks: Array<() => void> };
+@@ -36,6 +40,19 @@ function unavailable(): never {
+   throw new Error("Verified requester unavailable for this tool invocation.");
+ }
+ 
++function matchesDashboardDestination(
++  context: OpenClawPluginToolContext,
++  source: DashboardRequesterSource,
++) {
++  const route = context.deliveryContext;
++  return (
++    context.agentId === source.agentId &&
++    context.sessionKey === source.sessionKey &&
++    (route?.channel ?? context.messageChannel) === INTERNAL_MESSAGE_CHANNEL &&
++    (route?.to ?? source.sessionKey) === source.sessionKey
++  );
++}
++
+ function matchingRequester(
+   context: OpenClawPluginToolContext,
+   caller: ReturnType<typeof getGatewayToolCallerIdentity>,
+@@ -54,20 +71,24 @@ function matchingRequester(
+     !link ||
+     link.profileId !== expectedProfileId ||
+     !link.channel ||
+-    !link.senderId ||
+     !origin ||
+     origin.sessionKey !== context.sessionKey ||
+     origin.messageProvider !== link.channel ||
+-    (origin.accountId ?? DEFAULT_ACCOUNT_ID) !== (link.accountId ?? DEFAULT_ACCOUNT_ID) ||
+-    origin.senderId !== link.senderId ||
++    (link.source.kind === "dashboard"
++      ? !matchesDashboardDestination(context, link.source) ||
++        (origin.conversationId != null && origin.conversationId !== link.source.sessionKey)
++      : !link.senderId ||
++        link.channel === INTERNAL_MESSAGE_CHANNEL ||
++        (origin.accountId ?? DEFAULT_ACCOUNT_ID) !== (link.accountId ?? DEFAULT_ACCOUNT_ID) ||
++        origin.senderId !== link.senderId ||
++        (context.agentAccountId !== undefined &&
++          context.agentAccountId !== (link.accountId ?? DEFAULT_ACCOUNT_ID)) ||
++        (context.requesterSenderId !== undefined && context.requesterSenderId !== link.senderId)) ||
+     (origin.operatorProfileId !== undefined && origin.operatorProfileId !== expectedProfileId) ||
+     (origin.delegatedCreatorProfileId !== undefined &&
+       origin.delegatedCreatorProfileId !== expectedProfileId) ||
+     (caller.operatorAuthority && caller.operatorAuthority.profileId !== expectedProfileId) ||
+-    (context.messageChannel !== undefined && context.messageChannel !== link.channel) ||
+-    (context.agentAccountId !== undefined &&
+-      context.agentAccountId !== (link.accountId ?? DEFAULT_ACCOUNT_ID)) ||
+-    (context.requesterSenderId !== undefined && context.requesterSenderId !== link.senderId)
++    (context.messageChannel !== undefined && context.messageChannel !== link.channel)
+   ) {
+     return undefined;
+   }
+@@ -105,18 +126,26 @@ export function createPersonalChannelRequesterCheck(
+   const space = link?.deliverySpace;
+   if (
+     !link ||
+-    !space ||
+-    link.channel !== enrolled.channel ||
+-    space.id !== enrolled.guildId ||
+-    !matchesOriginalSpaceRoute(context, space)
++    (link.source.kind === "channel" &&
++      (!space ||
++        link.channel !== enrolled.channel ||
++        space.id !== enrolled.guildId ||
++        !matchesOriginalSpaceRoute(context, space)))
+   ) {
+     return undefined;
+   }
++  if (link.source.kind === "dashboard") {
++    try {
++      if (!link.source.isPrivate()) return undefined;
++    } catch {
++      return undefined;
++    }
++  }
+   const { profileId, channel, guildId } = enrolled;
+   const verified = createVerifiedRequesterCheck(context, owner);
+   return (read) =>
+     verified(profileId, async (assertRequester, sourceSpaceId) => {
+-      if (sourceSpaceId !== guildId) {
++      if (link.source.kind === "channel" && sourceSpaceId !== guildId) {
+         unavailable();
+       }
+       const assertEnrollment = () => {
+@@ -178,6 +207,8 @@ export function createVerifiedRequesterCheck(
+         if (
+           getGatewayToolCallerIdentity() !== caller ||
+           !assertCaller ||
++          (link.source.kind === "dashboard" &&
++            (!matchesDashboardDestination(context, link.source) || !link.source.isPrivate())) ||
+           (sourceSpaceId !== undefined && !matchesSpaceRoute())
+         ) {
+           unavailable();

@@ -1,0 +1,298 @@
+diff --git a/src/commands/doctor-config-preflight.recovery.test.ts b/src/commands/doctor-config-preflight.recovery.test.ts
+index e4a26e808c7b4c05076a313b8d1ea05ada415db7..927b6c4edfd7b1a0144b854daf42e94d6236ccbc 100644
+--- a/src/commands/doctor-config-preflight.recovery.test.ts
++++ b/src/commands/doctor-config-preflight.recovery.test.ts
+@@ -7,6 +7,7 @@ import {
+ } from "../config/io.health-state.js";
+ import { createConfigIO } from "../config/io.js";
+ import { createConfigHealthFingerprint } from "../config/io.observe-state.js";
++import { retainAcceptedOwnerPermission } from "../config/io.recovery-owner-permission.js";
+ import { withEnvAsync } from "../test-utils/env.js";
+ import { runDoctorConfigPreflight } from "./doctor-config-preflight.js";
+ import { withDoctorConfigPreflightHome } from "./doctor-config-preflight.test-support.js";
+@@ -300,6 +301,73 @@ it("restores the trusted config when a direct writer also removed its gateway mo
+   }
+ });
+ 
++it.for([
++  ["guarded", "gateway-loss"],
++  ["removed", "gateway-loss"],
++  ["guarded", "invalid"],
++  ["removed", "invalid"],
++] as const)(
++  "recovers gateway config after an accepted owner change (%s)",
++  async ([mode, damage], { configPath }) => {
++    const previous = {
++      gateway: { mode: "local" as const },
++      agents: { defaults: { ownerPermissionMode: "full" as const } },
++      plugins: { enabled: false },
++    };
++    await fs.writeFile(configPath, JSON.stringify(previous));
++    const io = createConfigIO({ configPath });
++    const prior = await io.readConfigFileSnapshot();
++    expect(await io.promoteConfigSnapshotToLastKnownGood(prior)).toBe(true);
++    const expected = mode === "removed" ? undefined : mode;
++    await io.writeConfigFile(
++      { ...previous, agents: { defaults: expected ? { ownerPermissionMode: expected } : {} } },
++      { baseSnapshot: prior },
++    );
++    expect((await io.readConfigFileSnapshot()).config.agents?.defaults?.ownerPermissionMode).toBe(
++      expected,
++    );
++    const active = JSON.parse(await fs.readFile(configPath, "utf8"));
++    delete active.gateway;
++    const damaged = damage === "invalid" ? "{" : JSON.stringify(active);
++    await fs.writeFile(configPath, damaged);
++    const { snapshot } = await runDoctorConfigPreflight(repairOptions);
++    expect(snapshot.valid).toBe(true);
++    expect(snapshot.config.gateway?.mode).toBe("local");
++    expect(snapshot.config.agents?.defaults?.ownerPermissionMode).toBe(expected);
++    const restored = JSON.parse(await fs.readFile(configPath, "utf8"));
++    expect(restored.gateway?.mode).toBe("local");
++    expect(restored.agents?.defaults?.ownerPermissionMode).toBe(expected);
++    expect(io.loadConfig().agents?.defaults?.ownerPermissionMode).toBe(expected);
++    await expectFiles({ [`${configPath}.last-good`]: JSON.stringify(previous) });
++    await expectClobbered(configPath, damaged);
++  },
++);
++
++it("keeps historical fingerprints and matching operator decisions byte-identical; declines changing an include or env-owned preference", () => {
++  const parsed = { agents: { defaults: { ownerPermissionMode: "full" } } };
++  const candidate = { parsed, raw: JSON.stringify(parsed) };
++  const current = createConfigHealthFingerprint({ raw: candidate.raw, parsed, stat: null });
++  const { ownerPermissionMode: _legacyOmission, ...oldShape } = current;
++  for (const evidence of [oldShape, current]) {
++    const retained = retainAcceptedOwnerPermission(candidate, evidence);
++    expect(retained.ok && retained.candidate).toBe(candidate);
++  }
++  for (const authored of [
++    { agents: { defaults: { $include: "./permissions.json5" } } },
++    { agents: { defaults: { ownerPermissionMode: "${LOCAL_OWNER_MODE}" } } },
++  ]) {
++    expect(
++      retainAcceptedOwnerPermission(
++        {
++          parsed: authored,
++          raw: JSON.stringify(authored),
++          config: { agents: { defaults: { ownerPermissionMode: "full" } } },
++        },
++        { ...current, ownerPermissionMode: "guarded" },
++      ).ok,
++    ).toBe(false);
++  }
++});
+ it("preserves an invalid future-writer config instead of restoring an older backup", async ({
+   configPath,
+ }) => {
+diff --git a/src/config/io.health-state.types.ts b/src/config/io.health-state.types.ts
+index 4430e1d24cfce68a59816f81b3f2f01369dddaa4..a31c2b1cdcdfd2d135fa6c268de237379abdcacf 100644
+--- a/src/config/io.health-state.types.ts
++++ b/src/config/io.health-state.types.ts
+@@ -11,6 +11,8 @@ export type ConfigHealthFingerprint = {
+   gid: number | null;
+   hasMeta: boolean;
+   gatewayMode: string | null;
++  /** Omitted on historical fingerprints; null records an authenticated setting being absent. */
++  ownerPermissionMode?: "read-only" | "guarded" | "workspace" | "full" | null;
+   observedAt: string;
+ };
+ 
+diff --git a/src/config/io.observe-recovery.ts b/src/config/io.observe-recovery.ts
+index 24f3f8a56ec25fbdcfce18dd5a124537880f7933..01a52041053a0e6840ab4a8f244b08c812e282ec 100644
+--- a/src/config/io.observe-recovery.ts
++++ b/src/config/io.observe-recovery.ts
+@@ -35,6 +35,7 @@ import {
+ import { resolveConfigObserveSuspiciousReasons } from "./io.observe-suspicious.js";
+ import { hashConfigRaw, resolveGatewayMode } from "./io.read-helpers.js";
+ import type { ConfigSnapshotReadMeasure, NormalizedConfigIoDeps } from "./io.read.types.js";
++import { retainAcceptedOwnerPermission } from "./io.recovery-owner-permission.js";
+ import type {
+   ConfigRecoveryCandidate,
+   ConfigRecoveryCandidatePreparation,
+@@ -360,10 +361,24 @@ function* planSuspiciousConfigRead(
+       continue;
+     }
+     const original = { raw: candidateRaw, parsed: candidateParse.parsed };
+-    const prepared = (yield {
+-      sync: () => params.prepareBackup(original),
+-      async: () => params.prepareBackupAsync?.(original) ?? params.prepareBackup(original),
+-    }) as ConfigRecoveryCandidatePreparation;
++    const prepare = (
++      value: ConfigRecoveryCandidate,
++    ): ConfigRecoveryEffect<ConfigRecoveryCandidatePreparation> => ({
++      sync: () => params.prepareBackup(value),
++      async: () => params.prepareBackupAsync?.(value) ?? params.prepareBackup(value),
++    });
++    let prepared = (yield prepare(original)) as ConfigRecoveryCandidatePreparation;
++    if (!prepared.ok) {
++      continue;
++    }
++    const retained = retainAcceptedOwnerPermission(prepared.candidate, entry.lastKnownGood);
++    if (!retained.ok) {
++      deps.logger.warn(`Config backup recovery skipped: ${retained.reason}.`);
++      continue;
++    }
++    if (retained.candidate !== prepared.candidate) {
++      prepared = (yield prepare(retained.candidate)) as ConfigRecoveryCandidatePreparation;
++    }
+     if (
+       !prepared.ok ||
+       (promotedFallback && collectPollutedSecretPlaceholders(prepared.candidate.parsed).length > 0)
+@@ -402,9 +417,20 @@ function* planSuspiciousConfigRead(
+     stat: backupStat,
+   });
+   const restoredHealth =
+-    backupPath === lastGoodPath
+-      ? { lastKnownGood: entry.lastPromotedGood, lastObservedSuspiciousSignature: null }
+-      : { lastObservedSuspiciousSignature: suspiciousSignature };
++    preparedCandidate.raw !== backupRaw
++      ? {
++          lastKnownGood: createConfigHealthFingerprint({
++            raw: preparedCandidate.raw,
++            parsed: preparedCandidate.parsed,
++            resolved: preparedCandidate.config,
++            stat: null,
++            observedAt: now,
++          }),
++          lastObservedSuspiciousSignature: null,
++        }
++      : backupPath === lastGoodPath
++        ? { lastKnownGood: entry.lastPromotedGood, lastObservedSuspiciousSignature: null }
++        : { lastObservedSuspiciousSignature: suspiciousSignature };
+   const assertUnchanged = createConfigRecoverySourceGuard(
+     deps,
+     [
+@@ -571,7 +597,24 @@ export async function recoverConfigFromLastKnownGoodCore(params: {
+     );
+     return false;
+   }
+-  const recoveryCandidate = prepared.candidate;
++  const retained = retainAcceptedOwnerPermission(prepared.candidate, entry.lastKnownGood);
++  if (!retained.ok) {
++    deps.logger.warn(
++      `Config last-known-good recovery skipped: ${retained.reason} (${params.reason}).`,
++    );
++    return false;
++  }
++  const protectedCandidate =
++    retained.candidate === prepared.candidate
++      ? retained
++      : params.prepareCandidate(retained.candidate);
++  if (!protectedCandidate.ok) {
++    deps.logger.warn(
++      `Config last-known-good recovery skipped: ${protectedCandidate.reason} (${params.reason}).`,
++    );
++    return false;
++  }
++  const recoveryCandidate = protectedCandidate.candidate;
+   const polluted = collectPollutedSecretPlaceholders(recoveryCandidate.parsed);
+   if (polluted.length > 0) {
+     deps.logger.warn(
+@@ -644,7 +687,16 @@ export async function recoverConfigFromLastKnownGoodCore(params: {
+   );
+   await health.updateAfterFileCommit(
+     {
+-      lastKnownGood: promoted,
++      lastKnownGood:
++        recoveryCandidate.raw === backupRaw
++          ? promoted
++          : createConfigHealthFingerprint({
++              raw: recoveryCandidate.raw,
++              parsed: recoveryCandidate.parsed,
++              resolved: recoveryCandidate.config,
++              stat: null,
++              observedAt: now,
++            }),
+       lastPromotedGood: promoted,
+       lastObservedSuspiciousSignature: null,
+     },
+diff --git a/src/config/io.observe-state.ts b/src/config/io.observe-state.ts
+index 708cbc500f2ec369e729d4e241dcb8d024221bd9..c746a36433a7ac6cf6b2e578642b87968e254b0e 100644
+--- a/src/config/io.observe-state.ts
++++ b/src/config/io.observe-state.ts
+@@ -12,6 +12,7 @@ import {
+   resolveGatewayMode,
+ } from "./io.read-helpers.js";
+ import type { NormalizedConfigIoDeps } from "./io.read.types.js";
++import { readRecoveryOwnerPermission } from "./io.recovery-owner-permission.js";
+ import { resolveConfigStatMetadata } from "./io.write-safety.js";
+ 
+ type ConfigFingerprintDeps = Pick<NormalizedConfigIoDeps, "fs">;
+@@ -39,6 +40,7 @@ export function createConfigHealthFingerprint(params: {
+     ...resolveConfigStatMetadata(params.stat),
+     hasMeta: hasConfigMeta(params.parsed),
+     gatewayMode: resolveGatewayMode(params.resolved ?? params.parsed),
++    ownerPermissionMode: readRecoveryOwnerPermission(params.resolved ?? params.parsed),
+     observedAt: params.observedAt ?? new Date().toISOString(),
+   };
+ }
+diff --git a/src/config/io.recovery-owner-permission.ts b/src/config/io.recovery-owner-permission.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..90d0bbe493bec6aafac18c9fb9dffe00e36ab606
+--- /dev/null
++++ b/src/config/io.recovery-owner-permission.ts
+@@ -0,0 +1,64 @@
++import { isRecord } from "@openclaw/normalization-core/record-coerce";
++import type { ConfigHealthFingerprint } from "./io.health-state.types.js";
++import type { ConfigRecoveryCandidate, ConfigRecoveryCandidatePreparation } from "./io.types.js";
++
++type Mode = ConfigHealthFingerprint["ownerPermissionMode"];
++
++/** Null is a known absence. An old fingerprint or unresolved source has no decision. */
++export function readRecoveryOwnerPermission(config: unknown): Mode {
++  if (!isRecord(config) || Object.hasOwn(config, "$include")) {
++    return undefined;
++  }
++  if (config.agents === undefined) {
++    return null;
++  }
++  if (!isRecord(config.agents) || Object.hasOwn(config.agents, "$include")) {
++    return undefined;
++  }
++  const defaults = config.agents.defaults;
++  if (defaults === undefined) {
++    return null;
++  }
++  if (!isRecord(defaults) || Object.hasOwn(defaults, "$include")) {
++    return undefined;
++  }
++  const mode = defaults.ownerPermissionMode;
++  return mode === undefined
++    ? null
++    : mode === "read-only" || mode === "guarded" || mode === "workspace" || mode === "full"
++      ? mode
++      : undefined;
++}
++
++/** An older recovery file cannot reissue a superseded request grant. Preserve source ownership. */
++export function retainAcceptedOwnerPermission(
++  candidate: ConfigRecoveryCandidate,
++  accepted: ConfigHealthFingerprint | undefined,
++): ConfigRecoveryCandidatePreparation {
++  const mode = accepted?.ownerPermissionMode;
++  const effective = readRecoveryOwnerPermission(candidate.config ?? candidate.parsed);
++  if (mode === undefined || mode === effective || mode === "full") {
++    // Older health records have no per-setting witness. Never create Full from a fingerprint.
++    return { ok: true, candidate };
++  }
++  if (
++    !(mode === null || mode === "read-only" || mode === "guarded" || mode === "workspace") ||
++    !isRecord(candidate.parsed) ||
++    readRecoveryOwnerPermission(candidate.parsed) === undefined
++  ) {
++    return {
++      ok: false,
++      reason: "the older backup's owner permission belongs to an external or unresolved source",
++    };
++  }
++  const root = candidate.parsed;
++  const agents = isRecord(root.agents) ? root.agents : {};
++  const defaults = { ...(isRecord(agents.defaults) ? agents.defaults : {}) };
++  if (mode === null) {
++    delete defaults.ownerPermissionMode;
++  } else {
++    defaults.ownerPermissionMode = mode;
++  }
++  const parsed = { ...root, agents: { ...agents, defaults } };
++  return { ok: true, candidate: { parsed, raw: JSON.stringify(parsed, null, 2) + "\n" } };
++}

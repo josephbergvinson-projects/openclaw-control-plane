@@ -1,0 +1,165 @@
+diff --git a/src/agents/agent-bundle-mcp-harness.requester-continuity.test.ts b/src/agents/agent-bundle-mcp-harness.requester-continuity.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..93ded38ec0d1878ec4bdbe800f665feb03b73671
+--- /dev/null
++++ b/src/agents/agent-bundle-mcp-harness.requester-continuity.test.ts
+@@ -0,0 +1,159 @@
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
++import { makeRuntime as makeHarnessRuntime } from "./agent-bundle-mcp-harness.test-support.js";
++import type { SessionMcpRuntime } from "./agent-bundle-mcp-types.js";
++
++const acquire = vi.hoisted(() => vi.fn());
++const advertised = vi.hoisted(() => vi.fn());
++vi.mock("./agent-bundle-mcp-manager-api.js", () => ({
++  acquireRequesterScopedMcpRuntime: acquire,
++  acquireSessionMcpRuntime: vi.fn(),
++  retireSessionMcpRuntime: vi.fn(),
++  getAdvertisedScopedMcpCatalog: advertised,
++  rememberAdvertisedScopedMcpCatalog: () => undefined,
++}));
++import { materializeRequesterScopedMcpToolsForHarnessRunCore as materialize } from "./agent-bundle-mcp-harness.js";
++import { shouldLoadRequesterScopedMcpHarnessRuntime } from "./agent-bundle-mcp-runtime-shared.js";
++
++const outputTempDirs = useAutoCleanupTempDirTracker(afterEach);
++
++function makeRuntime(params: Parameters<typeof makeHarnessRuntime>[0]) {
++  const runtime = makeHarnessRuntime(params);
++  runtime.workspaceDir = base.workspaceDir;
++  return runtime;
++}
++
++beforeEach(() => {
++  base.workspaceDir = outputTempDirs.make("mcp-requester-continuity-");
++  acquire.mockReset();
++  advertised.mockReset();
++});
++const scope = {
++  requesterSenderId: "alice",
++  messageChannel: "discord",
++  agentAccountId: "account-a",
++};
++const base = { sessionId: "continuation", workspaceDir: "", contextWindowTokens: 128_000 };
++
++it("discovers and calls the original requester's tools in a senderless continuation", async () => {
++  const runtime = makeRuntime({ sessionId: base.sessionId, requesterSenderId: "alice" });
++  runtime.requesterScope = { ...scope };
++  const call = vi.fn(runtime.callTool);
++  runtime.callTool = call;
++  acquire.mockResolvedValue({ runtime, releaseLease: runtime.acquireLease?.() });
++  let current = true;
++  const params = {
++    ...base,
++    mcpRequesterScope: scope,
++    mcpRequesterScopeAssertCurrent: () => {
++      if (!current) {
++        throw new Error("closed task");
++      }
++    },
++  };
++  expect(shouldLoadRequesterScopedMcpHarnessRuntime(params)).toBe(true);
++  const result = await materialize(params);
++  try {
++    expect(acquire).toHaveBeenCalledWith(expect.objectContaining(scope));
++    expect(result?.tools.map((tool) => tool.name)).toEqual(["user-mail__inbox"]);
++    await result!.tools[0]!.execute("read", {});
++    expect(call).toHaveBeenCalledOnce();
++    current = false;
++    await expect(result!.tools[0]!.execute("late", {})).rejects.toThrow("closed task");
++    await expect(result!.advertisedTools[0]!.execute("late-advertised", {})).rejects.toThrow(
++      "closed task",
++    );
++    expect(call).toHaveBeenCalledOnce();
++  } finally {
++    await result?.dispose();
++  }
++});
++
++it("rejects an acquired runtime for a different account and releases its lease", async () => {
++  const runtime = makeRuntime({ sessionId: base.sessionId, requesterSenderId: "alice" });
++  runtime.requesterScope = { ...scope, agentAccountId: "account-b" };
++  const release = vi.fn(runtime.acquireLease?.());
++  const catalog = vi.fn(runtime.getCatalog);
++  runtime.getCatalog = catalog;
++  acquire.mockResolvedValue({ runtime, releaseLease: release });
++  await expect(
++    materialize({ ...base, mcpRequesterScope: scope, mcpRequesterScopeAssertCurrent: () => {} }),
++  ).rejects.toThrow("identity changed");
++  expect(catalog).not.toHaveBeenCalled();
++  expect(release).toHaveBeenCalledOnce();
++});
++
++it("keeps a stable advertised alias bound to the same live operation", async () => {
++  const runtime = makeRuntime({ sessionId: base.sessionId, requesterSenderId: "alice" });
++  runtime.requesterScope = { ...scope };
++  const cached = structuredClone(runtime.peekCatalog()!);
++  cached.tools[0]!.safeServerName = "previous-alias";
++  advertised.mockReturnValue(cached);
++  const call = vi.fn(runtime.callTool);
++  runtime.callTool = call;
++  acquire.mockResolvedValue({ runtime, releaseLease: runtime.acquireLease?.() });
++  const result = await materialize({
++    ...base,
++    mcpRequesterScope: scope,
++    mcpRequesterScopeAssertCurrent: () => {},
++  });
++  try {
++    expect(result?.tools[0]?.name).toBe("previous-alias__inbox");
++    await result!.tools[0]!.execute("same-operation", {});
++    expect(call).toHaveBeenCalledWith("user-mail", "inbox", {});
++  } finally {
++    await result?.dispose();
++  }
++});
++
++it.each(["missing", "revoked", "invalid"])(
++  "rejects %s task authority without fallback to another sender",
++  async (mode) => {
++    await expect(
++      materialize({
++        ...base,
++        requesterSenderId: "bob",
++        mcpRequesterScope: mode === "invalid" ? { ...scope, requesterSenderId: "  " } : scope,
++        ...(mode === "missing"
++          ? {}
++          : {
++              mcpRequesterScopeAssertCurrent: () => {
++                if (mode === "revoked") {
++                  throw new Error("revoked");
++                }
++              },
++            }),
++      }),
++    ).rejects.toThrow();
++    expect(acquire).not.toHaveBeenCalled();
++  },
++);
++
++it("revalidates after acquisition before catalog discovery", async () => {
++  let current = true;
++  const runtime: SessionMcpRuntime = makeRuntime({
++    sessionId: base.sessionId,
++    requesterSenderId: "alice",
++  });
++  runtime.requesterScope = { ...scope };
++  const catalog = vi.fn(runtime.getCatalog);
++  runtime.getCatalog = catalog;
++  const release = vi.fn(runtime.acquireLease?.());
++  acquire.mockImplementation(async () => {
++    current = false;
++    return { runtime, releaseLease: release };
++  });
++  await expect(
++    materialize({
++      ...base,
++      mcpRequesterScope: scope,
++      mcpRequesterScopeAssertCurrent: () => {
++        if (!current) {
++          throw new Error("revoked during acquisition");
++        }
++      },
++    }),
++  ).rejects.toThrow("revoked during acquisition");
++  expect(catalog).not.toHaveBeenCalled();
++  expect(release).toHaveBeenCalledOnce();
++});

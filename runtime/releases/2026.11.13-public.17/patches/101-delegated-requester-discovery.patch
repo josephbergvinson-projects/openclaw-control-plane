@@ -1,0 +1,1013 @@
+diff --git a/extensions/codex/src/app-server/run-attempt-tool-setup.ts b/extensions/codex/src/app-server/run-attempt-tool-setup.ts
+index f6f1d391af778d69e57085df90f215a372839170..96c020a7f2a209bf34c072e0992a6e874bf24ab7 100644
+--- a/extensions/codex/src/app-server/run-attempt-tool-setup.ts
++++ b/extensions/codex/src/app-server/run-attempt-tool-setup.ts
+@@ -470,6 +470,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+             // Requester servers cannot consume stored grants; Allow Always would re-prompt.
+             requestInteractiveCodexApproval: (approval) =>
+               requestInteractiveMcpApproval(approval, ["allow-once", "deny"]),
++            ...(params.trustedInternalHandoff ?? params.mcpRequester),
+             requesterSenderId: params.senderId,
+             agentAccountId: params.agentAccountId,
+             messageChannel: params.messageChannel ?? params.messageProvider,
+diff --git a/src/agents/agent-bundle-mcp-harness.ts b/src/agents/agent-bundle-mcp-harness.ts
+index dc6566e965a2815abe1180fb90387831be915c36..32b3de0dc7c6acccc6c34db131d86673cd05ba3e 100644
+--- a/src/agents/agent-bundle-mcp-harness.ts
++++ b/src/agents/agent-bundle-mcp-harness.ts
+@@ -1,4 +1,3 @@
+-import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import type { SessionToolOverrides } from "../config/sessions/types.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+@@ -34,6 +33,11 @@ import {
+   requiresMcpCodexToolApproval,
+   resolveProjectedMcpCodexToolApprovalMode,
+ } from "./mcp-codex-tool-approval.js";
++import {
++  resolveMcpRequesterScope,
++  assertMcpRequesterScopeMatches,
++  type McpRequesterScopeContext,
++} from "./mcp-requester-scope.js";
+ import { partitionMcpServersByConnectionScope } from "./mcp-connection-resolver.js";
+ import type { ToolPolicyFilterEvent } from "./tool-policy-pipeline.js";
+ import type { AnyAgentTool } from "./tools/common.js";
+@@ -141,7 +145,7 @@ function applyConfiguredMcpApproval(
+   });
+ }
+ 
+-type MaterializeRequesterScopedMcpToolsForHarnessRunParams = {
++type MaterializeRequesterScopedMcpToolsForHarnessRunParams = McpRequesterScopeContext & {
+   sessionId: string;
+   sessionKey?: string;
+   agentId?: string;
+@@ -249,7 +253,7 @@ function applyHarnessToolPolicy(
+ export async function materializeStaticMcpToolsForHarnessRunCore(
+   params: Omit<
+     MaterializeRequesterScopedMcpToolsForHarnessRunParams,
+-    "requesterSenderId" | "agentAccountId" | "messageChannel"
++    "requesterSenderId" | "agentAccountId" | "messageChannel" | keyof McpRequesterScopeContext
+   > & {
+     /** Prepared native projection carries exact persisted per-tool approval grants. */
+     projectedMcpServers?: CodexMcpServersConfig;
+@@ -365,6 +369,12 @@ export async function materializeRequesterScopedMcpToolsForHarnessRunCore(
+     ...params,
+     conversationCapabilityProfile: await resolveHarnessCapabilityProfile(params),
+   };
++  const requesterScope = resolveMcpRequesterScope({
++    ...params,
++    senderId: params.requesterSenderId,
++    agentAccountId: params.agentAccountId ?? undefined,
++    messageChannel: params.messageChannel ?? undefined,
++  });
+   const scopedRuntimeHandle = await acquireRequesterScopedMcpRuntime({
+     sessionId: params.sessionId,
+     sessionKey: params.sessionKey,
+@@ -374,12 +384,38 @@ export async function materializeRequesterScopedMcpToolsForHarnessRunCore(
+     cfg: params.cfg,
+     manifestRegistry: params.manifestRegistry,
+     toolOverrides: params.toolOverrides,
+-    requesterSenderId: params.requesterSenderId,
+-    agentAccountId: params.agentAccountId,
+-    messageChannel: params.messageChannel,
++    requesterSenderId: requesterScope?.requesterSenderId,
++    agentAccountId: requesterScope?.agentAccountId,
++    messageChannel: requesterScope?.messageChannel,
+     toolDenylist: policyParams.conversationCapabilityProfile?.policy.explicitToolDenylist,
+   });
+   const scopedRuntime = scopedRuntimeHandle?.runtime;
++  let disposed = false;
++  const assertRequesterCurrent = params.mcpRequesterScopeAssertCurrent
++    ? () => {
++        if (disposed) {
++          throw new Error("MCP requester run has ended");
++        }
++        const current = resolveMcpRequesterScope({
++          mcpRequesterScope: params.mcpRequesterScope,
++          mcpRequesterScopeAssertCurrent: params.mcpRequesterScopeAssertCurrent,
++        });
++        assertMcpRequesterScopeMatches(current, requesterScope, "harness-source");
++        if (scopedRuntime) {
++          assertMcpRequesterScopeMatches(
++            scopedRuntime.requesterScope,
++            requesterScope,
++            "acquired-runtime",
++          );
++        }
++      }
++    : undefined;
++  try {
++    assertRequesterCurrent?.();
++  } catch (error) {
++    scopedRuntimeHandle?.releaseLease();
++    throw error;
++  }
+ 
+   let liveRuntime: Awaited<ReturnType<typeof materializeBundleMcpToolsForRun>> | undefined;
+   let liveCatalog: McpToolCatalog | undefined;
+@@ -387,6 +423,7 @@ export async function materializeRequesterScopedMcpToolsForHarnessRunCore(
+     if (scopedRuntime) {
+       liveRuntime = await materializeBundleMcpToolsForRun({
+         runtime: scopedRuntime,
++        assertRequesterCurrent,
+         releaseLease: scopedRuntimeHandle?.releaseLease,
+         agentId: params.agentId,
+         reservedToolNames: params.reservedToolNames,
+@@ -397,7 +434,8 @@ export async function materializeRequesterScopedMcpToolsForHarnessRunCore(
+       }
+     }
+ 
+-    const hasRequester = normalizeOptionalString(params.requesterSenderId) !== undefined;
++    assertRequesterCurrent?.();
++    const hasRequester = requesterScope !== undefined;
+     const advertisedCatalog =
+       getAdvertisedScopedMcpCatalog(params.sessionId) ??
+       (liveCatalog
+@@ -417,13 +455,36 @@ export async function materializeRequesterScopedMcpToolsForHarnessRunCore(
+     const advertisedTools = buildBundleMcpToolsFromCatalog({
+       catalog: advertisedCatalog,
+       reservedToolNames,
++      assertRequesterCurrent,
+       createExecute: (tool) =>
+-        requesterConnect?.createExecute(tool.serverName) ??
++        (tool.oauthConnectBootstrap
++          ? requesterConnect?.createExecute(tool.serverName)
++          : undefined) ??
+         (async () => notConnectedToolResult(tool.serverName, tool.toolName, hasRequester)),
+     });
+-    const liveByName = new Map((liveRuntime?.tools ?? []).map((tool) => [tool.name, tool]));
+-    // Live tools supply execution; advertised catalog supplies the stable name/schema surface.
+-    const tools = advertisedTools.map((tool) => liveByName.get(tool.name) ?? tool);
++    // A changed advertised alias still refers to the same server operation. A matching display
++    // name alone cannot identify which live operation the original requester authorized.
++    const operationKey = (tool: AnyAgentTool) => {
++      const mcp = getPluginToolMeta(tool)?.mcp;
++      return (
++        mcp &&
++        JSON.stringify([mcp.serverName, mcp.toolName, mcp.operation, mcp.oauthConnectBootstrap])
++      );
++    };
++    const liveByOperation = new Map(
++      (liveRuntime?.tools ?? []).map((tool) => [operationKey(tool), tool]),
++    );
++    const tools = advertisedTools.map((tool) => {
++      const key = operationKey(tool);
++      const live = key && liveByOperation.get(key);
++      const metadata = live && getPluginToolMeta(live);
++      if (!live || !metadata) {
++        return tool;
++      }
++      const bound = { ...tool, execute: live.execute, executionMode: live.executionMode };
++      setPluginToolMeta(bound, metadata);
++      return bound;
++    });
+ 
+     const filteredTools = applyHarnessToolPolicy(tools, policyParams);
+     const filteredAdvertised = applyHarnessToolPolicy(advertisedTools, policyParams);
+@@ -444,7 +505,10 @@ export async function materializeRequesterScopedMcpToolsForHarnessRunCore(
+     return {
+       tools: executableTools,
+       advertisedTools: filteredAdvertised,
+-      dispose: liveRuntime?.dispose ?? (async () => {}),
++      dispose: async () => {
++        disposed = true;
++        await liveRuntime?.dispose();
++      },
+     };
+   } catch (error) {
+     await liveRuntime?.dispose();
+diff --git a/src/agents/agent-bundle-mcp-materialize.ts b/src/agents/agent-bundle-mcp-materialize.ts
+index 8be29e973f9bc7732156ebd6d67cb14716f41d6b..bfdb7283b00078ba0d921cbe20aca5674710d8bc 100644
+--- a/src/agents/agent-bundle-mcp-materialize.ts
++++ b/src/agents/agent-bundle-mcp-materialize.ts
+@@ -118,6 +118,7 @@ function optionalStringRecordArg(input: unknown, key: string): Record<string, st
+ export function buildBundleMcpToolsFromCatalog(params: {
+   catalog: McpToolCatalog;
+   reservedToolNames?: Iterable<string>;
++  assertRequesterCurrent?: () => void;
+   createExecute?: (tool: McpCatalogTool) => AnyAgentTool["execute"];
+   createResourceListExecute?: (serverName: string) => AnyAgentTool["execute"];
+   createResourceReadExecute?: (serverName: string) => AnyAgentTool["execute"];
+@@ -342,6 +343,21 @@ export function buildBundleMcpToolsFromCatalog(params: {
+     });
+   }
+ 
++  if (params.assertRequesterCurrent) {
++    for (const tool of tools) {
++      // Each projection is new to this turn; its metadata and its permission policy stay intact.
++      const execute = tool.execute;
++      const assertCurrent = params.assertRequesterCurrent;
++      tool.execute = async (...args) => {
++        assertCurrent();
++        args[2]?.throwIfAborted();
++        const result = await execute(...args);
++        assertCurrent();
++        args[2]?.throwIfAborted();
++        return result;
++      };
++    }
++  }
+   // Sort deterministically by name: keeps the API tools block stable across turns
+   // (listTools() order is not guaranteed). Collision suffixes above stay order-dependent.
+   tools.sort((a, b) => a.name.localeCompare(b.name));
+@@ -350,6 +366,7 @@ export function buildBundleMcpToolsFromCatalog(params: {
+ 
+ export async function materializeBundleMcpToolsForRun(params: {
+   runtime: SessionMcpRuntime;
++  assertRequesterCurrent?: () => void;
+   agentId?: string;
+   appRequester?: McpAppRequesterIdentity;
+   reservedToolNames?: Iterable<string>;
+@@ -388,8 +405,10 @@ export async function materializeBundleMcpToolsForRun(params: {
+   };
+   try {
+     releaseLease = params.releaseLease ?? runtime.acquireLease?.();
++    params.assertRequesterCurrent?.();
+     runtime.markUsed();
+     const catalog = await runtime.getCatalog();
++    params.assertRequesterCurrent?.();
+     const reservedToolNames = params.reservedToolNames
+       ? Array.from(params.reservedToolNames)
+       : undefined;
+@@ -413,6 +432,7 @@ export async function materializeBundleMcpToolsForRun(params: {
+     const tools = buildBundleMcpToolsFromCatalog({
+       catalog: materializedCatalog,
+       reservedToolNames,
++      assertRequesterCurrent: params.assertRequesterCurrent,
+       createExecute: (tool) => (toolCallId: string, input: unknown, signal?: AbortSignal) =>
+         runWithSessionMcpRequestSignal(signal, async () => {
+           const appRequester =
+diff --git a/src/agents/agent-bundle-mcp-runtime-shared.ts b/src/agents/agent-bundle-mcp-runtime-shared.ts
+index 8706da825829065a42a72bfd3a90a46fe84f9849..38e623d5f97dbc876d8092fcc6c3384efb9f7912 100644
+--- a/src/agents/agent-bundle-mcp-runtime-shared.ts
++++ b/src/agents/agent-bundle-mcp-runtime-shared.ts
+@@ -55,8 +55,14 @@ export function resolveSessionMcpRuntimeIdleTtlMs(cfg?: OpenClawConfig): number
+ export function shouldLoadRequesterScopedMcpHarnessRuntime(params: {
+   sessionId: string;
+   requesterSenderId?: string | null;
++  mcpRequesterScope?: SessionMcpRequesterScope;
++  mcpRequesterScopeAssertCurrent?: () => void;
+ }): boolean {
+-  if (params.requesterSenderId?.trim()) {
++  if (
++    params.mcpRequesterScope !== undefined ||
++    params.mcpRequesterScopeAssertCurrent ||
++    params.requesterSenderId?.trim()
++  ) {
+     return true;
+   }
+   const manager = (globalThis as Record<PropertyKey, unknown>)[SESSION_MCP_RUNTIME_MANAGER_KEY] as
+diff --git a/src/agents/cli-runner/loopback-bundle-mcp.ts b/src/agents/cli-runner/loopback-bundle-mcp.ts
+index f24c3560ff469bc8168b0da7e63ce3f2c05a8709..e6cad29260fce8352bf8baf631178fff823fd119 100644
+--- a/src/agents/cli-runner/loopback-bundle-mcp.ts
++++ b/src/agents/cli-runner/loopback-bundle-mcp.ts
+@@ -120,6 +120,7 @@ export async function prepareCliLoopbackBundleMcp(params: {
+         sessionKey: run.sessionKey,
+         agentId: params.agentId,
+         agentDir: params.agentDir,
++        ...(run.trustedInternalHandoff ?? run.mcpRequester),
+         requesterSenderId: run.senderId,
+         agentAccountId: run.agentAccountId,
+         messageChannel: run.messageChannel ?? run.messageProvider,
+@@ -129,15 +130,18 @@ export async function prepareCliLoopbackBundleMcp(params: {
+       await materialized.dispose();
+       throw error;
+     }
+-    const refusedServers = run.senderId
+-      ? []
+-      : [
+-          ...new Set(
+-            (requesterScoped?.tools ?? []).flatMap(
+-              (tool) => getPluginToolMeta(tool)?.mcp?.serverName ?? [],
++    const refusedServers =
++      run.senderId ||
++      run.trustedInternalHandoff?.mcpRequesterScope ||
++      run.mcpRequester?.mcpRequesterScope
++        ? []
++        : [
++            ...new Set(
++              (requesterScoped?.tools ?? []).flatMap(
++                (tool) => getPluginToolMeta(tool)?.mcp?.serverName ?? [],
++              ),
+             ),
+-          ),
+-        ];
++          ];
+     if (refusedServers.length > 0) {
+       cliBackendLog.info(
+         `requester-scoped MCP servers stay listed but refuse calls on this turn because it has no verified sender: ${refusedServers.toSorted().join(", ")}`,
+diff --git a/src/agents/cli-runner/types.ts b/src/agents/cli-runner/types.ts
+index 5054528f3eb76645e47df8cd2d4ee7eaaa7aa265..d716ad021ef501f092b0cc185f5632d04a7c2f25 100644
+--- a/src/agents/cli-runner/types.ts
++++ b/src/agents/cli-runner/types.ts
+@@ -52,6 +52,7 @@ export type RunCliAgentParams = Pick<
+   RunEmbeddedAgentParams,
+   | "conversationToolPolicy"
+   | "trustedInternalHandoff"
++  | "mcpRequester"
+   | "trigger"
+   | "finalizePromptForResolvedTools"
+   | "currentInboundContext"
+diff --git a/src/agents/command/attempt-tool-context.ts b/src/agents/command/attempt-tool-context.ts
+index 2eb48500e98e8f466dd774f4e92ef54a2e93f482..ecb771f412aaeaf5dd3748caa06fc44484d4ccd1 100644
+--- a/src/agents/command/attempt-tool-context.ts
++++ b/src/agents/command/attempt-tool-context.ts
+@@ -8,6 +8,7 @@ export function buildCommandAttemptToolContext(
+ ) {
+   return {
+     requesterOrigin: params.opts.requesterOrigin,
++    mcpRequester: params.opts.mcpRequester,
+     operatorProfileId: params.opts.operatorAuthority?.profileId,
+     conversationId: params.opts.requesterOrigin?.conversationId ?? params.runContext.chatId,
+     chatType: params.opts.requesterOrigin?.chatType,
+diff --git a/src/agents/command/queued-run-params.types.ts b/src/agents/command/queued-run-params.types.ts
+index 70b89d7fac8965a4b1e2c9d23f942a62c331c200..8463ae51cbac9b9dbc61018398e07e58c86d2cbc 100644
+--- a/src/agents/command/queued-run-params.types.ts
++++ b/src/agents/command/queued-run-params.types.ts
+@@ -98,6 +98,7 @@ export type QueuedAgentRunParams = {
+   reasoningLevel?: ReasoningLevel;
+   /** Consumed in-process subagent-completion capability; never derived from public input. */
+   trustedInternalHandoff?: TrustedSubagentCompletionHandoff;
++  mcpRequester?: import("../mcp-requester-scope.js").McpRequesterScopeContext;
+   /** Owner-scoped plugin tool grant; normal policy and deny rules still apply. */
+   runtimePluginToolGrant?: RuntimePluginToolGrant;
+   silentReplyPromptMode?: SilentReplyPromptMode;
+diff --git a/src/agents/command/types.ts b/src/agents/command/types.ts
+index 648bb031bfe7f66453c38a23afe78ab71d9aa612..d8c0bb8d0aad9f8863caa014691a942e6d338684 100644
+--- a/src/agents/command/types.ts
++++ b/src/agents/command/types.ts
+@@ -153,6 +153,8 @@ export type AgentCommandOpts = {
+   operatorAuthority?: import("../admitted-run-context.js").AdmittedRunOperatorAuthority;
+   /** Host-captured requester identity for policy resolution across internal continuations. */
+   requesterOrigin?: RequesterOrigin;
++  /** Channel requester captured by the admitted internal caller for MCP only. */
++  mcpRequester?: import("../mcp-requester-scope.js").McpRequesterScopeContext;
+   lane?: string;
+   swarmExecutionLane?: CommandLaneConfiguration;
+   runId?: string;
+@@ -275,6 +277,7 @@ export const AGENT_COMMAND_PUBLIC_INGRESS_DEFAULTS = {
+   assertTurnAdmissionCurrent: undefined,
+   operatorAuthority: undefined,
+   requesterOrigin: undefined,
++  mcpRequester: undefined,
+   privateCompletion: undefined,
+   extraSystemPromptTurnContext: undefined,
+   replyExpectation: undefined,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
+index 08ee5ea59093ac572d7e032b5653f36b4611da99..ab50c4e214d205a23e5575e661cf13927e3d8ef5 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
+@@ -1,3 +1,4 @@
++import { resolveMcpRequesterScope } from "../../mcp-requester-scope.js";
+ import { observeDiagnosticsTimelinePhases } from "../../../infra/diagnostics-timeline.js";
+ import { getPluginToolMeta } from "../../../plugins/tool-metadata.js";
+ import { createBundleLspToolRuntime } from "../../agent-bundle-lsp-runtime.js";
+@@ -131,6 +132,15 @@ export async function prepareEmbeddedAttemptBundleTools(params: {
+     },
+   });
+   phases.mark("attempt.bundle-tools.mcp-acquire");
++  const inheritedMcp = params.attempt.trustedInternalHandoff ?? params.attempt.mcpRequester;
++  const requesterScope = bundleMcpEnabled
++    ? resolveMcpRequesterScope({
++        ...inheritedMcp,
++        senderId: params.attempt.senderId,
++        agentAccountId: params.attempt.agentAccountId,
++        messageChannel: params.attempt.messageChannel ?? params.attempt.messageProvider,
++      })
++    : undefined;
+   const bundleMcpAcquisition = bundleMcpEnabled
+     ? await acquireSessionMcpRuntime({
+         ...mcpConfig,
+@@ -138,18 +148,14 @@ export async function prepareEmbeddedAttemptBundleTools(params: {
+         sessionKey: params.attempt.sessionKey,
+         agentId: params.setup.sessionAgentId,
+         agentDir: params.agentDir,
+-        // senderId is only set from the verified inbound sender (sessionCtx.SenderId
+-        // or the triggering run's sender on follow-ups). Cron/subagent runs
+-        // leave it unset, so requester-scoped MCP stays fail-closed for those paths.
+-        requesterSenderId: params.attempt.senderId,
+-        agentAccountId: params.attempt.agentAccountId,
+-        messageChannel: params.attempt.messageChannel ?? params.attempt.messageProvider,
++        ...requesterScope,
+       })
+     : undefined;
+   phases.mark("attempt.bundle-tools.mcp-materialize");
+   const bundleMcpRuntime = bundleMcpAcquisition
+     ? await materializeBundleMcpToolsForRun({
+         ...bundleMcpAcquisition,
++        assertRequesterCurrent: inheritedMcp?.mcpRequesterScopeAssertCurrent,
+         agentId: params.setup.sessionAgentId,
+         reservedToolNames: [
+           ...tools.map((tool) => tool.name),
+diff --git a/src/agents/embedded-agent-runner/run/params.ts b/src/agents/embedded-agent-runner/run/params.ts
+index e82b418d7a3500366ebb88e301666711fb4976c6..68039bbd1e1d6783feb3e382838e413dd01cff53 100644
+--- a/src/agents/embedded-agent-runner/run/params.ts
++++ b/src/agents/embedded-agent-runner/run/params.ts
+@@ -55,6 +55,7 @@ export type RunEmbeddedAgentParams = Pick<
+   | "verboseLevel"
+   | "reasoningLevel"
+   | "trustedInternalHandoff"
++  | "mcpRequester"
+   | "runtimePluginToolGrant"
+   | "silentReplyPromptMode"
+   | "enforceFinalTag"
+diff --git a/src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts b/src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts
+index 2ca65f0e846b0b0b8e51138a13ec89d18cd55b82..7394face783a933f514e9e208a810f100e9a8321 100644
+--- a/src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts
++++ b/src/agents/embedded-agent-runner/run/run-attempt-dispatch.ts
+@@ -617,6 +617,7 @@ export async function prepareAndDispatchEmbeddedRunAttempt(
+     taskSuggestionDeliveryMode: params.taskSuggestionDeliveryMode,
+     inputProvenance: params.inputProvenance,
+     trustedInternalHandoff: params.trustedInternalHandoff,
++    mcpRequester: params.mcpRequester,
+     scheduledToolPolicy: params.scheduledToolPolicy,
+     runtimePluginToolGrant: params.runtimePluginToolGrant,
+     cronCreatorAuthorityCapability: params.cronCreatorAuthorityCapability,
+diff --git a/src/agents/mcp-requester-scope.test.ts b/src/agents/mcp-requester-scope.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4deb336636f128d9bf1a13089d6fbd994de58225
+--- /dev/null
++++ b/src/agents/mcp-requester-scope.test.ts
+@@ -0,0 +1,92 @@
++import { describe, expect, it } from "vitest";
++import {
++  assertMcpRequesterScopeMatches,
++  normalizeMcpRequesterScope,
++  resolveMcpRequesterScope,
++} from "./mcp-requester-scope.js";
++
++const scope = {
++  requesterSenderId: "owner-a",
++  agentAccountId: "company-a",
++  messageChannel: "discord",
++};
++
++describe("original requester credential partition", () => {
++  it("preserves the verified original tuple instead of an automated sender", () => {
++    expect(
++      resolveMcpRequesterScope({
++        senderId: "automation",
++        agentAccountId: "other",
++        mcpRequesterScope: scope,
++        mcpRequesterScopeAssertCurrent: () => {},
++      }),
++    ).toEqual(scope);
++  });
++  it.each(["missing", "revoked", "invalid", "orphan-assert"])(
++    "never falls back after %s inherited identity",
++    (mode) => {
++      expect(() =>
++        resolveMcpRequesterScope({
++          senderId: "another-user",
++          ...(mode !== "orphan-assert"
++            ? { mcpRequesterScope: mode === "invalid" ? { ...scope, agentAccountId: " " } : scope }
++            : {}),
++          ...(mode !== "missing"
++            ? {
++                mcpRequesterScopeAssertCurrent: () => {
++                  if (mode === "revoked") {
++                    throw new Error("source retired");
++                  }
++                },
++              }
++            : {}),
++        }),
++      ).toThrow();
++    },
++  );
++  it("does not merge incomplete stored tuples with a later account", () => {
++    expect(normalizeMcpRequesterScope({ ...scope, messageChannel: " " })).toBeUndefined();
++    expect(() =>
++      assertMcpRequesterScopeMatches(scope, { ...scope, agentAccountId: "company-b" }),
++    ).toThrow("identity changed");
++  });
++
++  it.each(["requesterSenderId", "agentAccountId", "messageChannel"] as const)(
++    "reports only the changed %s field and static comparison stage",
++    (field) => {
++      expect(() =>
++        assertMcpRequesterScopeMatches(
++          { ...scope, [field]: "private-current-value" },
++          { ...scope, [field]: "private-captured-value" },
++          "completion-record",
++        ),
++      ).toThrowError(
++        new Error(`MCP requester task identity changed (stage=completion-record; fields=${field})`),
++      );
++    },
++  );
++
++  it("retains the default prefix and identifies every missing identity field without values", () => {
++    expect(() => assertMcpRequesterScopeMatches(undefined, scope)).toThrowError(
++      new Error(
++        "MCP requester task identity changed (stage=unspecified; fields=requesterSenderId,agentAccountId,messageChannel)",
++      ),
++    );
++  });
++
++  it("accepts unchanged and absent tuples at every diagnostic stage", () => {
++    for (const stage of [
++      "unspecified",
++      "completion-record",
++      "harness-source",
++      "acquired-runtime",
++      "queued",
++      "spawn",
++      "attempt",
++      "connect-refresh",
++    ] as const) {
++      expect(() => assertMcpRequesterScopeMatches(scope, { ...scope }, stage)).not.toThrow();
++      expect(() => assertMcpRequesterScopeMatches(undefined, undefined, stage)).not.toThrow();
++    }
++  });
++});
+diff --git a/src/agents/mcp-requester-scope.ts b/src/agents/mcp-requester-scope.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d0a1a2e59dcbc8adbea4172e5db1f56133e3c78
+--- /dev/null
++++ b/src/agents/mcp-requester-scope.ts
+@@ -0,0 +1,106 @@
++import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel.js";
++import type { RequesterOrigin } from "./requester-origin.js";
++import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
++import type { SessionMcpRequesterScope } from "./agent-bundle-mcp-types.js";
++
++/** Credential identity is independent of automated input attribution and tool permissions. */
++export type McpRequesterScopeContext = {
++  mcpRequesterScope?: SessionMcpRequesterScope;
++  mcpRequesterScopeAssertCurrent?: () => void;
++};
++
++/** A private stored/transport tuple contains identity only, never credentials or a grant. */
++export function normalizeMcpRequesterScope(
++  value: SessionMcpRequesterScope | undefined,
++): SessionMcpRequesterScope | undefined {
++  const requesterSenderId = normalizeOptionalString(value?.requesterSenderId);
++  const agentAccountId = normalizeOptionalString(value?.agentAccountId);
++  const messageChannel = normalizeOptionalString(value?.messageChannel);
++  if (
++    (value?.agentAccountId !== undefined && !agentAccountId) ||
++    (value?.messageChannel !== undefined && !messageChannel)
++  ) {
++    return undefined;
++  }
++  return requesterSenderId
++    ? {
++        requesterSenderId,
++        ...(agentAccountId ? { agentAccountId } : {}),
++        ...(messageChannel ? { messageChannel } : {}),
++      }
++    : undefined;
++}
++
++/** Never substitute a later sender when an inherited task's authority has expired. */
++export function resolveMcpRequesterScope(
++  params: McpRequesterScopeContext & {
++    senderId?: string | null;
++    agentAccountId?: string;
++    messageChannel?: string;
++    messageProvider?: string;
++  },
++): SessionMcpRequesterScope | undefined {
++  if (params.mcpRequesterScope !== undefined) {
++    const scope = normalizeMcpRequesterScope(params.mcpRequesterScope);
++    if (!scope || !params.mcpRequesterScopeAssertCurrent) {
++      throw new Error("MCP requester task authority is unavailable");
++    }
++    params.mcpRequesterScopeAssertCurrent();
++    return scope;
++  }
++  if (params.mcpRequesterScopeAssertCurrent) {
++    throw new Error("MCP requester task identity is unavailable");
++  }
++  return params.senderId
++    ? {
++        requesterSenderId: params.senderId,
++        agentAccountId: params.agentAccountId,
++        messageChannel: params.messageChannel ?? params.messageProvider,
++      }
++    : undefined;
++}
++
++export function assertMcpRequesterScopeMatches(
++  current: SessionMcpRequesterScope | undefined,
++  captured: SessionMcpRequesterScope | undefined,
++  stage:
++    | "unspecified"
++    | "completion-record"
++    | "harness-source"
++    | "acquired-runtime"
++    | "queued"
++    | "spawn"
++    | "attempt"
++    | "connect-refresh" = "unspecified",
++): void {
++  if (
++    current?.requesterSenderId !== captured?.requesterSenderId ||
++    current?.agentAccountId !== captured?.agentAccountId ||
++    current?.messageChannel !== captured?.messageChannel
++  ) {
++    const fields = [
++      current?.requesterSenderId !== captured?.requesterSenderId ? "requesterSenderId" : undefined,
++      current?.agentAccountId !== captured?.agentAccountId ? "agentAccountId" : undefined,
++      current?.messageChannel !== captured?.messageChannel ? "messageChannel" : undefined,
++    ].filter((field) => field !== undefined);
++    throw new Error(
++      `MCP requester task identity changed (stage=${stage}; fields=${fields.join(",")})`,
++    );
++  }
++}
++
++/** Only a channel requester carries the transport partition. A UI profile or room address cannot supply it. */
++export function captureChannelMcpRequesterScope(origin?: RequesterOrigin) {
++  if (
++    !origin?.senderId ||
++    !origin.messageProvider ||
++    origin.messageProvider === INTERNAL_MESSAGE_CHANNEL
++  ) {
++    return undefined;
++  }
++  return normalizeMcpRequesterScope({
++    requesterSenderId: origin.senderId,
++    messageChannel: origin.messageProvider,
++    agentAccountId: origin.accountId ?? undefined,
++  });
++}
+diff --git a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+index 0c8b8ca49009432a9d1f1fbb36aca82cc87bf02c..c92053fa4b6eac1036dfa34cc659c9d19a8c4750 100644
+--- a/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
++++ b/src/agents/subagents/announce/subagent-announce-direct-delivery.ts
+@@ -1,3 +1,4 @@
++import { captureSubagentRequesterMcpScope } from "./subagent-requester-mcp-scope.js";
+ import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+ import { completionRequiresMessageToolDelivery } from "../../../auto-reply/reply/completion-delivery-policy.js";
+ import { resolveQueueSettings } from "../../../auto-reply/reply/queue.js";
+@@ -507,6 +508,16 @@ async function sendSubagentAnnounceDirectlyBound(
+           requesterActivity.sessionId &&
+           params.isSourceSessionEffectsAllowed?.() !== false
+             ? {
++                ...captureSubagentRequesterMcpScope({
++                  records: params.requesterScopeRecords ?? [],
++                  requesterSessionKey: canonicalRequesterSessionKey,
++                  requesterSessionId: requesterActivity.sessionId,
++                  assertCurrent: () => {
++                    if (!isCompletionDeliveryAllowed()) {
++                      throw new SourceOwnerChangedError();
++                    }
++                  },
++                }),
+                 sourceSessionKey: params.sourceSessionKey,
+                 ...(trustedCompletionEvent?.childSessionId
+                   ? { sourceSessionId: trustedCompletionEvent.childSessionId }
+diff --git a/src/agents/subagents/announce/subagent-announce-dispatch.ts b/src/agents/subagents/announce/subagent-announce-dispatch.ts
+index 8f39850f13cb2c504f67b41a94c7134cce152804..a1fe7266551feb78e5ced737e8d4e9991557119a 100644
+--- a/src/agents/subagents/announce/subagent-announce-dispatch.ts
++++ b/src/agents/subagents/announce/subagent-announce-dispatch.ts
+@@ -1,3 +1,4 @@
++import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
+ import type { AgentRunRequest } from "../../../gateway/server-methods/agent-request-types.js";
+ import type { GatewayContextResolver } from "../../../gateway/server-methods/types.js";
+ import type { SessionControllerInput } from "../../../sessions/session-controller.contracts.js";
+@@ -80,6 +81,7 @@ export type SubagentAnnounceDirectParams = {
+   directOrigin?: DeliveryContext;
+   requesterSessionOrigin?: DeliveryContext;
+   sourceSessionKey?: string;
++  requesterScopeRecords?: readonly SubagentRunRecord[];
+   sourceTool?: string;
+   settleWakeSourceSessionKeys?: readonly string[];
+   isSourceSessionEffectsAllowed?: () => boolean;
+diff --git a/src/agents/subagents/announce/subagent-announce-handoff.ts b/src/agents/subagents/announce/subagent-announce-handoff.ts
+index 04b054992a8e15b12a3ef3b1a894d771a404bf90..5921219fb32378795475b9103509ff36d2d0ab0f 100644
+--- a/src/agents/subagents/announce/subagent-announce-handoff.ts
++++ b/src/agents/subagents/announce/subagent-announce-handoff.ts
+@@ -1,3 +1,4 @@
++import type { McpRequesterScopeContext } from "../../mcp-requester-scope.js";
+ import type { InputProvenance } from "../../../sessions/input-provenance.js";
+ import { AGENT_INTERNAL_EVENT_TYPE_TASK_COMPLETION } from "../../internal-event-contract.js";
+ import type { AgentInternalEvent } from "../../internal-events.js";
+@@ -10,7 +11,7 @@ type SubagentSettleToolPolicyBatch = {
+   receiptAdmission?: GatewayToolCallerReceiptAdmission;
+ };
+ 
+-export type TrustedSubagentCompletionHandoff = {
++export type TrustedSubagentCompletionHandoff = McpRequesterScopeContext & {
+   kind: "subagent-completion";
+   sourceSessionKey: string;
+   sourceSessionId?: string;
+@@ -21,7 +22,7 @@ export type TrustedSubagentCompletionHandoff = {
+   settleBatch?: SubagentSettleToolPolicyBatch;
+ };
+ 
+-export type SubagentCompletionToolHandoffRegistration = {
++export type SubagentCompletionToolHandoffRegistration = McpRequesterScopeContext & {
+   sourceSessionKey: string;
+   sourceSessionId?: string;
+   targetSessionKey: string;
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+index d8820d35995383c05cc36628059d0990ad89c941..a54cd219401691f0bbfbc51ed7d6ed740969c6c6 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+@@ -594,6 +594,7 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+             directOrigin,
+             sourceSessionKey: batchSessionKeys[0],
+             settleWakeSourceSessionKeys: batchSessionKeys,
++            requesterScopeRecords: settledBatch,
+             sourceTool: "subagent_settle",
+             targetRequesterSessionKey: requesterSessionKey,
+             requesterIsSubagent: requesterDepth >= 1,
+diff --git a/src/agents/subagents/announce/subagent-announce.ts b/src/agents/subagents/announce/subagent-announce.ts
+index d94486701e89b249ae26058ffb3f1cee78a2ce81..ac320565d8168b94a8bc892e2c96218ddcbe02ed 100644
+--- a/src/agents/subagents/announce/subagent-announce.ts
++++ b/src/agents/subagents/announce/subagent-announce.ts
+@@ -596,6 +596,7 @@ async function runSubagentAnnounceFlowBound(
+           directOrigin,
+           sourceSessionKey: params.childSessionKey,
+           sourceRunId: params.childRunId,
++          requesterScopeRecords: childRun ? [childRun] : undefined,
+           sourceTool: "subagent_announce",
+           isSourceSessionEffectsAllowed: () =>
+             isRequesterCurrent?.() !== false && completionDeliveryAllowed(),
+diff --git a/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts b/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0148a941875b1059988f046176abec99a86bfc8
+--- /dev/null
++++ b/src/agents/subagents/announce/subagent-requester-mcp-scope.test.ts
+@@ -0,0 +1,82 @@
++import { afterEach, expect, it } from "vitest";
++import { resolveMcpRequesterScope } from "../../mcp-requester-scope.js";
++import { subagentRuns } from "../registry/subagent-registry-memory.js";
++import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
++import { captureSubagentRequesterMcpScope } from "./subagent-requester-mcp-scope.js";
++
++const scope = {
++  requesterSenderId: "original-user",
++  messageChannel: "discord",
++  agentAccountId: "team-a",
++};
++const ids: string[] = [];
++afterEach(() => {
++  for (const id of ids.splice(0)) {
++    subagentRuns.delete(id);
++  }
++});
++
++function retain(id: string, requesterMcpScope = scope): SubagentRunRecord {
++  const row: SubagentRunRecord = {
++    runId: id,
++    childSessionKey: `agent:team-a:subagent:${id}`,
++    requesterSessionKey: "agent:team-a:main",
++    requesterDisplayKey: "owner",
++    completionRequesterSessionId: "parent-original",
++    requesterMcpScope: { ...requesterMcpScope },
++    task: "finish original task",
++    cleanup: "keep",
++    createdAt: 1,
++    execution: { status: "terminal", endedAt: 2 },
++    completion: { required: true },
++    delivery: { status: "pending" },
++  };
++  ids.push(id);
++  subagentRuns.set(id, row);
++  return row;
++}
++
++it("carries the original tuple through a retained yielded completion batch", () => {
++  const records = [retain("mcp-completion-one"), retain("mcp-completion-two")];
++  let current = true;
++  const inherited = captureSubagentRequesterMcpScope({
++    records,
++    requesterSessionKey: "agent:team-a:main",
++    requesterSessionId: "parent-original",
++    assertCurrent: () => {
++      if (!current) {
++        throw new Error("yield owner retired");
++      }
++    },
++  });
++  expect(resolveMcpRequesterScope({ ...inherited, senderId: "automated-wake" })).toEqual(scope);
++  current = false;
++  expect(() => resolveMcpRequesterScope({ ...inherited, senderId: "later-user" })).toThrow(
++    "yield owner retired",
++  );
++});
++
++it.each(["other account", "other parent", "retired source"])(
++  "refuses completion identity substitution: %s",
++  (mode) => {
++    const first = retain("mcp-completion-original");
++    const second = retain(
++      "mcp-completion-other",
++      mode === "other account" ? { ...scope, agentAccountId: "other-company" } : scope,
++    );
++    if (mode === "other parent") {
++      second.completionRequesterSessionId = "different-parent";
++    }
++    if (mode === "retired source") {
++      subagentRuns.retireCompletionAuthority(first);
++    }
++    expect(() =>
++      captureSubagentRequesterMcpScope({
++        records: [first, second],
++        requesterSessionKey: "agent:team-a:main",
++        requesterSessionId: "parent-original",
++        assertCurrent: () => {},
++      }),
++    ).toThrow(/identity changed|owner changed|retired/);
++  },
++);
+diff --git a/src/agents/subagents/announce/subagent-requester-mcp-scope.ts b/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..12231be48319bbf49bc3da3d1cef5f8da88ade2d
+--- /dev/null
++++ b/src/agents/subagents/announce/subagent-requester-mcp-scope.ts
+@@ -0,0 +1,46 @@
++import {
++  assertMcpRequesterScopeMatches,
++  normalizeMcpRequesterScope,
++  type McpRequesterScopeContext,
++} from "../../mcp-requester-scope.js";
++import { getCurrentSubagentRunOwner, subagentRuns } from "../registry/subagent-registry-memory.js";
++import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
++
++/** Identity follows the native retained completion owner, not its synthetic sender. */
++export function captureSubagentRequesterMcpScope(params: {
++  records: readonly SubagentRunRecord[];
++  requesterSessionKey: string;
++  requesterSessionId?: string;
++  assertCurrent: () => void;
++}): McpRequesterScopeContext {
++  const records = [...params.records];
++  if (!records.some((entry) => entry.requesterMcpScope !== undefined)) {
++    return {};
++  }
++  const scope = normalizeMcpRequesterScope(records[0]?.requesterMcpScope);
++  const assertCurrent = () => {
++    params.assertCurrent();
++    subagentRuns.runWithCompletionBatchAuthority(records, () => {
++      if (!scope || !params.requesterSessionId || records.length === 0) {
++        throw new Error("MCP requester completion identity is unavailable");
++      }
++      for (const observed of records) {
++        const entry = getCurrentSubagentRunOwner(subagentRuns, observed);
++        if (
++          !entry ||
++          entry.requesterSessionKey !== params.requesterSessionKey ||
++          entry.completionRequesterSessionId !== params.requesterSessionId
++        ) {
++          throw new Error("MCP requester completion owner changed");
++        }
++        assertMcpRequesterScopeMatches(
++          normalizeMcpRequesterScope(entry.requesterMcpScope),
++          scope,
++          "completion-record",
++        );
++      }
++    });
++  };
++  assertCurrent();
++  return { mcpRequesterScope: scope, mcpRequesterScopeAssertCurrent: assertCurrent };
++}
+diff --git a/src/agents/subagents/registry/subagent-registry-run-launch-record.ts b/src/agents/subagents/registry/subagent-registry-run-launch-record.ts
+index 18f1fa1b6f7d1944153357a819d94392ffec68e4..66b8d46e603d2c1ff268b0572f1f5111b6db269e 100644
+--- a/src/agents/subagents/registry/subagent-registry-run-launch-record.ts
++++ b/src/agents/subagents/registry/subagent-registry-run-launch-record.ts
+@@ -50,6 +50,7 @@ export type RegisterSubagentRunParams = {
+   expectsCompletionMessage?: boolean;
+   completionTarget?: "parent";
+   completionRequesterSessionId?: string;
++  requesterMcpScope?: SubagentRunRecord["requesterMcpScope"];
+   completionRequesterLifecycleRevision?: string;
+   spawnMode?: "run" | "session";
+   attachmentId?: string;
+@@ -113,6 +114,9 @@ export function createSubagentRegistrationRecord(
+     expectsCompletionMessage: registerParams.expectsCompletionMessage,
+     completionTarget: registerParams.completionTarget,
+     completionRequesterSessionId: registerParams.completionRequesterSessionId,
++    ...(registerParams.requesterMcpScope
++      ? { requesterMcpScope: { ...registerParams.requesterMcpScope } }
++      : {}),
+     completionRequesterLifecycleRevision: registerParams.completionRequesterLifecycleRevision,
+     spawnMode: registerParams.spawnMode === "session" ? "session" : "run",
+     label: registerParams.label,
+diff --git a/src/agents/subagents/registry/subagent-registry.store.codec.test.ts b/src/agents/subagents/registry/subagent-registry.store.codec.test.ts
+index eff1d9f1b52a27c3f69ffc6e6ca4e1c684b6ed05..dbf999709cabe1194f7794502824b1e93f937f11 100644
+--- a/src/agents/subagents/registry/subagent-registry.store.codec.test.ts
++++ b/src/agents/subagents/registry/subagent-registry.store.codec.test.ts
+@@ -79,3 +79,18 @@ it.each([
+ ] as const)("rejects a noncanonical %s without mutation", (_kind, createCaptured) => {
+   expectRejected(createCaptured(), "subagent run is missing canonical nested state");
+ });
++
++it("round trips a retained requester's MCP partition without storing a live grant", () => {
++  const requesterMcpScope = {
++    requesterSenderId: "original",
++    agentAccountId: "primary",
++    messageChannel: "discord",
++  };
++  const entry = createRun({ requesterMcpScope });
++  expect(rowToSubagentRunRecord(bindSubagentRunRecord(entry))?.requesterMcpScope).toStrictEqual(
++    requesterMcpScope,
++  );
++  expect(
++    rowToSubagentRunRecord(bindSubagentRunRecord(createRun()))?.requesterMcpScope,
++  ).toBeUndefined();
++});
+diff --git a/src/agents/subagents/registry/subagent-registry.types.ts b/src/agents/subagents/registry/subagent-registry.types.ts
+index 95b0af334e786a8c3f85d632657b08ef45658c5e..cd3a0e6cacd2ccb18a4edd5fed1d063b856c0404 100644
+--- a/src/agents/subagents/registry/subagent-registry.types.ts
++++ b/src/agents/subagents/registry/subagent-registry.types.ts
+@@ -180,6 +180,8 @@ export type SubagentRunRecord = Omit<SubagentRunReadRecord, "execution" | "colle
+   /** Completion-producing row retirement deferred until requesterTurnRunId settles. */
+   retireAfterRequesterTurn?: boolean;
+   requesterOrigin?: DeliveryContext;
++  /** Original requester partition, independent of the later completion delivery route. */
++  requesterMcpScope?: import("../../agent-bundle-mcp-types.js").SessionMcpRequesterScope;
+   /** Requester's source at spawn; restart re-admits it under current policy. Older rows lack it. */
+   requesterOperatorSource?: QueuedOperatorRecoverySource;
+   /** Durable source locator for transport-neutral progress presentation. */
+diff --git a/src/agents/subagents/spawn/subagent-spawn.ts b/src/agents/subagents/spawn/subagent-spawn.ts
+index 3f4deef5fd1abc3d9f915df2ffa9d53f22720471..557fddd57dbca07da961417de2055185369a8faf 100644
+--- a/src/agents/subagents/spawn/subagent-spawn.ts
++++ b/src/agents/subagents/spawn/subagent-spawn.ts
+@@ -1,3 +1,4 @@
++import { captureChannelMcpRequesterScope } from "../../mcp-requester-scope.js";
+ import { isAcpRuntimeSpawnAvailable } from "../../../acp/runtime/availability.js";
+ import { isExecutionIdentityCollectionEnabled } from "../../../audit/audit-config.js";
+ import { composeSessionSourceAssertion } from "../../../config/sessions/session-source-authority.js";
+@@ -559,6 +560,7 @@ export async function spawnSubagentDirect(
+           sessionEntry: childEntry,
+           requesterSessionKey: ownership.completionRequesterSessionKey,
+           requesterOrigin,
++          requesterMcpScope: captureChannelMcpRequesterScope(requester?.requesterOrigin),
+           progressOrigin,
+           requesterDisplayKey: ownership.completionRequesterDisplayKey,
+           task: params.task,
+diff --git a/src/gateway/agent-turn/agent-run-execution-phase.ts b/src/gateway/agent-turn/agent-run-execution-phase.ts
+index a7a012181fb674885b43a4bca4e9a85a6f546861..a23864ef6e935d2e7dae3ba819e0a616ee34b5f0 100644
+--- a/src/gateway/agent-turn/agent-run-execution-phase.ts
++++ b/src/gateway/agent-turn/agent-run-execution-phase.ts
+@@ -1,3 +1,4 @@
++import { captureChannelMcpRequesterScope } from "../../agents/mcp-requester-scope.js";
+ import {
+   GATEWAY_CLIENT_CAPS,
+   isNativeAppUiClient,
+@@ -345,6 +346,8 @@ async function executeAgentRun(
+           : params.agentId;
+         const { runtimePluginToolGrant, pluginSubagentToolsAllow } =
+           resolveGatewayPluginSubagentToolPolicy(params.client);
++        const caller = params.client?.internal?.agentToolCaller;
++        const callerMcpScope = captureChannelMcpRequesterScope(caller?.requesterOrigin);
+         const runContext = {
+           messageChannel: params.delivery.originMessageChannel,
+           accountId: params.delivery.resolvedAccountId,
+@@ -484,6 +487,14 @@ async function executeAgentRun(
+                 privateCompletion: prepared.userTurn.privateCompletion,
+                 replyExpectation: prepared.userTurn.replyExpectation,
+                 requesterOrigin: prepared.userTurn.requesterOrigin,
++                ...(callerMcpScope && caller?.assertCurrent
++                  ? {
++                      mcpRequester: {
++                        mcpRequesterScope: callerMcpScope,
++                        mcpRequesterScopeAssertCurrent: caller.assertCurrent,
++                      },
++                    }
++                  : {}),
+                 senderIsOwner: prepared.userTurn.senderIsOwner,
+                 sessionEffects: params.sessionEffects,
+                 skipInitialSessionTouch:
+diff --git a/src/gateway/subagent-completion-tool-handoff.ts b/src/gateway/subagent-completion-tool-handoff.ts
+index 1fbe3058b597804322c5cd082b755dc01bc241c9..8d8185e6017735cd67613d0c3820e07dd24ba757 100644
+--- a/src/gateway/subagent-completion-tool-handoff.ts
++++ b/src/gateway/subagent-completion-tool-handoff.ts
+@@ -4,6 +4,7 @@ import {
+   resolveExpiresAtMsFromDurationMs,
+ } from "@openclaw/normalization-core/number-coercion";
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
++import { resolveMcpRequesterScope } from "../agents/mcp-requester-scope.js";
+ import type {
+   SubagentCompletionToolHandoffRegistration,
+   TrustedSubagentCompletionHandoff,
+@@ -41,7 +42,11 @@ function normalizeRegistration(
+   ) {
+     return undefined;
+   }
++  const mcpRequesterScope = resolveMcpRequesterScope(params);
+   return {
++    ...(mcpRequesterScope
++      ? { mcpRequesterScope, mcpRequesterScopeAssertCurrent: params.mcpRequesterScopeAssertCurrent }
++      : {}),
+     sourceSessionKey,
+     ...(sourceSessionId ? { sourceSessionId } : {}),
+     targetSessionKey,
+@@ -129,8 +134,12 @@ export function consumeSubagentCompletionToolHandoff(params: {
+   ) {
+     return undefined;
+   }
++  const mcpRequesterScope = resolveMcpRequesterScope(entry);
+   handoffs.delete(handoffId);
+   return {
++    ...(mcpRequesterScope
++      ? { mcpRequesterScope, mcpRequesterScopeAssertCurrent: entry.mcpRequesterScopeAssertCurrent }
++      : {}),
+     kind: "subagent-completion",
+     sourceSessionKey,
+     ...(sourceSessionId ? { sourceSessionId } : {}),

@@ -1,0 +1,1084 @@
+diff --git a/package.json b/package.json
+index d7349db604831cddc46be239332690a0d79c3e02..f7a41bd3472fd3099d7f26ec818c2bd943c444df 100644
+--- a/package.json
++++ b/package.json
+@@ -2548,7 +2548,6 @@
+     "ipaddr.js": "2.5.0",
+     "jscpd": "5.4.2",
+     "jsdom": "30.1.3",
+-    "koffi": "3.3.3",
+     "markdown-it": "15.0.3",
+     "markdown-it-anchor": "10.0.0",
+     "marked": "18.1.2",
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 34e9ed60bd1ad92706d5d2bd0733fd53939e6669..e4dc56c734e9e35f440a1a63a2e6fe798fa1d2a9 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -559,9 +559,6 @@ importers:
+       jsdom:
+         specifier: 30.1.3
+         version: 30.1.3(@noble/hashes@2.4.0)
+-      koffi:
+-        specifier: 3.3.3
+-        version: 3.3.3
+       markdown-it:
+         specifier: 15.0.3
+         version: 15.0.3
+diff --git a/scripts/lib/managed-darwin-session.mts b/scripts/lib/managed-darwin-session.mts
+index 84a258c450599251f4c45b3eaab1895e2211974e..95a5a2f718cc33d10bb73468218ec654a04cb367 100644
+--- a/scripts/lib/managed-darwin-session.mts
++++ b/scripts/lib/managed-darwin-session.mts
+@@ -1,16 +1,9 @@
++import { execFileSync } from "node:child_process";
+ import { createRequire } from "node:module";
++import type { listProcesses, ProcessSnapshot } from "@openclaw/proc-safe/inspect";
+ 
+-const BSD_INFO_BYTES = 136;
+-const KINFO_PROC_BYTES = 648;
+-const MAX_PROCESS_IDS = 4096;
+-const MISSING_PROCESS = 3; // Darwin ESRCH; other failures never certify absence.
+-const PERMISSION_DENIED = 1;
+-const BSD_EXITING = 4; // PROC_FLAG_INEXIT
+-const PUBLIC_EXITING = 0x2000; // P_WEXIT
+-
+-function hasTerminalState(status: number, flags: number, exitingFlag: number) {
+-  return status === 5 || (status >= 1 && status < 5 && (flags & exitingFlag) !== 0);
+-}
++const MAX_PID = 0x7fffffff;
++const MAX_QUERY_MS = 1_000;
+ 
+ export type DarwinProcessIdentity = {
+   pid: number;
+@@ -36,7 +29,7 @@ export type ManagedDarwinSession = {
+   signal: (signal: NodeJS.Signals, deadlineAt: number) => DarwinSessionObservation;
+ };
+ type DarwinProcessApi = {
+-  identity: (pid: number) => IdentityResult;
++  identity: (pid: number, deadlineAt?: number) => IdentityResult;
+   census: (deadlineAt: number, sessionId: number) => number[];
+   signal: (pid: number, signal: NodeJS.Signals) => boolean;
+ };
+@@ -86,7 +79,7 @@ export function captureManagedDarwinSession(
+     if (captureError) {
+       throw captureError;
+     }
+-    const currentRoot = api.identity(pid);
++    const currentRoot = api.identity(pid, deadlineAt);
+     if (currentRoot.state === "indeterminate") {
+       throw currentRoot.error;
+     }
+@@ -108,7 +101,7 @@ export function captureManagedDarwinSession(
+       if (Date.now() >= deadlineAt) {
+         throw new Error("Managed Darwin session census exhausted its cleanup deadline");
+       }
+-      const observed = api.identity(memberPid);
++      const observed = api.identity(memberPid, deadlineAt);
+       if (observed.state === "indeterminate") {
+         throw observed.error;
+       }
+@@ -175,7 +168,7 @@ export function captureManagedDarwinSession(
+           if (Date.now() >= deadlineAt) {
+             throw new Error("Managed Darwin session signaling exhausted its cleanup deadline");
+           }
+-          const current = api.identity(member.pid);
++          const current = api.identity(member.pid, deadlineAt);
+           if (current.state === "indeterminate") {
+             throw current.error;
+           }
+@@ -201,274 +194,183 @@ export function captureManagedDarwinSession(
+   };
+ }
+ 
+-/** Public libproc ABI, loaded before spawn through the existing pinned FFI dependency. */
+-export function createDarwinProcessApi(koffi: typeof import("koffi").default): DarwinProcessApi {
+-  if (process.platform !== "darwin" || !["arm64", "x64"].includes(process.arch)) {
+-    throw new Error("Managed Darwin sessions require the arm64 or x64 Darwin ABI");
++// proc-safe brackets the Darwin census and group/identity observations in the
++// kernel. Its public interface has no POSIX session ID. Ask the system once
++// per batch for that field alone, including ESRCH for a retired process.
++const readSessionIdsProgram = `import os,sys
++for word in sys.stdin.buffer.read().split():
++    try:
++        print(os.getsid(int(word)))
++    except ProcessLookupError:
++        print(0)`;
++
++function readSessionIds(pids: number[], timeoutMs: number): number[] {
++  if (pids.length === 0) {
++    return [];
+   }
+-  const libproc = koffi.load("/usr/lib/libproc.dylib");
+-  const libc = koffi.load("/usr/lib/libSystem.B.dylib");
+-  const query: (pid: number, flavor: number, arg: bigint, data: Buffer, size: number) => number =
+-    libproc.func("proc_pidinfo", "int", ["int", "int", "uint64_t", "void *", "int"]);
+-  const list: (data: Buffer | null, size: number) => number = libproc.func(
+-    "proc_listallpids",
+-    "int",
+-    ["void *", "int"],
+-  );
+-  const getSid: (pid: number) => number = libc.func("getsid", "int", ["int"]);
+-  const sysctl: (
+-    name: Buffer,
+-    nameLength: number,
+-    data: Buffer,
+-    dataLength: Buffer,
+-    newData: null,
+-    newDataLength: number,
+-  ) => number = libc.func("sysctl", "int", [
+-    "void *",
+-    "uint",
+-    "void *",
+-    "void *",
+-    "void *",
+-    "size_t",
+-  ]);
+-  const unknown = (message: string): IdentityResult => ({
+-    state: "indeterminate",
+-    error: new Error(message),
++  const text = execFileSync("/usr/bin/python3", ["-I", "-S", "-B", "-c", readSessionIdsProgram], {
++    input: pids.join(" "),
++    encoding: "utf8",
++    timeout: timeoutMs,
++    maxBuffer: pids.length * 12 + 4096,
++    env: { PATH: "/usr/bin:/bin" },
+   });
+-  const terminalBirths = new Map<number, DarwinTerminalIdentity>();
+-  const confirmedTerminalIdentity = (
+-    identity: DarwinTerminalIdentity,
+-    status: number,
+-  ): IdentityResult => {
+-    if (status !== 5) {
+-      // XNU moves exiting processes to zombproc before p_stat becomes SZOMB.
+-      // The exit marker alone precedes that move: ordinary lookup must also
+-      // confirm absence, so a still-live/reused PID cannot be excluded.
+-      const bytes = Buffer.alloc(BSD_INFO_BYTES);
+-      koffi.errno(0);
+-      const size = query(identity.pid, 3, 0n, bytes, bytes.length);
+-      const error = koffi.errno();
+-      if (size !== 0 || error !== MISSING_PROCESS) {
+-        return unknown(
+-          `Darwin exiting identity is not absent: pid=${identity.pid}, bytes=${size}, errno=${error}`,
+-        );
+-      }
+-    }
+-    return { state: "missing", terminalIdentity: identity };
+-  };
+-  const publicTerminalIdentity = (pid: number): IdentityResult => {
+-    // The public 64-bit kinfo_proc ABI supplies the same birth tuple when
+-    // libproc denies a terminal row. The native SDK fixture verifies its layout.
+-    const name = Buffer.alloc(16);
+-    [1, 14, 1, pid].forEach((value, index) => name.writeInt32LE(value, index * 4));
+-    const bytes = Buffer.alloc(KINFO_PROC_BYTES);
+-    const length = Buffer.alloc(8);
+-    length.writeBigUInt64LE(BigInt(bytes.length));
+-    koffi.errno(0);
+-    const result = sysctl(name, 4, bytes, length, null, 0);
+-    const error = koffi.errno();
+-    const size = length.readBigUInt64LE();
+-    if (
+-      result !== 0 ||
+-      error !== 0 ||
+-      size !== BigInt(KINFO_PROC_BYTES) ||
+-      bytes.readInt32LE(40) !== pid ||
+-      !hasTerminalState(bytes.readUInt8(36), bytes.readUInt32LE(32), PUBLIC_EXITING)
+-    ) {
+-      return unknown(
+-        `Darwin public terminal identity unavailable: pid=${pid}, result=${result}, bytes=${size}, errno=${error}`,
+-      );
+-    }
+-    const ppid = bytes.readInt32LE(560);
+-    const pgid = bytes.readInt32LE(564);
+-    const startSec = bytes.readBigInt64LE(0);
+-    const startUsec = BigInt(bytes.readInt32LE(8));
+-    if (ppid < 1 || pgid < 1 || startSec <= 0n || startUsec < 0n || startUsec >= 1_000_000n) {
+-      return unknown(`Invalid Darwin public terminal identity ABI: pid=${pid}`);
+-    }
+-    return confirmedTerminalIdentity({ pid, ppid, pgid, startSec, startUsec }, bytes.readUInt8(36));
+-  };
+-  const terminalIdentity = (pid: number): IdentityResult => {
+-    // arg=1 includes zombproc. getsid/ordinary BSDINFO exclude those rows.
+-    const bytes = Buffer.alloc(BSD_INFO_BYTES);
+-    koffi.errno(0);
+-    const size = query(pid, 3, 1n, bytes, bytes.length);
+-    const error = koffi.errno();
+-    if (size === 0 && error === PERMISSION_DENIED) {
+-      return publicTerminalIdentity(pid);
+-    }
+-    if (size === 0 && error === MISSING_PROCESS) {
+-      return { state: "missing" };
+-    }
+-    if (
+-      size !== BSD_INFO_BYTES ||
+-      error !== 0 ||
+-      bytes.readUInt32LE(12) !== pid ||
+-      !hasTerminalState(bytes.readUInt32LE(4), bytes.readUInt32LE(0), BSD_EXITING)
+-    ) {
+-      return unknown(
+-        `Darwin terminal identity unavailable: pid=${pid}, bytes=${size}, errno=${error}`,
+-      );
+-    }
+-    const pgid = bytes.readUInt32LE(100);
+-    const startSec = bytes.readBigUInt64LE(120);
+-    const startUsec = bytes.readBigUInt64LE(128);
+-    if (pgid < 1 || pgid > 0x7fffffff || startSec === 0n || startUsec >= 1_000_000n) {
+-      return unknown(`Invalid Darwin terminal identity ABI: pid=${pid}`);
+-    }
+-    return confirmedTerminalIdentity(
+-      { pid, ppid: bytes.readUInt32LE(16), pgid, startSec, startUsec },
+-      bytes.readUInt32LE(4),
+-    );
++  const values = text.trimEnd().split("\n").map(Number);
++  if (
++    values.length !== pids.length ||
++    values.some((value) => !Number.isSafeInteger(value) || value < 0 || value > MAX_PID)
++  ) {
++    throw new Error("Incomplete Darwin session ID response");
++  }
++  return values;
++}
++
++type DarwinObservationSource = {
++  listProcesses: typeof listProcesses;
++  readSessionIds: typeof readSessionIds;
++};
++
++function timeRemaining(deadlineAt: number) {
++  const remaining = deadlineAt - Date.now();
++  if (remaining <= 0) {
++    throw new Error("Managed Darwin session query exceeded its cleanup deadline");
++  }
++  return Math.min(remaining, MAX_QUERY_MS);
++}
++
++function birthOf(row: ProcessSnapshot): DarwinTerminalIdentity {
++  const birth = row.identity;
++  const group = row.processGroupId;
++  if (
++    !birth ||
++    birth.pid !== row.pid ||
++    !Number.isSafeInteger(birth.startTimeMicros) ||
++    birth.startTimeMicros <= 0 ||
++    birth.startTimeResolutionMicros !== 1 ||
++    !Number.isSafeInteger(birth.parentPid) ||
++    birth.parentPid < 1 ||
++    row.parentPid !== birth.parentPid ||
++    group === undefined ||
++    !Number.isSafeInteger(group) ||
++    group < 1 ||
++    group > MAX_PID
++  ) {
++    throw new Error(`Darwin process identity incomplete: pid=${row.pid}`);
++  }
++  const birthMicros = BigInt(birth.startTimeMicros);
++  return {
++    pid: row.pid,
++    ppid: birth.parentPid,
++    pgid: group,
++    startSec: birthMicros / 1_000_000n,
++    startUsec: birthMicros % 1_000_000n,
+   };
+-  const missingAfter = (pid: number, expected?: DarwinTerminalIdentity): IdentityResult => {
+-    const observed = terminalIdentity(pid);
+-    if (
+-      expected &&
+-      observed.state === "missing" &&
+-      observed.terminalIdentity &&
+-      !sameInstance(expected, observed.terminalIdentity)
+-    ) {
+-      return unknown(`Darwin terminal incarnation changed during session query: pid=${pid}`);
++}
++
++export function createDarwinProcessApi(
++  source: Pick<DarwinObservationSource, "listProcesses"> & {
++    readSessionIds?: typeof readSessionIds;
++  },
++): DarwinProcessApi {
++  const querySessions = source.readSessionIds ?? readSessionIds;
++  const terminalBirths = new Map<number, DarwinTerminalIdentity>();
++  const read = (pid: number, deadlineAt: number) => {
++    const rows = source.listProcesses({ pids: [pid], timeoutMs: timeRemaining(deadlineAt) });
++    if (rows.length > 1 || (rows[0] && rows[0].pid !== pid)) {
++      throw new Error("Inconsistent Darwin process identity");
+     }
+-    return observed;
++    return rows[0];
+   };
+   return {
+-    identity: (pid) => {
+-      if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) {
+-        return unknown("Invalid managed Darwin PID");
+-      }
+-      const bytes = Buffer.alloc(BSD_INFO_BYTES);
+-      koffi.errno(0);
+-      const size = query(pid, 3, 0n, bytes, bytes.length);
+-      const queryError = koffi.errno();
+-      if (size === 0 && queryError === MISSING_PROCESS) {
+-        return missingAfter(pid);
+-      }
+-      // Public proc_bsdinfo offsets are identical on Darwin arm64 and x64.
+-      // Existing Python libproc parity tests independently verify this ABI.
+-      if (size !== BSD_INFO_BYTES || queryError !== 0 || bytes.readUInt32LE(12) !== pid) {
+-        return unknown(`Darwin process identity unavailable: bytes=${size}, errno=${queryError}`);
+-      }
+-      const status = bytes.readUInt32LE(4);
+-      const pgid = bytes.readUInt32LE(100);
+-      const startSec = bytes.readBigUInt64LE(120);
+-      const startUsec = bytes.readBigUInt64LE(128);
+-      if (
+-        status < 1 ||
+-        status > 5 ||
+-        pgid <= 1 ||
+-        pgid > 0x7fffffff ||
+-        startSec === 0n ||
+-        startUsec >= 1_000_000n
+-      ) {
+-        return unknown("Invalid Darwin process identity ABI or state");
+-      }
+-      koffi.errno(0);
+-      const sid = getSid(pid);
+-      const sidError = koffi.errno();
+-      if (sid === -1 && sidError === MISSING_PROCESS) {
+-        return missingAfter(pid, { pid, ppid: bytes.readUInt32LE(16), pgid, startSec, startUsec });
+-      }
+-      if (sid <= 1 || sidError !== 0) {
+-        return unknown(`Darwin process session unavailable: errno=${sidError}`);
+-      }
+-      const rechecked = Buffer.alloc(BSD_INFO_BYTES);
+-      koffi.errno(0);
+-      const recheckedSize = query(pid, 3, 0n, rechecked, rechecked.length);
+-      const recheckedError = koffi.errno();
+-      if (recheckedSize === 0 && recheckedError === MISSING_PROCESS) {
+-        return missingAfter(pid, { pid, ppid: bytes.readUInt32LE(16), pgid, startSec, startUsec });
+-      }
+-      if (
+-        recheckedSize !== BSD_INFO_BYTES ||
+-        recheckedError !== 0 ||
+-        rechecked.readUInt32LE(12) !== pid ||
+-        rechecked.readUInt32LE(100) !== pgid ||
+-        rechecked.readBigUInt64LE(120) !== startSec ||
+-        rechecked.readBigUInt64LE(128) !== startUsec
+-      ) {
+-        return unknown("Darwin process incarnation changed during session query");
+-      }
+-      return {
+-        state: "live",
+-        identity: { pid, ppid: bytes.readUInt32LE(16), pgid, sid, startSec, startUsec },
+-      };
+-    },
+-    census: (deadlineAt, sessionId) => {
+-      if (Date.now() >= deadlineAt) {
+-        throw new Error("Managed Darwin census deadline elapsed");
+-      }
+-      // Only terminal incarnations positively observed before this enumeration
+-      // cannot fork after it. A newly seen terminal row dirties the whole scan.
+-      const priorTerminalBirths = new Map(terminalBirths);
+-      const bytes = Buffer.alloc(MAX_PROCESS_IDS * 4);
+-      koffi.errno(0);
+-      const count = list(bytes, bytes.length);
+-      const error = koffi.errno();
+-      if (count <= 0 || count >= MAX_PROCESS_IDS || error !== 0) {
+-        throw new Error(
+-          `Darwin process census unavailable or truncated: count=${count}, errno=${error}`,
+-        );
+-      }
+-      const listed: number[] = [];
+-      for (let i = 0; i < count; i++) {
+-        const pid = bytes.readInt32LE(i * 4);
+-        if (pid < 0) {
+-          throw new Error("Invalid Darwin process census PID");
++    identity: (pid, deadlineAt = Date.now() + MAX_QUERY_MS) => {
++      try {
++        if (!Number.isSafeInteger(pid) || pid <= 1 || pid > MAX_PID) {
++          throw new Error("Invalid managed Darwin PID");
+         }
+-        if (pid > 1) {
+-          listed.push(pid);
++        const row = read(pid, deadlineAt);
++        if (!row) {
++          return { state: "missing" };
+         }
+-      }
+-      const present = new Set(listed);
+-      for (const pid of terminalBirths.keys()) {
+-        if (!present.has(pid)) {
+-          terminalBirths.delete(pid);
++        const before = birthOf(row);
++        if (row.identity!.exited) {
++          return { state: "missing", terminalIdentity: before };
++        }
++
++        const [sid] = querySessions([pid], timeRemaining(deadlineAt));
++        const rechecked = read(pid, deadlineAt);
++        if (!rechecked) {
++          return { state: "missing" };
++        }
++        const after = birthOf(rechecked);
++        if (!sameInstance(before, after) || before.pgid !== after.pgid) {
++          throw new Error("Darwin process incarnation changed during session query");
+         }
++        if (rechecked.identity!.exited) {
++          return { state: "missing", terminalIdentity: after };
++        }
++        if (!sid || sid <= 1 || sid > MAX_PID) {
++          throw new Error("Darwin live process session unavailable");
++        }
++        return { state: "live", identity: { ...after, sid } };
++      } catch (error) {
++        return {
++          state: "indeterminate",
++          error: error instanceof Error ? error : new Error(String(error)),
++        };
+       }
+-      const pids: number[] = [];
+-      const newlyTerminal: number[] = [];
+-      for (const pid of listed) {
+-        if (Date.now() >= deadlineAt) {
+-          throw new Error("Managed Darwin census deadline elapsed");
++    },
++    census: (deadlineAt, sessionId) => {
++      const previousTerminals = new Map(terminalBirths);
++      const rows = source
++        .listProcesses({ timeoutMs: timeRemaining(deadlineAt) })
++        .filter((row) => row.pid > 1);
++      const sids = querySessions(
++        rows.map((row) => row.pid),
++        timeRemaining(deadlineAt),
++      );
++      const members: number[] = [];
++      const currentTerminals = new Map<number, DarwinTerminalIdentity>();
++      let newlyTerminal = false;
++      for (const [index, row] of rows.entries()) {
++        const sid = sids[index];
++        if (sid === undefined) {
++          throw new Error("Incomplete Darwin session census");
+         }
+-        koffi.errno(0);
+-        const sid = getSid(pid);
+-        const sidError = koffi.errno();
+-        if (sid === -1 && sidError === MISSING_PROCESS) {
+-          const terminal = terminalIdentity(pid);
+-          if (terminal.state !== "missing" || !terminal.terminalIdentity) {
+-            throw new Error(
+-              `Darwin process census changed during session query: pid=${pid}, errno=${sidError}, ${terminal.state === "indeterminate" ? terminal.error.message : "terminal identity missing"}`,
+-            );
+-          }
+-          terminalBirths.set(pid, terminal.terminalIdentity);
+-          const prior = priorTerminalBirths.get(pid);
+-          if (!prior || !sameInstance(prior, terminal.terminalIdentity)) {
+-            newlyTerminal.push(pid);
++        if (sid > 0) {
++          if (sid === sessionId) {
++            members.push(row.pid);
+           }
+           continue;
+         }
+-        terminalBirths.delete(pid);
+-        if (sid <= 0 || sidError !== 0) {
+-          throw new Error(`Darwin census session query unavailable: pid=${pid}, errno=${sidError}`);
++        // An enumerated process could have forked and then exited. We may
++        // exclude only an exited incarnation already present before this scan.
++        const final = read(row.pid, deadlineAt);
++        if (!final?.identity?.exited) {
++          throw new Error(`Darwin process census changed during session query: pid=${row.pid}`);
++        }
++        const birth = birthOf(final);
++        if (row.identity && !sameInstance(birthOf(row), birth)) {
++          throw new Error("Darwin process incarnation changed after enumeration");
+         }
+-        if (sid === sessionId) {
+-          pids.push(pid);
++        const prior = previousTerminals.get(row.pid);
++        currentTerminals.set(row.pid, birth);
++        if (!prior || !sameInstance(prior, birth)) {
++          newlyTerminal = true;
+         }
+       }
+-      if (newlyTerminal.length) {
+-        throw new Error(
+-          `Darwin process census changed during session query: newly terminal PIDs=${newlyTerminal.join(",")}`,
+-        );
++      timeRemaining(deadlineAt);
++      terminalBirths.clear();
++      for (const [pid, birth] of currentTerminals) {
++        terminalBirths.set(pid, birth);
+       }
+-      return pids;
++      if (newlyTerminal) {
++        throw new Error("Darwin process census contained a newly terminal process");
++      }
++      return members;
+     },
+     signal: (pid, signal) => {
+       try {
+-        process.kill(pid, signal);
+-        return true;
++        return process.kill(pid, signal);
+       } catch (error) {
+         if (!(error && typeof error === "object" && "code" in error && error.code === "ESRCH")) {
+           throw error;
+@@ -481,10 +383,11 @@ export function createDarwinProcessApi(koffi: typeof import("koffi").default): D
+ 
+ let nativeApi: DarwinProcessApi | undefined;
+ export function loadDarwinProcessApi() {
+-  if (nativeApi) {
+-    return nativeApi;
++  if (!nativeApi) {
++    const inspect: typeof import("@openclaw/proc-safe/inspect") = createRequire(import.meta.url)(
++      "@openclaw/proc-safe/inspect",
++    );
++    nativeApi = createDarwinProcessApi(inspect);
+   }
+-  const require = createRequire(import.meta.url);
+-  const koffi: typeof import("koffi").default = require("koffi");
+-  return (nativeApi = createDarwinProcessApi(koffi));
++  return nativeApi;
+ }
+diff --git a/test/scripts/managed-child-process.darwin.test.ts b/test/scripts/managed-child-process.darwin.test.ts
+index c741c366b8e7e9731bed3d56c7e65716b9da6cbd..aa5c2726b3bdd4787e6fe3a2fb5749bc9c5e931f 100644
+--- a/test/scripts/managed-child-process.darwin.test.ts
++++ b/test/scripts/managed-child-process.darwin.test.ts
+@@ -1,8 +1,8 @@
+ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+ import { once } from "node:events";
+ import fs from "node:fs";
+-import { createRequire } from "node:module";
+ import path from "node:path";
++import { listProcesses, type ProcessSnapshot } from "@openclaw/proc-safe/inspect";
+ import { describe, expect, it, vi } from "vitest";
+ import { runManagedCommand } from "../../scripts/lib/managed-child-process.mts";
+ import * as darwinSession from "../../scripts/lib/managed-darwin-session.mts";
+@@ -445,111 +445,57 @@ function compilePublicTerminalProbe(directory: string) {
+ 
+ function fakeNativeProcessApi() {
+   const state = {
+-    rows: new Map<
+-      number,
+-      (DarwinProcessIdentity | Omit<DarwinProcessIdentity, "sid">) & {
+-        flags?: number;
+-        status?: number;
+-      }
+-    >([[200, rootIdentity]]),
++    rows: new Map<number, DarwinProcessIdentity | Omit<DarwinProcessIdentity, "sid">>([
++      [200, rootIdentity],
++    ]),
+     listed: [200],
+     count: undefined as number | undefined,
+-    terminalBytes: 136,
+-    terminalError: 0,
+-    publicResult: -1,
+-    publicError: 1,
+-    publicBytes: 648,
+-    publicRow: undefined as
+-      | {
+-          pid: number;
+-          ppid: number;
+-          pgid: number;
+-          status: number;
+-          flags?: number;
+-          startSec: bigint;
+-          startUsec: bigint;
+-        }
+-      | undefined,
+-    publicQueries: 0,
+-    sidErrorPid: undefined as number | undefined,
+-    errno: 0,
+     afterList: undefined as (() => void) | undefined,
+   };
+-  const koffi = {
+-    errno: (value?: number) => (value === undefined ? state.errno : (state.errno = value)),
+-    load: () => ({
+-      func: (name: string) => {
+-        if (name === "sysctl") {
+-          return (
+-            mib: Buffer,
+-            count: number,
+-            bytes: Buffer,
+-            length: Buffer,
+-            newData: null,
+-            newLength: number,
+-          ) => {
+-            expect([0, 4, 8, 12].map((offset) => mib.readInt32LE(offset))).toEqual([1, 14, 1, 300]);
+-            expect([count, length.readBigUInt64LE(), newData, newLength]).toEqual([
+-              4,
+-              648n,
+-              null,
+-              0,
+-            ]);
+-            state.publicQueries++;
+-            length.writeBigUInt64LE(BigInt(state.publicBytes));
+-            const row = state.publicRow;
+-            if (row) {
+-              bytes.writeInt32LE(row.pid, 40);
+-              bytes.writeInt32LE(row.ppid, 560);
+-              bytes.writeInt32LE(row.pgid, 564);
+-              bytes.writeUInt8(row.status, 36);
+-              bytes.writeUInt32LE(row.flags ?? 0, 32);
+-              bytes.writeBigInt64LE(row.startSec, 0);
+-              bytes.writeInt32LE(Number(row.startUsec), 8);
+-            }
+-            state.errno = state.publicError;
+-            return state.publicResult;
+-          };
+-        }
+-        if (name === "proc_pidinfo") {
+-          return (pid: number, _flavor: number, arg: bigint, bytes: Buffer) => {
+-            const row = state.rows.get(pid);
+-            if (!row || (arg === 0n && !("sid" in row))) {
+-              state.errno = 3;
+-              return 0;
+-            }
+-            bytes.writeUInt32LE(row.flags ?? 0, 0);
+-            bytes.writeUInt32LE(row.status ?? ("sid" in row ? 2 : 5), 4);
+-            bytes.writeUInt32LE(row.pid, 12);
+-            bytes.writeUInt32LE(row.ppid, 16);
+-            bytes.writeUInt32LE(row.pgid, 100);
+-            bytes.writeBigUInt64LE(row.startSec, 120);
+-            bytes.writeBigUInt64LE(row.startUsec, 128);
+-            state.errno = arg === 1n ? state.terminalError : 0;
+-            return arg === 1n ? state.terminalBytes : 136;
+-          };
++  const source = {
++    listProcesses: vi.fn<Parameters<typeof createDarwinProcessApi>[0]["listProcesses"]>(
++      ({ pids }) => {
++        if (!pids && state.count) {
++          throw new Error("native census truncated");
+         }
+-        if (name === "getsid") {
+-          return (pid: number) => {
+-            const row = state.rows.get(pid);
+-            state.errno = pid !== state.sidErrorPid && row && "sid" in row ? 0 : 3;
+-            return pid !== state.sidErrorPid && row && "sid" in row ? row.sid : -1;
+-          };
++        const result: ProcessSnapshot[] = [];
++        for (const pid of pids ?? state.listed) {
++          const row = state.rows.get(pid);
++          if (row) {
++            result.push({
++              pid,
++              parentPid: row.ppid,
++              processGroupId: row.pgid,
++              owner: "same",
++              identity: {
++                pid,
++                parentPid: row.ppid,
++                startTimeMicros: Number(row.startSec * 1_000_000n + row.startUsec),
++                startTimeResolutionMicros: 1,
++                exited: !("sid" in row),
++              },
++            });
++          }
+         }
+-        return (bytes: Buffer) => {
+-          state.listed.forEach((pid, i) => bytes.writeInt32LE(pid, i * 4));
++        if (!pids) {
+           state.afterList?.();
+-          return state.count ?? state.listed.length;
+-        };
++        }
++        return result;
+       },
+-    }),
+-  } as unknown as Parameters<typeof createDarwinProcessApi>[0];
+-  return { state, api: createDarwinProcessApi(koffi) };
++    ),
++    readSessionIds: vi.fn((pids: number[]) =>
++      pids.map((pid) => {
++        const row = state.rows.get(pid);
++        return row && "sid" in row ? row.sid : 0;
++      }),
++    ),
++  };
++  return { state, source, api: createDarwinProcessApi(source) };
+ }
+ 
+ describe.runIf(process.platform === "darwin")("Darwin kernel ownership", () => {
+   it.for([false, true])(
+-    "retires a managed exit with a held zombie (BSDINFO denied=%s)",
++    "retires a managed exit with a held zombie (first census unavailable=%s)",
+     async (denied, { signal }) => {
+       const directory = createTempDir("darwin-held-zombie-");
+       const ready = path.join(directory, "ready.json");
+@@ -627,41 +573,14 @@ finally:
+         ).toEqual(expectedPublic);
+         let deniedQueries = 0;
+         if (denied) {
+-          const require = createRequire(import.meta.url);
+-          const koffi: Parameters<typeof createDarwinProcessApi>[0] = require("koffi");
+-          const query: (
+-            pid: number,
+-            flavor: number,
+-            arg: bigint,
+-            data: Buffer,
+-            size: number,
+-          ) => number = koffi
+-            .load("/usr/lib/libproc.dylib")
+-            .func("proc_pidinfo", "int", ["int", "int", "uint64_t", "void *", "int"]);
+-          const nativeLoad = koffi.load;
+-          const injected = {
+-            ...koffi,
+-            load: (libraryPath: string) => {
+-              const library = nativeLoad(libraryPath);
+-              if (libraryPath !== "/usr/lib/libproc.dylib") {
+-                return library;
++          api = createDarwinProcessApi({
++            listProcesses: (options) => {
++              if (!options.pids && deniedQueries++ === 0) {
++                throw new Error("Transient native census refusal");
+               }
+-              return {
+-                func: (name: string, result: string, args: string[]) =>
+-                  name === "proc_pidinfo"
+-                    ? (pid: number, flavor: number, arg: bigint, data: Buffer, size: number) => {
+-                        if (pid === fixture!.zombiePid && arg === 1n) {
+-                          deniedQueries++;
+-                          koffi.errno(1);
+-                          return 0;
+-                        }
+-                        return query(pid, flavor, arg, data, size);
+-                      }
+-                    : library.func(name, result, args),
+-              };
++              return listProcesses(options);
+             },
+-          } as Parameters<typeof createDarwinProcessApi>[0];
+-          api = createDarwinProcessApi(injected);
++          });
+         }
+         expect(
+           await runManagedCommand({
+@@ -718,42 +637,13 @@ finally:
+     state.rows.set(300, terminal);
+     state.listed = [200, 300];
+     expect(api.identity(300)).toEqual({ state: "missing", terminalIdentity: terminal });
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
+     expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
+     state.rows.set(300, { ...terminal, startUsec: 999n });
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
+     expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
+   });
+ 
+-  it.for([false, true])(
+-    "recognizes a kernel exiting row before SZOMB without losing later descendants (BSDINFO denied=%s)",
+-    (denied) => {
+-      const { state, api } = fakeNativeProcessApi();
+-      const { sid: _sid, ...terminal } = leafIdentity;
+-      state.rows.set(300, { ...terminal, status: 2, flags: 4 });
+-      state.listed = [200, 300];
+-      if (denied) {
+-        Object.assign(state, {
+-          terminalBytes: 0,
+-          terminalError: 1,
+-          publicResult: 0,
+-          publicError: 0,
+-        });
+-        state.publicRow = { ...terminal, status: 2, flags: 0x2000 };
+-      }
+-      expect(api.identity(300)).toEqual({ state: "missing", terminalIdentity: terminal });
+-      expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
+-      state.rows.set(302, { ...leafIdentity, pid: 302, startUsec: 126n });
+-      state.listed.push(302);
+-      expect(api.census(Date.now() + 1000, 200)).toEqual([200, 302]);
+-      state.rows.set(300, { ...terminal, status: 2, flags: 4, startUsec: 999n });
+-      if (state.publicRow) {
+-        state.publicRow.startUsec = 999n;
+-      }
+-      expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
+-    },
+-  );
+-
+   it("accepts a stable foreign terminal PGID 1 without treating it as an owned live group", () => {
+     const { state, api } = fakeNativeProcessApi();
+     const { sid: _sid, ...terminal } = leafIdentity;
+@@ -768,10 +658,10 @@ finally:
+     const { sid: _sid, ...terminal } = leafIdentity;
+     state.rows.set(300, terminal);
+     state.listed = [200, 300];
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
+     state.rows.set(301, { ...terminal, pid: 301, startUsec: 125n });
+     state.listed = [200, 300, 301];
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=301");
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
+     state.rows.set(302, { ...leafIdentity, pid: 302, startUsec: 126n });
+     state.listed = [200, 300, 301, 302];
+     expect(api.census(Date.now() + 1000, 200)).toEqual([200, 302]);
+@@ -785,9 +675,9 @@ finally:
+     state.afterList = () => {
+       state.afterList = undefined;
+       // A nested observation after list began is too late to prove no fork.
+-      expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++      expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
+     };
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal");
+     expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
+   });
+ 
+@@ -814,145 +704,53 @@ finally:
+   });
+ 
+   it.each([
+-    "missing",
+-    "EPERM",
+-    "short",
+-    "live status",
+-    "exiting live row",
+-    "exiting invalid status",
++    "identity withheld",
++    "wrong PID",
++    "missing group",
+     "invalid birth",
+-  ])("does not certify an ESRCH row with %s terminal evidence", (failure) => {
+-    const { state, api } = fakeNativeProcessApi();
+-    const { sid: _sid, ...terminal } = leafIdentity;
+-    state.rows.set(300, terminal);
+-    state.listed = [200, 300];
+-    if (failure === "missing") {
+-      state.rows.delete(300);
+-    }
+-    if (failure === "EPERM") {
+-      state.terminalBytes = 0;
+-      state.terminalError = 1;
+-    }
+-    if (failure === "short") {
+-      state.terminalBytes = 135;
+-    }
+-    if (failure === "invalid birth") {
+-      state.rows.set(300, { ...terminal, startUsec: 1_000_000n });
+-    }
+-    if (failure === "live status") {
+-      // getsid failed but the arg=1 identity became live: still uncertain.
+-      state.rows.set(300, leafIdentity);
+-      state.sidErrorPid = 300;
+-    }
+-    if (failure === "exiting live row") {
+-      state.rows.set(300, { ...leafIdentity, flags: 4 });
+-      state.sidErrorPid = 300;
+-    }
+-    if (failure === "exiting invalid status") {
+-      state.rows.set(300, { ...terminal, flags: 4, status: 6 });
++    "different group",
++    "different birth",
++    "live after ESRCH",
++    "denied",
++    "timeout",
++  ])("refuses incomplete or contradictory proc-safe observations: %s", (failure) => {
++    const { source, api } = fakeNativeProcessApi();
++    const live = source.listProcesses({ pids: [200], timeoutMs: 1000 })[0]!;
++    if (failure === "denied" || failure === "timeout") {
++      source.listProcesses.mockImplementation(() => {
++        throw new Error(failure);
++      });
++    } else if (failure === "live after ESRCH") {
++      source.readSessionIds.mockReturnValue([0]);
++    } else if (failure === "different group") {
++      source.listProcesses
++        .mockReturnValueOnce([live])
++        .mockReturnValue([{ ...live, processGroupId: 201 }]);
++    } else if (failure === "different birth") {
++      source.listProcesses.mockReturnValueOnce([live]).mockReturnValue([
++        {
++          ...live,
++          identity: { ...live.identity!, startTimeMicros: live.identity!.startTimeMicros + 1 },
++        },
++      ]);
++    } else {
++      const incomplete: ProcessSnapshot =
++        failure === "identity withheld"
++          ? { ...live, identity: undefined }
++          : failure === "missing group"
++            ? { ...live, processGroupId: undefined }
++            : failure === "invalid birth"
++              ? { ...live, identity: { ...live.identity!, startTimeMicros: -1 } }
++              : { ...live, pid: 201 };
++      source.listProcesses.mockReturnValue([incomplete]);
+     }
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow();
+-  });
+-
+-  it("keeps public terminal births dirty and observes later live descendants", () => {
+-    const { state, api } = fakeNativeProcessApi();
+-    const { sid: _sid, ...terminal } = leafIdentity;
+-    state.rows.set(300, terminal);
+-    state.listed = [200, 300];
+-    Object.assign(state, { terminalBytes: 0, terminalError: 1, publicResult: 0, publicError: 0 });
+-    state.publicRow = { ...terminal, status: 5 };
+-    expect(api.identity(300)).toEqual({ state: "missing", terminalIdentity: terminal });
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
+-    expect(api.census(Date.now() + 1000, 200)).toEqual([200]);
+-    state.publicRow.startUsec = 999n;
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("newly terminal PIDs=300");
+-    state.rows.set(302, { ...leafIdentity, pid: 302, startUsec: 1000n });
+-    state.listed.push(302);
+-    expect(api.census(Date.now() + 1000, 200)).toEqual([200, 302]);
+-    expect(state.publicQueries).toBe(5);
++    expect(api.identity(200).state).toBe("indeterminate");
+   });
+ 
+-  it.each([
+-    "query failure",
+-    "EPERM",
+-    "ESRCH",
+-    "missing",
+-    "short",
+-    "long",
+-    "PID mismatch",
+-    "live",
+-    "exiting live row",
+-    "exiting invalid status",
+-    "parent",
+-    "group",
+-    "zero birth",
+-    "negative birth",
+-    "negative microseconds",
+-    "invalid microseconds",
+-  ])("does not certify denied BSDINFO with public %s evidence", (failure) => {
++  it("retains uncertainty when a selected PID vanishes between the census and session query", () => {
+     const { state, api } = fakeNativeProcessApi();
+-    const { sid: _sid, ...terminal } = leafIdentity;
+-    state.rows.set(300, terminal);
+-    state.listed = [200, 300];
+-    Object.assign(state, { terminalBytes: 0, terminalError: 1, publicResult: 0, publicError: 0 });
+-    state.publicRow = { ...terminal, status: 5 };
+-    switch (failure) {
+-      case "query failure":
+-        state.publicResult = -1;
+-        break;
+-      case "EPERM":
+-        state.publicError = 1;
+-        break;
+-      case "ESRCH":
+-        state.publicError = 3;
+-        break;
+-      case "missing":
+-        state.publicBytes = 0;
+-        break;
+-      case "short":
+-        state.publicBytes = 647;
+-        break;
+-      case "long":
+-        state.publicBytes = 649;
+-        break;
+-      case "PID mismatch":
+-        state.publicRow.pid = 301;
+-        break;
+-      case "live":
+-        state.publicRow.status = 2;
+-        break;
+-      case "exiting live row":
+-        state.publicRow.status = 2;
+-        state.publicRow.flags = 0x2000;
+-        state.rows.set(300, leafIdentity);
+-        state.sidErrorPid = 300;
+-        break;
+-      case "exiting invalid status":
+-        state.publicRow.status = 6;
+-        state.publicRow.flags = 0x2000;
+-        break;
+-      case "parent":
+-        state.publicRow.ppid = 0;
+-        break;
+-      case "group":
+-        state.publicRow.pgid = 0;
+-        break;
+-      case "zero birth":
+-        state.publicRow.startSec = 0n;
+-        break;
+-      case "negative birth":
+-        state.publicRow.startSec = -1n;
+-        break;
+-      case "negative microseconds":
+-        state.publicRow.startUsec = -1n;
+-        break;
+-      case "invalid microseconds":
+-        state.publicRow.startUsec = 1_000_000n;
+-        break;
+-    }
+-    expect(api.identity(300).state).toBe("indeterminate");
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow();
+-    expect(state.publicQueries).toBe(2);
++    state.afterList = () => state.rows.delete(200);
++    expect(() => api.census(Date.now() + 1000, 200)).toThrow("changed during session query");
+   });
+ 
+   it("distinguishes a successful native signal from ESRCH and other signal errors", () => {
+@@ -1102,65 +900,6 @@ finally:
+     }
+   });
+ 
+-  it("distinguishes missing, permission, short ABI and truncated native observations", () => {
+-    let errno = 0;
+-    let queryBytes = 136;
+-    let queryError = 0;
+-    let count = 1;
+-    let censusPid = 200;
+-    let sessionId = 200;
+-    let sessionError = 0;
+-    const query = (_pid: number, _flavor: number, _arg: bigint, bytes: Buffer) => {
+-      bytes.writeUInt32LE(2, 4);
+-      bytes.writeUInt32LE(200, 12);
+-      bytes.writeUInt32LE(100, 16);
+-      bytes.writeUInt32LE(200, 100);
+-      bytes.writeBigUInt64LE(1000n, 120);
+-      bytes.writeBigUInt64LE(123n, 128);
+-      errno = queryError;
+-      return queryBytes;
+-    };
+-    const fakeKoffi = {
+-      errno: (value?: number) => (value === undefined ? errno : (errno = value)),
+-      load: () => ({
+-        func: (name: string) => {
+-          if (name === "proc_pidinfo") {
+-            return query;
+-          }
+-          if (name === "getsid") {
+-            return () => {
+-              errno = sessionError;
+-              return sessionId;
+-            };
+-          }
+-          return (bytes: Buffer) => {
+-            bytes.writeInt32LE(censusPid, 0);
+-            return count;
+-          };
+-        },
+-      }),
+-    } as unknown as Parameters<typeof createDarwinProcessApi>[0];
+-    const api = createDarwinProcessApi(fakeKoffi);
+-    expect(api.identity(200)).toEqual({ state: "live", identity: rootIdentity });
+-    queryBytes = 0;
+-    queryError = 3;
+-    expect(api.identity(200)).toEqual({ state: "missing" });
+-    queryError = 1;
+-    expect(api.identity(200).state).toBe("indeterminate");
+-    queryBytes = 135;
+-    queryError = 0;
+-    expect(api.identity(200).state).toBe("indeterminate");
+-    count = 4096;
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("truncated");
+-    count = 1;
+-    censusPid = -1;
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("census PID");
+-    censusPid = 200;
+-    sessionId = -1;
+-    sessionError = 3;
+-    expect(() => api.census(Date.now() + 1000, 200)).toThrow("census changed");
+-  });
+-
+   it("matches the existing libproc ABI provider including exact microsecond birth and SID", () => {
+     const native = loadDarwinProcessApi().identity(process.pid);
+     expect(native.state).toBe("live");
+diff --git a/test/scripts/tsdown-declaration-fixture.ts b/test/scripts/tsdown-declaration-fixture.ts
+index 525e7a9484d77dc5ea4379bf118ad9e7a453cae6..97076c81957a06e9ce6637856fb01152c20c8715 100644
+--- a/test/scripts/tsdown-declaration-fixture.ts
++++ b/test/scripts/tsdown-declaration-fixture.ts
+@@ -213,7 +213,6 @@ export function createFixture(
+     "@openclaw/proc-safe",
+     "@silvia-odwyer/photon-node",
+     "highlight.js",
+-    "koffi",
+     "playwright-core",
+     "web-tree-sitter",
+     "tree-sitter-bash",
