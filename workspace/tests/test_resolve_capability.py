@@ -24,7 +24,9 @@ from unittest import mock
 
 import yaml
 
-from routing_test_support import fixture_root
+from routing_test_support import fixture_root, routing_module_hooks
+
+setUpModule, tearDownModule = routing_module_hooks()
 ROOT = fixture_root()
 RESOLVER = ROOT / "scripts" / "resolve_capability.py"
 

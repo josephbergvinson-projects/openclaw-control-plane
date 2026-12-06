@@ -7,6 +7,7 @@ except ModuleNotFoundError:
     from routing_operator_bindings import binding as _operator_binding
 
 
+import importlib.util
 import io
 import json
 import subprocess
@@ -16,14 +17,16 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from routing_test_support import fixture_root
-fixture_root()
-from scripts import cloudflare_capability_probe as cloudflare
+from routing_test_support import fixture_root, routing_bindings, routing_module_hooks
 
-
-from routing_test_support import fixture_root
+setUpModule, tearDownModule = routing_module_hooks()
 ROOT = fixture_root()
 SCRIPT = ROOT / "scripts" / "cloudflare_capability_probe.py"
+spec = importlib.util.spec_from_file_location("fixture_cloudflare_probe", SCRIPT)
+assert spec and spec.loader
+cloudflare = importlib.util.module_from_spec(spec)
+with routing_bindings(ROOT):
+    spec.loader.exec_module(cloudflare)
 
 
 def provider_payloads() -> dict[str, dict[str, object]]:

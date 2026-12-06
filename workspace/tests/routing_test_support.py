@@ -5,6 +5,7 @@ ready rows in a temporary directory and never copy provider credentials.
 """
 from __future__ import annotations
 import atexit
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -13,8 +14,36 @@ import shutil
 import tempfile
 import hashlib
 import sys
+from unittest.mock import patch
 
 _ROOT = None
+_FIXTURE_UNCONFIGURED_DIGESTS = set()
+
+
+@contextmanager
+def routing_bindings(root):
+    """Select the synthetic installation only while a routing test is using it."""
+    from scripts import routing_operator_bindings as bindings
+    from scripts.operator_contract import OperatorContract
+
+    config = root / "operator.json"
+    contract = OperatorContract(json.loads(config.read_text()), workspace=root)
+    with ExitStack() as scope:
+        scope.enter_context(patch.dict(os.environ, OPENCLAW_OPERATOR_CONFIG=str(config)))
+        scope.enter_context(patch.object(bindings, "_CONTRACT", contract))
+        scope.enter_context(patch.object(bindings, "_CONFIG_SELECTION", str(config)))
+        scope.enter_context(patch.object(bindings, "_UNCONFIGURED_DIGESTS", _FIXTURE_UNCONFIGURED_DIGESTS))
+        yield
+
+
+def routing_module_hooks():
+    """Share the routing contract within one unittest module, including under pytest."""
+    scope = ExitStack()
+
+    def setup():
+        scope.enter_context(routing_bindings(fixture_root()))
+
+    return setup, scope.close
 
 
 def fixture_root():
@@ -51,22 +80,18 @@ def fixture_root():
     }
     configuration = root / "operator.json"
     configuration.write_text(json.dumps(values))
-    os.environ["OPENCLAW_OPERATOR_CONFIG"] = str(configuration)
-    from scripts.operator_contract import OperatorContract
-    from scripts import routing_operator_bindings
-    routing_operator_bindings._CONTRACT = OperatorContract(values, workspace=root)
-    routing_operator_bindings._CONFIG_SELECTION = str(configuration)
     from scripts.routing_operator_bindings import materialize
-    for p in (root / "registry").glob("*.json"):
-        data = materialize(json.loads(p.read_text()))
-        if p.name == "integration_routes.json":
-            for handle in data["credential_handles"]:
-                handle["provisioning_state"] = "provisioned"
-        p.write_text(json.dumps(data, indent=2))
-        if p.name in ("integration_routes.json", "probes.json"):
-            p.with_suffix(".yaml").write_text(p.read_text())
-    for p in (root / "config").glob("*.json"):
-        p.write_text(json.dumps(materialize(json.loads(p.read_text())), indent=2))
+    with routing_bindings(root):
+        for p in (root / "registry").glob("*.json"):
+            data = materialize(json.loads(p.read_text()))
+            if p.name == "integration_routes.json":
+                for handle in data["credential_handles"]:
+                    handle["provisioning_state"] = "provisioned"
+            p.write_text(json.dumps(data, indent=2))
+            if p.name in ("integration_routes.json", "probes.json"):
+                p.with_suffix(".yaml").write_text(p.read_text())
+        for p in (root / "config").glob("*.json"):
+            p.write_text(json.dumps(materialize(json.loads(p.read_text())), indent=2))
     status_path = root / "status/capability_status.json"
     status = json.loads((source / "tests/fixtures/routing-capability-status.json").read_text())
     for row in status["capabilities"]:

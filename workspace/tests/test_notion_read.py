@@ -11,13 +11,16 @@ from pathlib import Path
 from unittest import mock
 
 
-from routing_test_support import fixture_root
+from routing_test_support import fixture_root, routing_bindings, routing_module_hooks
+
+setUpModule, tearDownModule = routing_module_hooks()
 ROOT = fixture_root()
 SCRIPT = ROOT / "scripts" / "notion_read.py"
 SPEC = importlib.util.spec_from_file_location("notion_read", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 reader_module = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(reader_module)
+with routing_bindings(ROOT):
+    SPEC.loader.exec_module(reader_module)
 
 PAGE_ID = "11111111-1111-1111-1111-111111111111"
 CHILD_ID = "22222222-2222-2222-2222-222222222222"

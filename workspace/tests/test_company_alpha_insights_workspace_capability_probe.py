@@ -9,7 +9,9 @@ import unittest
 from pathlib import Path
 
 
-from routing_test_support import fixture_root
+from routing_test_support import fixture_root, routing_bindings, routing_module_hooks
+
+setUpModule, tearDownModule = routing_module_hooks()
 ROOT = fixture_root()
 SCRIPT = ROOT / "scripts" / 'company_alpha_insights_workspace_capability_probe.py'
 SPEC = importlib.util.spec_from_file_location(
@@ -18,7 +20,8 @@ SPEC = importlib.util.spec_from_file_location(
 )
 assert SPEC is not None and SPEC.loader is not None
 probe_module = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(probe_module)
+with routing_bindings(ROOT):
+    SPEC.loader.exec_module(probe_module)
 
 TEST_IDENTITY = 'analytics@company-alpha.example.invalid'
 TEST_DIGEST = hashlib.sha256(TEST_IDENTITY.encode("utf-8")).hexdigest()
