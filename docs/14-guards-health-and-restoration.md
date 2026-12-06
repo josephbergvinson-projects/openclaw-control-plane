@@ -43,6 +43,8 @@ A successful check is a point-in-time observation. Re-evaluate it before the wri
 
 Some helpers intentionally repair; others only observe. The launch definition guard can restore a small allowlist of known templates. The headroom guard can call the same guarded storage cleaner used by daily maintenance. Neither is authorized to repair arbitrary services or delete unfamiliar directories.
 
+The scheduled gateway check reports unavailable or degraded components from the readiness endpoint, even when the gateway itself answers its RPC probe. An unavailable channel alone leaves a responding gateway running. If the endpoint cannot be read, the report says readiness is unknown.
+
 The scheduled gateway health/auto-heal command depends on native dispatch. It can check and perform permitted recovery while that control path remains usable; it is not an independent rescue mechanism for a completely absent scheduler. launchd owns process supervision, and exceptional service recovery requires an available operator/control path with the correct lifecycle authority.
 
 Runtime activation is a different operation. The [activation owner](10-runtime-releases-and-promotion.md) selects a sealed candidate under a stopped-state boundary, preserves its matching predecessor snapshot and verifies the resulting process identity. Routine health checks must not become a second promotion or rollback system.
