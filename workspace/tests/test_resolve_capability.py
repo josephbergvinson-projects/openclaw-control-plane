@@ -30,6 +30,22 @@ RESOLVER = ROOT / "scripts" / "resolve_capability.py"
 
 
 class ResolveCapabilityTests(unittest.TestCase):
+
+    def test_unregistered_system_is_distinct_from_an_unresolved_registered_account(self) -> None:
+        cases = [
+            (['--system', 'uncatalogued-notes-fixture'], 'inspect_available_skills_and_tools'),
+            (['--system', 'gmail'], 'require_one_exact_route_selector'),
+            (['--system', 'gmail', '--account', 'missing@example.invalid'], 'require_one_exact_route_selector'),
+        ]
+        for selectors, decision in cases:
+            with self.subTest(selectors=selectors):
+                result = self.run_resolver_result(*selectors, '--intent', 'read', '--json', '--compact', auto_bind=False)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                guard = json.loads(result.stdout)['execution_guard']
+                self.assertFalse(guard['allowed'])
+                self.assertIsNone(guard['selected_route_id'])
+                self.assertEqual(guard['decision'], decision)
+
     def test_auth_guidance_uses_observed_human_presence_not_a_passkey_label(self) -> None:
         payload = self.run_resolver(
             "--system", "github", "--intent", "read", "--portfolio", "company-beta",

@@ -21,9 +21,9 @@ except ModuleNotFoundError:
     from scripts.openclaw_cli_common import build_openclaw_env, resolve_openclaw_bin
 
 try:
-    from scripts.gateway_autoheal_cron import probe_readyz
+    from scripts.gateway_autoheal_cron import component_names, probe_readyz
 except ModuleNotFoundError:
-    from gateway_autoheal_cron import probe_readyz
+    from gateway_autoheal_cron import component_names, probe_readyz
 
 try:
     from scripts import resolve_capability as capability_resolver
@@ -184,16 +184,39 @@ def run(cmd: list[str], *, timeout: int = 120) -> CommandResult:
     return CommandResult(proc.returncode, output)
 
 
-def status_deep_healthy(output: str) -> bool:
+def deep_channel_report(output: str) -> tuple[bool, str]:
     status = parse_json_object(output) or {}
     health = status.get('health')
     gateway = status.get('gateway')
     if not isinstance(gateway, dict) or gateway.get('reachable') is not True or not isinstance(health, dict):
-        return False
+        return False, ''
     channels = health.get('channels')
-    discord = channels.get('discord') if isinstance(channels, dict) else None
-    return (health.get('ok') is True and isinstance(discord, dict)
-            and discord.get('running') is True and discord.get('connected') is True)
+    if not isinstance(channels, dict):
+        return False, ''
+    discord = channels.get('discord')
+    discord_ok = (health.get('ok') is True and isinstance(discord, dict)
+                  and discord.get('running') is True and discord.get('connected') is True)
+    # Gateway readiness excludes unlinked transports. A terminal sign-out is
+    # visible in native account state even when the gateway itself is ready.
+    signed_out = []
+    for channel, summary in channels.items():
+        if not isinstance(summary, dict):
+            continue
+        accounts = summary.get('accounts')
+        rows = accounts.values() if isinstance(accounts, dict) and accounts else (summary,)
+        if any(isinstance(row, dict) and row.get('enabled') is True and row.get('configured') is True
+               and row.get('linked') is False
+               and (row.get('lifecycle') == 'blocked' or row.get('healthState') == 'logged-out')
+               for row in rows):
+            signed_out.append(channel)
+    if not signed_out:
+        return discord_ok, ''
+    names = component_names(signed_out)
+    return discord_ok, f'Signed out: {names}.' if names else 'A configured channel account is signed out.'
+
+
+def status_deep_healthy(output: str) -> bool:
+    return deep_channel_report(output)[0]
 
 
 def gateway_status_healthy(output: str) -> bool:
@@ -931,12 +954,13 @@ def main(argv: list[str] | None = None) -> int:
         blockers.append('gateway_unreachable')
 
     status = run([openclaw_bin, 'status', '--deep', '--json'], timeout=180)
-    status_ok = status.returncode == 0 and status_deep_healthy(status.output)
+    status_ok, account_note = deep_channel_report(status.output) if status.returncode == 0 else (False, '')
     if not status_ok:
         blockers.append('status_deep_unavailable')
 
     readiness = probe_readyz()
-    if readiness.readiness_note or not readiness.healthy:
+    readiness_note = ' '.join(filter(None, (readiness.readiness_note, account_note)))
+    if readiness_note or not readiness.healthy:
         blockers.append('component_readiness')
 
     # The rendered audit inside `status --deep` carries counts and titles but no
@@ -998,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
         weekly=args.weekly,
         gateway_ok=gateway_ok,
         status_ok=status_ok,
-        readiness_note=readiness.readiness_note,
+        readiness_note=readiness_note,
         security_problems=security_problems,
         deep_security_ok=deep_security_ok,
         native_run_health_blocker=native_run_health_blocker,

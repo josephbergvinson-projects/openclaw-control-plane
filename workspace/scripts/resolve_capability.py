@@ -5231,7 +5231,11 @@ def resolve(
     execution_decision = "use_declared_native_route"
     if route_selection_blocker:
         execution_blocker = route_selection_blocker
-        execution_decision = "require_one_exact_route_selector"
+        execution_decision = (
+            "inspect_available_skills_and_tools"
+            if route_selection.state == "no_declared_route" and not all_matching
+            else "require_one_exact_route_selector"
+        )
     elif not identity_contract["valid"]:
         execution_blocker = "blocked_route_identity_contract_invalid"
         execution_decision = "restore_route_identity_contract"
