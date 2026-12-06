@@ -1,0 +1,188 @@
+diff --git a/src/infra/sqlite-snapshot-reuse.ts b/src/infra/sqlite-snapshot-reuse.ts
+index 443b6a67feb6377308904f4070afadc658f29113..43f068c040262c0142fe273283c224755661dcd7 100644
+--- a/src/infra/sqlite-snapshot-reuse.ts
++++ b/src/infra/sqlite-snapshot-reuse.ts
+@@ -205,11 +205,15 @@ export function leaseReusableSqliteSnapshot(
+   return lend(key, image);
+ }
+ 
+-/** Observe before copying; a source written within its clock's quantum is never retained. */
++/** Observe the DB and its committed WAL before a read whose result may be reused. */
++export function readQuiescentSqliteSource(canonicalPath: string): SqliteSnapshotSource | undefined {
++  const source = readSource(canonicalPath);
++  return source && Date.now() - source.newestMs >= source.quiescentMs ? source : undefined;
++}
++
+ export function captureReusableSqliteSource(pathname: string): SqliteSnapshotSource | undefined {
+   const key = scopes.depth > 0 ? canonicalKey(pathname) : undefined;
+-  const source = key ? readSource(key) : undefined;
+-  return source && Date.now() - source.newestMs >= source.quiescentMs ? source : undefined;
++  return key ? readQuiescentSqliteSource(key) : undefined;
+ }
+ 
+ /** Borrowers may fork this image, so its family is bound before any of them can read it. */
+diff --git a/src/state/agent-database-prepared-header.ts b/src/state/agent-database-prepared-header.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f593890ae3a2d1d0d2580ebd9baf252f599fafac
+--- /dev/null
++++ b/src/state/agent-database-prepared-header.ts
+@@ -0,0 +1,30 @@
++import { readQuiescentSqliteSource } from "../infra/sqlite-snapshot-reuse.js";
++import { OPENCLAW_AGENT_SCHEMA_VERSION } from "./openclaw-agent-db-contract.js";
++import type { AgentSchemaInspection } from "./openclaw-agent-schema-inspection.js";
++
++type SchemaHeader = Pick<AgentSchemaInspection, "version" | "writerAppVersion" | "agentSchemaMeta">;
++export type PreparedAgentSchemaHeader = { header: SchemaHeader; fingerprint: string };
++
++export function prepareAgentSchemaHeader(
++  pathname: string,
++  publish: (entry: PreparedAgentSchemaHeader) => void,
++) {
++  // Observe before inspection so a commit made during the read also expires its header.
++  const fingerprint = readQuiescentSqliteSource(pathname)?.fingerprint;
++  return ({ version, writerAppVersion, agentSchemaMeta }: SchemaHeader) => {
++    if (fingerprint !== undefined && version === OPENCLAW_AGENT_SCHEMA_VERSION) {
++      publish({ header: { version, writerAppVersion, agentSchemaMeta }, fingerprint });
++    }
++  };
++}
++
++export function readPreparedAgentSchemaHeader(
++  pathname: string,
++  supportedVersion: number,
++  entry: PreparedAgentSchemaHeader | undefined,
++): SchemaHeader | undefined {
++  return entry?.header.version === supportedVersion &&
++    entry.fingerprint === readQuiescentSqliteSource(pathname)?.fingerprint
++    ? entry.header
++    : undefined;
++}
+diff --git a/src/state/agent-database-startup.ts b/src/state/agent-database-startup.ts
+index 8ec634d471ca7c9ad15bd89c78b172438ccb28a9..922c1175c54f55acbfeb6f8a8fdf0d0c5e4cd93a 100644
+--- a/src/state/agent-database-startup.ts
++++ b/src/state/agent-database-startup.ts
+@@ -37,6 +37,10 @@ import {
+   type AgentDatabaseAdmissionRefusal,
+ } from "./agent-database-admission.js";
+ import { withAgentDatabasePreparationContext } from "./agent-database-preparation-context.js";
++import {
++  prepareAgentSchemaHeader,
++  readPreparedAgentSchemaHeader,
++} from "./agent-database-prepared-header.js";
+ import {
+   prepareAgentDatabaseStartupVerification,
+   createAgentDatabaseRuntimeIntegrityObserver,
+@@ -47,7 +51,6 @@ import {
+   recoveryTiming,
+ } from "./agent-database-startup-observation.js";
+ import type {
+-  PreparedSchemaHeader,
+   PreparedSchemaHeaders,
+   PendingAgentDatabaseInspection as PendingInspection,
+   AgentDatabaseStartupActivation as Activation,
+@@ -59,7 +62,6 @@ import { readAgentDeletionJournalStatusInWorker } from "./agent-deletion-journal
+ import {
+   AGENT_DATABASE_PREFLIGHT_CONCURRENCY,
+   AGENT_DATABASE_PREPARATION_CONCURRENCY,
+-  OPENCLAW_AGENT_SCHEMA_VERSION,
+ } from "./openclaw-agent-db-contract.js";
+ import {
+   createOpenClawAgentDatabasePathMatcher,
+@@ -130,28 +132,20 @@ class AgentDatabaseStartupAdmission {
+     };
+     this.preparedSchemaHeaders = prepared;
+     return (pathname: string) =>
+-      ({ version, writerAppVersion, agentSchemaMeta }: PreparedSchemaHeader) => {
+-        if (
+-          !this.stopped &&
+-          this.preparedSchemaHeaders === prepared &&
+-          version === OPENCLAW_AGENT_SCHEMA_VERSION
+-        ) {
+-          prepared.headers.set(pathname, { version, writerAppVersion, agentSchemaMeta });
++      prepareAgentSchemaHeader(pathname, (header) => {
++        if (!this.stopped && this.preparedSchemaHeaders === prepared) {
++          prepared.headers.set(pathname, header);
+         }
+-      };
++      });
+   }
+ 
+   takePreparedSchemaHeaders(env: NodeJS.ProcessEnv) {
+     const prepared = this.preparedSchemaHeaders;
+     this.preparedSchemaHeaders = undefined;
+-    return (pathname: string, supportedVersion: number) => {
+-      const header = prepared?.headers.get(pathname);
+-      return !this.stopped &&
+-        prepared?.statePath === resolveOpenClawStateSqlitePath(env) &&
+-        header?.version === supportedVersion
+-        ? header
++    return (pathname: string, supportedVersion: number) =>
++      !this.stopped && prepared?.statePath === resolveOpenClawStateSqlitePath(env)
++        ? readPreparedAgentSchemaHeader(pathname, supportedVersion, prepared.headers.get(pathname))
+         : undefined;
+-    };
+   }
+ 
+   recordStateSchemaPreparation(env: NodeJS.ProcessEnv): void {
+diff --git a/src/state/agent-database-startup.types.ts b/src/state/agent-database-startup.types.ts
+index fdea2ca25e2e55ba81ce8b2d7b5e6823429dc1d3..7b93ce7a4ff24c95d299b845465e14b235cf41fd 100644
+--- a/src/state/agent-database-startup.types.ts
++++ b/src/state/agent-database-startup.types.ts
+@@ -1,6 +1,6 @@
+ import type { AgentDatabaseAdmissionRefusal } from "./agent-database-admission.js";
++import type { PreparedAgentSchemaHeader } from "./agent-database-prepared-header.js";
+ import type { AgentDatabaseStartupVerifier } from "./agent-database-startup-integrity.js";
+-import type { AgentSchemaInspection } from "./openclaw-agent-schema-inspection.js";
+ import type { OpenClawDatabaseSchemaPreflight } from "./openclaw-database-preflight.types.js";
+ 
+ export type PendingAgentDatabaseInspection = {
+@@ -56,12 +56,8 @@ export type PendingAgentDatabaseRecovery = {
+   phaseDurationsMs: Partial<Record<AgentDatabaseStartupPreparationPhase, number>>;
+ };
+ 
+-export type PreparedSchemaHeader = Pick<
+-  AgentSchemaInspection,
+-  "version" | "writerAppVersion" | "agentSchemaMeta"
+->;
+ export type PreparedSchemaHeaders = {
+   statePath: string;
+-  headers: Map<string, PreparedSchemaHeader>;
++  headers: Map<string, PreparedAgentSchemaHeader>;
+   state?: { identity: string; schemaAdmissionId: string };
+ };
+diff --git a/src/state/openclaw-database-preflight.startup-prepared.test.ts b/src/state/openclaw-database-preflight.startup-prepared.test.ts
+index e1658ffd4418d7c18f796282f2b676821fe7f65f..b0057eb9eaf84a3f7b8c5d2ad9fd3149b54a91af 100644
+--- a/src/state/openclaw-database-preflight.startup-prepared.test.ts
++++ b/src/state/openclaw-database-preflight.startup-prepared.test.ts
+@@ -333,6 +333,31 @@ it.each(["DELETE", "WAL"] as const)(
+   },
+ );
+ 
++it("reads the persisted agent metadata marker during a fresh restart inspection", async () => {
++  const fleet = createFleet();
++  const pathname = fleet.paths[0]!;
++  await withImmediateAdmission(async () => {
++    await fleet.ready();
++    execSql(
++      pathname,
++      `UPDATE schema_meta SET schema_version = ${supportedVersions.agent + 1} WHERE meta_key = 'primary'`,
++    );
++    const inspection = await fleet.inspect(
++      {
++        verifyCurrentSchemaShape: true,
++        configuredAgentDatabaseTargets: [{ agentId: fleet.agentIds[0]!, path: pathname }],
++      },
++      "runtime",
++    );
++    expect(inspection.indeterminate).toContainEqual(
++      expect.objectContaining({
++        path: pathname,
++        reason: expect.stringMatching(/metadata schema version .* does not match/u),
++      }),
++    );
++  });
++});
++
+ it("preserves configured ownership when reusing an unchanged inspected database", async () => {
+   const fleet = createFleet();
+   await withImmediateAdmission(async () => {

@@ -40,7 +40,7 @@ Edit canonical task source, preserving others' work and service lanes. When upda
 
 Maintain useful durable facts, decisions and pointers in existing memory. Checkpoint the objective/corrections, decisions/sources, completed effects, pending work/children/processes and next step. Use supported compaction and inspect current state before resuming effects. Preserve session/account boundaries and history without carrying unrelated completed-task constraints.
 
-Distinguish source/tests, integration, selected/loaded release/configuration, provider effect and user outcome. Health and fixtures alone prove no completed task. Read back effects and delivery; reconcile ambiguous effects before retries and never bulk-retry delivery. For a machine-consumed result, check the saved artifact with its reader or a faithful read-only preview. Report separately whether the live operation ran. Distinguish manual and natural dispatch and preserve reserved natural windows. Reuse unaffected acceptance and report exact limitations.
+Distinguish source/tests, integration, selected/loaded release/configuration, provider effect and user outcome. Health and fixtures alone prove no completed task. Read back effects and delivery; reconcile ambiguous effects before retries and never bulk-retry delivery. For a machine-consumed result, check the saved artifact with its reader or a faithful read-only preview. Report separately whether the live operation ran. Distinguish manual and natural dispatch and preserve reserved natural windows. Reuse unaffected acceptance. Check what the evidence covers against the agreed scope. Finish any feasible remainder and report exact limitations alongside the conclusions they affect.
 
 ## Communication and delivery
 

@@ -1,0 +1,1311 @@
+diff --git a/config/test-lines-allocations/private-native-worker-personal-read.txt b/config/test-lines-allocations/private-native-worker-personal-read.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..56ad2eb8b9405eeac270f4d3e66bd08581ed65d8
+--- /dev/null
++++ b/config/test-lines-allocations/private-native-worker-personal-read.txt
+@@ -0,0 +1,2 @@
++# Native private child, nested child and resumed-parent reads. Covers filtered registration, original recipient, revocation, Stop and detached controls.
++292
+diff --git a/src/agents/subagents/announce/subagent-settle-personal-read.ts b/src/agents/subagents/announce/subagent-settle-personal-read.ts
+index ae96f98f916c9f1cc2939ec8fc66054079c37ff8..a1f330b9f378b07294b13179fd4588d783ab0ba0 100644
+--- a/src/agents/subagents/announce/subagent-settle-personal-read.ts
++++ b/src/agents/subagents/announce/subagent-settle-personal-read.ts
+@@ -2,33 +2,35 @@ import { readAdmittedChannelRequester } from "../../../auto-reply/requester-prof
+ import { channelRouteTargetsMatchExact } from "../../../plugin-sdk/channel-route.js";
+ import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
+ import type { OperationalRunInstanceRef } from "../../operational-run-instance.js";
++import { bindTaskPersonalRead, getTaskPersonalRead } from "../../task-personal-read.js";
+ import type { GatewayToolCallerReceiptAdmission } from "../../tools/gateway-caller-receipt.types.js";
+ 
+-/** This specific settlement can only resume a read originally callable on its human parent. */
+-export function createPersonalReadSettlement(
+-  receipt: GatewayToolCallerReceiptAdmission,
++/** A native task may use only a registered read originally callable at the human destination. */
++export function captureTaskPersonalRead(
+   run: OperationalRunInstanceRef,
+   target: { sessionKey: string; sessionId: string; destination: DeliveryContext },
+-  assertCurrent: () => void,
+-): GatewayToolCallerReceiptAdmission {
++  assertHandoffCurrent?: () => void,
++): GatewayToolCallerReceiptAdmission["capturePersonalRead"] {
+   const requester = readAdmittedChannelRequester(run);
+-  const eligible = requester?.personalReadRegistrations;
+-  if (!requester || !eligible?.size) return receipt;
++  const inherited = getTaskPersonalRead(run);
++  const eligible = requester?.personalReadRegistrations ?? inherited?.registrations;
++  if (!eligible?.size) {
++    return undefined;
++  }
+   const original =
+-    requester.source.kind === "dashboard"
++    requester?.source.kind === "dashboard"
+       ? { channel: requester.channel, to: requester.source.sessionKey }
+-      : requester.deliverySpace?.route;
+-  if (!original || !channelRouteTargetsMatchExact({ left: original, right: target.destination }))
+-    return receipt;
+-  return {
+-    prepare: () => receipt.prepare(),
+-    capturePersonalRead(request) {
++      : (requester?.deliverySpace?.route ?? inherited?.scope.target.destination);
++  if (!original || !channelRouteTargetsMatchExact({ left: original, right: target.destination })) {
++    return undefined;
++  }
++  return bindTaskPersonalRead(
++    target,
++    (request) => {
+       if (
+         !eligible.has(request.registration) ||
+-        request.profileId !== requester.profileId ||
+-        request.sessionKey !== target.sessionKey ||
+-        request.sessionId !== target.sessionId ||
+-        (requester.deliverySpace?.kind === "space" &&
++        (requester && request.profileId !== requester.profileId) ||
++        (requester?.deliverySpace?.kind === "space" &&
+           (!request.guildId ||
+             request.channel !== requester.channel ||
+             request.guildId !== requester.deliverySpace?.id)) ||
+@@ -41,18 +43,37 @@ export function createPersonalReadSettlement(
+             threadId: request.destination?.threadId ?? target.destination.threadId,
+           },
+         })
+-      )
++      ) {
+         return undefined;
++      }
++      const previous = inherited?.scope.check(request);
++      if (!requester && !previous) {
++        return undefined;
++      }
+       const check = () => {
+-        assertCurrent();
++        previous?.();
+         if (
+-          !requester.isIdentityCurrent() ||
+-          (requester.source.kind === "dashboard" && !requester.source.isPrivate())
+-        )
++          requester &&
++          (!requester.isTaskSourceCurrent() ||
++            (requester.source.kind === "dashboard" && !requester.source.isPrivate()))
++        ) {
+           throw new Error("Original personal requester changed.");
++        }
+       };
+       check();
+       return check;
+     },
+-  };
++    assertHandoffCurrent ?? inherited?.scope.assertHandoffCurrent,
++  );
++}
++
++/** This specific settlement resumes the read on its original parent. */
++export function createPersonalReadSettlement(
++  receipt: GatewayToolCallerReceiptAdmission,
++  run: OperationalRunInstanceRef,
++  target: { sessionKey: string; sessionId: string; destination: DeliveryContext },
++  assertCurrent: () => void,
++): GatewayToolCallerReceiptAdmission {
++  const capturePersonalRead = captureTaskPersonalRead(run, target, assertCurrent);
++  return capturePersonalRead ? { ...receipt, capturePersonalRead } : receipt;
+ }
+diff --git a/src/agents/subagents/spawn/subagent-personal-read.ts b/src/agents/subagents/spawn/subagent-personal-read.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e910439fb4546360a1ecb9529a3edb3c35cf9fd
+--- /dev/null
++++ b/src/agents/subagents/spawn/subagent-personal-read.ts
+@@ -0,0 +1,56 @@
++import { readAdmittedChannelRequester } from "../../../auto-reply/requester-profile.js";
++import type { PreparedSessionRun } from "../../../gateway/in-process-session-run.js";
++import { mergeDeliveryContext } from "../../../utils/delivery-context.shared.js";
++import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
++import { getTaskPersonalRead, singleSettlementPersonalRead } from "../../task-personal-read.js";
++import { getGatewayToolCallerIdentity } from "../../tools/gateway-caller-context.js";
++import { captureTaskPersonalRead } from "../announce/subagent-settle-personal-read.js";
++
++export function capturePrivateSubagentRead(params: {
++  launch: PreparedSessionRun | undefined;
++  privateReturn: boolean;
++  agentId: string;
++  requesterSessionKey: string;
++  destination: DeliveryContext | undefined;
++}): PreparedSessionRun["personalRead"] {
++  const caller = getGatewayToolCallerIdentity();
++  const run = caller?.operationalRunInstance;
++  if (
++    !params.privateReturn ||
++    !params.launch ||
++    !run ||
++    caller.agentId !== params.agentId ||
++    caller.sessionKey !== params.requesterSessionKey ||
++    caller.personalToolUser !== undefined
++  ) {
++    return undefined;
++  }
++  const requester = readAdmittedChannelRequester(run);
++  const inherited = getTaskPersonalRead(run);
++  if (
++    (!requester?.personalReadRegistrations?.size && !inherited?.registrations?.size) ||
++    (inherited &&
++      (inherited.agentId !== params.agentId ||
++        (inherited.kind === "settlement" &&
++          singleSettlementPersonalRead(caller.receiptAdmissions) !== inherited.read)))
++  ) {
++    return undefined;
++  }
++  try {
++    requester?.assertCurrent();
++    inherited?.scope.assertHandoffCurrent?.();
++  } catch {
++    // Losing an optional personal read does not cancel independently permitted work.
++    return undefined;
++  }
++  const original =
++    requester?.source.kind === "dashboard"
++      ? { channel: requester.channel, to: requester.source.sessionKey }
++      : (requester?.deliverySpace?.route ?? inherited?.scope.target.destination);
++  const destination = mergeDeliveryContext(params.destination, original);
++  if (!destination) {
++    return undefined;
++  }
++  const capture = captureTaskPersonalRead(run, { ...params.launch, destination });
++  return capture ? { agentId: params.agentId, capture } : undefined;
++}
+diff --git a/src/agents/subagents/spawn/subagent-spawn-collector.ts b/src/agents/subagents/spawn/subagent-spawn-collector.ts
+index 1a3bb7b074aca95793f3a1feefedf7b40b01c995..c0e05f8878ec3ad5a05b04cd211cd204beccdf6c 100644
+--- a/src/agents/subagents/spawn/subagent-spawn-collector.ts
++++ b/src/agents/subagents/spawn/subagent-spawn-collector.ts
+@@ -27,6 +27,15 @@ import type { PreparedContextEngineSubagentSpawn } from "./subagent-spawn-contex
+ import { readGatewayRunId } from "./subagent-spawn-gateway.js";
+ import { emitSessionLifecycleEvent } from "./subagent-spawn.runtime.js";
+ 
++/** A pending registration owner must settle before the queued collector starts. */
++export async function waitForCollectorClaim(registration?: {
++  waitForClaim(): Promise<unknown> | undefined;
++}) {
++  for (let claim = registration?.waitForClaim(); claim; claim = registration?.waitForClaim()) {
++    await claim;
++  }
++}
++
+ type CollectorLaunchCallbacks = Pick<
+   Parameters<typeof activateSwarmRun>[0],
+   "start" | "onStartFailure" | "onRemoved" | "signal"
+diff --git a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
+index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..3359aeaee3475ecdc9e04b5ccebac6e5b2895d53 100644
+--- a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
++++ b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
+@@ -1,12 +1,14 @@
+ import type { SessionEntry } from "../../../config/sessions/types.js";
+ import type { FreshChildSession } from "../../../gateway/in-process-session-run.js";
+ import { stringifyRouteThreadId } from "../../../plugin-sdk/channel-route.js";
++import { resolveAgentIdFromSessionKey } from "../../../routing/session-key.js";
+ import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
+ import type { AdmittedRunOperatorAuthority } from "../../admitted-run-context.js";
+ import type { BootstrapContextMode } from "../../bootstrap-files.js";
+ import type { RequesterOrigin } from "../../requester-origin.js";
+ import { normalizeSpawnedRunMetadata } from "../../spawned-context.js";
+ import type { SubagentLaunchAuthorization } from "./subagent-launch-authorization.js";
++import { capturePrivateSubagentRead } from "./subagent-personal-read.js";
+ import { resolveSubagentAgentGatewayTimeoutMs } from "./subagent-spawn-gateway.js";
+ import { AGENT_LANE_SUBAGENT } from "./subagent-spawn.runtime.js";
+ import type { SpawnSubagentMode } from "./subagent-spawn.types.js";
+@@ -14,6 +16,7 @@ import type { SubagentCompletionMode } from "./subagent-system-prompt.js";
+ 
+ export function buildSubagentLaunchRequest(params: {
+   completionMode: SubagentCompletionMode;
++  parentCompletion?: boolean;
+   spawnMode: SpawnSubagentMode;
+   message: string;
+   spawnedByKey: string;
+@@ -92,19 +95,26 @@ export function buildSubagentLaunchRequest(params: {
+     timeoutMs: resolveSubagentAgentGatewayTimeoutMs(params.runTimeoutSeconds),
+   };
+   const childEntry = params.childSession.entry;
++  const launch =
++    childEntry?.sessionId && childEntry.lifecycleRevision
++      ? {
++          sessionKey: params.childSessionKey,
++          sessionId: childEntry.sessionId,
++          lifecycleRevision: childEntry.lifecycleRevision,
++          runId: params.childIdem,
++          freshChild: params.childSession.freshChild,
++        }
++      : undefined;
++  const personalRead = capturePrivateSubagentRead({
++    launch,
++    privateReturn: params.parentCompletion === true,
++    agentId: resolveAgentIdFromSessionKey(params.childSessionKey),
++    requesterSessionKey: params.spawnedByKey,
++    destination: params.requesterOrigin,
++  });
+   return {
+     childLaunch,
+-    // Private admission facts stay attached to the live launch.
+-    preparedLaunch:
+-      childEntry?.sessionId && childEntry.lifecycleRevision
+-        ? {
+-            sessionKey: params.childSessionKey,
+-            sessionId: childEntry.sessionId,
+-            lifecycleRevision: childEntry.lifecycleRevision,
+-            runId: params.childIdem,
+-            freshChild: params.childSession.freshChild,
+-          }
+-        : undefined,
++    preparedLaunch: personalRead && launch ? { ...launch, personalRead } : launch,
+     progressOrigin: {
+       channel: params.requesterOrigin?.channel,
+       accountId: params.requesterOrigin?.accountId,
+diff --git a/src/agents/subagents/spawn/subagent-spawn.ts b/src/agents/subagents/spawn/subagent-spawn.ts
+index 479a367446a0cad52bc5330c1fbab3d26e7a704c..9ee5c0da327c18870b76828ca82287e2d357a941 100644
+--- a/src/agents/subagents/spawn/subagent-spawn.ts
++++ b/src/agents/subagents/spawn/subagent-spawn.ts
+@@ -31,6 +31,7 @@ import {
+ } from "./subagent-spawn-cleanup.js";
+ import {
+   createCollectorLaunchCallbacks,
++  waitForCollectorClaim,
+   createCollectorPreparationHold,
+   type CollectorCleanupOptions,
+ } from "./subagent-spawn-collector.js";
+@@ -64,13 +65,14 @@ import { resolveSubagentSpawnRequest } from "./subagent-spawn-request.js";
+ import { createInitialSubagentSession } from "./subagent-spawn-session-patch.js";
+ import { bindThreadForSubagentSpawn } from "./subagent-spawn-thread-binding.js";
+ import { emitSessionLifecycleEvent, mergeDeliveryContext } from "./subagent-spawn.runtime.js";
+-import { buildSubagentSpawnEnvelope } from "./subagent-system-prompt.js";
++import {
++  buildSubagentSpawnEnvelope,
++  resolveSubagentCompletionMode,
++  withSubagentOutputSchema,
++} from "./subagent-system-prompt.js";
+ 
+ export { SUBAGENT_SPAWN_CONTEXT_MODES, SUBAGENT_SPAWN_MODES } from "./subagent-spawn.types.js";
+ 
+-const STRUCTURED_OUTPUT_INSTRUCTION =
+-  'Call structured_output with {"result": <your final result>} until one payload is accepted, with at most one retry after a rejected attempt. The result value must match the requested JSON Schema. Do not call structured_output again after acceptance.';
+-
+ export async function spawnSubagentDirect(
+   input: SpawnSubagentParams,
+   context: SpawnSubagentContext,
+@@ -309,13 +311,11 @@ export async function spawnSubagentDirect(
+     }
+     // Binding owns direct delivery. Resolve once afterward so the launch, child
+     // instructions, and requester receipt cannot disagree about completion.
+-    const completionMode = params.collect
+-      ? "collector"
+-      : requestThreadBinding && spawnMode === "session" && hasBoundThreadDeliveryOrigin
+-        ? "thread-direct"
+-        : expectsCompletionMessage
+-          ? "announce"
+-          : "quiet";
++    const completionMode = resolveSubagentCompletionMode(
++      params.collect,
++      requestThreadBinding && spawnMode === "session" && hasBoundThreadDeliveryOrigin,
++      expectsCompletionMessage,
++    );
+     const envelope = buildSubagentSpawnEnvelope({
+       completionMode,
+       completionTarget: params.completionTarget,
+@@ -332,10 +332,10 @@ export async function spawnSubagentDirect(
+       acpEnabled: isAcpRuntimeSpawnAvailable({ config: cfg, sandboxed: childRuntimeSandboxed }),
+       nativeCommandGuidanceLines: listRegisteredPluginAgentPromptGuidance({ surface: "subagent" }),
+     });
+-    const profiledSystemPrompt = systemPrompt(envelope.systemPrompt);
+-    let childSystemPrompt = params.outputSchema
+-      ? `${profiledSystemPrompt}\n\n${STRUCTURED_OUTPUT_INSTRUCTION}`
+-      : profiledSystemPrompt;
++    let childSystemPrompt = withSubagentOutputSchema(
++      systemPrompt(envelope.systemPrompt),
++      params.outputSchema,
++    );
+ 
+     const materializedAttachments = await runWithAgentToolSourceExecutionScope(assertActive, () =>
+       materializeSubagentAttachments({
+@@ -357,6 +357,9 @@ export async function spawnSubagentDirect(
+     }
+ 
+     const launchContext = buildSubagentLaunchRequest({
++      parentCompletion:
++        ownership.completionRequesterSessionKey === requesterInternalKey &&
++        (completionMode === "collector" || params.completionTarget === "parent"),
+       completionMode,
+       spawnMode,
+       message: envelope.message,
+@@ -616,13 +619,7 @@ export async function spawnSubagentDirect(
+     const childRunId = pipelineResult.runId;
+     let collectorSessionKey: string | undefined;
+     if (params.collect && swarmGroupId && swarmSchedulerGroupKey) {
+-      for (
+-        let claim = pipelineResult.registrationScope?.waitForClaim();
+-        claim;
+-        claim = pipelineResult.registrationScope?.waitForClaim()
+-      ) {
+-        await claim;
+-      }
++      await waitForCollectorClaim(pipelineResult.registrationScope);
+       const canLaunch = pipelineResult.registrationScope?.canLaunch() !== false;
+       if (swarmReservation?.isCurrent() !== false) {
+         const selection = { operatorAuthority, requesterOrigin: requester?.requesterOrigin };
+diff --git a/src/agents/subagents/spawn/subagent-system-prompt.ts b/src/agents/subagents/spawn/subagent-system-prompt.ts
+index f959935b5d3b84e25a12366c48a40726d12d7751..68d61deeab3e9a004d32afb66248b97c809421ca 100644
+--- a/src/agents/subagents/spawn/subagent-system-prompt.ts
++++ b/src/agents/subagents/spawn/subagent-system-prompt.ts
+@@ -11,8 +11,30 @@ import {
+   INTERNAL_RUNTIME_CONTEXT_END,
+ } from "../../internal-runtime-context.js";
+ 
++const STRUCTURED_OUTPUT_INSTRUCTION =
++  'Call structured_output with {"result": <your final result>} until one payload is accepted, with at most one retry after a rejected attempt. The result value must match the requested JSON Schema. Do not call structured_output again after acceptance.';
++
++export function withSubagentOutputSchema(prompt: string, schema?: Record<string, unknown>) {
++  return schema ? `${prompt}\n\n${STRUCTURED_OUTPUT_INSTRUCTION}` : prompt;
++}
++
+ export type SubagentCompletionMode = "collector" | "quiet" | "thread-direct" | "announce";
+ 
++/** Resolve once after thread binding so prompt, launch and completion custody agree. */
++export function resolveSubagentCompletionMode(
++  collect: boolean | undefined,
++  boundDirectThread: boolean,
++  notify: boolean,
++): SubagentCompletionMode {
++  if (collect) {
++    return "collector";
++  }
++  if (boundDirectThread) {
++    return "thread-direct";
++  }
++  return notify ? "announce" : "quiet";
++}
++
+ const COMPLETION_NOTES = {
+   collector:
+     "Collector run: no completion notification is sent. The requester must explicitly collect this run's result with the available collector wait capability, using its run id.",
+diff --git a/src/agents/task-personal-read.ts b/src/agents/task-personal-read.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa57f9d7c0959d761e24022e8f0ff829513a8bd5
+--- /dev/null
++++ b/src/agents/task-personal-read.ts
+@@ -0,0 +1,134 @@
++import { resolveGlobalSingleton } from "../shared/global-singleton.js";
++import type { DeliveryContext } from "../utils/delivery-context.types.js";
++import type { OperationalRunInstanceRef } from "./operational-run-instance.js";
++import type { GatewayToolCallerReceiptAdmission } from "./tools/gateway-caller-receipt.types.js";
++
++type Read = NonNullable<GatewayToolCallerReceiptAdmission["capturePersonalRead"]>;
++type Target = { sessionKey: string; sessionId: string; destination: DeliveryContext };
++const scopeKey = Symbol.for("openclaw.privateTaskReadScope");
++type Scope = { target: Target; check: Read; assertHandoffCurrent?: () => void };
++type Capture = Read & { [scopeKey]?: Scope };
++
++/** A settlement with distinct read owners cannot supply a single requester. */
++export function singleSettlementPersonalRead(
++  admissions: readonly GatewayToolCallerReceiptAdmission[] | undefined,
++) {
++  const sources = admissions?.filter((source) => source.capturePersonalRead);
++  return sources?.length === 1 ? sources[0]?.capturePersonalRead : undefined;
++}
++
++function guardedRead(read: Read, assertCurrent: () => void): Read {
++  return (request) => {
++    const original = read(request);
++    if (!original) {
++      return undefined;
++    }
++    const check = () => {
++      assertCurrent();
++      original();
++    };
++    check();
++    return check;
++  };
++}
++
++/** The current receipt owns this handoff. After acceptance the task keeps its original requester and its own Stop. */
++export function bindTaskPersonalRead(
++  target: Target,
++  check: Read,
++  assertHandoffCurrent?: () => void,
++): Read {
++  const checkCurrent = assertHandoffCurrent ? guardedRead(check, assertHandoffCurrent) : check;
++  const capture: Read = (request) =>
++    request.sessionKey === target.sessionKey && request.sessionId === target.sessionId
++      ? checkCurrent(request)
++      : undefined;
++  return Object.assign(capture, { [scopeKey]: { target, check, assertHandoffCurrent } });
++}
++type BoundTask = {
++  kind: "child" | "settlement";
++  agentId: string;
++  read: Read;
++  scope: Scope;
++  registrations?: ReadonlySet<object>;
++};
++const tasks = resolveGlobalSingleton<WeakMap<OperationalRunInstanceRef, BoundTask>>(
++  Symbol.for("openclaw.privateTaskPersonalReads"),
++  () => new WeakMap(),
++);
++
++export function getTaskPersonalRead(run: OperationalRunInstanceRef) {
++  return tasks.get(run);
++}
++
++function bindAdmittedTaskPersonalRead(
++  run: OperationalRunInstanceRef,
++  kind: BoundTask["kind"],
++  agentId: string,
++  read: Read,
++  source: Scope,
++  assertCurrent: () => void,
++) {
++  const check = guardedRead(source.check, assertCurrent);
++  tasks.set(run, {
++    kind,
++    agentId,
++    read: kind === "child" ? bindTaskPersonalRead(source.target, check) : read,
++    scope: {
++      target: source.target,
++      check,
++      assertHandoffCurrent: kind === "settlement" ? source.assertHandoffCurrent : undefined,
++    },
++  });
++}
++
++export function bindChildPersonalRead(
++  run: OperationalRunInstanceRef,
++  agentId: string,
++  read: Capture,
++  assertCurrent: () => void,
++) {
++  const source = read[scopeKey];
++  if (!source) {
++    return;
++  }
++  try {
++    source.assertHandoffCurrent?.();
++  } catch {
++    // The child remains a valid task if its optional read expired before admission.
++    return;
++  }
++  bindAdmittedTaskPersonalRead(run, "child", agentId, read, source, assertCurrent);
++}
++
++/** Normal settlement is a new admitted run. Its Stop is independent of the worker cohort that woke it. */
++export function bindReturningPersonalRead(
++  run: OperationalRunInstanceRef,
++  read: Capture | undefined,
++  target: { sessionKey?: string; sessionId?: string; agentId?: string },
++  signal: AbortSignal,
++) {
++  const source = read?.[scopeKey];
++  if (
++    read &&
++    source &&
++    target.agentId &&
++    source.target.sessionId === target.sessionId &&
++    source.target.sessionKey === target.sessionKey
++  ) {
++    bindAdmittedTaskPersonalRead(run, "settlement", target.agentId, read, source, () =>
++      signal.throwIfAborted(),
++    );
++  }
++}
++
++/** Record only the final permitted registrations for onward delegation from this execution. */
++export function recordTaskReadRoster(
++  run: OperationalRunInstanceRef,
++  registrations: () => Iterable<object>,
++) {
++  const task = tasks.get(run);
++  if (task) {
++    task.registrations = new Set(registrations());
++  }
++}
+diff --git a/src/auto-reply/reply/agent-runner-admission.ts b/src/auto-reply/reply/agent-runner-admission.ts
+index e15578871c01238fbcfcd07ce2068834c1b39333..aff2804935f4e8e77a6c14c163025cf4e7fbfa80 100644
+--- a/src/auto-reply/reply/agent-runner-admission.ts
++++ b/src/auto-reply/reply/agent-runner-admission.ts
+@@ -93,10 +93,20 @@ export function prepareReplyTurnExecution(params: AgentTurnParams, runId: string
+           onAdmitted,
+         })
+       : undefined;
++  const controllerAbortSignal = params.replyOperation?.abortSignal;
++  const callerAbortSignal = params.opts?.abortSignal;
++  const sourceAbortSignal = resolveFollowupAbortSignal({
++    abortSignal:
++      controllerAbortSignal && callerAbortSignal
++        ? AbortSignal.any([controllerAbortSignal, callerAbortSignal])
++        : (controllerAbortSignal ?? callerAbortSignal),
++    operatorAuthority: params.followupRun.operatorAuthority,
++  });
+   const preparedRunAdmission =
+     cronAdmission?.preparedRunAdmission ??
+     prepareChannelRunAdmission({
+       sourceContext: params.followupRun.run,
++      sourceAbortSignal,
+       cfg: selectLiveRuntimeConfig(params.followupRun.run.config),
+       runId,
+       agentId: params.followupRun.run.agentId,
+@@ -126,8 +136,6 @@ export function prepareReplyTurnExecution(params: AgentTurnParams, runId: string
+         standingGrantAuthority: cronAdmission.standingGrantAuthority,
+       });
+     }
+-    const controllerAbortSignal = params.replyOperation?.abortSignal;
+-    const callerAbortSignal = params.opts?.abortSignal;
+     const deferredLifecycle = createDeferredEmbeddedRunLifecycleManager({
+       replyOperation: params.replyOperation,
+       runId,
+@@ -135,13 +143,7 @@ export function prepareReplyTurnExecution(params: AgentTurnParams, runId: string
+       sessionId: params.followupRun.run.sessionId,
+       sessionKey: params.sessionKey,
+       sessionFile: params.followupRun.run.sessionFile,
+-      abortSignal: resolveFollowupAbortSignal({
+-        abortSignal:
+-          controllerAbortSignal && callerAbortSignal
+-            ? AbortSignal.any([controllerAbortSignal, callerAbortSignal])
+-            : (controllerAbortSignal ?? callerAbortSignal),
+-        operatorAuthority: params.followupRun.operatorAuthority,
+-      }),
++      abortSignal: sourceAbortSignal,
+     });
+     return {
+       preparedRunAdmission,
+diff --git a/src/auto-reply/reply/channel-run-admission.ts b/src/auto-reply/reply/channel-run-admission.ts
+index 4a367641051ad98c5bad1e5b6cb5d2819d063599..d82d2a0ce0ab271f780d64d27af5e479b1fcafbd 100644
+--- a/src/auto-reply/reply/channel-run-admission.ts
++++ b/src/auto-reply/reply/channel-run-admission.ts
+@@ -82,6 +82,7 @@ function consumeChannelRunAdmission(
+ export function prepareChannelRunAdmission(params: {
+   cfg: OpenClawConfig;
+   sourceContext?: object;
++  sourceAbortSignal?: AbortSignal;
+   runId: string;
+   agentId: string;
+   ingressKind: ExecutionIdentityAdmissionFacts["ingress"]["kind"];
+@@ -169,6 +170,7 @@ export function prepareChannelRunAdmission(params: {
+                 context.operationalRunInstance,
+                 () => resolveAdmittedRunActiveAssertion(context),
+                 Boolean(params.operatorAuthority),
++                params.sourceAbortSignal,
+               );
+             }
+             params.onAdmitted?.(context);
+diff --git a/src/auto-reply/requester-profile.ts b/src/auto-reply/requester-profile.ts
+index 1b7f4d1d0c05c975fcc55c67473163b473fc969d..80d73df527063622192d3f78efdb8b4aeaa67ed6 100644
+--- a/src/auto-reply/requester-profile.ts
++++ b/src/auto-reply/requester-profile.ts
+@@ -2,6 +2,7 @@ import type {
+   AdmittedRunOperatorAuthority,
+   OperationalRunInstanceRef,
+ } from "../agents/admitted-run-context.js";
++import { recordTaskReadRoster } from "../agents/task-personal-read.js";
+ import type { DeliveryContext } from "../utils/delivery-context.types.js";
+ import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel-constants.js";
+ import type { MsgContext } from "./templating.js";
+@@ -25,8 +26,8 @@ type AdmittedChannelRequester = {
+     nativeChannelId?: string;
+     route: Readonly<DeliveryContext>;
+   }>;
+-  /** Identity remains independently revocable under a separately admitted settlement. */
+-  isIdentityCurrent: () => boolean;
++  /** The original request and identity remain independently revocable across task handoffs. */
++  isTaskSourceCurrent: () => boolean;
+   personalReadRegistrations?: ReadonlySet<object>;
+   assertCurrent: () => void;
+ };
+@@ -134,6 +135,7 @@ class RequesterProfile {
+     run: OperationalRunInstanceRef,
+     captureRunCurrent: () => (() => void) | undefined,
+     hasOperatorAuthority: boolean,
++    sourceAbortSignal?: AbortSignal,
+   ) {
+     const value: unknown = Reflect.get(carrier, REQUESTER_PROFILE);
+     if (value === null || typeof value !== "object" || !(#profile in value)) {
+@@ -160,7 +162,7 @@ class RequesterProfile {
+       channel,
+       deliverySpace: value.#deliverySpace,
+       source: value.#dashboard ?? { kind: "channel" },
+-      isIdentityCurrent: identity.isCurrent,
++      isTaskSourceCurrent: () => !sourceAbortSignal?.aborted && identity.isCurrent(),
+       assertCurrent() {
+         assertRunCurrent();
+         if (!identity.isCurrent()) {
+@@ -233,8 +235,9 @@ export function admitChannelRequester(
+   run: OperationalRunInstanceRef,
+   captureRunCurrent: () => (() => void) | undefined,
+   hasOperatorAuthority: boolean,
++  sourceAbortSignal?: AbortSignal,
+ ): void {
+-  RequesterProfile.admit(carrier, run, captureRunCurrent, hasOperatorAuthority);
++  RequesterProfile.admit(carrier, run, captureRunCurrent, hasOperatorAuthority, sourceAbortSignal);
+ }
+ 
+ export function readAdmittedUnlinkedChannelRequester(
+@@ -255,6 +258,13 @@ export function recordCallablePersonalReads(
+   run: OperationalRunInstanceRef | undefined,
+   registrations: () => Iterable<object>,
+ ): void {
+-  const requester = run && readAdmittedChannelRequester(run);
+-  if (requester) requester.personalReadRegistrations = new Set(registrations());
++  if (!run) {
++    return;
++  }
++  const requester = readAdmittedChannelRequester(run);
++  if (requester) {
++    requester.personalReadRegistrations = new Set(registrations());
++  } else {
++    recordTaskReadRoster(run, registrations);
++  }
+ }
+diff --git a/src/gateway/agent-turn/agent-run-admission-phase.ts b/src/gateway/agent-turn/agent-run-admission-phase.ts
+index ca5bf470ee933579fdcf0411276399714bd00fec..efe406aa990f10ce7d2a65d299ee2f91ac56c8f9 100644
+--- a/src/gateway/agent-turn/agent-run-admission-phase.ts
++++ b/src/gateway/agent-turn/agent-run-admission-phase.ts
+@@ -15,6 +15,7 @@ import type {
+   SubagentAdmissionRejection,
+ } from "../../agents/subagents/registry/subagent-registry.types.js";
+ import { captureRequesterCronAuthorityAdmissionAssertion } from "../../agents/subagents/requester-cron-authority.js";
++import { bindReturningPersonalRead } from "../../agents/task-personal-read.js";
+ import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
+ import { assertAgentRunLifecycleGenerationCurrent } from "../../infra/agent-events.js";
+ import { claimAgentRunContext, getAgentRunContext } from "../../infra/agent-run-registry.js";
+@@ -33,6 +34,7 @@ import {
+ } from "../../sessions/session-controller.rpc-sources.js";
+ import { createChatAbortOps } from "../chat-abort-ops.js";
+ import { abortChatRunById, registerChatAbortController } from "../chat-abort.js";
++import { admitPrivateChildRead } from "../in-process-session-run.js";
+ import { readInProcessSubagentResume } from "../in-process-subagent-resume.js";
+ import { prepareGatewayCronCreatorAuthorityAdmission } from "../server-methods/cron-creator-authority-admission.js";
+ import { assertParentSubagentResumeSuccessorCurrent } from "../session-subagent-resume.js";
+@@ -666,6 +668,20 @@ export async function prepareAgentRunDispatch(
+     assertInputAdmissionCurrent = undefined;
+     preparing = false;
+     params.io.emitAcceptance([true, accepted, undefined], { runId: params.runId });
++    admitPrivateChildRead(params.request, operationalRunInstance, () => {
++      activeRunAbort.controller.signal.throwIfAborted();
++      assertInputOwnerCurrent();
++    });
++    bindReturningPersonalRead(
++      operationalRunInstance,
++      trustedInternalHandoff?.settleBatch?.receiptAdmission?.capturePersonalRead,
++      {
++        sessionKey: params.resolvedSessionKey,
++        sessionId: params.getAdmittedSessionId(),
++        agentId: params.activeSessionAgentId,
++      },
++      activeRunAbort.controller.signal,
++    );
+     capturedOperator.armCancellation();
+     if (lifecycleStorePath) {
+       recordAgentRunUserTurnParticipant(
+diff --git a/src/gateway/in-process-session-run.ts b/src/gateway/in-process-session-run.ts
+index 918942390383b2ffd3bec1639b86ac1af937d0c5..0ddb515ae911eb95ee48744b1b2a0d7dbf316389 100644
+--- a/src/gateway/in-process-session-run.ts
++++ b/src/gateway/in-process-session-run.ts
+@@ -1,4 +1,7 @@
+ import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
++import type { OperationalRunInstanceRef } from "../agents/operational-run-instance.js";
++import { bindChildPersonalRead, getTaskPersonalRead } from "../agents/task-personal-read.js";
++import type { GatewayToolCallerReceiptAdmission } from "../agents/tools/gateway-caller-receipt.types.js";
+ import type { SessionEntry } from "../config/sessions/types.js";
+ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+ 
+@@ -16,6 +19,10 @@ export type PreparedSessionRun = Readonly<{
+   lifecycleRevision: string | null;
+   runId: string;
+   freshChild?: FreshChildSession;
++  personalRead?: {
++    agentId: string;
++    capture: NonNullable<GatewayToolCallerReceiptAdmission["capturePersonalRead"]>;
++  };
+ }>;
+ 
+ // Source tools and the published Gateway must recognize the same host-owned request.
+@@ -40,6 +47,26 @@ export function bindInProcessSessionRun<T extends Record<string, unknown>>(
+   return bound;
+ }
+ 
++/** Transfer only this accepted, host-prepared private task to its exact live execution. */
++export function admitPrivateChildRead(
++  request: object,
++  run: OperationalRunInstanceRef,
++  assertExecutionCurrent: () => void,
++) {
++  const launch = getInProcessSessionRun("agent", request);
++  if (!launch?.personalRead || launch.runId !== run.runId) {
++    return;
++  }
++  const { personalRead, ...remaining } = launch;
++  runs.set(request, remaining);
++  bindChildPersonalRead(run, personalRead.agentId, personalRead.capture, assertExecutionCurrent);
++}
++
++export function readPrivateChildRead(run: OperationalRunInstanceRef, agentId?: string) {
++  const task = getTaskPersonalRead(run);
++  return task?.kind === "child" && task.agentId === agentId ? task.read : undefined;
++}
++
+ /** Only the first host-bound admission consumes creation facts; wire copies cannot. */
+ export function takeInProcessFreshChildSession(params: object): FreshChildSession | undefined {
+   const launch = getInProcessSessionRun("agent", params);
+diff --git a/src/plugins/tool-verified-requester.test.ts b/src/plugins/tool-verified-requester.test.ts
+index b1c34fec64a3611c7abc2ee68ecfc7a860d96670..a855837189bad803c961168ee06bfb049a5f0406 100644
+--- a/src/plugins/tool-verified-requester.test.ts
++++ b/src/plugins/tool-verified-requester.test.ts
+@@ -14,17 +14,29 @@ import {
+   createOperationalRunInstanceRef,
+ } from "../agents/admitted-run-context.js";
+ import { resolveTurnToolSurface } from "../agents/agent-tools.turn-authority.js";
++import { SESSIONS_YIELD_ABORT_REASON } from "../agents/embedded-agent-runner/run/attempt-sessions-yield.js";
+ import { createPersonalReadSettlement } from "../agents/subagents/announce/subagent-settle-personal-read.js";
++import { capturePrivateSubagentRead } from "../agents/subagents/spawn/subagent-personal-read.js";
++import { bindReturningPersonalRead } from "../agents/task-personal-read.js";
+ import { withGatewayToolCallerIdentity } from "../agents/tools/gateway-caller-context.js";
+ import type { GatewayToolCallerIdentity } from "../agents/tools/gateway-caller-identity.types.js";
+-import { recordCallablePersonalReads } from "../auto-reply/requester-profile.js";
++import { createSessionsYieldTool } from "../agents/tools/sessions-yield-tool.js";
+ import {
+   admitChannelRequester,
+   bindRequesterProfile,
++  recordCallablePersonalReads,
+   transferRequesterProfile,
+ } from "../auto-reply/requester-profile.js";
+ import type { MsgContext } from "../auto-reply/templating.js";
+ import type { AgentToolsConfig } from "../config/types.tools.js";
++import { registerChatAbortController, abortChatRunById } from "../gateway/chat-abort.js";
++import {
++  bindInProcessSessionRun,
++  admitPrivateChildRead,
++  readPrivateChildRead,
++} from "../gateway/in-process-session-run.js";
++import { createChatRunState } from "../gateway/server-chat-state.js";
++import { captureSessionTarget } from "../sessions/session-controller.lifecycle.js";
+ import { createReplyTurnParticipants } from "../sessions/session-controller.tool-authority.js";
+ import { callablePersonalReadRegistrations } from "./tool-metadata.js";
+ import {
+@@ -41,6 +53,7 @@ const origin = {
+ };
+ function directTurn(
+   params: { profileId?: string; isCurrent?: () => boolean; context?: Partial<MsgContext> } = {},
++  sourceAbortSignal?: AbortSignal,
+ ) {
+   const context: MsgContext = {
+     SenderId: origin.senderId,
+@@ -57,7 +70,7 @@ function directTurn(
+   const source = {};
+   transferRequesterProfile(context, {}, source);
+   const run = createOperationalRunInstanceRef("fixture-run");
+-  admitChannelRequester(source, run, () => () => {}, false);
++  admitChannelRequester(source, run, () => () => {}, false, sourceAbortSignal);
+   return {
+     agentId: "main",
+     sessionKey: origin.sessionKey,
+@@ -410,18 +423,20 @@ it.each(["first", "repeat", "denied"] as const)(
+       .fn<(_assert: () => void) => Promise<string>>()
+       .mockResolvedValue("worker-derived fact");
+     const fixture = await withGatewayToolCallerIdentity(parent, async () => {
+-      const fixture = makePersonalChannelTool(initial, read);
++      const original = makePersonalChannelTool(initial, read);
+       const { callableTools } = resolveTurnToolSurface({
+-        turnTools: mode === "denied" ? [] : [fixture.tool],
+-        sessionTools: [fixture.tool],
++        turnTools: mode === "denied" ? [] : [original.tool],
++        sessionTools: [original.tool],
+         ownerOnlyDenied: new Set(),
+       });
+       recordCallablePersonalReads(parent.operationalRunInstance, () =>
+         callablePersonalReadRegistrations(callableTools),
+       );
+-      if (mode === "repeat") await fixture.tool.execute("original", {});
++      if (mode === "repeat") {
++        await original.tool.execute("original", {});
++      }
+       expect(read).toHaveBeenCalledTimes(mode === "repeat" ? 1 : 0);
+-      return fixture;
++      return original;
+     });
+     const receipt = {
+       prepare: async () => ({
+@@ -438,7 +453,9 @@ it.each(["first", "repeat", "denied"] as const)(
+         destination: initial.deliveryContext,
+       },
+       () => {
+-        if (!active) throw new Error("Stopped");
++        if (!active) {
++          throw new Error("Stopped");
++        }
+       },
+     );
+     const settled = {
+@@ -517,6 +534,281 @@ it.each(["first", "repeat", "denied"] as const)(
+   },
+ );
+ 
++const stopOwners = ["parent", "child"] as const;
++it.each(stopOwners)("allows the private child read until the %s stops", async (stopOwner) => {
++  let linked = true;
++  const sourceAbort = new AbortController();
++  const parent = directTurn(
++    {
++      isCurrent: () => linked,
++      context: { GroupSpace: "73001", NativeChannelId: "42", OriginatingTo: "channel:42" },
++    },
++    sourceAbort.signal,
++  );
++  const initial = { ...labelContext(), sessionId: "parent", workspaceDir: "/personal" };
++  const read = vi.fn().mockResolvedValue("synthetic child lookup");
++  const childRun = createOperationalRunInstanceRef("native-child");
++  const childSession = {
++    sessionKey: "agent:main:subagent:example",
++    sessionId: "child",
++    lifecycleRevision: "v1",
++    runId: childRun.runId,
++  };
++  const elsewhere = { ...initial.deliveryContext, to: "channel:other" };
++  const scope = {
++    launch: childSession,
++    privateReturn: true,
++    agentId: "main",
++    requesterSessionKey: origin.sessionKey,
++    destination: initial.deliveryContext,
++  };
++  const { original, launch } = await withGatewayToolCallerIdentity(parent, async () => {
++    const fixture = makePersonalChannelTool(initial, read);
++    expect(capturePrivateSubagentRead(scope)).toBeUndefined();
++    recordCallablePersonalReads(parent.operationalRunInstance, () =>
++      callablePersonalReadRegistrations([fixture.tool]),
++    );
++    expect(capturePrivateSubagentRead({ ...scope, privateReturn: false })).toBeUndefined();
++    expect(capturePrivateSubagentRead({ ...scope, agentId: "other" })).toBeUndefined();
++    expect(
++      capturePrivateSubagentRead({
++        ...scope,
++        destination: elsewhere,
++      }),
++    ).toBeUndefined();
++    const prepared = bindInProcessSessionRun(
++      { sessionKey: childSession.sessionKey, idempotencyKey: childRun.runId },
++      { ...childSession, personalRead: capturePrivateSubagentRead(scope) },
++    );
++    return { original: fixture, launch: prepared };
++  });
++  const child = {
++    ...initial,
++    sessionKey: childSession.sessionKey,
++    sessionId: "child",
++    requesterSenderId: undefined,
++  };
++  const caller = {
++    agentId: "main",
++    sessionKey: childSession.sessionKey,
++    operationalRunInstance: childRun,
++    receiptAuthority: () => true,
++  };
++  const abort = new AbortController();
++  const current = () => abort.signal.throwIfAborted();
++  await withGatewayToolCallerIdentity(caller, async () => {
++    admitPrivateChildRead({ ...launch }, childRun, current);
++    expect(original.at(child).enabled).toBe(false);
++    admitPrivateChildRead(launch, childRun, current);
++    const registered = original.at(child);
++    expect(registered.enabled).toBe(true);
++    expect(original.at({ ...child, workspaceDir: "/personal/branch" }).enabled).toBe(true);
++    expect(original.at({ ...child, sessionId: "another" }).enabled).toBe(false);
++    expect(original.at({ ...child, deliveryContext: elsewhere }).enabled).toBe(false);
++    expect(makePersonalChannelTool(child, read).enabled).toBe(false);
++    await expect(registered.tool.execute("child-lookup", {})).resolves.toMatchObject({
++      details: "synthetic child lookup",
++    });
++    linked = false;
++    await expect(registered.tool.execute("revoked", {})).rejects.toThrow();
++    linked = true;
++    (stopOwner === "parent" ? sourceAbort : abort).abort();
++    await expect(registered.tool.execute("stopped", {})).rejects.toThrow();
++  });
++  const detached = {
++    ...caller,
++    operationalRunInstance: createOperationalRunInstanceRef(childRun.runId),
++  };
++  await withGatewayToolCallerIdentity(detached, async () => {
++    admitPrivateChildRead(launch, detached.operationalRunInstance, current);
++    expect(original.at(child).enabled).toBe(false);
++  });
++  expect(read).toHaveBeenCalledOnce();
++});
++
++it.each(["child", "settlement"] as const)(
++  "delegates a scoped read from an admitted %s with its current tool policy",
++  async (kind) => {
++    const initial = { ...labelContext(), sessionId: "original" };
++    let linked = true;
++    const parent = directTurn({
++      isCurrent: () => linked,
++      context: { GroupSpace: "73001", NativeChannelId: "42", OriginatingTo: "channel:42" },
++    });
++    const read = vi.fn().mockResolvedValue("nested lookup");
++    const fixture = await withGatewayToolCallerIdentity(parent, async () =>
++      makePersonalChannelTool(initial, read),
++    );
++    const roster = () => callablePersonalReadRegistrations([fixture.tool]);
++    recordCallablePersonalReads(parent.operationalRunInstance, roster);
++    const target = (context: typeof initial) => ({
++      sessionKey: context.sessionKey,
++      sessionId: context.sessionId,
++      destination: context.deliveryContext,
++    });
++    const middle =
++      kind === "child"
++        ? { ...initial, sessionKey: "agent:main:subagent:first", sessionId: "first" }
++        : initial;
++    const middleRun = createOperationalRunInstanceRef("first");
++    const physical = registerChatAbortController({
++      runId: middleRun.runId,
++      operationalRunInstance: middleRun,
++      agentId: "main",
++      sessionKey: middle.sessionKey,
++      sessionId: middle.sessionId,
++      timeoutMs: 60000,
++      target: captureSessionTarget({
++        agentId: "main",
++        sessionKey: middle.sessionKey,
++        incarnation: middle.sessionId,
++        storeScope: "/synthetic/private-read-stop",
++      }),
++    });
++    onTestFinished(() => physical.cleanup());
++    const stop = (sessionKey: string) =>
++      abortChatRunById(
++        {
++          chatRunState: createChatRunState(),
++          removeChatRun: () => undefined,
++          agentRunSeq: new Map(),
++          broadcast() {},
++          nodeSendToSession() {},
++        },
++        { runId: middleRun.runId, sessionKey, stopReason: "user" },
++      ).aborted;
++
++    const makeScope = (from: typeof initial, to: typeof initial, runId: string) => ({
++      launch: { ...target(to), runId, lifecycleRevision: "v1" },
++      privateReturn: true,
++      agentId: "main",
++      requesterSessionKey: from.sessionKey,
++      destination: from.deliveryContext,
++    });
++    const bind = (scope: ReturnType<typeof makeScope>) => {
++      const personalRead = capturePrivateSubagentRead(scope);
++      expect(personalRead).toBeDefined();
++      return bindInProcessSessionRun(
++        { sessionKey: scope.launch.sessionKey, idempotencyKey: scope.launch.runId },
++        { ...scope.launch, personalRead },
++      );
++    };
++    const cohort = new AbortController();
++    const receipt = createPersonalReadSettlement(
++      {
++        prepare: async () => ({
++          current: { sources: [], assertCurrent() {} },
++          isCurrent: () => true,
++        }),
++      },
++      parent.operationalRunInstance,
++      target(initial),
++      () => cohort.signal.throwIfAborted(),
++    );
++    if (kind === "child") {
++      const request = await withGatewayToolCallerIdentity(parent, async () =>
++        bind(makeScope(initial, middle, middleRun.runId)),
++      );
++      admitPrivateChildRead(request, middleRun, () => physical.controller.signal.throwIfAborted());
++    } else {
++      if (!receipt.capturePersonalRead) {
++        throw new Error("Missing source read");
++      }
++      bindReturningPersonalRead(
++        middleRun,
++        receipt.capturePersonalRead,
++        { ...target(middle), agentId: "main" },
++        physical.controller.signal,
++      );
++    }
++    const caller = {
++      agentId: "main",
++      sessionKey: middle.sessionKey,
++      operationalRunInstance: middleRun,
++      receiptAuthority: () => true,
++      receiptAdmissions: kind === "settlement" ? [receipt] : undefined,
++    };
++    const last = { ...initial, sessionId: "last", sessionKey: "agent:main:subagent:last" };
++    const lastRun = createOperationalRunInstanceRef("last");
++    const [launch, pending] = await withGatewayToolCallerIdentity(caller, async () => {
++      const scope = makeScope(middle, last, lastRun.runId);
++      recordCallablePersonalReads(middleRun, () => []);
++      expect(capturePrivateSubagentRead(scope)).toBeUndefined();
++      recordCallablePersonalReads(middleRun, roster);
++      expect(
++        capturePrivateSubagentRead({
++          ...scope,
++          destination: { ...scope.destination, to: "channel:elsewhere" },
++        }),
++      ).toBeUndefined();
++      expect(
++        capturePrivateSubagentRead({ ...scope, destination: { to: "channel:elsewhere" } }),
++      ).toBeUndefined();
++      return [bind(scope), bind(scope)] as const;
++    });
++    if (kind === "settlement") {
++      const otherReceipt = { ...receipt, capturePersonalRead: () => () => {} };
++      for (const admissions of [undefined, [receipt, otherReceipt]]) {
++        await withGatewayToolCallerIdentity(
++          { ...caller, receiptAdmissions: admissions },
++          async () => {
++            expect(
++              capturePrivateSubagentRead(makeScope(middle, last, lastRun.runId)),
++            ).toBeUndefined();
++          },
++        );
++      }
++    }
++    await withGatewayToolCallerIdentity(
++      {
++        ...caller,
++        sessionKey: last.sessionKey,
++        receiptAdmissions: undefined,
++        operationalRunInstance: lastRun,
++      },
++      async () => {
++        admitPrivateChildRead(launch, lastRun, () => {});
++        const registered = fixture.at(last).tool;
++        const attempt = new AbortController();
++        const yieldTool = createSessionsYieldTool({
++          sessionId: middle.sessionId,
++          claimYield: () => true,
++          onYield: () => {
++            attempt.abort(SESSIONS_YIELD_ABORT_REASON);
++            cohort.abort();
++          },
++        });
++        await expect(yieldTool.execute("yield-first", {})).resolves.toMatchObject({
++          details: { status: "yielded" },
++        });
++        expect(attempt.signal.aborted).toBe(true);
++        expect(physical.controller.signal.aborted).toBe(false);
++        if (kind === "settlement") {
++          const late = createOperationalRunInstanceRef(lastRun.runId);
++          admitPrivateChildRead(pending, late, () => {});
++          expect(readPrivateChildRead(late, "main")).toBeUndefined();
++          await withGatewayToolCallerIdentity(caller, async () => {
++            expect(
++              capturePrivateSubagentRead(makeScope(middle, last, lastRun.runId)),
++            ).toBeUndefined();
++          });
++        }
++        await expect(registered.execute("nested", {})).resolves.toMatchObject({
++          details: "nested lookup",
++        });
++        linked = false;
++        await expect(registered.execute("profile-removed", {})).rejects.toThrow();
++        linked = true;
++        expect(stop("agent:main:other")).toBe(false);
++        expect(stop(middle.sessionKey)).toBe(true);
++        expect(physical.controller.signal.aborted).toBe(true);
++        await expect(registered.execute("intermediate-stopped", {})).rejects.toThrow();
++      },
++    );
++    expect(read).toHaveBeenCalledOnce();
++  },
++);
++
+ it("continues a linked person's private lookup after a worker without command ownership", async () => {
+   const deliveryContext = {
+     channel: "discord",
+diff --git a/src/plugins/tool-verified-requester.ts b/src/plugins/tool-verified-requester.ts
+index 6125ec140f226bc5f759bcb52feb0b097d5311fa..d3eea1027578c588957bfb90c756c45e8a39338e 100644
+--- a/src/plugins/tool-verified-requester.ts
++++ b/src/plugins/tool-verified-requester.ts
+@@ -1,5 +1,6 @@
+ import { AsyncLocalStorage } from "node:async_hooks";
+ import { GATEWAY_OWNER_PROFILE_ID } from "../../packages/gateway-protocol/src/schema/user-profile-constants.js";
++import { singleSettlementPersonalRead } from "../agents/task-personal-read.js";
+ import {
+   captureGatewayToolCallerAssertion,
+   getGatewayToolCallerIdentity,
+@@ -13,6 +14,7 @@ import {
+   readAdmittedChannelRequester,
+   type DashboardRequesterSource,
+ } from "../auto-reply/requester-profile.js";
++import { readPrivateChildRead } from "../gateway/in-process-session-run.js";
+ import { channelRouteTargetsMatchExact } from "../plugin-sdk/channel-route.js";
+ import { DEFAULT_ACCOUNT_ID } from "../routing/account-id.js";
+ import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel-constants.js";
+@@ -130,22 +132,26 @@ async function runRequesterRead<T>(
+     !run ||
+     caller?.operationalRunInstance !== run ||
+     !assertCaller
+-  )
++  ) {
+     return unavailable();
++  }
+   const assertSubject = () => {
+     if (
+       !invocation.active ||
+       invocations.getStore() !== invocation ||
+       getGatewayToolCallerIdentity() !== caller
+-    )
++    ) {
+       unavailable();
++    }
+     try {
+       owner();
+       assertCaller();
+       const participant = resolveGatewayPersonalToolParticipant(undefined, {
+         requireSingleParticipant: true,
+       });
+-      if (participant && participant.profileId !== expectedProfileId) unavailable();
++      if (participant && participant.profileId !== expectedProfileId) {
++        unavailable();
++      }
+       check();
+     } catch {
+       unavailable();
+@@ -153,7 +159,9 @@ async function runRequesterRead<T>(
+   };
+   let reading = true;
+   const assertCurrent = () => {
+-    if (!reading) unavailable();
++    if (!reading) {
++      unavailable();
++    }
+     assertSubject();
+   };
+   try {
+@@ -168,10 +176,7 @@ async function runRequesterRead<T>(
+ }
+ 
+ function currentSettlementRead() {
+-  const sources = getGatewayToolCallerIdentity()?.receiptAdmissions?.filter(
+-    (item) => item.capturePersonalRead,
+-  );
+-  return sources?.length === 1 ? sources[0]?.capturePersonalRead : undefined;
++  return singleSettlementPersonalRead(getGatewayToolCallerIdentity()?.receiptAdmissions);
+ }
+ 
+ export function createPersonalChannelRequesterCheck(
+@@ -199,8 +204,9 @@ export function createPersonalChannelRequesterCheck(
+       current?.profileId !== profileId ||
+       current.channel !== channel ||
+       current.guildId !== guildId
+-    )
++    ) {
+       unavailable();
++    }
+   };
+   const caller = getGatewayToolCallerIdentity();
+   const link = matchingRequester(context, caller, enrolled.profileId);
+@@ -209,14 +215,20 @@ export function createPersonalChannelRequesterCheck(
+       !caller?.operationalRunInstance ||
+       caller.agentId !== context.agentId ||
+       caller.sessionKey !== context.sessionKey ||
+-      caller.personalToolUser !== undefined ||
+-      context.inputProvenance?.kind !== "inter_session" ||
+-      context.inputProvenance.sourceTool !== "subagent_settle"
+-    )
++      caller.personalToolUser !== undefined
++    ) {
+       return undefined;
+-    // The provider prepares its catalog before the executor gets its receipt-bound caller.
+-    const capture = settledPersonalRead ?? currentSettlementRead();
+-    if (!capture) return undefined;
++    }
++    const childRead = readPrivateChildRead(caller.operationalRunInstance, context.agentId);
++    const isSettlement =
++      context.inputProvenance?.kind === "inter_session" &&
++      context.inputProvenance.sourceTool === "subagent_settle";
++    // The provider prepares its catalog before the settlement executor gets its receipt-bound caller.
++    const capture =
++      childRead ?? (isSettlement ? (settledPersonalRead ?? currentSettlementRead()) : undefined);
++    if (!capture) {
++      return undefined;
++    }
+     const request: SettledPersonalRead = {
+       registration,
+       profileId,
+@@ -236,7 +248,9 @@ export function createPersonalChannelRequesterCheck(
+             profileId,
+             caller.operationalRunInstance,
+             () => {
+-              if (currentSettlementRead() !== capture) unavailable();
++              if (!childRead && currentSettlementRead() !== capture) {
++                unavailable();
++              }
+               assertEnrollment();
+               check();
+             },
+@@ -252,21 +266,30 @@ export function createPersonalChannelRequesterCheck(
+   const assertPersonalScope = () => {
+     assertEnrollment();
+     if (link.source.kind === "dashboard") {
+-      if (!link.source.isPrivate()) unavailable();
++      if (!link.source.isPrivate()) {
++        unavailable();
++      }
+     } else {
+-      if (!space || !matchesOriginalSpaceRoute(context, space)) unavailable();
++      if (!space || !matchesOriginalSpaceRoute(context, space)) {
++        unavailable();
++      }
+       if (direct) {
+         // The linked profile and the admitted one-to-one destination identify this requester.
+-        if (link.channel === channel) return;
++        if (link.channel === channel) {
++          return;
++        }
+         // Preserve owner-private reads on other transports.
+         if (
+           context.memoryAudience?.kind !== "owner-private" ||
+           context.memoryAudience.agentId !== context.agentId ||
+           !context.assertMemoryAudienceCurrent
+-        )
++        ) {
+           unavailable();
++        }
+         context.assertMemoryAudienceCurrent();
+-      } else if (!guildId || link.channel !== channel || space.id !== guildId) unavailable();
++      } else if (!guildId || link.channel !== channel || space.id !== guildId) {
++        unavailable();
++      }
+     }
+   };
+   try {
+@@ -277,7 +300,9 @@ export function createPersonalChannelRequesterCheck(
+   const verified = createVerifiedRequesterCheck(context, owner, assertPersonalScope);
+   return (read) =>
+     verified(profileId, (assertCurrent, sourceSpaceId) => {
+-      if (space?.kind === "space" && sourceSpaceId !== guildId) unavailable();
++      if (space?.kind === "space" && sourceSpaceId !== guildId) {
++        unavailable();
++      }
+       return read(assertCurrent);
+     });
+ }
+@@ -291,7 +316,9 @@ export function createVerifiedRequesterCheck(
+   return async (expectedProfileId, read) => {
+     const caller = getGatewayToolCallerIdentity();
+     const link = matchingRequester(context, caller, expectedProfileId);
+-    if (!link) return unavailable();
++    if (!link) {
++      return unavailable();
++    }
+     const space = link.deliverySpace;
+     const matchesSpaceRoute = () => matchesOriginalSpaceRoute(context, space);
+     const sourceSpaceId = matchesSpaceRoute() ? space?.id : undefined;
+@@ -306,8 +333,9 @@ export function createVerifiedRequesterCheck(
+           (link.source.kind === "dashboard" &&
+             (!matchesDashboardDestination(context, link.source) || !link.source.isPrivate())) ||
+           (sourceSpaceId !== undefined && !matchesSpaceRoute())
+-        )
++        ) {
+           unavailable();
++        }
+       },
+       (assertCurrent) => read(assertCurrent, sourceSpaceId),
+     );

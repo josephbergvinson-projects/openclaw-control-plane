@@ -1,0 +1,323 @@
+diff --git a/packages/agent-core/src/harness/compaction/summarization-input-budget.test.ts b/packages/agent-core/src/harness/compaction/summarization-input-budget.test.ts
+index 037a0a3cee88c4ec69afc9ce87c2c1e22e68877b..7c45e246b49e5d230f4783808f35573c4f7f9f77 100644
+--- a/packages/agent-core/src/harness/compaction/summarization-input-budget.test.ts
++++ b/packages/agent-core/src/harness/compaction/summarization-input-budget.test.ts
+@@ -129,19 +129,27 @@ async function summarize(messages: AgentMessage[], model: Model, previousSummary
+ }
+ 
+ describe("summary request input budget", () => {
+-  it("sends terminal facts from long ordinary tool results to the summarizer", async () => {
+-    const output = `REPORT-START\n${"ordinary observation\n".repeat(600)}RESULT_CODE=STUDY-01-OK`;
+-    const messages = [toolResult(output)];
+-
+-    const prompt = await summarize(messages, createModel(32_768));
+-    const projected = conversationOf(prompt).split("[Tool result]: ")[1] ?? "";
+-
+-    expect(projected).toContain("REPORT-START\n");
+-    expect(projected).toContain("RESULT_CODE=STUDY-01-OK");
+-    expect(projected).toMatch(/\[\.\.\. \d+ .*characters (?:truncated|omitted)/u);
+-    expect(projected.length).toBeLessThanOrEqual(2_000);
+-    expect(messages[0]?.content).toEqual([{ type: "text", text: output }]);
+-  });
++  it.each([
++    { earlier: "REPORT-START", terminal: "RESULT_CODE=STUDY-01-OK", turns: 0 },
++    { earlier: "Prior errors: 0.", terminal: "RESULT_CODE=STUDY-01-OK", turns: 0 },
++    { earlier: "First attempt failed; retrying.", terminal: "RESULT_CODE=STUDY-01-OK", turns: 200 },
++    { earlier: "Prior errors: 0.", terminal: "ERROR: STUDY-01 is on hold", turns: 200 },
++  ])(
++    "retains the earlier status and terminal fact ($earlier, $turns turns)",
++    async ({ earlier, terminal, turns }) => {
++      const output = `${earlier}\n${"ordinary observation\n".repeat(600)}${terminal}`;
++      const result = toolResult(output);
++      const messages = [...createLongSession(turns), result];
++      const prompt = await summarize(messages, createModel(32_768));
++      const projected = conversationOf(prompt).split("[Tool result]: ").at(-1) ?? "";
++
++      expect(projected).toContain(earlier);
++      expect(projected).toContain(terminal);
++      expect(projected).toMatch(/\[\.\.\. \d+ .*characters (?:truncated|omitted)/u);
++      expect(projected.length).toBeLessThanOrEqual(terminal.startsWith("ERROR:") ? 2_064 : 2_000);
++      expect(result.content).toEqual([{ type: "text", text: output }]);
++    },
++  );
+ 
+   it("keeps one summary request bounded when the history fills a 1M-token window", async () => {
+     const messages = createLongSession(1_250);
+diff --git a/packages/agent-core/src/harness/compaction/utils.test.ts b/packages/agent-core/src/harness/compaction/utils.test.ts
+index 17f15f35e2ce12430db0f488f24dcb4180ba4041..53e51e23073f4f391ed21aa6ccf2cc6113dfd7f3 100644
+--- a/packages/agent-core/src/harness/compaction/utils.test.ts
++++ b/packages/agent-core/src/harness/compaction/utils.test.ts
+@@ -360,13 +360,116 @@ describe("serializeConversation", () => {
+     },
+   );
+ 
++  it("keeps a displaced diagnostic line and the terminal disposition when both fit", () => {
++    const diagnostic = "ERROR: transport unavailable; retry scheduled.";
++    const outcome = "Record M-728 completed on retry.";
++    const output = `${"a".repeat(1_450)}\n${diagnostic}\n${"b".repeat(3_000)}\n${outcome}`;
++    const serialized = serializeToolResult(output);
++    expect(serialized).toContain(diagnostic);
++    expect(serialized).toContain(outcome);
++    expect(serialized.length).toBeLessThanOrEqual(2_000 + "[Tool result]: ".length);
++  });
++
++  it.each([1_350, 1_950])(
++    "retains minified diagnostic evidence at %i and the final field",
++    (offset) => {
++      for (const [diagnostic, terminal] of [
++        ['"errorCount":0', '"final":"complete"'],
++        ['"error":"transport offline"', '"final":"hold"'],
++      ]) {
++        const output = `{"buffer":"${"x".repeat(offset)}",${diagnostic},"body":"${"y".repeat(3_000)}",${terminal}}`;
++        const serialized = serializeToolResult(output).slice("[Tool result]: ".length);
++        expect(serialized).toContain('{"buffer":"');
++        expect(serialized).toContain(diagnostic);
++        expect(serialized).toContain(terminal);
++        expect(serialized.length).toBeLessThanOrEqual(2_000);
++        const gaps = [
++          ...serialized.matchAll(/\n\n\[\.\.\. (\d+) more characters truncated\]\n\n/gu),
++        ];
++        const visible = gaps.reduce((length, gap) => length - gap[0].length, serialized.length);
++        expect(gaps.reduce((length, gap) => length + Number(gap[1]), visible)).toBe(output.length);
++      }
++    },
++  );
++
++  it("keeps the original bounded prefix when dense diagnostics leave no room", () => {
++    const prefix = "ERROR: failed connection. ".repeat(80).slice(0, 2_000);
++    const output = prefix + "neutral ".repeat(600) + "Final status held.";
++    const serialized = serializeToolResult(output).slice("[Tool result]: ".length);
++    expect(serialized).toBe(
++      `${prefix}\n\n[... ${output.length - prefix.length} more characters truncated]`,
++    );
++  });
++
++  it.each([
++    { variant: "full", offset: 1_336, padding: 2_000, budget: 2_000 },
++    { variant: "short", offset: 299, padding: 500, budget: 500 },
++  ] as const)(
++    "keeps multiline diagnostic context in a $variant tool result",
++    ({ variant, offset, padding, budget }) => {
++      const detail = "No usable account.";
++      const output = `${"x".repeat(offset)}\nERROR: setup.\n${detail}\n${"z".repeat(padding)}\nResult: complete.`;
++      const result = toolResult(output, { toolCallId: "inspect", toolName: "inspect" });
++      const messages = [assistant([toolCall("inspect", {}, "inspect")]), result];
++      const descriptor = collectConversationRangeDescriptors(
++        messages.map((message, i) => collectConversationMessageFact(message, i)),
++      ).at(-1);
++      assert(descriptor);
++      const projected = serializeConversationEntry(result, descriptor, variant);
++      expect(projected).toContain("ERROR: setup.\n" + detail);
++      expect(projected).toContain("Result: complete.");
++      expect(projected.length).toBeLessThanOrEqual(budget + 64);
++    },
++  );
++
++  it("retains both sparse diagnostics and the ultimate disposition", () => {
++    const early = "Prior errors: 0.";
++    const late = "FATAL: required component unavailable.";
++    const output = `${"x".repeat(1_530)}\n${early}\n${"y".repeat(1_900)}\n${late}\n${"z".repeat(900)}\nResult: blocked.`;
++    const projected = serializeToolResult(output).slice("[Tool result]: ".length);
++    expect(projected).toContain(early);
++    expect(projected).toContain(late);
++    expect(projected).toContain("Result: blocked.");
++    expect(projected.length).toBeLessThanOrEqual(2_064);
++  });
++
++  it("retains a late diagnostic, its details and the subsequent outcome", () => {
++    const diagnostic = "Failed: phase B will retry. " + "d".repeat(450) + " retry code 7";
++    const outcome = "Record completed on retry.";
++    const output = `START\n${"x".repeat(4_480)}\n${diagnostic}\n${"y".repeat(1_420)}\n${outcome}`;
++    const serialized = serializeToolResult(output).slice("[Tool result]: ".length);
++    expect(serialized).toContain(diagnostic);
++    expect(serialized).toContain(outcome);
++    const omitted = [
++      ...serialized.matchAll(/\n\n\[\.\.\. (\d+) more characters truncated\]\n\n/gu),
++    ];
++    expect(omitted).toHaveLength(2);
++    expect(omitted.reduce((n, gap) => n + Number(gap[1]) - gap[0].length, serialized.length)).toBe(
++      output.length,
++    );
++    expect(serialized.length).toBeLessThanOrEqual(2_064);
++  });
++
++  it("counts an emoji split at the start of a terminal diagnostic window only once", () => {
++    const tail = "t".repeat(582) + "ERROR: COMPLETE.Z";
++    const output = "h".repeat(3_001) + "🚀" + tail;
++    const serialized = serializeToolResult(output).slice("[Tool result]: ".length);
++    expect(serialized.endsWith(tail)).toBe(true);
++    expect(serialized.endsWith(".ZZ")).toBe(false);
++    const omitted = /\n\n\[\.\.\. (\d+) more characters truncated\]\n\n/u.exec(serialized);
++    if (!omitted) {
++      throw new Error("Expected a counted gap before the terminal diagnostic");
++    }
++    expect(serialized.length - omitted[0].length + Number(omitted[1])).toBe(output.length);
++  });
++
+   it("retains terminal errors followed by more than 600 characters of stack frames", () => {
+-    const output = `${"progress ".repeat(300)}\nERROR: terminal failure\n${"  at applicationFrame()\n".repeat(45)}`;
++    const output = `${"progress ".repeat(300)}\nERROR: terminal failure\n${"  at applicationFrame()\n".repeat(45)}  at finalShutdownFrame()\n`;
+ 
+     const serialized = serializeToolResult(output);
+     expect(serialized).toContain("ERROR: terminal failure");
+     expect(serialized).toContain("applicationFrame()");
+-    expect(serialized).toContain("middle/trailing characters truncated");
++    expect(serialized.endsWith("  at finalShutdownFrame()\n")).toBe(true);
+     expect(serialized.length).toBeLessThan(2100);
+   });
+ });
+diff --git a/packages/agent-core/src/harness/compaction/utils.ts b/packages/agent-core/src/harness/compaction/utils.ts
+index bb2105628458a94ec83ba18ac04b1b914289c63c..6bc7f4a917716b91c49c9f427e31743e90c5b9ee 100644
+--- a/packages/agent-core/src/harness/compaction/utils.ts
++++ b/packages/agent-core/src/harness/compaction/utils.ts
+@@ -59,6 +59,80 @@ export function stringifyCompactionValue(value: unknown): string {
+   }
+ }
+ 
++/** Clip plain text while keeping diagnostics and their immediate context. */
++function toolResultHead(prefix: string, headBudget: number, contextChars: number) {
++  if (!IMPORTANT_TOOL_RESULT_TAIL.test(prefix)) {
++    const head = truncateUtf16Safe(prefix, headBudget);
++    return { head, consumed: head.length };
++  }
++  let protectedEnd = 32; // Keep the result header, even when the first diagnostic comes late.
++  let gapStart = 0;
++  let gapEnd = 0;
++  const diagnostics = new RegExp(IMPORTANT_TOOL_RESULT_TAIL, "gi");
++  let lineStart = 0;
++  for (const line of prefix.split("\n")) {
++    // Keep short diagnostic lines whole. For a long or minified line, retain
++    // the surrounding fields. All searches are linear in the bounded prefix.
++    const shortLine = line.length <= 2 * contextChars;
++    for (const match of line.matchAll(diagnostics)) {
++      // Diagnostics frequently explain themselves on the next line. The context
++      // belongs to the source record, not just the line carrying the keyword.
++      const start = Math.max(0, lineStart + (shortLine ? 0 : match.index) - contextChars);
++      const end = Math.min(
++        prefix.length,
++        lineStart + (shortLine ? line.length : match.index + match[0].length) + contextChars,
++      );
++      if (start - protectedEnd > gapEnd - gapStart) {
++        gapStart = protectedEnd;
++        gapEnd = start;
++      }
++      protectedEnd = Math.max(protectedEnd, end);
++      if (shortLine) {
++        break;
++      }
++    }
++    lineStart += line.length + 1;
++  }
++  const sourceHead = truncateUtf16Safe(prefix, Math.max(headBudget, protectedEnd));
++  let head = sourceHead;
++  if (sourceHead.length > headBudget) {
++    // Preserve the header and all diagnostic windows. Remove a plain interior
++    // span only if its marker costs less than the space it frees for the ending.
++    const remove = Math.min(
++      gapEnd - gapStart,
++      sourceHead.length - headBudget + ELISION_MARKER_RESERVE_CHARS,
++    );
++    if (remove > ELISION_MARKER_RESERVE_CHARS) {
++      const start = truncateUtf16Safe(sourceHead, gapEnd - remove);
++      const end = sliceUtf16Safe(sourceHead, gapEnd);
++      head = joinToolResultExcerpt(start, end, sourceHead.length - start.length - end.length);
++    }
++  }
++  return { head, consumed: sourceHead.length };
++}
++
++function joinToolResultExcerpt(head: string, tail: string, skipped: number): string {
++  if (skipped === 0) {
++    return head + tail;
++  }
++  return `${head}\n\n[... ${skipped} more characters truncated]${tail ? `\n\n${tail}` : ""}`;
++}
++
++function retainToolResultEnding(text: string, maxChars: number, tailChars: number): string {
++  const { head, consumed } = toolResultHead(
++    truncateUtf16Safe(text, maxChars),
++    maxChars - tailChars - ELISION_MARKER_RESERVE_CHARS,
++    Math.floor(tailChars / 4),
++  );
++  const available = Math.min(
++    tailChars,
++    text.length - consumed,
++    maxChars - ELISION_MARKER_RESERVE_CHARS - head.length,
++  );
++  const tail = available > 0 ? sliceUtf16Safe(text, -available) : "";
++  return joinToolResultExcerpt(head, tail, text.length - consumed - tail.length);
++}
++
+ function truncateForSummary(text: string, maxChars: number): string {
+   if (text.length <= maxChars) {
+     return text;
+@@ -73,33 +147,45 @@ function truncateForSummary(text: string, maxChars: number): string {
+       /^(error|exception|fatal|panic|errno)$/i.test(match[0]),
+     ) ?? diagnosticMatches.at(-1);
+   if (diagnosticMatch) {
+-    const head = truncateUtf16Safe(text, maxChars - tailChars);
+-    const displacedHead = sliceUtf16Safe(text, Math.max(0, head.length - 32), maxChars);
+-    // A routine footer can match failure words. Never shorten the original
+-    // retained head when doing so would discard an existing diagnostic.
+-    if (!IMPORTANT_TOOL_RESULT_TAIL.test(displacedHead)) {
+-      const diagnosticOffset = text.length - diagnosticSearch.length + (diagnosticMatch.index ?? 0);
+-      const tailStart = Math.min(diagnosticOffset, text.length - tailChars);
+-      // An early diagnostic already lives in the retained prefix; reusing it
+-      // as a tail would overlap the head and miscount omitted characters.
+-      if (tailStart >= head.length) {
+-        const tail = sliceUtf16Safe(text, tailStart, tailStart + tailChars);
+-        const truncatedChars = text.length - head.length - tail.length;
+-        const omissionPosition = tailStart + tail.length < text.length ? "middle/trailing" : "more";
+-        // Commands usually report their actual failure last; preserve that tail
+-        // so branch and ordinary compaction summaries can explain what failed.
+-        return `${head}\n\n[... ${truncatedChars} ${omissionPosition} characters truncated]\n\n${tail}`;
++    const originalHead = truncateUtf16Safe(text, maxChars - tailChars);
++    const diagnosticOffset = text.length - diagnosticSearch.length + diagnosticMatch.index;
++    const start = Math.min(diagnosticOffset, text.length - tailChars);
++    if (start >= originalHead.length) {
++      const diagnostic = sliceUtf16Safe(text, start, start + tailChars);
++      const atEnd = start + tailChars === text.length;
++      // When the ending starts at a split surrogate, the safe slice removes
++      // that unit from its start. At an interior diagnostic the start is ASCII.
++      const diagnosticStart = atEnd ? text.length - diagnostic.length : start;
++      const remaining = text.length - diagnosticStart - diagnostic.length;
++      const ending =
++        remaining > 0 ? sliceUtf16Safe(text, -Math.min(remaining, Math.floor(tailChars / 3))) : "";
++      const prefix = truncateUtf16Safe(text, Math.min(maxChars, diagnosticStart));
++      const clipped = toolResultHead(
++        prefix,
++        originalHead.length - (remaining ? ending.length + ELISION_MARKER_RESERVE_CHARS : 0),
++        Math.floor(tailChars / 4),
++      );
++      const throughDiagnostic = joinToolResultExcerpt(
++        clipped.head,
++        diagnostic,
++        diagnosticStart - clipped.consumed,
++      );
++      const projected = joinToolResultExcerpt(throughDiagnostic, ending, remaining - ending.length);
++      if (projected.length <= maxChars + ELISION_MARKER_RESERVE_CHARS) {
++        return projected;
++      }
++
++      // Dense, independent diagnostics can exceed the budget. Keep the original
++      // late diagnostic if no earlier one would be displaced; otherwise use the
++      // bounded prefix projection below. The source transcript remains complete.
++      const displacedHead = sliceUtf16Safe(text, Math.max(0, originalHead.length - 32), maxChars);
++      if (!IMPORTANT_TOOL_RESULT_TAIL.test(displacedHead)) {
++        const omitted = text.length - originalHead.length - diagnostic.length;
++        return `${originalHead}\n\n[... ${omitted} ${remaining ? "middle/trailing" : "more"} characters truncated]\n\n${diagnostic}`;
+       }
+     }
+   }
+-  const headBudget = maxChars - tailChars - ELISION_MARKER_RESERVE_CHARS;
+-  const prefix = truncateUtf16Safe(text, maxChars);
+-  // Preserve diagnostics the old prefix already held; ordinary results also
+-  // need their terminal facts, with the marker inside the same budget.
+-  const tail = IMPORTANT_TOOL_RESULT_TAIL.test(prefix) ? "" : sliceUtf16Safe(text, -tailChars);
+-  const head = tail ? truncateUtf16Safe(prefix, headBudget) : prefix;
+-  const truncatedChars = text.length - head.length - tail.length;
+-  return `${head}\n\n[... ${truncatedChars} more characters truncated]${tail ? `\n\n${tail}` : ""}`;
++  return retainToolResultEnding(text, maxChars, tailChars);
+ }
+ 
+ /** One block projection shared by payload serialization and detached token facts. */

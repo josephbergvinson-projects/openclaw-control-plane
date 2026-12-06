@@ -1,0 +1,82 @@
+diff --git a/src/agents/command/maintenance-budget.ts b/src/agents/command/maintenance-budget.ts
+index df59437faa8f6645dbc2c79d423014b517f3ab25..c4c5d9bac5ebf8f4295627c9a2394f51c6a411b0 100644
+--- a/src/agents/command/maintenance-budget.ts
++++ b/src/agents/command/maintenance-budget.ts
+@@ -13,7 +13,9 @@ export function createCommandBudget(startedAt: number, timeoutMs: number, parent
+   const deadline = timeoutMs === MAX_TIMER_TIMEOUT_MS ? undefined : startedAtMonotonic + timeoutMs;
+   const expire = () => {
+     if (!controller.signal.aborted) {
+-      controller.abort(createAbortError("Command reached its deadline"));
++      controller.abort(
++        Object.assign(createAbortError("Command reached its deadline"), { code: "ETIMEDOUT" }),
++      );
+       log.debug("Command work stopped at its deadline.");
+     }
+   };
+diff --git a/src/commands/agent-exec.construction.test.ts b/src/commands/agent-exec.construction.test.ts
+index 8701669d183ba38f637e901e53ac85215d552ad7..ad7b601a21082bc790ede6f5bacc8abc462140bb 100644
+--- a/src/commands/agent-exec.construction.test.ts
++++ b/src/commands/agent-exec.construction.test.ts
+@@ -56,8 +56,7 @@ setInterval(() => {}, 1000);`,
+       },
+       prepareExecution: () => ({
+         beforeExecution: async () => {
+-          // Freeze after cold preparation; wait for readiness before advancing time.
+-          vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++          expect(vi.isFakeTimers()).toBe(true);
+         },
+         secretInput: {
+           fd: 3,
+@@ -87,6 +86,9 @@ setInterval(() => {}, 1000);`,
+     admitted.resolve(input);
+     return pendingRun;
+   });
++  // The CLI and supervisor share one second of virtual time. Real child readiness
++  // is observed before advancing the deadline, even when preflight starts cold.
++  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+   const result = agentExecCommand(
+     "probe",
+     { config: configPath, cwd: root, timeout: "1", json: true },
+diff --git a/src/commands/agent-exec.test.ts b/src/commands/agent-exec.test.ts
+index 75936ab5126a35c6510ba37df878c8f69562c1a2..2db41182863f38be42f8717c908bd20c91444b71 100644
+--- a/src/commands/agent-exec.test.ts
++++ b/src/commands/agent-exec.test.ts
+@@ -10,6 +10,7 @@ import { cleanupTempDirs, useAutoCleanupTempDirTracker } from "../../test/helper
+ import { AgentRunTerminalOutcomeError } from "../agents/agent-run-terminal-error.js";
+ import { captureAgentToolSourceExecutionGuard } from "../agents/agent-tool-source-execution-guard.js";
+ import { wrapToolWithBeforeToolCallHook } from "../agents/agent-tools.before-tool-call.js";
++import { createCommandBudget } from "../agents/command/maintenance-budget.js";
+ import { createAgentHarnessToolSurfaceRuntimeCore } from "../agents/harness/tool-surface-bridge.js";
+ import { createStubTool } from "../agents/test-helpers/agent-tool-stubs.js";
+ import { enqueueExecutionIdentityContextAtAdmission } from "../audit/execution-identity-admission.js";
+@@ -294,6 +295,30 @@ describe("agent exec command composition", () => {
+     }
+   });
+ 
++  it("reports the command's own preflight deadline and preserves caller cancellation", async () => {
++    const expired = createCommandBudget(Date.now() - 1_001, 1_000);
++    const caller = new AbortController();
++    const cancelled = createCommandBudget(Date.now(), 60_000, caller.signal);
++    caller.abort(new DOMException("caller cancelled", "AbortError"));
++    try {
++      expect(expired.signal.aborted).toBe(true);
++      expect(await throwFromRun(expired.signal.reason)).toMatchObject({
++        exitCode: 2,
++        envelope: {
++          status: "timeout",
++          error: { kind: "timeout", message: "Command reached its deadline" },
++        },
++      });
++      expect(await throwFromRun(cancelled.signal.reason)).toMatchObject({
++        exitCode: 1,
++        envelope: { status: "error", error: { kind: "exception", message: "caller cancelled" } },
++      });
++    } finally {
++      expired.dispose();
++      cancelled.dispose();
++    }
++  });
++
+   it("maps embedded terminal-outcome timeouts to exit code 2", async () => {
+     const message = "attempt aborted before prompt submission";
+     const result = await throwFromRun(

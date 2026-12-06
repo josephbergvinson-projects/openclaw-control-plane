@@ -1,0 +1,120 @@
+diff --git a/src/infra/sqlite-user-version.ts b/src/infra/sqlite-user-version.ts
+index 21d84c8b2111313577d1b535dd6339599c8b1f9e..a784c0634b3e08249c6f5e4bdbdae341277f454d 100644
+--- a/src/infra/sqlite-user-version.ts
++++ b/src/infra/sqlite-user-version.ts
+@@ -32,6 +32,18 @@ export function readSqliteUserVersion(db: DatabaseSync): number {
+   return Number(row?.user_version ?? 0);
+ }
+ 
++/** A PostgreSQL store keeps its physical identity, but no domain rows, in the local anchor. */
++export function readSqlitePostgresAnchorMarkers(database: DatabaseSync) {
++  return executeWithCachedStatement(
++    database,
++    `SELECT user_version, catalog.schema_version AS cookie, anchor.store_id, anchor.engine, anchor.schema
++     FROM pragma_user_version CROSS JOIN pragma_schema_version AS catalog
++     CROSS JOIN openclaw_engine_anchor AS anchor LIMIT 2`,
++    [],
++    (statement) => statement.all(),
++  );
++}
++
+ /** Read the published header and owner row from the same physical snapshot. */
+ export function readSqliteAgentVersionMarkers(database: DatabaseSync) {
+   return executeWithCachedStatement(
+diff --git a/src/state/openclaw-database-seal-anchor.test.ts b/src/state/openclaw-database-seal-anchor.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c0dd3ac091a7c103652013b58a0659a7a0c6ed7
+--- /dev/null
++++ b/src/state/openclaw-database-seal-anchor.test.ts
+@@ -0,0 +1,48 @@
++import { expect, it } from "vitest";
++import { requireNodeSqlite } from "../infra/node-sqlite.js";
++import { matchesRetainedDatabaseVersions } from "./openclaw-database-seal-schema.js";
++
++function openAnchor() {
++  const { DatabaseSync } = requireNodeSqlite();
++  const db = new DatabaseSync(":memory:");
++  db.exec(`
++    CREATE TABLE openclaw_engine_anchor (store_id TEXT, engine TEXT, schema TEXT);
++    INSERT INTO openclaw_engine_anchor VALUES ('fixture-id', 'postgres', 'fixture_schema');
++  `);
++  const engine = { engine: "postgres", storeId: "fixture-id", namespace: "fixture_schema" };
++  const facts = new Map<string, { value: unknown }>([
++    ["sqlite-schema", { value: { userVersion: 0, schemaVersion: 1 } }],
++    ["database.engine", { value: engine }],
++    ["database.engine.schema", { value: { ...engine, store: "agent", version: 56 } }],
++    ["agent.schema-metadata", { value: { schemaVersion: 56 } }],
++  ]);
++  return { db, facts };
++}
++
++it("checks the local PostgreSQL identity and leaves remote version validation with its owner", () => {
++  const { db, facts } = openAnchor();
++  using anchor = db;
++  expect(matchesRetainedDatabaseVersions(anchor, facts)).toBe(true);
++  facts.delete("agent.schema-metadata");
++  facts.set("state.schema-version", { value: { userVersion: 40, contentVersion: 39 } });
++  expect(matchesRetainedDatabaseVersions(anchor, facts)).toBe(true);
++  facts.delete("database.engine");
++  expect(matchesRetainedDatabaseVersions(anchor, facts)).toBe(true);
++  facts.set("database.engine", { value: { engine: "sqlite" } });
++  expect(matchesRetainedDatabaseVersions(anchor, facts)).toBe(false);
++});
++
++it.each([
++  "UPDATE openclaw_engine_anchor SET store_id = 'replaced'",
++  "UPDATE openclaw_engine_anchor SET schema = 'replaced'",
++  "UPDATE openclaw_engine_anchor SET engine = 'sqlite'",
++  "DELETE FROM openclaw_engine_anchor",
++  "INSERT INTO openclaw_engine_anchor SELECT * FROM openclaw_engine_anchor",
++  "PRAGMA user_version = 1",
++  "CREATE TABLE unadmitted (id INTEGER)",
++])("rejects changed PostgreSQL anchor custody after %s", (change) => {
++  const { db, facts } = openAnchor();
++  using anchor = db;
++  anchor.exec(change);
++  expect(matchesRetainedDatabaseVersions(anchor, facts)).toBe(false);
++});
+diff --git a/src/state/openclaw-database-seal-schema.ts b/src/state/openclaw-database-seal-schema.ts
+index 0abff2655a2b270ad4a697e03fd91dba5d19f660..2c2e961716913e5e949f1fe8fd74d75fb2211a76 100644
+--- a/src/state/openclaw-database-seal-schema.ts
++++ b/src/state/openclaw-database-seal-schema.ts
+@@ -7,6 +7,7 @@ import {
+ } from "../infra/sqlite-native-runtime.js";
+ import {
+   readSqliteAgentVersionMarkers,
++  readSqlitePostgresAnchorMarkers,
+   readSqliteStateVersionMarkers,
+ } from "../infra/sqlite-user-version.js";
+ import { OPENCLAW_AGENT_SCHEMA_SQL } from "./openclaw-agent-schema.js";
+@@ -87,6 +88,30 @@ export function matchesRetainedDatabaseVersions(
+   try {
+     // The header and each stored marker come from one native SQLite snapshot. A WAL
+     // commit that changes only a marker can leave both file timestamps and header bytes intact.
++    const engine = facts.get("database.engine")?.value;
++    const remote = facts.get("database.engine.schema")?.value;
++    if ((isRecord(engine) && engine.engine === "postgres") || isRecord(remote)) {
++      // The engine owner verified the remote catalog. This descriptor can verify only the
++      // local anchor identity, never the agent or shared metadata stored in PostgreSQL.
++      const rows = readSqlitePostgresAnchorMarkers(database);
++      const row = rows[0];
++      const identity = isRecord(engine) ? engine : remote;
++      return (
++        rows.length === 1 &&
++        row !== undefined &&
++        row.user_version === schema.userVersion &&
++        row.cookie === schema.schemaVersion &&
++        row.engine === "postgres" &&
++        isRecord(identity) &&
++        identity.engine === row.engine &&
++        identity.storeId === row.store_id &&
++        identity.namespace === row.schema &&
++        (!isRecord(remote) ||
++          (remote.engine === row.engine &&
++            remote.storeId === row.store_id &&
++            remote.namespace === row.schema))
++      );
++    }
+     if (isRecord(agent)) {
+       const row = readSqliteAgentVersionMarkers(database);
+       return (
