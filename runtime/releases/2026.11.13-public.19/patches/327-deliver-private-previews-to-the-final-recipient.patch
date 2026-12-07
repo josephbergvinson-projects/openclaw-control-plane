@@ -1,0 +1,373 @@
+diff --git a/config/test-lines-allocations/discord-private-preview.txt b/config/test-lines-allocations/discord-private-preview.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d69c74c8b95c8c0574cec707ab1a39d5926b9398
+--- /dev/null
++++ b/config/test-lines-allocations/discord-private-preview.txt
+@@ -0,0 +1 @@
++73
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.ts b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+index df94a098e87641ec213fd3d8a8d4355f5e7fe25b..2300901726591ca046f8bc9cdbb4a3b45dee1133 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+@@ -57,7 +57,7 @@ export function createDiscordDraftPreviewController(params: {
+   isRoomEvent?: boolean;
+   textLimit: number;
+   deliveryRest: RequestClient;
+-  deliverChannelId: string;
++  deliverChannelId: string | undefined;
+   replyReference: DraftReplyReference;
+   log: (message: string) => void;
+ }) {
+@@ -80,6 +80,7 @@ export function createDiscordDraftPreviewController(params: {
+   const canStreamProgressDraftForToolOnlySource =
+     params.sourceRepliesAreToolOnly && discordStreamMode === "progress";
+   const previewAvailable =
++    Boolean(params.deliverChannelId) &&
+     allowProviderPreview &&
+     (!params.sourceRepliesAreToolOnly || canStreamProgressDraftForToolOnlySource) &&
+     discordStreamMode !== "off";
+@@ -99,12 +100,12 @@ export function createDiscordDraftPreviewController(params: {
+       throw new Error("Discord progress policy changed");
+     }
+   }
+-  const createDraftStream = (queuedReceipt?: DiscordQueuedProgressReceipt) =>
++  const createDraftStream = (channelId: string, queuedReceipt?: DiscordQueuedProgressReceipt) =>
+     createDiscordDraftStream({
+       rest: params.deliveryRest,
+       queuedReceipt,
+       assertCurrent: queuedReceipt ? assertSourceCurrent : undefined,
+-      channelId: currentChannelId,
++      channelId,
+       maxChars: draftMaxChars,
+       replyToMessageId: () => params.replyReference.peek(),
+       minInitialChars: discordStreamMode === "progress" ? 0 : 30,
+@@ -114,9 +115,13 @@ export function createDiscordDraftPreviewController(params: {
+       log: params.log,
+       warn: params.log,
+     });
+-  let draftStream = canStreamDraft
+-    ? createDraftStream(discordStreamMode === "progress" ? params.queuedReceipt : undefined)
+-    : undefined;
++  let draftStream =
++    canStreamDraft && currentChannelId
++      ? createDraftStream(
++          currentChannelId,
++          discordStreamMode === "progress" ? params.queuedReceipt : undefined,
++        )
++      : undefined;
+   const draftChunking =
+     draftStream && discordStreamMode === "block"
+       ? resolveChannelDraftStreamingChunking(params.cfg, "discord", params.accountId, {
+@@ -232,8 +237,8 @@ export function createDiscordDraftPreviewController(params: {
+     if (beganNewTurn) {
+       progressTurn++;
+       // A retained continuation owns its old stream; queued work needs a new one.
+-      if (!draftStream && canStreamDraft) {
+-        draftStream = createDraftStream();
++      if (!draftStream && canStreamDraft && currentChannelId) {
++        draftStream = createDraftStream(currentChannelId);
+       }
+       lifecycle.reset();
+       progressNarratorLifecycle?.beginTurn();
+diff --git a/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts b/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
+index f9d3528ae4baec0957c38ce26a8ad0bfa3a441b7..fc41b9c76961e0d8c664892e62a45c08f7a45f23 100644
+--- a/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
++++ b/extensions/discord/src/monitor/message-handler.process-reply-runtime.ts
+@@ -17,6 +17,7 @@ import { resolveDiscordMaxLinesPerMessage } from "../accounts.js";
+ import { discordInboundEventDelivery } from "../inbound-event-delivery.js";
+ import type { RequestClient } from "../internal/discord.js";
+ import { createQueuedProgressReceipt } from "../queued-progress-receipt.js";
++import { resolveDiscordTargetChannelId } from "../send.shared.js";
+ import { buildDiscordMessageProcessContext } from "./message-handler.context.js";
+ import { createDiscordDraftPreviewController } from "./message-handler.draft-preview.js";
+ import type { DiscordMessagePreflightContext } from "./message-handler.preflight.types.js";
+@@ -86,9 +87,62 @@ export function createDiscordBeforePayloadDelivery(params: {
+   };
+ }
+ 
++async function resolveDiscordReplyChannel(
++  ctx: DiscordMessagePreflightContext,
++  target: string,
++): Promise<string | undefined> {
++  if (target.startsWith("channel:")) return target.slice("channel:".length);
++  // A guild-less event with missing channel metadata can also come from a group DM.
++  if (ctx.isDirectMessage && ctx.channelInfo?.type == null && target.startsWith("user:")) {
++    try {
++      return (
++        await resolveDiscordTargetChannelId(target, {
++          cfg: ctx.cfg,
++          token: ctx.token,
++          accountId: ctx.accountId,
++        })
++      ).channelId;
++    } catch (err) {
++      logVerbose(`discord: could not resolve private preview channel: ${String(err)}`);
++      return undefined;
++    }
++  }
++  return ctx.messageChannelId;
++}
++
++export async function prepareDiscordReplyRoute(
++  ctx: DiscordMessagePreflightContext,
++  { ctxPayload, replyPlan }: DiscordMessageProcessContext,
++  adoptedThread: () => string | undefined,
++) {
++  const deliverTarget = ctxPayload.OriginatingTo ?? replyPlan.deliverTarget;
++  const deliverChannelId = await resolveDiscordReplyChannel(ctx, deliverTarget);
++  const reference =
++    !ctx.isDirectMessage || deliverChannelId === ctx.messageChannelId
++      ? replyPlan.replyReference
++      : undefined;
++  if (!reference) {
++    ctxPayload.ReplyThreading = {
++      ...ctxPayload.ReplyThreading,
++      implicitCurrentMessage: "deny",
++      currentMessageAtDestination: false,
++    };
++  }
++  return {
++    deliverTarget,
++    deliverChannelId,
++    replyReference: {
++      peek: () => (adoptedThread() ? undefined : reference?.peek()),
++      use: () => (adoptedThread() ? undefined : reference?.use()),
++      markSent: () => reference?.markSent(),
++    },
++  };
++}
++
+ export function createDiscordMessageReplyRuntime(params: {
+   ctx: DiscordMessagePreflightContext;
+   processContext: DiscordMessageProcessContext;
++  deliverChannelId: string | undefined;
+   replyReference: Pick<DiscordMessageProcessContext["replyPlan"]["replyReference"], "peek">;
+   sourceRepliesAreToolOnly: boolean;
+   shouldDisableCoreTypingKeepalive: boolean;
+@@ -109,16 +163,14 @@ export function createDiscordMessageReplyRuntime(params: {
+     isDirectMessage,
+     route,
+   } = ctx;
+-  const { ctxPayload, replyPlan } = processContext;
+-  const deliverChannelId = replyPlan.deliverTarget.startsWith("channel:")
+-    ? replyPlan.deliverTarget.slice("channel:".length)
+-    : messageChannelId;
++  const { ctxPayload } = processContext;
++  const { deliverChannelId } = params;
+   let typingFeedback: ReturnType<typeof createTypingCallbacks> | undefined;
+-  const getTypingFeedback = () =>
++  const getTypingFeedback = (channelId: string) =>
+     (typingFeedback ??= createTypingCallbacks({
+-      start: () => sendTyping({ rest: params.feedbackRest, channelId: deliverChannelId }),
++      start: () => sendTyping({ rest: params.feedbackRest, channelId }),
+       onStartError: (error) => {
+-        logTypingFailure({ log: logVerbose, channel: "discord", target: deliverChannelId, error });
++        logTypingFailure({ log: logVerbose, channel: "discord", target: channelId, error });
+       },
+       keepaliveIntervalMs: params.shouldDisableCoreTypingKeepalive ? undefined : 0,
+       // Discord can keep long tool-heavy replies alive, but not forever.
+@@ -133,7 +185,9 @@ export function createDiscordMessageReplyRuntime(params: {
+     // The core lifecycle reaches this callback only after reply admission.
+     // Silent pre-dispatch outcomes therefore never allocate or emit feedback.
+     typingCallbacks: {
+-      onReplyStart: () => getTypingFeedback().onReplyStart(),
++      onReplyStart: async () => {
++        if (deliverChannelId) await getTypingFeedback(deliverChannelId).onReplyStart();
++      },
+       onIdle: () => typingFeedback?.onIdle?.(),
+       onCleanup: () => typingFeedback?.onCleanup?.(),
+     },
+diff --git a/extensions/discord/src/monitor/message-handler.process.draft-final.test.ts b/extensions/discord/src/monitor/message-handler.process.draft-final.test.ts
+index 98515fcdf8603a30950ad5b778c6a473c5d03e3f..9b93ffccf2a704f465da6d28dc425b0d5d352537 100644
+--- a/extensions/discord/src/monitor/message-handler.process.draft-final.test.ts
++++ b/extensions/discord/src/monitor/message-handler.process.draft-final.test.ts
+@@ -6,13 +6,17 @@ import {
+   notifyDiscordActiveTurnThreadCreated,
+   notifyDiscordActiveTurnThreadReplyDelivered,
+ } from "../active-turn-thread-route.js";
++import { ChannelType } from "../internal/discord.js";
++import { buildDiscordChannelInfo } from "./message-channel-info.js";
+ import {
+   BASE_CHANNEL_ROUTE,
+   createDirectMessageContextOverrides,
+   createDiscordDraftStream,
+   createNoQueuedDispatchResult,
+   deliverDiscordReply,
++  getDiscordTargetResolverForTest,
+   getGlobalHookRunnerForTest as getGlobalHookRunner,
++  getLastDispatchCtx,
+   getLastDispatchReplyOptions,
+   getSessionEntry,
+   readLatestAssistantTextByIdentity,
+@@ -95,6 +99,58 @@ describe("processDiscordMessage draft streaming final delivery", () => {
+     });
+   });
+ 
++  it.each([
++    { label: "known private channel", known: true, resolved: "c1", preview: "c1" },
++    { label: "untyped private channel", known: false, resolved: "c1", preview: "c1" },
++    {
++      label: "different physical channel",
++      known: false,
++      resolved: "private-u1",
++      preview: "private-u1",
++    },
++    {
++      label: "unavailable private destination",
++      known: false,
++      resolved: undefined,
++      preview: undefined,
++    },
++  ])(
++    "uses the final recipient for a DM preview with a $label",
++    async ({ known, resolved, preview }) => {
++      const resolve = getDiscordTargetResolverForTest();
++      if (!known) {
++        if (resolved) resolve.mockResolvedValueOnce({ channelId: resolved });
++        else resolve.mockRejectedValueOnce(new Error("private channel unavailable"));
++      }
++      mockFinalReply({ text: "answer for the sender" });
++      await runDraft({
++        ...createDirectMessageContextOverrides(),
++        channelInfo: buildDiscordChannelInfo(
++          known ? { id: "c1", type: ChannelType.DM } : { id: "c1" },
++        ),
++        replyToMode: "all",
++        discordConfig: { streaming: { mode: "partial" } },
++      });
++      expect(resolve).toHaveBeenCalledTimes(known ? 0 : 1);
++      if (!known) expect(resolve).toHaveBeenCalledWith("user:U1", expect.anything());
++      if (preview) {
++        expect(firstMockArg(createDiscordDraftStream, "private draft")).toMatchObject({
++          channelId: preview,
++        });
++      } else {
++        expect(createDiscordDraftStream).not.toHaveBeenCalled();
++      }
++      expect(firstMockArg(deliverDiscordReply, "private final")).toMatchObject({
++        target: "user:U1",
++        replyToId: preview === "c1" ? "1001" : undefined,
++      });
++      expect(getLastDispatchCtx()?.MessageSid).toBe("1001");
++      expect(getLastDispatchCtx()?.ReplyThreading?.currentMessageAtDestination).toBe(
++        preview === "c1" ? undefined : false,
++      );
++    },
++  );
++
+   it("sends a fresh final message for broadcast mentions like @everyone", async () => {
+     mockFinalReply({ text: "heads up @everyone" }, true);
+ 
+diff --git a/extensions/discord/src/monitor/message-handler.process.test-harness.ts b/extensions/discord/src/monitor/message-handler.process.test-harness.ts
+index 06d17f7c59f8368a7bc8662be4bcd80e0268df2f..7a803a159556a95ae4cb981eba96b65c09ab57e8 100644
+--- a/extensions/discord/src/monitor/message-handler.process.test-harness.ts
++++ b/extensions/discord/src/monitor/message-handler.process.test-harness.ts
+@@ -448,6 +448,10 @@ export function getLastRouteUpdate() {
+   return recordInboundSession.mock.calls.at(-1)?.[0]?.updateLastRoute;
+ }
+ 
++export function getDiscordTargetResolverForTest() {
++  return discordTargetMocks.resolveDiscordTargetChannelId;
++}
++
+ export function getLastDispatchCtx() {
+   return dispatchInboundMessage.mock.calls.at(-1)?.[0]?.ctx;
+ }
+diff --git a/extensions/discord/src/monitor/message-handler.process.ts b/extensions/discord/src/monitor/message-handler.process.ts
+index c76d538290427c891bd273e179cf624538172d38..f9a31f1c77fc561f9e2daa334d16bea2cb5e0246 100644
+--- a/extensions/discord/src/monitor/message-handler.process.ts
++++ b/extensions/discord/src/monitor/message-handler.process.ts
+@@ -34,6 +34,7 @@ import {
+   createDiscordMessageReplyRuntime,
+   formatDiscordReasoningQuote,
+   formatDiscordGroupThreadReply,
++  prepareDiscordReplyRoute,
+ } from "./message-handler.process-reply-runtime.js";
+ import { completeDiscordSessionConflict } from "./message-handler.retry.js";
+ import {
+@@ -143,18 +144,14 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+   if (!processContext) {
+     return;
+   }
+-  const { ctxPayload, persistedSessionKey, record, replyPlan } = processContext;
+-  let deliverTarget = ctxPayload.OriginatingTo ?? replyPlan.deliverTarget;
+-  const sourceReplyReference = replyPlan.replyReference;
++  const { ctxPayload, persistedSessionKey, record } = processContext;
+   let adoptedThreadId: string | undefined;
+   // Delivery is dispatch-scoped: the model may continue after the message tool
+   // returns, but that continuation cannot undo the visible thread reply.
+   let threadReplyDelivered = false;
+-  const replyReference = {
+-    peek: () => (adoptedThreadId ? undefined : sourceReplyReference.peek()),
+-    use: () => (adoptedThreadId ? undefined : sourceReplyReference.use()),
+-    markSent: () => sourceReplyReference.markSent(),
+-  };
++  const destination = await prepareDiscordReplyRoute(ctx, processContext, () => adoptedThreadId);
++  const { deliverChannelId, replyReference } = destination;
++  let { deliverTarget } = destination;
+   const {
+     replyPipeline,
+     onModelSelected,
+@@ -169,6 +166,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+   } = createDiscordMessageReplyRuntime({
+     ctx,
+     processContext,
++    deliverChannelId,
+     replyReference,
+     sourceRepliesAreToolOnly,
+     shouldDisableCoreTypingKeepalive,
+diff --git a/src/auto-reply/get-reply-options.types.ts b/src/auto-reply/get-reply-options.types.ts
+index 93064736da8b2a3b0f68cd0f897c4705f76b36a7..819fd401d4f50e7a0c145d8df8c5fa769416dc15 100644
+--- a/src/auto-reply/get-reply-options.types.ts
++++ b/src/auto-reply/get-reply-options.types.ts
+@@ -86,6 +86,8 @@ export type TypingPolicy = "auto" | "user_message" | "system_event" | "internal_
+ export type ReplyThreadingPolicy = {
+   /** Override implicit reply-to-current behavior for the current turn. */
+   implicitCurrentMessage?: "default" | "allow" | "deny";
++  /** False when the source message cannot be addressed at the reply destination. */
++  currentMessageAtDestination?: boolean;
+ };
+ 
+ /** Action sink available for model-proposed follow-up tasks during this turn. */
+diff --git a/src/auto-reply/reply/agent-runner-utils.test.ts b/src/auto-reply/reply/agent-runner-utils.test.ts
+index 1b1b05970f25a0f2c235cfe9a01167665d89343c..de75ff0a70ae5793413d9dd76be326608fbe3bc3 100644
+--- a/src/auto-reply/reply/agent-runner-utils.test.ts
++++ b/src/auto-reply/reply/agent-runner-utils.test.ts
+@@ -354,6 +354,23 @@ describe("agent-runner-utils", () => {
+     );
+   });
+ 
++  it("preserves the source identity while withholding a reply anchor outside its destination", async () => {
++    const sessionCtx = {
++      Provider: "discord",
++      OriginatingChannel: "discord" as const,
++      OriginatingTo: "user:101",
++      NativeChannelId: "202",
++      MessageSid: "303",
++      ReplyThreading: {
++        implicitCurrentMessage: "deny" as const,
++        currentMessageAtDestination: false,
++      },
++    };
++    const run = await buildExecution({ sessionCtx });
++    expect(run.currentMessageId).toBeUndefined();
++    expect(sessionCtx.MessageSid).toBe("303");
++  });
++
+   it("does not expose restart-sentinel synthetic ids as message-tool reply targets", () => {
+     hoisted.getChannelPluginMock.mockReturnValue({
+       threading: {
+diff --git a/src/auto-reply/reply/agent-runner-utils.ts b/src/auto-reply/reply/agent-runner-utils.ts
+index 298c1f68a111100c27093358e264bf1034366ad2..28aeb1e06b34b44864f622de0c1cfa1b453871c7 100644
+--- a/src/auto-reply/reply/agent-runner-utils.ts
++++ b/src/auto-reply/reply/agent-runner-utils.ts
+@@ -128,7 +128,8 @@ export function buildThreadingToolContext(params: {
+   // Keep that identity in sessionCtx for recovery, but never use it as a reply target.
+   const currentMessageId = isRestartSentinelContinuation
+     ? sessionCtx.ReplyToId
+-    : isInternalMessageChannel(sessionCtx.Provider ?? sessionCtx.Surface)
++    : sessionCtx.ReplyThreading?.currentMessageAtDestination === false ||
++        isInternalMessageChannel(sessionCtx.Provider ?? sessionCtx.Surface)
+       ? undefined
+       : (sessionCtx.MessageSidFull ?? sessionCtx.MessageSid);
+   const currentSourceTurnId = readChannelSourceTurnId(sessionCtx);

@@ -1,0 +1,498 @@
+diff --git a/config/test-lines-allocations/quiet-background-media-progress.txt b/config/test-lines-allocations/quiet-background-media-progress.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..52bd8e43afb01d0c9747f1fedf2fc94684ee4cc4
+--- /dev/null
++++ b/config/test-lines-allocations/quiet-background-media-progress.txt
+@@ -0,0 +1 @@
++120
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
+index 350feb37a1fec49debca1da65e637d7bc14953b6..d636ce242075e181cc57e836d48a84847523da46 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
+@@ -479,6 +479,31 @@ describe("Discord draft preview REST lifecycle", () => {
+     expect(requests).not.toContain("DELETE");
+   });
+ 
++  it.each([false, true])(
++    "retains only existing progress on a quiet return (visible=%s)",
++    async (visible) => {
++      const harness = createContinuationHarness();
++      if (visible) {
++        await harness.controller.pushItemEvent({
++          kind: "preamble",
++          phase: "end",
++          itemId: "render",
++          progressText: "The two silhouettes are aligned.",
++        });
++        await pushTool(harness.controller, "image_generate", "render");
++        await advancePreview(harness.controller);
++      }
++      const adopt = vi.fn(harness.adopt);
++      const existing = [...harness.visible.entries()];
++      expect(existing).toHaveLength(visible ? 1 : 0);
++      if (visible) expect(existing[0]?.[1]).toContain("The two silhouettes are aligned.");
++      await harness.controller.retainCurrentProgressDraft(adopt);
++      expect(adopt).toHaveBeenCalledTimes(visible ? 1 : 0);
++      expect([...harness.visible.entries()]).toEqual(existing);
++      expect(harness.requests.filter((method) => method === "POST")).toHaveLength(visible ? 1 : 0);
++    },
++  );
++
+   it("does not flush a progress final when delivery admission refuses custody", async () => {
+     const { controller, requests } = createContinuationHarness();
+     const adopt = vi.fn(() => true);
+diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.ts b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+index 0d49d8080d78d2e047d21b036d10fb3b6e3deb0f..df94a098e87641ec213fd3d8a8d4355f5e7fe25b 100644
+--- a/extensions/discord/src/monitor/message-handler.draft-preview.ts
++++ b/extensions/discord/src/monitor/message-handler.draft-preview.ts
+@@ -302,6 +302,20 @@ export function createDiscordDraftPreviewController(params: {
+       progressNarratorLifecycle = narratorLifecycle;
+     },
+     freezeProgress,
++    async retainCurrentProgressDraft(
++      adopt: NonNullable<ReplyDispatchRuntimeInfo["adoptProgressDraft"]>,
++    ): Promise<void> {
++      if (draftStream?.messageId()) {
++        await this.adoptProgressDraft(
++          {},
++          {
++            kind: "final",
++            adoptProgressDraft: adopt,
++            assertPlatformSendAuthorized: assertSourceCurrent,
++          },
++        );
++      }
++    },
+     async adoptProgressDraft(payload: ReplyPayload, info: ReplyDispatchRuntimeInfo) {
+       const stream = draftStream;
+       const adopt = info.adoptProgressDraft;
+@@ -328,7 +342,7 @@ export function createDiscordDraftPreviewController(params: {
+       if (authored && !authoredText) {
+         throw new Error("Requester checkpoint contains no visible text");
+       }
+-      // A generated placeholder may adopt an existing substantive card.
++      // Unauthored continuations may retain an existing substantive card.
+       if (
+         !authored &&
+         (!progressDraft.getText().trim() ||
+diff --git a/extensions/discord/src/monitor/message-handler.process.ts b/extensions/discord/src/monitor/message-handler.process.ts
+index 5d7f46c1ab98d366d814f9cbf8dcd87099bfa260..c76d538290427c891bd273e179cf624538172d38 100644
+--- a/extensions/discord/src/monitor/message-handler.process.ts
++++ b/extensions/discord/src/monitor/message-handler.process.ts
+@@ -356,9 +356,8 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+       }
+       return false;
+     },
+-    onApprovalEvent: async (payload) => {
+-      return await draftPreview.pushApprovalEvent(payload);
+-    },
++    onApprovalEvent: draftPreview.pushApprovalEvent,
++    onRetainProgressDraft: (adopt) => draftPreview.retainCurrentProgressDraft(adopt),
+     onCompactionStart: async () => {
+       if (!abortSignal?.aborted) {
+         await reactions.controller.setCompacting();
+diff --git a/extensions/telegram/src/bot-message-dispatch-reply.ts b/extensions/telegram/src/bot-message-dispatch-reply.ts
+index a109aa81e9a78ca3a91af3ff575e384632dcf5cc..cafce3a2d10311696982ea9b9a3101de4c5da086 100644
+--- a/extensions/telegram/src/bot-message-dispatch-reply.ts
++++ b/extensions/telegram/src/bot-message-dispatch-reply.ts
+@@ -206,7 +206,7 @@ async function settleTerminalNoVisibleDelivery(
+   return toTelegramReplyDeliveryResult(turn, false);
+ }
+ 
+-async function adoptProgressDraft(
++export async function adoptProgressDraft(
+   turn: Turn,
+   payload: ReplyPayload,
+   info: Parameters<NonNullable<Deliver>>[1],
+diff --git a/extensions/telegram/src/bot-message-dispatch-turn.ts b/extensions/telegram/src/bot-message-dispatch-turn.ts
+index dc17ba654ae889c5522fb81e76c732d3b71cb4e3..73d54f0446116d5c0c1c9816da90e2d9ca21cb40 100644
+--- a/extensions/telegram/src/bot-message-dispatch-turn.ts
++++ b/extensions/telegram/src/bot-message-dispatch-turn.ts
+@@ -37,6 +37,7 @@ import {
+   pushToolProgress,
+ } from "./bot-message-dispatch-progress.js";
+ import {
++  adoptProgressDraft,
+   deliverReply,
+   deliverPreparedReply,
+   handleReplyError,
+@@ -303,6 +304,12 @@ export async function runTelegramDispatchTurn(turn: Turn) {
+               turn.progressPreambleEnabled === true ? () => false : undefined,
+             reasoningPayloadsEnabled: turn.durableReasoningPayloadsEnabled,
+             onToolStart: (payload) => enqueueDraftEvent(turn, () => handleToolStart(turn, payload)),
++            onRetainProgressDraft: (adopt) =>
++              enqueueDraftEvent(turn, async () => {
++                if (typeof turn.answerLane.stream?.messageId() === "number") {
++                  await adoptProgressDraft(turn, {}, { kind: "final", adoptProgressDraft: adopt });
++                }
++              }),
+             onItemEvent: (payload) => handleItemEvent(turn, payload),
+             onPlanUpdate: (payload) =>
+               enqueueDraftEvent(turn, () => handlePlanUpdate(turn, payload)),
+diff --git a/extensions/telegram/src/bot-message-dispatch.progress-lifecycle.telegram-http.test.ts b/extensions/telegram/src/bot-message-dispatch.progress-lifecycle.telegram-http.test.ts
+index d2e04f4b6ef0daed541d509ce1b6ad18bacf182c..43c161b2109286b1f5aa18e8ae8d118b995b5038 100644
+--- a/extensions/telegram/src/bot-message-dispatch.progress-lifecycle.telegram-http.test.ts
++++ b/extensions/telegram/src/bot-message-dispatch.progress-lifecycle.telegram-http.test.ts
+@@ -108,6 +108,29 @@ describe("Telegram progress custody and delivery outcomes through HTTP", () => {
+     };
+   }
+ 
++  it.each([false, true])(
++    "retains existing Telegram progress through a quiet handoff (visible=%s)",
++    async (visible) => {
++      const adopt = vi.fn(() => true);
++      const result = "The silhouettes are ready.";
++      await dispatch(
++        async (options) => {
++          if (visible) {
++            await preamble(options, "render", "The two silhouettes are aligned.");
++            await startTool(options, "render");
++          }
++          const posted = callsFor("sendMessage").length;
++          assert(options?.onRetainProgressDraft);
++          await options.onRetainProgressDraft(adopt);
++          expect(callsFor("sendMessage")).toHaveLength(posted);
++          expect(adopt).toHaveBeenCalledTimes(visible ? 1 : 0);
++        },
++        { finalReply: { text: result } },
++      );
++      expect(texts().filter((text) => text === result)).toHaveLength(1);
++    },
++  );
++
+   it("reports an owner rejection silently without claiming a network failure", async () => {
+     await dispatch(async () => {}, {
+       mode: "off",
+diff --git a/src/agents/tools/media-generate-background.test.ts b/src/agents/tools/media-generate-background.test.ts
+index b54f75bcc90ec3d710f0d3f8a01153dbaa40863f..54855b4d62c51bae3e361884ad32acd5f651e6be 100644
+--- a/src/agents/tools/media-generate-background.test.ts
++++ b/src/agents/tools/media-generate-background.test.ts
+@@ -7,6 +7,7 @@ vi.mock("../media-generation-activity.js", async (importOriginal) => {
+ });
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
++import { buildWaitingStatusPayload } from "../../auto-reply/reply/waiting-status.js";
+ import {
+   clearRuntimeConfigSnapshot,
+   setRuntimeConfigSnapshot,
+@@ -109,6 +110,77 @@ function setDelivery(to: string, accountId: string) {
+   });
+ }
+ 
++it.each([
++  [false, false],
++  [true, false],
++  [false, true],
++  [true, true],
++] as const)(
++  "returns one detached image outcome (authored progress=%s, fail=%s)",
++  async (hasProgress, fail) => {
++    const sessionKey = "agent:main:discord:direct:123";
++    const progressText = "The two silhouettes are aligned.";
++    const terminal = fail ? "sample renderer unavailable" : "Rendered the two silhouettes.";
++    const onWake = announce;
++    onWake.mockResolvedValue({ delivered: true, path: "direct" });
++    let scheduled: (() => Promise<void>) | undefined;
++    const render = vi.fn(async () => {
++      if (fail) throw new Error(terminal);
++      return {
++        provider: "fixture",
++        model: "fixture",
++        count: 1,
++        wakeResult: terminal,
++        contentText: terminal,
++        details: {},
++        mediaUrls: ["/tmp/fixture-silhouettes.png"],
++      };
++    });
++    const accepted = await runMediaGenerationTask({
++      lifecycle: imageGenerationTaskLifecycle,
++      generationLabel: "image",
++      sessionKey,
++      requesterOrigin: { channel: "discord", to: "channel:1" },
++      prompt: "two silhouettes",
++      requestKey: "quiet-media-fixture",
++      scheduleBackgroundWork: (work) => {
++        scheduled = work;
++      },
++      onFailure: vi.fn(),
++      run: render,
++    });
++    expect(accepted.details).toMatchObject({ async: true, status: "started" });
++    if (!scheduled) throw new Error("Expected a detached worker");
++    expect(render).not.toHaveBeenCalled();
++    expect(onWake).not.toHaveBeenCalled();
++    const select = (alreadyVisible: boolean) =>
++      buildWaitingStatusPayload({
++        completion: { expectation: "required", outcome: "pending" },
++        continuationPending: true,
++        yieldAcknowledgment: hasProgress ? progressText : undefined,
++        hasVisibleMessageDelivery: alreadyVisible,
++      });
++    expect(select(false)?.text).toBe(hasProgress ? progressText : undefined);
++    expect(select(true)).toBeUndefined();
++    await scheduled();
++    expect(render).toHaveBeenCalledOnce();
++    expect(onWake).toHaveBeenCalledOnce();
++    expect(onWake.mock.calls[0]?.[0]).toMatchObject({
++      requesterSessionKey: sessionKey,
++      requesterSessionOrigin: { channel: "discord", to: "channel:1" },
++      expectsCompletionMessage: true,
++      internalEvents: [
++        {
++          source: "image_generation",
++          status: fail ? "error" : "ok",
++          result: expect.stringContaining(terminal),
++          ...(fail ? {} : { mediaUrls: ["/tmp/fixture-silhouettes.png"] }),
++        },
++      ],
++    });
++  },
++);
++
+ it.each([
+   [undefined, "webchat"],
+   [{ kind: "external_user" }, "webchat"],
+diff --git a/src/auto-reply/get-reply-options.types.ts b/src/auto-reply/get-reply-options.types.ts
+index bfb93cf197d2da0a4e666bfa302b8c2236831081..93064736da8b2a3b0f68cd0f897c4705f76b36a7 100644
+--- a/src/auto-reply/get-reply-options.types.ts
++++ b/src/auto-reply/get-reply-options.types.ts
+@@ -2,6 +2,7 @@ import type { FastMode } from "@openclaw/normalization-core/string-coerce";
+ import type { AgentRunTerminalOutcome } from "../agents/agent-run-terminal-outcome.js";
+ /** Public option types for reply generation callbacks, streaming, and delivery policy. */
+ import type { ExecutionIdentityAdmissionToken } from "../audit/execution-identity-admission.js";
++import type { ProgressContinuationCapability } from "../channels/progress-continuation.js";
+ import type { AgentPlanStep } from "../channels/streaming.js";
+ import type {
+   AsyncSessionSourceCheck,
+@@ -390,6 +391,8 @@ export type GetReplyOptions = {
+     detailMode?: "explain" | "raw";
+   }) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+   /** Called when a concrete work item starts, updates, or completes. */
++  /** Offer an already published progress draft to the continuation while its source turn is current. */
++  onRetainProgressDraft?: (adopt: ProgressContinuationCapability["adopt"]) => Promise<void>;
+   onItemEvent?: (payload: {
+     itemId?: string;
+     toolCallId?: string;
+diff --git a/src/auto-reply/reply/agent-runner-result-payloads.ts b/src/auto-reply/reply/agent-runner-result-payloads.ts
+index 1e07d3ae6f0979afc69784cc6593d4daac3e341e..affbda43c3fcfc0fb55b2a5358621a3200874081 100644
+--- a/src/auto-reply/reply/agent-runner-result-payloads.ts
++++ b/src/auto-reply/reply/agent-runner-result-payloads.ts
+@@ -254,7 +254,6 @@ export async function prepareReplyAgentPayloads(state: {
+           completion,
+           yielded: runResult.meta?.yielded === true,
+           continuationPending: implicitContinuation,
+-          mediaContinuation: implicitContinuation && !continuationOwner,
+           yieldAcknowledgment: runResult.meta?.yieldAcknowledgment,
+           // Child spawns do not suppress a model-authored acknowledgment.
+           hasVisibleMessageDelivery:
+@@ -397,7 +396,11 @@ export async function prepareReplyAgentPayloads(state: {
+   };
+   const quietContinuation = completion.outcome === "pending" && !waitingStatusPayload;
+   if (explicitSilence || quietContinuation) {
+-    await prepareWaitingStatusContinuation({ context, owner: continuationOwner });
++    await prepareWaitingStatusContinuation({
++      context,
++      owner: continuationOwner,
++      retainProgressDraft: quietContinuation ? opts?.onRetainProgressDraft : undefined,
++    });
+   }
+   const finishEmptyReply = async () => {
+     recordMissingReply();
+diff --git a/src/auto-reply/reply/agent-runner.runreplyagent.waiting-status.cases.ts b/src/auto-reply/reply/agent-runner.runreplyagent.waiting-status.cases.ts
+index e3370231acba1ff9b2622ca8ef5a4a1bf89a0e47..3c0ab54c4b2c2a31583a50863c03a007835b6160 100644
+--- a/src/auto-reply/reply/agent-runner.runreplyagent.waiting-status.cases.ts
++++ b/src/auto-reply/reply/agent-runner.runreplyagent.waiting-status.cases.ts
+@@ -206,21 +206,19 @@ export function registerWaitingStatusCases({
+           };
+         },
+       );
+-      const onPendingContinuation = vi.fn();
++      const draft = { push: vi.fn(), retire: vi.fn() };
++      const onRetainProgressDraft = vi.fn<
++        NonNullable<InternalGetReplyOptions["onRetainProgressDraft"]>
++      >(async (adopt) => {
++        expect(adopt(draft)).toBe(true);
++      });
+       const { run } = createMinimalRun({
+-        opts: { onPendingContinuation },
++        opts: { onRetainProgressDraft },
+         runtimePolicySessionKey,
+       });
+-
+-      const result = await run();
+-      expect(result).toMatchObject({
+-        text: "I’m continuing this work and will send the result when it is ready.",
+-      });
+-      // Delivering the status must not require a child that never owns the reply.
+-      await onPendingContinuation.mock.calls[0]?.[0]?.settle(true);
+-      assert(result && !Array.isArray(result) && handle);
+-      const draft = { push: vi.fn(), retire: vi.fn() };
+-      expect(getReplyPayloadMetadata(result)?.progressContinuation?.adopt(draft)).toBe(true);
++      expect(await run()).toBeUndefined();
++      expect(onRetainProgressDraft).toHaveBeenCalledOnce();
++      assert(handle);
+       const item = { itemId: handle.runId, kind: "subagent", title: "Image generation" };
+       expect(draft.push.mock.calls).toEqual([[{ ...item, phase: "update", status: "running" }]]);
+       const lifecycle = createMediaGenerationTaskLifecycle("image");
+diff --git a/src/auto-reply/reply/dispatch-from-config.execute.ts b/src/auto-reply/reply/dispatch-from-config.execute.ts
+index ea1ca4867b6de65eca3861f0dc0b35cf9ff9df2e..e419ceac88532373fb48d919ed8aa37b22e7a54e 100644
+--- a/src/auto-reply/reply/dispatch-from-config.execute.ts
++++ b/src/auto-reply/reply/dispatch-from-config.execute.ts
+@@ -285,6 +285,10 @@ export async function executeDispatch(state: PrepareDispatchExecutionReadyState)
+                   await flushPendingCommentaryProgress();
+                 },
+               }),
++              onRetainProgressDraft: wrapProgressCallback(
++                params.replyOptions?.onRetainProgressDraft,
++                { forwardWhenSourceDeliverySuppressed: true },
++              ),
+               onItemEvent: state.onItemEvent,
+               commentaryProgressEnabled:
+                 state.deliverStandaloneCommentaryProgress ||
+diff --git a/src/auto-reply/reply/followup-delivery.ts b/src/auto-reply/reply/followup-delivery.ts
+index 3c98e6d8bf6d8ecec98a30276b0c17cd83d0dbcd..ac7fa1426af052550ca6b6f120ac2d2c4a50df8d 100644
+--- a/src/auto-reply/reply/followup-delivery.ts
++++ b/src/auto-reply/reply/followup-delivery.ts
+@@ -1,5 +1,4 @@
+ import { hasOutboundReplyContent } from "openclaw/plugin-sdk/reply-payload";
+-import { hasCompletionMessageSessionSpawn } from "../../agents/accepted-session-spawn.js";
+ import { resolveSessionAgentId } from "../../agents/agent-scope.js";
+ import {
+   hasCommittedSourceReplyDeliveryEvidence,
+@@ -342,9 +341,6 @@ export async function resolveFollowupDeliveryDecision(params: {
+   const waitingStatusParams = {
+     completion,
+     continuationPending: result.meta?.continuationPending === true,
+-    mediaContinuation:
+-      result.meta?.continuationPending === true &&
+-      !hasCompletionMessageSessionSpawn(result.acceptedSessionSpawns),
+     yielded: result.meta?.yielded === true,
+     yieldAcknowledgment: result.meta?.yieldAcknowledgment,
+     // Child spawns are side effects, not user-visible messages. They must not
+diff --git a/src/auto-reply/reply/waiting-status.ts b/src/auto-reply/reply/waiting-status.ts
+index 02c58369ae6e1d4da36a7cb3e957193eb21c387e..67965fac194b5f87a7da06158e9e24fde7aafeb4 100644
+--- a/src/auto-reply/reply/waiting-status.ts
++++ b/src/auto-reply/reply/waiting-status.ts
+@@ -5,6 +5,7 @@ import {
+   assertSubagentRegistryWriteSourceCurrent,
+   SubagentRegistryWriteError,
+ } from "../../agents/subagents/registry/subagent-registry-persistence.js";
++import { hasPendingSessionToolHandoff } from "../../agents/tools/session-tool-handoff.js";
+ import type { ProgressContinuationCapability } from "../../channels/progress-continuation.js";
+ import type { ReplyOperation } from "../../sessions/session-controller.contracts.js";
+ import { isCurrentSessionControllerOperation } from "../../sessions/session-controller.identity.js";
+@@ -18,16 +19,11 @@ import { resolveReplyOperationAbortReason } from "./reply-operation-abort.js";
+ export function buildWaitingStatusPayload(params: {
+   completion: ReplyCompletion;
+   continuationPending?: boolean;
+-  mediaContinuation?: boolean;
+   yieldAcknowledgment?: string;
+   yielded?: boolean;
+   hasVisibleMessageDelivery: boolean;
+ }): ReplyPayload | undefined {
+-  const text =
+-    params.yieldAcknowledgment?.trim() ||
+-    (params.mediaContinuation
+-      ? "I’m continuing this work and will send the result when it is ready."
+-      : undefined);
++  const text = params.yieldAcknowledgment?.trim();
+   if (
+     !isRequiredReplyExpectation(params.completion.expectation) ||
+     params.completion.outcome !== "pending" ||
+@@ -42,7 +38,7 @@ export function buildWaitingStatusPayload(params: {
+     {
+       deliverDespiteSourceReplySuppression: true,
+       continuationStatus: true,
+-      ...(params.yieldAcknowledgment?.trim() ? { continuationStatusAuthored: true } : {}),
++      continuationStatusAuthored: true,
+     },
+   );
+ }
+@@ -51,13 +47,12 @@ export function buildWaitingStatusPayload(params: {
+  * Ordinary and queued waiting replies offer their progress draft to the work
+  * that owes the result: the yielding turn's children, or its in-flight media runs.
+  */
+-async function attachWaitingStatusProgressContinuation(params: {
+-  payload: ReplyPayload;
++async function createWaitingStatusProgressContinuation(params: {
+   acceptedSessionSpawns?: readonly AcceptedSessionSpawn[];
+   /** Set only for a media continuation, which has no completion child. */
+   mediaRequester?: { sessionKey: string; agentId?: string };
+   operation: ReplyOperation;
+-}): Promise<void> {
++}): Promise<ProgressContinuationCapability | undefined> {
+   const { acceptedSessionSpawns, mediaRequester, operation } = params;
+   let adoptDraft: ProgressContinuationCapability["adopt"];
+   if (mediaRequester) {
+@@ -72,15 +67,13 @@ async function attachWaitingStatusProgressContinuation(params: {
+     return;
+   }
+   let open = true;
+-  setReplyPayloadMetadata(params.payload, {
+-    progressContinuation: {
+-      adopt: (draft) =>
+-        open && resolveReplyOperationAbortReason(operation) === undefined && adoptDraft(draft),
+-      close: () => {
+-        open = false;
+-      },
++  return {
++    adopt: (draft) =>
++      open && resolveReplyOperationAbortReason(operation) === undefined && adoptDraft(draft),
++    close: () => {
++      open = false;
+     },
+-  });
++  };
+ }
+ 
+ export async function prepareWaitingStatusContinuation(params: {
+@@ -95,13 +88,14 @@ export async function prepareWaitingStatusContinuation(params: {
+     | "sessionKey"
+   >;
+   payload?: ReplyPayload;
++  retainProgressDraft?: NonNullable<FinalizeReplyAgentRunInput["opts"]>["onRetainProgressDraft"];
+   owner?: {
+     stateContext: OpenClawStateWorkerContext;
+     operationKey: string;
+     operationSessionId: string;
+   };
+ }): Promise<void> {
+-  const { context, payload, owner } = params;
++  const { context, payload, owner, retainProgressDraft } = params;
+   const {
+     execution,
+     followupRun,
+@@ -114,18 +108,28 @@ export async function prepareWaitingStatusContinuation(params: {
+   const acceptedSessionSpawns = execution.result.acceptedSessionSpawns;
+   // Media admission owns runs under the tools' runtime policy key, not a shared main key.
+   const mediaSessionKey =
+-    execution.result.meta?.continuationPending === true && !owner
++    execution.result.meta?.continuationPending === true &&
++    !owner &&
++    !hasPendingSessionToolHandoff(replyOperation)
+       ? (runtimePolicySessionKey ?? sessionKey ?? followupRun.run.sessionKey)
+       : undefined;
+-  if (payload) {
+-    await attachWaitingStatusProgressContinuation({
+-      payload,
++  if (payload || (mediaSessionKey && retainProgressDraft)) {
++    const capability = await createWaitingStatusProgressContinuation({
+       acceptedSessionSpawns,
+       mediaRequester: mediaSessionKey
+         ? { sessionKey: mediaSessionKey, agentId: followupRun.run.agentId }
+         : undefined,
+       operation: replyOperation,
+     });
++    if (capability && payload) {
++      setReplyPayloadMetadata(payload, { progressContinuation: capability });
++    } else if (capability) {
++      try {
++        await retainProgressDraft?.(capability.adopt);
++      } finally {
++        capability.close();
++      }
++    }
+   }
+   if (!owner) {
+     return;

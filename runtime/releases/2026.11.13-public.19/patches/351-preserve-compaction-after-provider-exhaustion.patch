@@ -1,0 +1,1069 @@
+diff --git a/src/agents/compaction-recovery-lifecycle-error.ts b/src/agents/compaction-recovery-lifecycle-error.ts
+index 8bb2c4e018387bf48aecaa289af7ba849e5e6153..a830fb121811560d518c52448cfdecfa603b5ae2 100644
+--- a/src/agents/compaction-recovery-lifecycle-error.ts
++++ b/src/agents/compaction-recovery-lifecycle-error.ts
+@@ -11,7 +11,8 @@ export function resolveCompactionRecoveryLifecycleError(
+   lifecycleError: string | undefined,
+ ): string | undefined {
+   if (
+-    result.meta.error?.kind !== "compaction_failure" ||
++    (result.meta.error?.kind !== "compaction_failure" &&
++      result.meta.error?.kind !== "compaction_usage_limit") ||
+     !lifecycleError ||
+     !isContextOverflowErrorFromTables(lifecycleError)
+   ) {
+diff --git a/src/agents/compaction.summarize-fallback.test.ts b/src/agents/compaction.summarize-fallback.test.ts
+index 720cbcde4241f3bc32849ff5962d20079eca3c29..f75ac69c38c31e49eea1d557cf2bda75670ef8c6 100644
+--- a/src/agents/compaction.summarize-fallback.test.ts
++++ b/src/agents/compaction.summarize-fallback.test.ts
+@@ -1,8 +1,12 @@
+ import type { ExtensionContext } from "openclaw/plugin-sdk/agent-sessions";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+-import { CompactionError } from "../../packages/agent-core/src/harness/types.js";
++import {
++  CompactionError,
++  SummaryProviderError,
++} from "../../packages/agent-core/src/harness/types.js";
+ import { makeUserMessage } from "../../test/helpers/user-message.js";
+ import { summarizeCompactionHistory } from "./compaction.js";
++import { makeAssistantMessageFixture } from "./test-helpers/assistant-message-fixtures.js";
+ 
+ const agentSessionMocks = vi.hoisted(() => ({
+   generateSummary: vi.fn(),
+@@ -96,6 +100,16 @@ describe("compaction summarization fallback", () => {
+     );
+   });
+ 
++  it("stops after the first provider-declared usage limit", async () => {
++    const response = makeAssistantMessageFixture({
++      errorMessage: "Codex error: The usage limit has been reached",
++    });
++    agentSessionMocks.generateSummary.mockRejectedValue(
++      new SummaryProviderError("summary provider declined", response),
++    );
++    await finish(expect(summarizeHello()).rejects.toThrow("summary provider declined"), 1);
++  });
++
+   it("does not replay a deterministic provider rejection", async () => {
+     agentSessionMocks.generateSummary.mockRejectedValue(
+       new Error(
+diff --git a/src/agents/compaction.ts b/src/agents/compaction.ts
+index 0b814de06eac824792159050b26060df205f5b76..8a53bf11061e8be43cecbbbb9116d0a6582b11b4 100644
+--- a/src/agents/compaction.ts
++++ b/src/agents/compaction.ts
+@@ -149,9 +149,10 @@ async function summarizeCompactionSource(
+       // Caller aborts and transport timeouts are terminal; provider-side
+       // AbortErrors without caller cancellation remain retryable.
+       shouldRetry: (err) => {
+-        const { status, reason } = describeCompactionFailure(err);
++        const { status, reason, summaryUsageLimit } = describeCompactionFailure(err);
+         return (
+           !params.signal.aborted &&
++          !summaryUsageLimit &&
+           reason !== "format" &&
+           (status === undefined || isRetryableProviderHttpStatus(status)) &&
+           !isCompactionSummaryRefusal(err) &&
+diff --git a/src/agents/embedded-agent-runner/compact-reasons.ts b/src/agents/embedded-agent-runner/compact-reasons.ts
+index 60dd14f98b1e5b15ad88b717649cf93d6eb337d3..9b9dd4f4d08992232cf11969c9ac0fb059bcb7e3 100644
+--- a/src/agents/embedded-agent-runner/compact-reasons.ts
++++ b/src/agents/embedded-agent-runner/compact-reasons.ts
+@@ -8,8 +8,11 @@ import {
+   classifyAssistantFailoverReason,
+ } from "../embedded-agent-helpers/assistant-message-failures.js";
+ import { describeFailoverError, hasModelFallbackStop } from "../failover-error.js";
+-import { extractFailoverHttpStatus } from "../failover/retry-evidence.js";
+-import type { EmbeddedAgentCompactResult } from "./types.js";
++import {
++  extractFailoverHttpStatus,
++  hasLongWindowRateLimitEvidence,
++} from "../failover/retry-evidence.js";
++import type { CompactionSummaryUsageLimit, EmbeddedAgentCompactResult } from "./types.js";
+ 
+ const COMPACTION_PROVIDER_4XX = new Set([400, 401, 403, 429]);
+ const COMPACTION_PROVIDER_5XX = new Set([500, 502, 503, 504]);
+@@ -80,7 +83,7 @@ function findSummaryProviderError(error: unknown) {
+ /** Classify the retained provider response, not the compaction wrappers' display text. */
+ export function describeCompactionFailure(
+   error: unknown,
+-): ReturnType<typeof describeFailoverError> {
++): ReturnType<typeof describeFailoverError> & { summaryUsageLimit?: CompactionSummaryUsageLimit } {
+   const providerFailure = findSummaryProviderError(error);
+   const reason = classifyAssistantFailoverReason(providerFailure?.response);
+   if (providerFailure && reason) {
+@@ -93,6 +96,13 @@ export function describeCompactionFailure(
+       code: signal.code,
+       provider: signal.provider,
+       model: providerFailure.response.model,
++      ...(reason === "rate_limit" && hasLongWindowRateLimitEvidence(signal.message)
++        ? {
++            summaryUsageLimit: Number.isFinite(signal.retryAfterMs)
++              ? { retryAfterMs: signal.retryAfterMs }
++              : {},
++          }
++        : {}),
+     };
+   }
+   return describeFailoverError(error);
+diff --git a/src/agents/embedded-agent-runner/compact.summary-fallback.test.ts b/src/agents/embedded-agent-runner/compact.summary-fallback.test.ts
+index b77c868e2e2a17bb43a814d15be965f09d4e4cfb..8e1363fe40625441d6b22ff8641ffe929f5001dc 100644
+--- a/src/agents/embedded-agent-runner/compact.summary-fallback.test.ts
++++ b/src/agents/embedded-agent-runner/compact.summary-fallback.test.ts
+@@ -30,10 +30,13 @@ type SummaryMode =
+   | "provider-timeout"
+   | "bare-408"
+   | "server-error"
++  | "usage-limit"
+   | "auth-error"
+   | "error"
+   | "refusal"
+   | "refusal-primary"
++  | "refusal-then-limit"
++  | "limit-then-refusal"
+   | "ok";
+ type SessionTarget = { agentId: string; sessionId: string; sessionKey: string; storePath: string };
+ type Fixture = { state: OpenClawTestState; config: OpenClawConfig; target: SessionTarget };
+@@ -54,7 +57,32 @@ beforeAll(async () => {
+       summaryRequests.push(body);
+       summaryArrived.resolve();
+       const fallbackRoute = body.includes('"model":"fallback-model"');
+-      if (summaryMode === "refusal" || summaryMode === "refusal-primary") {
++      if (summaryMode === "limit-then-refusal" && !fallbackRoute) {
++        res.writeHead(429, { "content-type": "application/json" });
++        res.end(
++          JSON.stringify({
++            type: "error",
++            error: { type: "rate_limit_error", message: "The usage limit has been reached" },
++          }),
++        );
++        return;
++      }
++      if (
++        summaryMode === "limit-then-refusal" ||
++        summaryMode === "refusal" ||
++        summaryMode === "refusal-primary" ||
++        summaryMode === "refusal-then-limit"
++      ) {
++        if (summaryMode === "refusal-then-limit" && fallbackRoute) {
++          res.writeHead(429, { "content-type": "application/json" });
++          res.end(
++            JSON.stringify({
++              type: "error",
++              error: { type: "rate_limit_error", message: "The usage limit has been reached" },
++            }),
++          );
++          return;
++        }
+         const answer = summaryMode === "refusal-primary" && fallbackRoute;
+         const text = "## Goal\nFallback route summary.";
+         res.writeHead(200, { "content-type": "text/event-stream" });
+@@ -100,6 +128,7 @@ beforeAll(async () => {
+       }
+       const errors = {
+         "auth-error": [401, "summary model authentication failed"],
++        "usage-limit": [429, "The usage limit has been reached"],
+         "provider-timeout": [408, "upstream request timed out"],
+         "server-error": [500, "Internal Server Error"],
+         error: [400, "summary model rejected the request"],
+@@ -180,6 +209,7 @@ function appendToolTurns(fixture: Fixture, first: number, count: number): string
+ async function createFixture(
+   options: {
+     modelFallback?: boolean;
++    independentProvider?: "first" | "last";
+     safeguard?: boolean;
+     refusal?: boolean;
+     fallbackRuntime?: string;
+@@ -205,7 +235,16 @@ async function createFixture(
+         workspace: state.workspaceDir,
+         model: {
+           primary: "fixture/model",
+-          ...(options.modelFallback ? { fallbacks: ["fixture/fallback-model"] } : {}),
++          ...(options.independentProvider
++            ? {
++                fallbacks:
++                  options.independentProvider === "first"
++                    ? ["other-fixture/fallback-model", "fixture/same-owner-model"]
++                    : ["fixture/same-owner-model", "other-fixture/fallback-model"],
++              }
++            : options.modelFallback
++              ? { fallbacks: ["fixture/fallback-model"] }
++              : {}),
+         },
+         compaction: {
+           timeoutSeconds: 60,
+@@ -216,12 +255,25 @@ async function createFixture(
+     },
+     models: {
+       providers: {
++        ...(options.independentProvider
++          ? {
++              "other-fixture": {
++                api: options.refusal
++                  ? ("anthropic-messages" as const)
++                  : ("openai-completions" as const),
++                apiKey: "synthetic-other-fixture",
++                baseUrl: baseUrl + "/second-provider",
++                models: [model("fallback-model")],
++              },
++            }
++          : {}),
+         fixture: {
+           api: options.refusal ? "anthropic-messages" : "openai-completions",
+           apiKey: "synthetic-fixture",
+           baseUrl,
+           models: [
+             model("model"),
++            ...(options.independentProvider ? [model("same-owner-model")] : []),
+             {
+               ...model("fallback-model"),
+               ...(options.fallbackRuntime ? { agentRuntime: { id: options.fallbackRuntime } } : {}),
+@@ -385,6 +437,43 @@ it.each([false, true])(
+   },
+ );
+ 
++it("commits the local refusal floor when the configured alternate reaches its usage limit", async () => {
++  const fixture = await createFixture({ safeguard: true, refusal: true, modelFallback: true });
++  summaryMode = "refusal-then-limit";
++  const result = await compactSession(fixture, undefined, "manual", true);
++  expect(result).toMatchObject({ ok: true, compacted: true });
++  expect(requestedModels()).toContain("fallback-model");
++  expect(requestedModels().lastIndexOf("model")).toBe(0);
++  expectFallbackSummary(fixture);
++});
++
++it("uses the local refusal floor when the only later route shares an exhausted allowance", async () => {
++  const fixture = await createFixture({
++    safeguard: true,
++    refusal: true,
++    independentProvider: "first",
++  });
++  summaryMode = "limit-then-refusal";
++  const result = await compactSession(fixture, undefined, "manual", true);
++  expect(result).toMatchObject({ ok: true, compacted: true });
++  expect(requestedModels()).toContain("fallback-model");
++  expect(requestedModels()).not.toContain("same-owner-model");
++  expectFallbackSummary(fixture);
++});
++
++it("uses a configured independent summary provider after a hard allowance limit", async () => {
++  const fixture = await createFixture({ safeguard: true, independentProvider: "last" });
++  summaryMode = "usage-limit";
++  const result = await compactSession(fixture);
++  expect(result).toMatchObject({ ok: true, compacted: true });
++  const routes = requestedModels();
++  expect(routes).toContain("model");
++  expect(routes).not.toContain("same-owner-model");
++  expect(routes).toContain("fallback-model");
++  expect(routes.slice(routes.indexOf("fallback-model"))).not.toContain("model");
++  expect(getCompactions(fixture)).toHaveLength(1);
++});
++
+ it("commits a deterministic reduction after a bodyless 408 summary timeout", async () => {
+   const fixture = await createFixture();
+   const { seeded } = fixture;
+diff --git a/src/agents/embedded-agent-runner/compact.ts b/src/agents/embedded-agent-runner/compact.ts
+index 6ae859f97ad7d393818d9255e254fdd2701d279b..071b72db613b41e8ce057af0cc92ae6bf81cf184 100644
+--- a/src/agents/embedded-agent-runner/compact.ts
++++ b/src/agents/embedded-agent-runner/compact.ts
+@@ -573,6 +573,7 @@ export async function compactEmbeddedAgentSessionDirect(
+             resolvedPrimaryCandidate && !sameRoute(candidate, resolvedPrimaryCandidate),
+         );
+         let refusedRoute: Route | undefined;
++        const usageLimitedProviders = new Set<string>();
+         const runCandidate = async (
+           { provider, model }: Route,
+           summaryRefusal: CompactionSummaryRefusalMode | undefined,
+@@ -621,7 +622,34 @@ export async function compactEmbeddedAgentSessionDirect(
+               pluginRegistry: preparedModelRuntime.pluginRegistry!,
+             });
+           },
++          excludeProvidersAfterResult: ({ result, provider }) => {
++            if (!result.failure?.summaryUsageLimit) {
++              return [];
++            }
++            const failedOwner = resolveAuthProvider(provider);
++            for (const candidate of candidates) {
++              const owner = resolveAuthProvider(candidate.provider);
++              if (
++                owner === failedOwner ||
++                (primaryAuthProviders.has(owner) && primaryAuthProviders.has(failedOwner))
++              ) {
++                usageLimitedProviders.add(candidate.provider);
++              }
++            }
++            return [...usageLimitedProviders];
++          },
++          mergeExhaustedResult: ({ latestResult }) => latestResult,
+           classifyResult: ({ result, provider, model }) => {
++            if (result.failure?.summaryUsageLimit) {
++              if (params.authProfileIdSource === "user") {
++                return null;
++              }
++              return {
++                reason: "rate_limit",
++                message: "The summary provider reached its usage limit.",
++                preserveResultOnExhaustion: true,
++              };
++            }
+             if (result.failure?.summaryRefused) {
+               // Not a route failure: no cooldown, and the retry below owns the next route.
+               refusedRoute = { provider, model };
+@@ -648,7 +676,10 @@ export async function compactEmbeddedAgentSessionDirect(
+         const refusedIndex = candidates.findIndex((candidate) => sameRoute(candidate, refused));
+         const next = candidates
+           .slice(refusedIndex + 1)
+-          .find((candidate) => !sameRoute(candidate, refused));
++          .find(
++            (candidate) =>
++              !usageLimitedProviders.has(candidate.provider) && !sameRoute(candidate, refused),
++          );
+         if (next) {
+           log.warn(
+             `[compaction] summary refused by ${refused.provider}/${refused.model}; ` +
+@@ -689,6 +720,9 @@ export async function compactEmbeddedAgentSessionDirect(
+               status: failure.status,
+               code: failure.code,
+               rawError: failure.rawError ?? failure.message,
++              ...(failure.summaryUsageLimit
++                ? { summaryUsageLimit: failure.summaryUsageLimit }
++                : {}),
+             }
+           : undefined,
+       );
+diff --git a/src/agents/embedded-agent-runner/direct-compaction-preparation.ts b/src/agents/embedded-agent-runner/direct-compaction-preparation.ts
+index 8f56e56b9f8ae3d6754f62baf41766eb68234b09..d4b51b3fbe264b4a964fb8e86cf86ba03b0a0648 100644
+--- a/src/agents/embedded-agent-runner/direct-compaction-preparation.ts
++++ b/src/agents/embedded-agent-runner/direct-compaction-preparation.ts
+@@ -183,6 +183,7 @@ export async function prepareDirectCompactionAttempt(
+             status: failure.status,
+             code: failure.code,
+             rawError: failure.rawError ?? failure.message,
++            ...(failure.summaryUsageLimit ? { summaryUsageLimit: failure.summaryUsageLimit } : {}),
+             ...(isCompactionSummaryRefusal(err) ? { summaryRefused: true as const } : {}),
+           }
+         : undefined,
+diff --git a/src/agents/embedded-agent-runner/result-fallback-classifier.ts b/src/agents/embedded-agent-runner/result-fallback-classifier.ts
+index 83aff1d1290e7023f64ad80a5598cee7309e50f6..3d84516dd9d998d9b35a4c0c737cb62ffb651fe7 100644
+--- a/src/agents/embedded-agent-runner/result-fallback-classifier.ts
++++ b/src/agents/embedded-agent-runner/result-fallback-classifier.ts
+@@ -161,6 +161,9 @@ export function classifyEmbeddedAgentRunResultForModelFallback(params: {
+     return null;
+   }
+   const terminalError = params.result.meta.error;
++  if (terminalError?.kind === "compaction_usage_limit") {
++    return null;
++  }
+   if (
+     (terminalError?.kind === "context_overflow" || terminalError?.kind === "compaction_failure") &&
+     !isProviderRequestSizeCeilingError(terminalError.message)
+diff --git a/src/agents/embedded-agent-runner/result.types.ts b/src/agents/embedded-agent-runner/result.types.ts
+index 0d6bd09294ea253f311f7c3ab9e8385c58783282..18e688b39695f716ecf6d27efd7c45da8eb00ded 100644
+--- a/src/agents/embedded-agent-runner/result.types.ts
++++ b/src/agents/embedded-agent-runner/result.types.ts
+@@ -188,6 +188,7 @@ export type EmbeddedAgentRunMeta = {
+     kind:
+       | "context_overflow"
+       | "compaction_failure"
++      | "compaction_usage_limit"
+       | "compaction_replay_refresh_required"
+       | "role_ordering"
+       | "image_size"
+diff --git a/src/agents/embedded-agent-runner/run/blocked-run-result.ts b/src/agents/embedded-agent-runner/run/blocked-run-result.ts
+index 9a2694e212eba32c2b51f363a262ce2c34ecde3e..ff8940ff931ddd35e418fdd9371c75a64ebc28a3 100644
+--- a/src/agents/embedded-agent-runner/run/blocked-run-result.ts
++++ b/src/agents/embedded-agent-runner/run/blocked-run-result.ts
+@@ -1,3 +1,4 @@
++import { setReplyPayloadMetadata } from "../../../auto-reply/reply-payload.js";
+ import { sanitizeAgentRunTerminalReply } from "../../agent-run-terminal-reply.js";
+ import { withAgentTerminalPayloadSnapshot } from "../../agent-terminal-snapshot.js";
+ import type { EmbeddedAgentMeta, EmbeddedAgentRunResult } from "../types.js";
+@@ -19,10 +20,15 @@ export function buildEmbeddedRunBlockedResult(input: {
+     !input.replayInvalid
+       ? input.attempt.agentTerminal
+       : undefined;
++  const payload = withAgentTerminalPayloadSnapshot(
++    { text: input.text, isError: true },
++    agentTerminal,
++  );
++  if (input.errorKind === "compaction_usage_limit") {
++    setReplyPayloadMetadata(payload, { hostNotice: true });
++  }
+   return {
+-    payloads: [
+-      withAgentTerminalPayloadSnapshot({ text: input.text, isError: true }, agentTerminal),
+-    ],
++    payloads: [payload],
+     meta: {
+       durationMs: input.durationMs,
+       agentMeta: input.agentMeta,
+diff --git a/src/agents/embedded-agent-runner/run/compaction-runtime.ts b/src/agents/embedded-agent-runner/run/compaction-runtime.ts
+index 06671603637d831f631c95f49644b2c68fbe5932..d82c89921fb6b8d1eb2cca4152f0ff900e5ce51b 100644
+--- a/src/agents/embedded-agent-runner/run/compaction-runtime.ts
++++ b/src/agents/embedded-agent-runner/run/compaction-runtime.ts
+@@ -353,7 +353,10 @@ async function executeRecoveryCompaction(
+   if (result.compacted && observedCompactions === 0) {
+     declarePromptHistoryRewrite({ ...promptCacheIdentity, reason: "compaction" });
+   }
+-  return { result, runtimeContext, runtimeSettings, previousSessionId };
++  // Only the invocation recorder can attest why its uncommitted native summary failed.
++  const summaryUsageLimit =
++    !result.ok && !result.compacted ? failure?.summaryUsageLimit : undefined;
++  return { result, runtimeContext, runtimeSettings, previousSessionId, summaryUsageLimit };
+ }
+ 
+ export function createEmbeddedRunCompactionRuntime(input: {
+diff --git a/src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts b/src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcb89331782b59181964f8fad4e5228d8d625d64
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts
+@@ -0,0 +1,247 @@
++import { describe, expect, it, vi } from "vitest";
++import {
++  CompactionError,
++  SummaryProviderError,
++} from "../../../../packages/agent-core/src/harness/types.js";
++import { getReplyPayloadMetadata } from "../../../auto-reply/reply-payload.js";
++import { normalizeReplyPayloadOutcome } from "../../../auto-reply/reply/normalize-reply.js";
++import { composeSessionSourceAssertion } from "../../../config/sessions/session-source-authority.js";
++import type { ContextEngine } from "../../../context-engine/types.js";
++import type { ToolResultMessage } from "../../../llm/types.js";
++import { resolveCompactionRecoveryLifecycleError } from "../../compaction-recovery-lifecycle-error.js";
++import { runWithModelFallback } from "../../model-fallback-runner.js";
++import { SessionManager } from "../../sessions/session-manager.js";
++import { makeAgentAssistantMessage } from "../../test-helpers/agent-message-fixtures.js";
++import { makeAssistantMessageFixture } from "../../test-helpers/assistant-message-fixtures.js";
++import { describeCompactionFailure } from "../compact-reasons.js";
++import { classifyEmbeddedAgentRunResultForModelFallback } from "../result-fallback-classifier.js";
++import { makeAttemptResult, makeOverflowError } from "../run.overflow-compaction.fixture.js";
++import { createRecoveryDefaults, createRecoveryOwner } from "../run.recovery.test-support.js";
++import { buildEmbeddedRunBlockedResult } from "./blocked-run-result.js";
++import { readCompactionAccountingRecorder } from "./compaction-accounting-bridge.js";
++import { recoverEmbeddedRunOverflow } from "./overflow-context-recovery.js";
++import { PREEMPTIVE_OVERFLOW_ERROR_TEXT } from "./preemptive-compaction.js";
++
++type RecoveryInput = Parameters<typeof recoverEmbeddedRunOverflow>[0];
++const limit = "Codex error: The usage limit has been reached";
++
++function summaryFailure(raw: string, retryAfterMs?: number) {
++  const response = makeAssistantMessageFixture({ errorMessage: raw, retryAfterMs });
++  return describeCompactionFailure(
++    new CompactionError(
++      "summarization_failed",
++      "Summarization failed",
++      new SummaryProviderError("Provider error", response),
++    ),
++  );
++}
++
++function recoveryFixture(
++  options: {
++    authSource?: "auto" | "user";
++    raw?: string;
++    retryAfterMs?: number;
++    opaque?: boolean;
++    committed?: boolean;
++    priorEffects?: boolean;
++  } = {},
++) {
++  const failure = summaryFailure(options.raw ?? limit, options.retryAfterMs);
++  const compact = vi.fn<ContextEngine["compact"]>(async ({ runtimeContext }) => {
++    const recorder = readCompactionAccountingRecorder(runtimeContext);
++    expect(recorder).toBeDefined();
++    if (!options.opaque) {
++      recorder?.recordFailure?.(failure);
++    }
++    if (options.committed) {
++      recorder?.recordCompaction?.({
++        compactionKind: "context-engine",
++        tokensBefore: 400,
++        tokensAfter: 200,
++      });
++    }
++    // An opaque plugin can return arbitrary fields; only the native recorder attests a quota.
++    return { ok: false, compacted: false, reason: "Compaction safeguard declined", failure };
++  });
++  const promptError = makeOverflowError(PREEMPTIVE_OVERFLOW_ERROR_TEXT);
++  const defaults = createRecoveryDefaults(compact, () => input);
++  const input: RecoveryInput = {
++    ...defaults,
++    modelSelection: {
++      ...defaults.modelSelection,
++      authProfileId: "fixture:primary",
++      authProfileIdSource: options.authSource ?? "auto",
++    },
++    attempt: makeAttemptResult({
++      terminal: { kind: "failed", source: "precheck", error: promptError },
++      sessionIdUsed: "session-1",
++      messagesSnapshot: [],
++      preflightRecovery: { pressure: "overflow", route: "compact_only" },
++      replayMetadata: {
++        replaySafe: !options.priorEffects,
++        hadPotentialSideEffects: Boolean(options.priorEffects),
++      },
++    }),
++    prepareRecoveryOwner: () => createRecoveryOwner(input),
++    prepareRecoverySession: vi.fn(async () => {
++      throw new Error("unexpected transcript rewrite");
++    }),
++    aborted: false,
++    promptError,
++    attemptCompactionCount: 0,
++    harnessRuntime: "embedded",
++    prepareCurrentTranscriptRetry: vi.fn(),
++    markOwnedTranscriptRetry: vi.fn(),
++    retryTransientCompactionFailure: vi.fn(async () => false),
++  };
++  return { input, compact };
++}
++
++describe("required compaction at a provider usage limit", () => {
++  it.each(["auto", "user"] as const)(
++    "preserves the pending transcript with a %s profile",
++    async (authSource) => {
++      const { input, compact } = recoveryFixture({
++        authSource,
++        priorEffects: authSource === "user",
++      });
++      const recovery = await recoverEmbeddedRunOverflow(input);
++      expect(recovery).toMatchObject({ action: "surface", kind: "compaction_usage_limit" });
++      if (recovery.action !== "surface") {
++        throw new Error("expected terminal failure");
++      }
++      expect(compact).toHaveBeenCalledOnce();
++      expect(input.retryTransientCompactionFailure).not.toHaveBeenCalled();
++      expect(input.adoptCompactionTranscript).not.toHaveBeenCalled();
++      expect(input.prepareCurrentTranscriptRetry).not.toHaveBeenCalled();
++      expect(input.prepareCompactedTranscriptRetry).not.toHaveBeenCalled();
++      expect(input.markOwnedTranscriptRetry).not.toHaveBeenCalled();
++      expect(recovery.userText).toContain("usage limit resets");
++      expect(recovery.userText).not.toContain("fixture:primary");
++      if (authSource === "user") {
++        expect(recovery.userText).toContain("Completed tool actions were not replayed");
++      }
++      const result = buildEmbeddedRunBlockedResult({
++        text: recovery.userText,
++        errorKind: recovery.kind,
++        errorMessage: recovery.errorText,
++        durationMs: 1,
++        agentMeta: { sessionId: "session-1", provider: "fixture", model: "primary" },
++        replayInvalid: Boolean(input.attempt.replayMetadata.hadPotentialSideEffects),
++      });
++      expect(
++        resolveCompactionRecoveryLifecycleError(result, "Context window exceeded"),
++      ).toBeUndefined();
++      expect(resolveCompactionRecoveryLifecycleError(result, PREEMPTIVE_OVERFLOW_ERROR_TEXT)).toBe(
++        recovery.userText,
++      );
++      const payload = result.payloads?.[0];
++      if (!payload) {
++        throw new Error("missing source notice");
++      }
++      expect(getReplyPayloadMetadata(payload)?.hostNotice).toBe(true);
++      expect(normalizeReplyPayloadOutcome(payload)).toMatchObject({
++        kind: "deliver",
++        payload: { text: recovery.userText, isError: true },
++      });
++      const run = vi.fn(async () => result);
++      const terminal = await runWithModelFallback({
++        provider: "fixture",
++        model: "primary",
++        cfg: undefined,
++        fallbacksOverride: ["fixture/secondary"],
++        skipAuthProfileRuntime: true,
++        run,
++        classifyResult: classifyEmbeddedAgentRunResultForModelFallback,
++      });
++      expect(run).toHaveBeenCalledOnce();
++      expect(terminal.result.meta.livenessState).toBe("blocked");
++    },
++  );
++
++  it("uses eligible unsent tool data before surfacing a quota, without repeating the exhausted summary", async () => {
++    const { input, compact } = recoveryFixture();
++    const manager = SessionManager.inMemory("/tmp/workspace");
++    const toolResult = (id: string): ToolResultMessage => ({
++      role: "toolResult",
++      toolCallId: id,
++      toolName: "read",
++      timestamp: 1,
++      isError: false,
++      content: [{ type: "text", text: id.repeat(60_000) }],
++    });
++    const messages = [
++      makeAgentAssistantMessage({
++        content: [{ type: "toolCall", id: "sent", name: "read", arguments: {} }],
++      }),
++      toolResult("sent"),
++      makeAgentAssistantMessage({
++        content: [{ type: "toolCall", id: "pending", name: "read", arguments: {} }],
++      }),
++      toolResult("pending"),
++    ];
++    for (const message of messages) {
++      await manager.appendMessageAsync(message);
++    }
++    input.prepareRecoverySession = async () => ({
++      sessionManager: manager,
++      assertActive: composeSessionSourceAssertion([]),
++      withSessionManagerRewriteLock: async <T>(fn: () => T | Promise<T>) => await fn(),
++    });
++    input.attempt.messagesSnapshot = messages;
++    input.attempt.preflightRecovery = {
++      pressure: "overflow",
++      route: "compact_then_truncate",
++      source: "mid-turn",
++    };
++    expect(await recoverEmbeddedRunOverflow(input)).toEqual({ action: "retry" });
++    const after = manager
++      .buildSessionContext()
++      .messages.filter((message) => message.role === "toolResult");
++    expect(after[0]?.content).toEqual(messages[1]?.content);
++    expect(after[1]?.content).not.toEqual(messages[3]?.content);
++    expect(input.prepareCurrentTranscriptRetry).toHaveBeenCalledOnce();
++    expect(await recoverEmbeddedRunOverflow(input)).toMatchObject({
++      action: "surface",
++      kind: "compaction_usage_limit",
++    });
++    expect(compact).toHaveBeenCalledOnce();
++  });
++
++  it("preserves the summary limit after a real prompt overflow exhausts local repair", async () => {
++    const { input } = recoveryFixture();
++    input.attempt.terminal = { kind: "failed", source: "prompt", error: makeOverflowError() };
++    input.attempt.preflightRecovery = undefined;
++    expect(await recoverEmbeddedRunOverflow(input)).toMatchObject({
++      action: "surface",
++      kind: "compaction_usage_limit",
++    });
++  });
++
++  it("reports an explicit retry delay without relaying provider details", async () => {
++    const { input } = recoveryFixture({
++      raw: limit + ". PRIVATE_FIXTURE",
++      retryAfterMs: 7_200_000,
++    });
++    const recovery = await recoverEmbeddedRunOverflow(input);
++    expect(recovery).toMatchObject({ action: "surface", userText: expect.stringContaining("2h") });
++    expect(JSON.stringify(recovery)).not.toContain("PRIVATE_FIXTURE");
++  });
++
++  it.each([
++    { label: "short rate limit", options: { raw: "429 too many requests per minute" } },
++    { label: "reported commit", options: { committed: true } },
++    { label: "unauthenticated result field", options: { opaque: true } },
++  ])("keeps the existing outcome for $label", async ({ options }) => {
++    const { input } = recoveryFixture(options);
++    const recovery = await recoverEmbeddedRunOverflow(input);
++    expect(recovery).not.toMatchObject({ kind: "compaction_usage_limit" });
++  });
++
++  it("requires the actual provider response, even when a wrapper quotes the exact error", () => {
++    expect(describeCompactionFailure(new Error(limit)).summaryUsageLimit).toBeUndefined();
++    expect(
++      summaryFailure("request_too_large: request exceeds the context window").summaryUsageLimit,
++    ).toBeUndefined();
++  });
++});
+diff --git a/src/agents/embedded-agent-runner/run/context-recovery-state.ts b/src/agents/embedded-agent-runner/run/context-recovery-state.ts
+index e5c7726d63fc84a2c62194df837a7762f0f5e84b..3363415f1fd0cdfc3c31c462fe5766cfbb612fc5 100644
+--- a/src/agents/embedded-agent-runner/run/context-recovery-state.ts
++++ b/src/agents/embedded-agent-runner/run/context-recovery-state.ts
+@@ -3,7 +3,7 @@ import {
+   restoreEmbeddedRunTimeoutAbandonment,
+   type EmbeddedRunTimeoutRecoveryMarker,
+ } from "../runs.js";
+-import type { EmbeddedAgentMeta } from "../types.js";
++import type { CompactionSummaryUsageLimit, EmbeddedAgentMeta } from "../types.js";
+ import type {
+   EmbeddedRunAttemptInternalParams,
+   EmbeddedContextAccountingEvent,
+@@ -22,6 +22,15 @@ export function createEmbeddedRunContextRecoveryState() {
+     overflowCompactionAttempts: 0,
+     timeoutCompactionAttempts: 0,
+     toolResultTruncationAttempted: false,
++    // A local reduction can admit the request without repeating the failed summary.
++    usageLimitBeforeTruncation: undefined as
++      | (CompactionSummaryUsageLimit & {
++          sessionId: string;
++          provider: string;
++          model: string;
++          authProfileId?: string;
++        })
++      | undefined,
+     itemConflictRecoveryAttempted: false,
+     observeContextAccounting(event: EmbeddedContextAccountingEvent) {
+       // Producer order, not terminal usage copies, determines the current context.
+@@ -33,6 +42,7 @@ export function createEmbeddedRunContextRecoveryState() {
+       } else if (event.kind === "model" && event.successful) {
+         state.overflowCompactionAttempts = 0;
+         state.toolResultTruncationAttempted = false;
++        state.usageLimitBeforeTruncation = undefined;
+       }
+     },
+     retainTimeoutRecoveryMarker(marker: EmbeddedRunTimeoutRecoveryMarker) {
+diff --git a/src/agents/embedded-agent-runner/run/overflow-context-recovery.ts b/src/agents/embedded-agent-runner/run/overflow-context-recovery.ts
+index 62b6d326d3ba2a416db9affd1c4738bcafbb1a5d..efc18f0cc3f8f75761d3efb64e97c05c58087b1c 100644
+--- a/src/agents/embedded-agent-runner/run/overflow-context-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/overflow-context-recovery.ts
+@@ -3,6 +3,7 @@ import { isProviderRefusalAssistantError } from "@openclaw/llm-core/diagnostics"
+ import { asPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+ import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+ import { formatErrorMessage } from "../../../infra/errors.js";
++import { formatDurationCompact } from "../../../infra/format-time/format-duration.js";
+ import type { AssistantMessage } from "../../../llm/types.js";
+ import { CONTEXT_OVERFLOW_ERROR_MESSAGE } from "../../../shared/assistant-error-format.js";
+ import { MAX_OVERFLOW_COMPACTION_ATTEMPTS } from "../../agent-compaction-constants.js";
+@@ -32,6 +33,7 @@ import {
+   sessionLikelyHasOversizedToolResults,
+   truncateOversizedToolResultsInSessionManager,
+ } from "../tool-result-truncation.js";
++import type { CompactionSummaryUsageLimit } from "../types.js";
+ import { isCurrentAttemptReplaySafe } from "./attempt-terminal-evidence.js";
+ import {
+   compactEmbeddedRunForRecovery,
+@@ -64,7 +66,7 @@ type EmbeddedRunOverflowRecoveryOutcome =
+   | { action: "retry" }
+   | {
+       action: "surface";
+-      kind: "compaction_failure" | "context_overflow";
++      kind: "compaction_failure" | "compaction_usage_limit" | "context_overflow";
+       errorText: string;
+       userText: string;
+     };
+@@ -318,6 +320,17 @@ async function recoverContextPressure(
+   let failedCompactionReason: string | undefined;
+   let compactionSkippedBenignly = false;
+   let providerUnavailable = false;
++  const previousLimit = input.state.usageLimitBeforeTruncation;
++  let summaryUsageLimit: CompactionSummaryUsageLimit | undefined;
++  if (
++    previousLimit &&
++    previousLimit.sessionId === activeSession.id &&
++    previousLimit.provider === input.modelSelection.provider &&
++    previousLimit.model === input.modelSelection.model &&
++    previousLimit.authProfileId === input.modelSelection.authProfileId
++  ) {
++    summaryUsageLimit = previousLimit;
++  }
+   if (
+     !isCompactionFailure &&
+     input.attemptCompactionCount > 0 &&
+@@ -333,6 +346,7 @@ async function recoverContextPressure(
+ 
+   if (
+     !isCompactionFailure &&
++    !summaryUsageLimit &&
+     input.attemptCompactionCount === 0 &&
+     input.state.overflowCompactionAttempts < MAX_OVERFLOW_COMPACTION_ATTEMPTS
+   ) {
+@@ -458,6 +472,7 @@ async function recoverContextPressure(
+       log.warn(
+         `auto-compaction failed for ${input.modelSelection.provider}/${input.modelSelection.model}: ${failedCompactionReason}`,
+       );
++      summaryUsageLimit = compaction.summaryUsageLimit;
+       const failure = compactResult.failure;
+       const transientReason =
+         classifyCompactionReason(failedCompactionReason) === "timeout"
+@@ -465,6 +480,7 @@ async function recoverContextPressure(
+           : TRANSIENT_COMPACTION_FAILURE_REASONS.find((reason) => reason === failure?.reason);
+       providerUnavailable = transientReason !== undefined;
+       if (
++        !summaryUsageLimit &&
+         transientReason &&
+         (await input.retryTransientCompactionFailure({
+           reason: transientReason,
+@@ -500,6 +516,13 @@ async function recoverContextPressure(
+       );
+       const truncResult = await truncateToolResults();
+       if (truncResult.truncated) {
++        if (summaryUsageLimit && !maintenance) {
++          input.state.usageLimitBeforeTruncation = {
++            ...input.modelSelection,
++            sessionId: activeSession.id,
++            retryAfterMs: summaryUsageLimit.retryAfterMs,
++          };
++        }
+         input.markOwnedTranscriptRetry();
+         log.info(
+           `[context-overflow-recovery] Truncated ${truncResult.truncatedCount} tool result(s); retrying prompt`,
+@@ -512,6 +535,19 @@ async function recoverContextPressure(
+     }
+   }
+ 
++  if (!maintenance && summaryUsageLimit) {
++    const wait = formatDurationCompact(summaryUsageLimit.retryAfterMs);
++    const message = "The provider reached its usage limit while summarizing this conversation.";
++    return {
++      action: "surface",
++      kind: "compaction_usage_limit",
++      errorText: message,
++      userText:
++        `${message} ${wait ? `Retry in ${wait}.` : "Retry after the provider’s usage limit resets."}` +
++        renderRecoverySideEffectCaution(input.attempt),
++    };
++  }
++
+   // A benign skip after a provider rejection leaves that overflow as the accurate cause.
+   const recoveryCompactionFailed =
+     failedCompactionReason !== undefined && (isPreflightRecovery || !compactionSkippedBenignly);
+diff --git a/src/agents/embedded-agent-runner/types.ts b/src/agents/embedded-agent-runner/types.ts
+index 5be539bfe082fc9ca12b9c4c4d47ddb8f7b997d2..bb5d225bce33bee32c43932419b8a6531af0b0cc 100644
+--- a/src/agents/embedded-agent-runner/types.ts
++++ b/src/agents/embedded-agent-runner/types.ts
+@@ -62,6 +62,8 @@ export type EmbeddedAgentRunResult = {
+   successfulCronAdds?: number;
+ };
+ 
++export type CompactionSummaryUsageLimit = { retryAfterMs?: number };
++
+ export type EmbeddedAgentCompactResult = {
+   ok: boolean;
+   compacted: boolean;
+@@ -73,6 +75,8 @@ export type EmbeddedAgentCompactResult = {
+     status?: number;
+     code?: string;
+     rawError?: string;
++    /** A long-window limit from the failed summary provider response. */
++    summaryUsageLimit?: CompactionSummaryUsageLimit;
+     /** A deferred summary refusal; the route owner may retry the summary on another route. */
+     summaryRefused?: true;
+   };
+diff --git a/src/agents/model-fallback-runner.ts b/src/agents/model-fallback-runner.ts
+index 5d185443e7ee3933b0ddab14f2ca82fa8b2900cc..4a290586f67ea0338f510c94c4e614a34882841a 100644
+--- a/src/agents/model-fallback-runner.ts
++++ b/src/agents/model-fallback-runner.ts
+@@ -112,6 +112,8 @@ type RunWithModelFallbackParams<T> = ModelFallbackRuntimeContext & {
+   onError?: ModelFallbackErrorHandler;
+   onFallbackStep?: ModelFallbackStepHandler;
+   classifyResult?: ModelFallbackResultClassifier<T>;
++  /** A classified result can rule out routes sharing its failed resource for this chain. */
++  excludeProvidersAfterResult?: (result: ModelFallbackClassifiedResult<T>) => readonly string[];
+   /** Return false when a thrown attempt committed work that must not be replayed. */
+   canFallbackAfterError?: (
+     attempt: Parameters<ModelFallbackErrorHandler>[0],
+@@ -209,7 +211,7 @@ async function runWithModelFallbackInternal<T>(
+   let latestClassifiedResult: ModelFallbackClassifiedResult<T> | undefined;
+   let exhaustionResult: ModelFallbackExhaustionResult<T> | undefined;
+   const cooldownProbeUsedProviders = new Set<string>();
+-  const tlsFailedProviders = new Set<string>();
++  const excludedProviders = new Set<string>();
+   const notifyFallbackStep: ModelFallbackStepHandler = async (step) => {
+     // Observations cannot replace candidate outcomes or stop a usable fallback.
+     // Policy-bearing callbacks such as onError retain their own failure semantics.
+@@ -273,7 +275,7 @@ async function runWithModelFallbackInternal<T>(
+     if (!candidate) {
+       throw new Error(`Missing model fallback candidate at index ${i}`);
+     }
+-    if (tlsFailedProviders.has(candidate.provider)) {
++    if (excludedProviders.has(candidate.provider)) {
+       continue;
+     }
+     const candidateRef = { provider: candidate.provider, model: candidate.model };
+@@ -284,7 +286,7 @@ async function runWithModelFallbackInternal<T>(
+     const nextCandidateIndex = resolveNextFallbackCandidateIndex({
+       candidates,
+       currentIndex: i,
+-      excludedProviders: tlsFailedProviders,
++      excludedProviders,
+     });
+     const nextCandidate = candidates[nextCandidateIndex];
+     const hasRemainingCandidate = nextCandidate !== undefined;
+@@ -516,7 +518,7 @@ async function runWithModelFallbackInternal<T>(
+       captureHarnessPreflight: true,
+       options: {
+         ...runOptions,
+-        isFinalFallbackAttempt: rateLimit.isFinalAttempt(candidates, i, tlsFailedProviders),
++        isFinalFallbackAttempt: rateLimit.isFinalAttempt(candidates, i, excludedProviders),
+         modelRoutingProvenance: {
+           requestedProvider: params.provider,
+           requestedModel: params.model,
+@@ -552,7 +554,7 @@ async function runWithModelFallbackInternal<T>(
+         error: err,
+         candidates,
+         currentIndex: i,
+-        excludedProviders: tlsFailedProviders,
++        excludedProviders,
+         runtime: {
+           cfg: params.cfg,
+           agentId: params.agentId,
+@@ -584,6 +586,9 @@ async function runWithModelFallbackInternal<T>(
+     }
+     if (attemptRun.classifiedResult) {
+       latestClassifiedResult = attemptRun.classifiedResult;
++      for (const provider of params.excludeProvidersAfterResult?.(latestClassifiedResult) ?? []) {
++        excludedProviders.add(provider);
++      }
+     }
+     if (
+       attemptRun.exhaustionResult &&
+@@ -680,7 +685,7 @@ async function runWithModelFallbackInternal<T>(
+     }
+ 
+     if (isKnownFailover && normalized.reason === "tls_certificate") {
+-      tlsFailedProviders.add(candidate.provider);
++      excludedProviders.add(candidate.provider);
+     }
+     candidates = preferContextFitFallbackCandidates({
+       candidates,
+@@ -691,7 +696,7 @@ async function runWithModelFallbackInternal<T>(
+     const failedNextCandidateIndex = resolveNextFallbackCandidateIndex({
+       candidates,
+       currentIndex: i,
+-      excludedProviders: tlsFailedProviders,
++      excludedProviders,
+     });
+     lastError = normalized;
+     await recordFailure(normalized, candidates[failedNextCandidateIndex]);
+diff --git a/src/auto-reply/reply/agent-runner-execution-results.test.ts b/src/auto-reply/reply/agent-runner-execution-results.test.ts
+index 8aa624576cd5f9ce8220e22ccf7e69a1b6939ea9..7c6f4ca6d3a28bdb19a97155b92bbc99a4ed4783 100644
+--- a/src/auto-reply/reply/agent-runner-execution-results.test.ts
++++ b/src/auto-reply/reply/agent-runner-execution-results.test.ts
+@@ -77,7 +77,7 @@ it.each([
+   }
+ });
+ 
+-it.each(["missing-answer", "provider-refusal", "blocked-tool"])(
++it.each(["missing-answer", "provider-refusal", "blocked-tool", "compaction-usage-limit"] as const)(
+   "preserves one %s notice through queued delivery",
+   async (kind) => {
+     const followupRun = createFollowupRun();
+@@ -87,25 +87,42 @@ it.each(["missing-answer", "provider-refusal", "blocked-tool"])(
+       followupRun.run.sourceReplyDeliveryMode = "message_tool_only";
+     }
+     followupRun.run.terminalReplyExpectation = "required";
+-    const notice =
+-      kind === "missing-answer"
+-        ? setReplyPayloadMetadata(
+-            {
+-              text: "No answer was returned. Ask again if you still need one.",
+-              isError: true,
+-              isStatusNotice: true,
+-            },
+-            { assistantTranscriptOwned: true },
+-          )
+-        : kind === "provider-refusal"
+-          ? {
+-              text: "The provider refused this request (category: cyber). Revise the request and try again.",
+-              isError: true,
+-            }
+-          : { text: "⚠️ Bash blocked", isError: true };
++    const notice = {
++      "missing-answer": setReplyPayloadMetadata(
++        {
++          text: "No answer was returned. Ask again if you still need one.",
++          isError: true,
++          isStatusNotice: true,
++        },
++        { assistantTranscriptOwned: true },
++      ),
++      "provider-refusal": {
++        text: "The provider refused this request (category: cyber). Revise the request and try again.",
++        isError: true,
++      },
++      "blocked-tool": { text: "⚠️ Bash blocked", isError: true },
++      "compaction-usage-limit": setReplyPayloadMetadata(
++        {
++          text: "The provider reached its usage limit while summarizing this conversation. Retry in 2h. Completed tool actions were not replayed; verify their effects before retrying.",
++          isError: true,
++        },
++        { hostNotice: true },
++      ),
++    }[kind];
+     state.runEmbeddedAgentMock.mockResolvedValueOnce({
+       payloads: [notice],
+-      meta: { error: { kind: "incomplete_turn", message: notice.text } },
++      meta:
++        kind === "compaction-usage-limit"
++          ? {
++              error: {
++                kind: "compaction_usage_limit",
++                message:
++                  "The provider reached its usage limit while summarizing this conversation.",
++              },
++              finalAssistantVisibleText: notice.text,
++              livenessState: "blocked",
++            }
++          : { error: { kind: "incomplete_turn", message: notice.text } },
+     });
+     const params = createMinimalRunAgentTurnParams({ followupRun });
+     const execute = await getRawExecuteAgentTurnForTest();
+diff --git a/src/auto-reply/reply/agent-runner-execution.ts b/src/auto-reply/reply/agent-runner-execution.ts
+index a24ebb9e6fda907d7322e1bafc8455c6074c6886..0f718b01debdfc47f9a68f6e07ee4c84a54a6a46 100644
+--- a/src/auto-reply/reply/agent-runner-execution.ts
++++ b/src/auto-reply/reply/agent-runner-execution.ts
+@@ -500,7 +500,7 @@ async function executeAgentTurnInternalLoop(
+   const hasNonErrorContent = runResult.payloads?.some(
+     (p) => !p.isError && !p.isReasoning && hasOutboundReplyContent(p, { trimText: true }),
+   );
+-  if (!hasNonErrorContent) {
++  if (!hasNonErrorContent && runResult.meta?.error?.kind !== "compaction_usage_limit") {
+     const providerFailure = runResult.payloads
+       ?.filter((payload) => payload.isError)
+       .map((payload) => getReplyPayloadMetadata(payload)?.providerFailure)
+diff --git a/src/auto-reply/reply/agent-runner-failure-reply.ts b/src/auto-reply/reply/agent-runner-failure-reply.ts
+index 10cfa2c37839f0232057798670b11752052783a2..af513fdbe995224a6557f7487c076ddd041dafa5 100644
+--- a/src/auto-reply/reply/agent-runner-failure-reply.ts
++++ b/src/auto-reply/reply/agent-runner-failure-reply.ts
+@@ -490,12 +490,16 @@ export async function resolveTerminalAgentRunFailurePayload(params: {
+     terminalError.message.startsWith(MISSING_REPLY_NOTICE_TEXT);
+   const suppressMissingReplyNotice =
+     missingReplyNotice && !shouldDeliverMissingReplyNotice(params.run);
+-  // A canonical provider refusal is the run's own failure notice, not generic copy.
++  // Prefer the run’s prepared notice when it owns this terminal failure.
+   const ownedFailureNotice = params.result.payloads?.find(
+     (payload) =>
+       payload.isError === true &&
+-      ((payload.isStatusNotice === true &&
+-        getReplyPayloadMetadata(payload)?.assistantTranscriptOwned === true) ||
++      ((terminalError?.kind === "compaction_usage_limit" &&
++        getReplyPayloadMetadata(payload)?.hostNotice === true &&
++        payload.text !== undefined &&
++        payload.text === params.result.meta.finalAssistantVisibleText) ||
++        (payload.isStatusNotice === true &&
++          getReplyPayloadMetadata(payload)?.assistantTranscriptOwned === true) ||
+         isProviderRefusalNoticeText(payload.text ?? "")),
+   );
+   if (ownedFailureNotice) {
+diff --git a/src/auto-reply/reply/agent-runner-payloads.ts b/src/auto-reply/reply/agent-runner-payloads.ts
+index ac8cc58c55790cfa46411ff6689e9a382037fcbd..317b01d2bb2688704ab0d0e5984532f9aee9344d 100644
+--- a/src/auto-reply/reply/agent-runner-payloads.ts
++++ b/src/auto-reply/reply/agent-runner-payloads.ts
+@@ -73,7 +73,7 @@ function sanitizeFinalReplyText(
+   if (!text) {
+     return text;
+   }
+-  return payload.isError
++  return payload.isError && !getReplyPayloadMetadata(payload)?.hostNotice
+     ? renderUserFacingText(text, { errorContext: true, conversationContext })
+     : sanitizeUserFacingText(text, { conversationContext });
+ }
+diff --git a/src/auto-reply/reply/normalize-reply.ts b/src/auto-reply/reply/normalize-reply.ts
+index 5a6cc06808b8940c4d454f462bbdd80e6370f481..0a4c81a38f7bea79e621fb2a8489aa3bce789325 100644
+--- a/src/auto-reply/reply/normalize-reply.ts
++++ b/src/auto-reply/reply/normalize-reply.ts
+@@ -119,15 +119,16 @@ export function normalizeReplyPayloadOutcome(
+   }
+ 
+   if (text) {
+-    text = payload.isError
+-      ? renderUserFacingText(text, {
+-          errorContext: true,
+-          conversationContext: opts.conversationContext,
+-        })
+-      : sanitizeUserFacingText(text, {
+-          conversationContext: opts.conversationContext,
+-          preserveLeadingSourceBoundary: opts.preserveLeadingSourceBoundary,
+-        });
++    text =
++      payload.isError && !getReplyPayloadMetadata(payload)?.hostNotice
++        ? renderUserFacingText(text, {
++            errorContext: true,
++            conversationContext: opts.conversationContext,
++          })
++        : sanitizeUserFacingText(text, {
++            conversationContext: opts.conversationContext,
++            preserveLeadingSourceBoundary: opts.preserveLeadingSourceBoundary,
++          });
+   }
+   if (!hasContent(text) && !hasSpeechContent) {
+     return suppress("empty");

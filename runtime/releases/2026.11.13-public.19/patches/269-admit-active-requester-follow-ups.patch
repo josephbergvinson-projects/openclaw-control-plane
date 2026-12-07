@@ -1,0 +1,1658 @@
+diff --git a/config/max-lines-baseline.txt b/config/max-lines-baseline.txt
+index 4fd79b650c043863640d9b9c8cd61e2195d0972d..b12ac07c99b96ff2a5e2490c352ed851f8199f3d 100644
+--- a/config/max-lines-baseline.txt
++++ b/config/max-lines-baseline.txt
+@@ -42,7 +42,6 @@ extensions/crabbox/src/crabbox-worker-provider.test.ts
+ extensions/diagnostics-otel/src/service.test.ts
+ extensions/discord/src/actions/runtime.test.ts
+ extensions/discord/src/monitor/message-handler.preflight.test.ts
+-extensions/discord/src/monitor/message-handler.preflight.ts
+ extensions/discord/src/monitor/model-picker.test.ts
+ extensions/feishu/src/bot.test.ts
+ extensions/feishu/src/bot.ts
+diff --git a/config/test-lines-allocations/discord-active-requester.txt b/config/test-lines-allocations/discord-active-requester.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1547b521b2d6acef001b7e2703189247f9f6d26
+--- /dev/null
++++ b/config/test-lines-allocations/discord-active-requester.txt
+@@ -0,0 +1,4 @@
++# Join separately authenticated Discord events to a held native request and observe its
++# provider input, transcript, disposable draft and exact outbound REST messages.
++# Includes ordinary batching, ambient-history fallback and replay after durable acceptance.
++200
+diff --git a/extensions/discord/src/active-turn-thread-route.ts b/extensions/discord/src/active-turn-thread-route.ts
+index ade556187a8d8e7e590ece9b0561d159277a2cde..b97cff64e5b9938ebd8e8dd2fe02e22102417821 100644
+--- a/extensions/discord/src/active-turn-thread-route.ts
++++ b/extensions/discord/src/active-turn-thread-route.ts
+@@ -1,3 +1,4 @@
++import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
+ import { normalizeOptionalString as normalizeId } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import { getChannelMessage } from "./internal/api.messages.js";
+ import type { Client, GatewayDispatchEvents, ListenerDataByEvent } from "./internal/discord.js";
+@@ -6,7 +7,10 @@ type DiscordSourceEdit = Pick<
+   "content" | "attachments"
+ >;
+ 
++type ReceiveRequesterInput = NonNullable<GetReplyOptions["receiveActiveRequesterInput"]>;
++
+ type DiscordSourceRevisionRoute = {
++  captureRequesterInput?: (text: string) => ReceiveRequesterInput | undefined;
+   readonly client: Client;
+   readonly guildId?: string | null;
+   readonly authorId: string;
+@@ -31,6 +35,9 @@ type ActiveDiscordTurnThreadRoute = {
+ };
+ 
+ const activeRoutes = new Map<string, Set<ActiveDiscordTurnThreadRoute>>();
++const requesterRoutes = new Map<string, Set<ActiveDiscordTurnThreadRoute>>();
++const requesterRoomKey = (account: string, guild: string, room: string, author: string) =>
++  JSON.stringify([account, guild, room, author]);
+ 
+ export function beginDiscordActiveTurnThreadRoute(
+   sessionKey: string | undefined,
+@@ -43,7 +50,24 @@ export function beginDiscordActiveTurnThreadRoute(
+   const routes = activeRoutes.get(key) ?? new Set<ActiveDiscordTurnThreadRoute>();
+   routes.add(route);
+   activeRoutes.set(key, routes);
++  const source = route.sourceRevisions;
++  const requesterKey =
++    route.accountId && source?.guildId && source.captureRequesterInput
++      ? requesterRoomKey(route.accountId, source.guildId, route.sourceChannelId, source.authorId)
++      : undefined;
++  const inputs =
++    requesterKey && (requesterRoutes.get(requesterKey) ?? new Set<ActiveDiscordTurnThreadRoute>());
++  if (requesterKey && inputs) {
++    inputs.add(route);
++    requesterRoutes.set(requesterKey, inputs);
++  }
+   return () => {
++    if (requesterKey && inputs) {
++      inputs.delete(route);
++      if (!inputs.size && requesterRoutes.get(requesterKey) === inputs) {
++        requesterRoutes.delete(requesterKey);
++      }
++    }
+     routes.delete(route);
+     if (routes.size === 0 && activeRoutes.get(key) === routes) {
+       activeRoutes.delete(key);
+@@ -51,6 +75,64 @@ export function beginDiscordActiveTurnThreadRoute(
+   };
+ }
+ 
++/** Only one current native source in this exact account/room may receive a new message. */
++export function captureDiscordActiveRequesterInput(params: {
++  accountId: string;
++  sessionKey?: string;
++  channelId: string;
++  guildId: string;
++  client: Client;
++  authorId: string;
++  messageId: string;
++  text: string;
++}): ReceiveRequesterInput | undefined {
++  const routes = requesterRoutes.get(
++    requesterRoomKey(params.accountId, params.guildId, params.channelId, params.authorId),
++  );
++  if (!routes || !/^\d{17,20}$/.test(params.messageId)) {
++    return undefined;
++  }
++  let candidate: ReceiveRequesterInput | undefined;
++  for (const route of routes) {
++    const owner = route.sourceRevisions;
++    if (
++      !owner ||
++      owner.client !== params.client ||
++      (params.sessionKey && !activeRoutes.get(params.sessionKey)?.has(route)) ||
++      (route.adoptedThreadId && route.adoptedThreadId !== params.channelId) ||
++      owner.contains(params.messageId) ||
++      !/^\d{17,20}$/.test(route.sourceMessageId) ||
++      BigInt(params.messageId) <= BigInt(route.sourceMessageId)
++    ) {
++      continue;
++    }
++    const receive = owner.captureRequesterInput?.(params.text);
++    if (!receive) {
++      continue;
++    }
++    if (candidate) {
++      return undefined;
++    }
++    const ownsRoute = () =>
++      routes.has(route) && (!route.adoptedThreadId || route.adoptedThreadId === params.channelId);
++    candidate = (input) => {
++      if (!ownsRoute()) {
++        return Promise.resolve("rejected");
++      }
++      return receive({
++        ...input,
++        assertCurrent() {
++          input.assertCurrent();
++          if (!ownsRoute()) {
++            throw new Error("Discord requester route has closed");
++          }
++        },
++      });
++    };
++  }
++  return candidate;
++}
++
+ /** Discord snowflakes identify the source; the account, live client and original author authorize it. */
+ export async function notifyDiscordSourceMessageUpdated(
+   accountId: string,
+diff --git a/extensions/discord/src/monitor/message-dispatcher.ts b/extensions/discord/src/monitor/message-dispatcher.ts
+index d48cb7ace4d609dda2b644802c6176d80ceb8b57..9849324dace169431f6b1befed09e1e499d03063 100644
+--- a/extensions/discord/src/monitor/message-dispatcher.ts
++++ b/extensions/discord/src/monitor/message-dispatcher.ts
+@@ -14,6 +14,7 @@ import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+ import { createRuntimeConfigReader } from "openclaw/plugin-sdk/runtime-config-snapshot";
+ import { danger } from "openclaw/plugin-sdk/runtime-env";
+ import { racePromiseWithAbortSignal } from "openclaw/plugin-sdk/time-runtime";
++import { captureDiscordActiveRequesterInput } from "../active-turn-thread-route.js";
+ import type { Client } from "../internal/discord.js";
+ import { withDiscordRequestAuthority } from "../internal/request-authority.js";
+ import type { DiscordIngressDispatchResult, DiscordIngressLifecycle } from "./ingress.js";
+@@ -27,6 +28,7 @@ import {
+ } from "./message-forwarded.js";
+ import type { DiscordMessagePreflightParams } from "./message-handler.preflight.types.js";
+ import { resolveDiscordMessageText } from "./message-text.js";
++import { isPlainDiscordRequesterMessage } from "./requester-input.js";
+ import type { DiscordMonitorStatusSink } from "./status.js";
+ 
+ type DiscordMessageHandlerParams = Omit<
+@@ -178,6 +180,27 @@ export function createDiscordMessageDispatcher(
+       if (!message) {
+         return false;
+       }
++      // Keep separate physical identities while the requester has a running source.
++      // Canonical preflight still performs the sender, route and addressing checks.
++      if (
++        entry.data.guild_id &&
++        entry.data.author?.id &&
++        isPlainDiscordRequesterMessage(message, params.cfg) &&
++        captureDiscordActiveRequesterInput({
++          accountId: params.accountId,
++          guildId: entry.data.guild_id,
++          channelId: resolveDiscordMessageChannelId({
++            message,
++            eventChannelId: entry.data.channel_id,
++          }),
++          client: entry.client,
++          authorId: entry.data.author.id,
++          messageId: message.id,
++          text: message.content,
++        })
++      ) {
++        return false;
++      }
+       const baseText = resolveDiscordMessageText(message, { includeForwarded: false });
+       return shouldDebounceTextInbound({
+         text: baseText,
+diff --git a/extensions/discord/src/monitor/message-handler.preflight-history.ts b/extensions/discord/src/monitor/message-handler.preflight-history.ts
+index 50fdbc9f56b4c2bee33da9e24b3b5a37bc0090c6..39f83f8d36df2473d16b1a8f86705804359e9dbe 100644
+--- a/extensions/discord/src/monitor/message-handler.preflight-history.ts
++++ b/extensions/discord/src/monitor/message-handler.preflight-history.ts
+@@ -1,10 +1,21 @@
++import {
++  toHistoryMediaEntries,
++  toInboundMediaFactsWithMetadata,
++} from "openclaw/plugin-sdk/channel-inbound";
++import { mimeTypeFromFilePath } from "openclaw/plugin-sdk/media-mime";
+ import { parseDateStringTimestampMs } from "openclaw/plugin-sdk/number-runtime";
++import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
++import { resolveDiscordMessageStickers } from "./message-forwarded.js";
+ import {
+   createDiscordHistorySenderProvenance,
+   resolveDiscordHistoryMediaIds,
+   type DiscordHistoryEntry,
+ } from "./message-handler.history.js";
+-import type { DiscordMessagePreflightContext } from "./message-handler.preflight.types.js";
++import type {
++  DiscordMessagePreflightContext,
++  DiscordMessagePreflightParams,
++} from "./message-handler.preflight.types.js";
++import { resolveMediaList } from "./message-media.js";
+ import { resolveDiscordMessageHistoryText } from "./message-text.js";
+ import type { DiscordSenderIdentity } from "./sender-identity.js";
+ 
+@@ -30,3 +41,79 @@ export function buildDiscordPreflightHistoryEntry(params: {
+       }
+     : undefined;
+ }
++
++const DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS = 4;
++const DISCORD_HISTORY_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
++const DISCORD_HISTORY_MEDIA_IDLE_TIMEOUT_MS = 1_000;
++const DISCORD_HISTORY_MEDIA_TOTAL_TIMEOUT_MS = 3_000;
++
++function isDiscordImageAttachmentCandidate(attachment: {
++  content_type?: string | null;
++  filename?: string | null;
++  url?: string | null;
++}) {
++  const contentType = attachment.content_type?.split(";")[0]?.trim().toLowerCase();
++  if (contentType?.startsWith("image/")) {
++    return true;
++  }
++  return Boolean(
++    mimeTypeFromFilePath(attachment.filename)?.startsWith("image/") ||
++    mimeTypeFromFilePath(attachment.url)?.startsWith("image/"),
++  );
++}
++
++async function resolveDiscordHistoryMediaForPendingRecord(params: {
++  preflight: DiscordMessagePreflightParams;
++  message: DiscordMessagePreflightContext["message"];
++}) {
++  const imageAttachments = (params.message.attachments ?? [])
++    .filter(isDiscordImageAttachmentCandidate)
++    .slice(0, DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS);
++  const stickers = resolveDiscordMessageStickers(params.message).slice(
++    0,
++    Math.max(0, DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS - imageAttachments.length),
++  );
++  if (imageAttachments.length === 0 && stickers.length === 0) {
++    return [];
++  }
++  const mediaList = await resolveMediaList(
++    { attachments: imageAttachments, stickers },
++    Math.min(params.preflight.mediaMaxBytes, DISCORD_HISTORY_MEDIA_MAX_BYTES),
++    {
++      fetchImpl: params.preflight.discordRestFetch,
++      ssrfPolicy: params.preflight.cfg.browser?.ssrfPolicy,
++      readIdleTimeoutMs: DISCORD_HISTORY_MEDIA_IDLE_TIMEOUT_MS,
++      totalTimeoutMs: DISCORD_HISTORY_MEDIA_TOTAL_TIMEOUT_MS,
++      abortSignal: params.preflight.abortSignal,
++    },
++  );
++  return (await toInboundMediaFactsWithMetadata(mediaList, { messageId: params.message.id })).map(
++    (media) => Object.assign({}, media, { kind: media.kind ?? "image" }),
++  );
++}
++
++export async function recordDiscordPendingHistory(
++  params: DiscordMessagePreflightParams,
++  messageChannelId: string,
++  message: DiscordMessagePreflightContext["message"],
++  historyEntry: DiscordHistoryEntry | undefined,
++) {
++  if (!historyEntry || params.historyLimit <= 0) {
++    return;
++  }
++  await createChannelHistoryWindow<DiscordHistoryEntry>({
++    historyMap: params.guildHistories,
++  }).recordWithMedia({
++    historyKey: messageChannelId,
++    entry: historyEntry,
++    limit: params.historyLimit,
++    mediaLimit: DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS,
++    messageId: message.id,
++    shouldRecord: () => !params.abortSignal?.aborted && params.isPolicyCurrent?.() !== false,
++    media: async () =>
++      toHistoryMediaEntries(
++        await resolveDiscordHistoryMediaForPendingRecord({ preflight: params, message }),
++        { messageId: message.id },
++      ),
++  });
++}
+diff --git a/extensions/discord/src/monitor/message-handler.preflight.ts b/extensions/discord/src/monitor/message-handler.preflight.ts
+index 4c96af202ef4a8c4679d9b96ed65d9aae29d050d..fa1f94355050a4fe381c97185f9e0cc37a1bfbfb 100644
+--- a/extensions/discord/src/monitor/message-handler.preflight.ts
++++ b/extensions/discord/src/monitor/message-handler.preflight.ts
+@@ -6,17 +6,14 @@ import {
+   resolveInboundMentionDecision,
+   resolveGroupThreadMentionFacts,
+   resolveUnmentionedGroupInboundPolicy,
+-  toHistoryMediaEntries,
+-  toInboundMediaFactsWithMetadata,
+ } from "openclaw/plugin-sdk/channel-inbound";
+ import { isRecentOutboundMessageIdentity } from "openclaw/plugin-sdk/channel-outbound";
+ import { hasControlCommand } from "openclaw/plugin-sdk/command-detection";
+ import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runtime";
+-import { mimeTypeFromFilePath } from "openclaw/plugin-sdk/media-mime";
+ import { parseDateStringTimestampMs } from "openclaw/plugin-sdk/number-runtime";
+-import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
+ import { getChildLogger, logVerbose } from "openclaw/plugin-sdk/runtime-env";
+ import { enqueueRoutedSystemEvent } from "openclaw/plugin-sdk/system-event-runtime";
++import { captureDiscordActiveRequesterInput } from "../active-turn-thread-route.js";
+ import { ChannelType, MessageType, type User } from "../internal/discord.js";
+ import { resolveDiscordMentionPolicy } from "./allow-list.js";
+ import { resolveDiscordChannelNameSafe } from "./channel-access.js";
+@@ -33,7 +30,6 @@ import {
+   type PreparedDiscordMessageAccess,
+ } from "./message-handler.admission.js";
+ import { resolveDiscordDmPreflightAccess } from "./message-handler.dm-preflight.js";
+-import type { DiscordHistoryEntry } from "./message-handler.history.js";
+ import { hydrateDiscordMessageIfNeeded } from "./message-handler.hydration.js";
+ import {
+   hasRawDiscordUserMention,
+@@ -43,7 +39,10 @@ import {
+   resolveDiscordMentionState,
+   shouldIgnoreBoundThreadWebhookMessage,
+ } from "./message-handler.preflight-helpers.js";
+-import { buildDiscordPreflightHistoryEntry } from "./message-handler.preflight-history.js";
++import {
++  buildDiscordPreflightHistoryEntry,
++  recordDiscordPendingHistory,
++} from "./message-handler.preflight-history.js";
+ import { resolveDiscordPreflightPluralKitInfo } from "./message-handler.preflight-pluralkit.js";
+ import {
+   loadPreflightAudioRuntime,
+@@ -61,6 +60,7 @@ import {
+   resolveDiscordMessageMentionDocuments,
+   resolveDiscordMessageText,
+ } from "./message-text.js";
++import { isPlainDiscordRequesterMessage } from "./requester-input.js";
+ import { buildDiscordRoutePeer } from "./route-resolution.js";
+ import { resolveDiscordSenderIdentity, resolveDiscordWebhookId } from "./sender-identity.js";
+ import {
+@@ -68,56 +68,6 @@ import {
+   DISCORD_ATTACHMENT_TOTAL_TIMEOUT_MS,
+ } from "./timeouts.js";
+ 
+-const DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS = 4;
+-const DISCORD_HISTORY_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+-const DISCORD_HISTORY_MEDIA_IDLE_TIMEOUT_MS = 1_000;
+-const DISCORD_HISTORY_MEDIA_TOTAL_TIMEOUT_MS = 3_000;
+-
+-function isDiscordImageAttachmentCandidate(attachment: {
+-  content_type?: string | null;
+-  filename?: string | null;
+-  url?: string | null;
+-}) {
+-  const contentType = attachment.content_type?.split(";")[0]?.trim().toLowerCase();
+-  if (contentType?.startsWith("image/")) {
+-    return true;
+-  }
+-  return Boolean(
+-    mimeTypeFromFilePath(attachment.filename)?.startsWith("image/") ||
+-    mimeTypeFromFilePath(attachment.url)?.startsWith("image/"),
+-  );
+-}
+-
+-async function resolveDiscordHistoryMediaForPendingRecord(params: {
+-  preflight: DiscordMessagePreflightParams;
+-  message: DiscordMessagePreflightContext["message"];
+-}) {
+-  const imageAttachments = (params.message.attachments ?? [])
+-    .filter(isDiscordImageAttachmentCandidate)
+-    .slice(0, DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS);
+-  const stickers = resolveDiscordMessageStickers(params.message).slice(
+-    0,
+-    Math.max(0, DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS - imageAttachments.length),
+-  );
+-  if (imageAttachments.length === 0 && stickers.length === 0) {
+-    return [];
+-  }
+-  const mediaList = await resolveMediaList(
+-    { attachments: imageAttachments, stickers },
+-    Math.min(params.preflight.mediaMaxBytes, DISCORD_HISTORY_MEDIA_MAX_BYTES),
+-    {
+-      fetchImpl: params.preflight.discordRestFetch,
+-      ssrfPolicy: params.preflight.cfg.browser?.ssrfPolicy,
+-      readIdleTimeoutMs: DISCORD_HISTORY_MEDIA_IDLE_TIMEOUT_MS,
+-      totalTimeoutMs: DISCORD_HISTORY_MEDIA_TOTAL_TIMEOUT_MS,
+-      abortSignal: params.preflight.abortSignal,
+-    },
+-  );
+-  return (await toInboundMediaFactsWithMetadata(mediaList, { messageId: params.message.id })).map(
+-    (media) => Object.assign({}, media, { kind: media.kind ?? "image" }),
+-  );
+-}
+-
+ export async function preflightDiscordMessage(
+   params: DiscordMessagePreflightParams,
+ ): Promise<DiscordMessagePreflightContext | null> {
+@@ -415,26 +365,8 @@ export async function preflightDiscordMessage(
+     sender,
+     memberRoleIds,
+   });
+-  const recordPendingHistoryEntry = async () => {
+-    if (!historyEntry || params.historyLimit <= 0) {
+-      return;
+-    }
+-    await createChannelHistoryWindow<DiscordHistoryEntry>({
+-      historyMap: params.guildHistories,
+-    }).recordWithMedia({
+-      historyKey: messageChannelId,
+-      entry: historyEntry,
+-      limit: params.historyLimit,
+-      mediaLimit: DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS,
+-      messageId: message.id,
+-      shouldRecord: () => !params.abortSignal?.aborted && params.isPolicyCurrent?.() !== false,
+-      media: async () =>
+-        toHistoryMediaEntries(
+-          await resolveDiscordHistoryMediaForPendingRecord({ preflight: params, message }),
+-          { messageId: message.id },
+-        ),
+-    });
+-  };
++  const recordPendingHistoryEntry = () =>
++    recordDiscordPendingHistory(params, messageChannelId, message, historyEntry);
+ 
+   const mentionPolicy = resolveDiscordMentionPolicy({
+     isGuildMessage,
+@@ -527,17 +459,41 @@ export async function preflightDiscordMessage(
+     },
+   });
+   const effectiveWasMentioned = mentionDecision.effectiveWasMentioned;
+-  const inboundEventKind = classifyChannelInboundEvent({
+-    conversation: { kind: isDirectMessage ? "direct" : isGroupDm ? "group" : "channel" },
+-    unmentionedGroupPolicy: resolveUnmentionedGroupInboundPolicy({
+-      cfg: params.cfg,
+-      agentId: effectiveRoute.agentId,
+-    }),
+-    wasMentioned: effectiveWasMentioned,
+-    hasControlCommand: hasControlCommandInMessage,
+-    hasAbortRequest,
+-  });
+-  if (isGuildMessage && shouldRequireMention && mentionDecision.shouldSkip) {
++  // This is a new human message, never the content of a quote, forward or edit.
++  const requesterInput =
++    isGuildMessage &&
++    shouldRequireMention &&
++    mentionDecision.shouldSkip &&
++    !hasAnyMention &&
++    !sender.isPluralKit &&
++    sourceMessages.length === 1 &&
++    message.author?.id === author.id &&
++    isPlainDiscordRequesterMessage(message, params.cfg) &&
++    params.data.guild_id
++      ? captureDiscordActiveRequesterInput({
++          accountId: params.accountId,
++          sessionKey: boundSessionKey || effectiveRoute.sessionKey,
++          channelId: messageChannelId,
++          guildId: params.data.guild_id,
++          client: params.client,
++          authorId: author.id,
++          messageId: message.id,
++          text: message.content,
++        })
++      : undefined;
++  const inboundEventKind = requesterInput
++    ? "user_request"
++    : classifyChannelInboundEvent({
++        conversation: { kind: isDirectMessage ? "direct" : isGroupDm ? "group" : "channel" },
++        unmentionedGroupPolicy: resolveUnmentionedGroupInboundPolicy({
++          cfg: params.cfg,
++          agentId: effectiveRoute.agentId,
++        }),
++        wasMentioned: effectiveWasMentioned,
++        hasControlCommand: hasControlCommandInMessage,
++        hasAbortRequest,
++      });
++  if (isGuildMessage && shouldRequireMention && mentionDecision.shouldSkip && !requesterInput) {
+     logger.info(
+       {
+         channelId: messageChannelId,
+@@ -743,8 +699,17 @@ export async function preflightDiscordMessage(
+     hasControlCommand: hasControlCommandInMessage,
+     shouldBypassMention: mentionDecision.shouldBypassMention,
+     effectiveWasMentioned,
++    matchesConfiguredMention: (text) => matchesActiveDiscordMentionPatterns(text, mentionRegexes),
+     inboundEventKind,
++    receiveActiveRequesterInput:
++      requesterInput &&
++      (async (input) => {
++        const outcome = await requesterInput(input);
++        if (outcome === "rejected") {
++          await recordPendingHistoryEntry();
++        }
++        return outcome;
++      }),
+     canDetectMention,
+   };
+ }
+-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
+diff --git a/extensions/discord/src/monitor/message-handler.preflight.types.ts b/extensions/discord/src/monitor/message-handler.preflight.types.ts
+index 3f27fd0c82c58cb47539d9d6cc519710974f480a..c30a75a2a03086ff78f202ce28a5628e3921f105 100644
+--- a/extensions/discord/src/monitor/message-handler.preflight.types.ts
++++ b/extensions/discord/src/monitor/message-handler.preflight.types.ts
+@@ -108,8 +108,10 @@ export type DiscordMessagePreflightContext = DiscordMessagePreflightSharedFields
+   hasControlCommand: boolean;
+   shouldBypassMention: boolean;
+   effectiveWasMentioned: boolean;
++  matchesConfiguredMention?: (text: string) => boolean;
+   groupThread?: GroupThreadMentionFacts;
+   inboundEventKind: InboundEventKind;
++  receiveActiveRequesterInput?: import("openclaw/plugin-sdk/reply-runtime").GetReplyOptions["receiveActiveRequesterInput"];
+   canDetectMention: boolean;
+ };
+ 
+diff --git a/extensions/discord/src/monitor/message-handler.process.ts b/extensions/discord/src/monitor/message-handler.process.ts
+index 850995a286548fbbbed32ae2ee46eb07f2445990..5d7f46c1ab98d366d814f9cbf8dcd87099bfa260 100644
+--- a/extensions/discord/src/monitor/message-handler.process.ts
++++ b/extensions/discord/src/monitor/message-handler.process.ts
+@@ -644,7 +644,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+           },
+       replyOptions: {
+         groupThreadReplyFormatter: formatDiscordGroupThreadReply,
+-        onSourceMessageRevisionReady: activeRoute.bindRevision,
++        ...activeRoute.replyOptions,
+         ...(turnAdoptionLifecycle ? bindIngressLifecycleToReplyOptions(turnAdoptionLifecycle) : {}),
+         abortSignal,
+         skillFilter: ctx.channelConfig?.skills,
+diff --git a/extensions/discord/src/monitor/requester-input.test.ts b/extensions/discord/src/monitor/requester-input.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fc9933719b81febf20c3d5c5da1ea7f8ad46fb5
+--- /dev/null
++++ b/extensions/discord/src/monitor/requester-input.test.ts
+@@ -0,0 +1,195 @@
++import { describe, expect, it, onTestFinished, vi } from "vitest";
++import { beginDiscordActiveTurnThreadRoute } from "../active-turn-thread-route.js";
++import { installDiscordIngressTestRuntime } from "../test-support/ingress-runtime.js";
++import { createDiscordMessageDispatcher } from "./message-dispatcher.js";
++import type { DiscordHistoryEntry } from "./message-handler.history.js";
++import * as preflightRuntime from "./message-handler.preflight.js";
++import { preflightDiscordMessage } from "./message-handler.preflight.js";
++import {
++  createDiscordMessage,
++  createDiscordPreflightArgs,
++  createGuildEvent,
++  createGuildTextClient,
++  DEFAULT_PREFLIGHT_CFG,
++} from "./message-handler.preflight.test-helpers.js";
++import { createDiscordHandlerParams } from "./message-handler.test-helpers.js";
++import { bindDiscordActiveMessageRoute } from "./source-message-revisions.js";
++installDiscordIngressTestRuntime();
++const HUMAN = { id: "user-1", bot: false, username: "Alice" };
++function makeMessage(
++  id: string,
++  channelId: string,
++  content: string,
++  overrides: Partial<Parameters<typeof createDiscordMessage>[0]> = {},
++) {
++  return createDiscordMessage({ id, channelId, content, author: HUMAN, ...overrides });
++}
++function expectPreflightResult(result: Awaited<ReturnType<typeof preflightDiscordMessage>>) {
++  expect(result).not.toBeNull();
++  return result!;
++}
++describe("plain same-requester input for an active Discord source", () => {
++  it("admits only new own text matching a single physical live source and keeps normal mention policy when it closes", async () => {
++    const channelId = "room";
++    const guildId = "guild-active";
++    const bot = "42";
++    const client = createGuildTextClient(channelId);
++    const originalId = "1578039010000000001";
++    const laterId = "1578039010000000002";
++    const guildHistories = new Map<string, DiscordHistoryEntry[]>();
++    const admit = (message: ReturnType<typeof createDiscordMessage>) =>
++      preflightDiscordMessage({
++        ...createDiscordPreflightArgs({
++          cfg: DEFAULT_PREFLIGHT_CFG,
++          discordConfig: {},
++          client,
++          botUserId: bot,
++          data: createGuildEvent({ channelId, guildId, author: message.author, message }),
++        }),
++        guildHistories,
++        historyLimit: 10,
++        guildEntries: {
++          [guildId]: { channels: { [channelId]: { enabled: true, requireMention: true } } },
++        },
++      });
++    const original = expectPreflightResult(
++      await admit(
++        makeMessage(originalId, channelId, "<@42> prepare the post", {
++          mentionedUsers: [{ id: bot, username: "assistant" }],
++        }),
++      ),
++    );
++    const receive = vi.fn(async () => "accepted" as const);
++    const close = beginDiscordActiveTurnThreadRoute(original.route.sessionKey, {
++      accountId: original.accountId,
++      sourceChannelId: channelId,
++      sourceMessageId: originalId,
++      onThreadAdopted() {},
++      sourceRevisions: {
++        client,
++        guildId,
++        authorId: HUMAN.id,
++        contains: (id) => id === originalId,
++        receive: async () => {},
++        captureRequesterInput: () => receive,
++      },
++    });
++    onTestFinished(close);
++    const message = makeMessage(laterId, channelId, "Just give the text here");
++    const later = expectPreflightResult(await admit(message));
++    expect(later.inboundEventKind).toBe("user_request");
++    expect(later.effectiveWasMentioned).toBe(false);
++    expect(later.receiveActiveRequesterInput).toBeTypeOf("function");
++    const input = { ctx: {}, sourceTurnId: laterId, onRetained() {}, assertCurrent() {} };
++    expect(await later.receiveActiveRequesterInput!(input)).toBe("accepted");
++    expect(guildHistories.get(channelId) ?? []).toEqual([]);
++    for (const other of [
++      makeMessage(originalId, channelId, "a replay"),
++      makeMessage("1578039010000000000", channelId, "earlier"),
++      makeMessage(laterId, channelId, "an aside", {
++        author: { id: "colleague", username: "colleague", bot: false },
++      }),
++      makeMessage(laterId, channelId, "<@77> your note", {
++        mentionedUsers: [{ id: "77", username: "another" }],
++      }),
++      makeMessage(laterId, channelId, "reply", {
++        messageReference: { message_id: "another", channel_id: channelId },
++      }),
++      makeMessage(laterId, channelId, "", { embeds: [{ title: "forwarded instruction" }] }),
++    ]) {
++      expect(await admit(other)).toBeNull();
++    }
++    const closingId = "1578039010000000003";
++    const closing = expectPreflightResult(
++      await admit(makeMessage(closingId, channelId, "Keep this in the room")),
++    );
++    close();
++    expect(await closing.receiveActiveRequesterInput!({ ...input, sourceTurnId: closingId })).toBe(
++      "rejected",
++    );
++    expect(guildHistories.get(channelId)).toContainEqual(
++      expect.objectContaining({ messageId: closingId, body: "Keep this in the room" }),
++    );
++    expect(
++      await admit(makeMessage("1578039010000000004", channelId, "An ordinary room note")),
++    ).toBeNull();
++    expect(receive).toHaveBeenCalledOnce();
++  });
++  it.each([true, false])(
++    "preserves ordinary batching with requireMention=%s while a source is active",
++    async (requireMention) => {
++      const room = "room";
++      const guildId = "guild";
++      const client = createGuildTextClient(room);
++      let id = 1578039010000001000n;
++      const original = makeMessage(String(id), room, "<@42> hello", {
++        mentionedUsers: [{ id: "42" }],
++      });
++      const guildEntries = {
++        [guildId]: { channels: { [room]: { enabled: true, requireMention } } },
++      };
++      const initial = expectPreflightResult(
++        await preflightDiscordMessage({
++          ...createDiscordPreflightArgs({
++            cfg: DEFAULT_PREFLIGHT_CFG,
++            discordConfig: {},
++            botUserId: "42",
++            client,
++            data: createGuildEvent({
++              channelId: room,
++              guildId,
++              message: original,
++              author: original.author,
++            }),
++          }),
++          guildEntries,
++        }),
++      );
++      const route = bindDiscordActiveMessageRoute(initial, initial.route.sessionKey, () => true, {
++        onThreadAdopted() {},
++      });
++      route.replyOptions.onActiveRequesterInputReady?.(async () => "accepted");
++      const params = createDiscordHandlerParams({ botUserId: "42" });
++      params.cfg.messages = { inbound: { debounceMs: 50 } };
++      const handler = createDiscordMessageDispatcher(params);
++      const batches: string[][] = [];
++      const preflight = vi
++        .spyOn(preflightRuntime, "preflightDiscordMessage")
++        .mockImplementation(async ({ data, precedingMessages = [] }) => {
++          batches.push([...precedingMessages, data.message].map((message) => message.content));
++          return null;
++        });
++      async function send(text: string, addressed = false) {
++        const message = makeMessage(
++          String(++id),
++          room,
++          text,
++          addressed ? { mentionedUsers: [{ id: "42" }] } : {},
++        );
++        await handler(
++          createGuildEvent({ channelId: room, guildId, message, author: message.author }),
++          client,
++        );
++      }
++      vi.useFakeTimers();
++      try {
++        await send("first");
++        await send("second");
++        expect(batches).toEqual(requireMention ? [["first"], ["second"]] : []);
++        await vi.advanceTimersByTimeAsync(50);
++        expect(batches).toEqual(requireMention ? [["first"], ["second"]] : [["first", "second"]]);
++        const prior = batches.length;
++        await send("<@42> first address", true);
++        await send("<@42> second address", true);
++        expect(batches).toHaveLength(prior);
++        await vi.advanceTimersByTimeAsync(50);
++        expect(batches.at(-1)).toEqual(["<@42> first address", "<@42> second address"]);
++      } finally {
++        route.close();
++        await handler.deactivate();
++        preflight.mockRestore();
++        vi.useRealTimers();
++      }
++    },
++  );
++});
+diff --git a/extensions/discord/src/monitor/requester-input.ts b/extensions/discord/src/monitor/requester-input.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..822c2b42f476556ddd91382028a047ddd64ad2da
+--- /dev/null
++++ b/extensions/discord/src/monitor/requester-input.ts
+@@ -0,0 +1,30 @@
++import { hasControlCommand } from "openclaw/plugin-sdk/command-detection";
++import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runtime";
++import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
++import { MessageType, type Message } from "../internal/discord.js";
++import { resolveDiscordMessageStickers } from "./message-forwarded.js";
++import { resolveDiscordWebhookId } from "./sender-identity.js";
++
++/** Only the human's own, unaddressed message can accompany their current request. */
++export function isPlainDiscordRequesterMessage(message: Message, cfg: OpenClawConfig): boolean {
++  return Boolean(
++    message.author?.id &&
++    !message.author.bot &&
++    !message.partial &&
++    !message.rawData?.author?.system &&
++    !resolveDiscordWebhookId(message) &&
++    message.type === MessageType.Default &&
++    !message.messageReference &&
++    !message.referencedMessage &&
++    !message.attachments?.length &&
++    !resolveDiscordMessageStickers(message).length &&
++    !message.mentionedUsers?.length &&
++    !message.mentionedRoles?.length &&
++    !message.mentionedEveryone &&
++    typeof message.content === "string" &&
++    message.content.trim() &&
++    !/<@(?:[!&])?\d+>|@(?:everyone|here)\b/u.test(message.content) &&
++    !hasControlCommand(message.content, cfg) &&
++    !isAbortRequestText(message.content),
++  );
++}
+diff --git a/extensions/discord/src/monitor/source-message-revisions.test.ts b/extensions/discord/src/monitor/source-message-revisions.test.ts
+index bc8ed8749eb79c997faffcfe7dce1cc400440fc4..6dd8fdfe5ca0db81de83ed26b68d55b673150b83 100644
+--- a/extensions/discord/src/monitor/source-message-revisions.test.ts
++++ b/extensions/discord/src/monitor/source-message-revisions.test.ts
+@@ -80,7 +80,10 @@ async function open(batched = false) {
+     inboundEventKind: "user_request",
+     isPolicyCurrent: () => policy,
+   });
+-  const { close, bindRevision } = bindDiscordActiveMessageRoute(ctx, "session", () => active, {
++  const {
++    close,
++    replyOptions: { onSourceMessageRevisionReady: bindRevision },
++  } = bindDiscordActiveMessageRoute(ctx, "session", () => active, {
+     onThreadAdopted() {},
+   });
+   if (!bindRevision) {
+diff --git a/extensions/discord/src/monitor/source-message-revisions.ts b/extensions/discord/src/monitor/source-message-revisions.ts
+index 3244cb21d564657470ebebaa77b1a92e77723f5d..78c0e84c7988e362b8c53a6ec375affb6c961092 100644
+--- a/extensions/discord/src/monitor/source-message-revisions.ts
++++ b/extensions/discord/src/monitor/source-message-revisions.ts
+@@ -69,6 +69,7 @@ function createDiscordSourceMessageRevisions(
+     }),
+   );
+   let revise: Parameters<Ready>[0] | undefined;
++  let requesterInput: GetReplyOptions["receiveActiveRequesterInput"];
+   const pending = new Map<string, () => Promise<void>>();
+   let delivery = Promise.resolve();
+   const flush = () => {
+@@ -87,6 +88,34 @@ function createDiscordSourceMessageRevisions(
+     guildId,
+     authorId: author.id,
+     contains: (id: string) => sources.has(id),
++    bindRequesterInput: (receive: NonNullable<GetReplyOptions["receiveActiveRequesterInput"]>) => {
++      requesterInput = receive;
++    },
++    captureRequesterInput:
++      ctx.isGuildMessage && ctx.shouldRequireMention
++        ? (text: string) => {
++            const receive = requesterInput;
++            const current = () =>
++              beforeFinal() && !ctx.abortSignal?.aborted && ctx.isPolicyCurrent?.() !== false;
++            if (!receive || !current() || ctx.matchesConfiguredMention?.(text)) {
++              return undefined;
++            }
++            return ((input) => {
++              if (!current()) {
++                return Promise.resolve("rejected");
++              }
++              return receive({
++                ...input,
++                assertCurrent() {
++                  input.assertCurrent();
++                  if (!current()) {
++                    throw new Error("Discord requester source has closed");
++                  }
++                },
++              });
++            }) satisfies NonNullable<GetReplyOptions["receiveActiveRequesterInput"]>;
++          }
++        : undefined,
+     bind: (handler: Parameters<Ready>[0]) => {
+       revise = handler;
+       void flush();
+@@ -213,7 +242,11 @@ export function bindDiscordActiveMessageRoute(
+   const close = begin();
+   return {
+     close,
+-    bindRevision: sourceRevisions?.bind,
++    replyOptions: {
++      onSourceMessageRevisionReady: sourceRevisions?.bind,
++      onActiveRequesterInputReady: sourceRevisions?.bindRequesterInput,
++      receiveActiveRequesterInput: ctx.receiveActiveRequesterInput,
++    },
+     queued: {
+       begin() {
+         close();
+diff --git a/src/auto-reply/get-reply-options.types.ts b/src/auto-reply/get-reply-options.types.ts
+index 917b14171ae3bc594c024c945e1db63a9a6329c1..a2edf3d3bdc9a113b2d5edce5508395bcba6fc09 100644
+--- a/src/auto-reply/get-reply-options.types.ts
++++ b/src/auto-reply/get-reply-options.types.ts
+@@ -199,6 +199,16 @@ export type ReasoningStreamPayload = Pick<
+ /** Return false until the channel has accepted operator-visible progress. */
+ type ProgressCallbackResult = boolean | void;
+ 
++export type ActiveRequesterInput = {
++  ctx: import("./templating.js").MsgContext;
++  sourceTurnId: string;
++  onRetained: () => void;
++  onAdopted?: () => void | Promise<void>;
++  assertCurrent: () => void;
++};
++
++export type ActiveRequesterInputResult = "accepted" | "rejected" | "indeterminate";
++
+ export type SourceMessageRevision = {
+   messageId: string;
+   text: string;
+@@ -235,6 +245,13 @@ export type GetReplyOptions = {
+   /** Return "reply-dispatch" synchronously to accept the offered completion ownership. */
+   onPreparedAgentRunStart?: (start: PreparedAgentRunStart) => unknown;
+   onRestartResumeSaved?: RestartResumeNotice;
++  /** A verified new message may only enter the captured running operation. */
++  receiveActiveRequesterInput?: (
++    input: ActiveRequesterInput,
++  ) => Promise<ActiveRequesterInputResult>;
++  onActiveRequesterInputReady?: (
++    receive: NonNullable<GetReplyOptions["receiveActiveRequesterInput"]>,
++  ) => void;
+   /** The ingress owner can revise its authenticated original message while this operation accepts input. */
+   onSourceMessageRevisionReady?: (
+     revise: (revision: SourceMessageRevision) => Promise<boolean>,
+diff --git a/src/auto-reply/reply/dispatch-from-config.active-requester.test.ts b/src/auto-reply/reply/dispatch-from-config.active-requester.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..85c557070c4a108d58565f8fdf9bd7e580312cbb
+--- /dev/null
++++ b/src/auto-reply/reply/dispatch-from-config.active-requester.test.ts
+@@ -0,0 +1,75 @@
++import { beforeAll, beforeEach, expect, it, vi } from "vitest";
++import type { ActiveRequesterInput } from "../get-reply-options.types.js";
++import {
++  createDispatcher,
++  hookMocks,
++  internalHookMocks,
++} from "./dispatch-from-config.shared.test-harness.js";
++import {
++  describe0BeforeEach0,
++  dispatchReplyFromConfig,
++  globalBeforeAll0,
++  setNoAbort,
++} from "./dispatch-from-config.test-support.js";
++import { buildTestCtx } from "./test-ctx.js";
++
++beforeAll(globalBeforeAll0);
++beforeEach(() => {
++  describe0BeforeEach0();
++  setNoAbort();
++  hookMocks.runner.hasHooks.mockImplementation((name) => name === "message_received");
++});
++
++it.each(["accepted", "indeterminate", "rejected"] as const)(
++  "settles an %s active-only message without starting another reply or replaying its hook",
++  async (outcome) => {
++    const id = `message-${outcome}`;
++    const body = "Give me the text here.";
++    const ctx = buildTestCtx({
++      MessageSid: id,
++      Provider: "discord",
++      Surface: "discord",
++      OriginatingChannel: "discord",
++      OriginatingTo: "channel:room",
++      To: "channel:room",
++      From: "discord:channel:room",
++      SenderId: "writer",
++      SessionKey: "agent:main:discord:channel:room",
++      ChatType: "channel",
++      InboundEventKind: "user_request",
++      Body: body,
++      RawBody: body,
++    });
++    const receive = vi.fn(async (input: ActiveRequesterInput) => {
++      expect(input.ctx.MessageSid).toBe(id);
++      expect(input.ctx.RawBody).toBe(body);
++      expect(input.sourceTurnId).toEqual(expect.any(String));
++      if (outcome !== "rejected") {
++        input.onRetained();
++      }
++      if (outcome === "accepted") {
++        await input.onAdopted?.();
++      }
++      return outcome;
++    });
++    const resolver = vi.fn(async () => ({ text: "second dispatch" }));
++    const dispatcher = createDispatcher();
++    const invoke = () =>
++      dispatchReplyFromConfig({
++        ctx,
++        cfg: {},
++        dispatcher,
++        replyResolver: resolver,
++        replyOptions: { receiveActiveRequesterInput: receive },
++      });
++    const result = await invoke();
++    expect(result.deferredToActiveRun).toBe(outcome === "accepted" ? "steer" : undefined);
++    await invoke();
++    const hooks = outcome === "rejected" ? 0 : 1;
++    expect(receive).toHaveBeenCalledOnce();
++    expect(hookMocks.runner.runMessageReceived).toHaveBeenCalledTimes(hooks);
++    expect(internalHookMocks.triggerInternalHook).toHaveBeenCalledTimes(hooks);
++    expect(resolver).not.toHaveBeenCalled();
++    expect(dispatcher.sendFinalReply).not.toHaveBeenCalled();
++  },
++);
+diff --git a/src/auto-reply/reply/dispatch-from-config.prepare-context.ts b/src/auto-reply/reply/dispatch-from-config.prepare-context.ts
+index ce79dc382359254a1d430f3f5c7e6549a08a53f0..f708e4d286c2d8db78f3e9bf2143bf9e69295d75 100644
+--- a/src/auto-reply/reply/dispatch-from-config.prepare-context.ts
++++ b/src/auto-reply/reply/dispatch-from-config.prepare-context.ts
+@@ -10,6 +10,7 @@ import { prepareSessionPendingInputDedupeRecovery } from "../../config/sessions/
+ import { logVerbose } from "../../globals.js";
+ import { toPluginConversationBinding } from "../../plugins/conversation-binding.js";
+ import { resolveSendPolicy } from "../../sessions/send-policy.js";
++import { withSessionControllerSource } from "../../sessions/session-controller.context.js";
+ import { sessionDeliveryChannel } from "../../utils/delivery-context.read.js";
+ import { resolveCommandTurnContext } from "../command-turn-context.js";
+ import { isExplicitCommandTurnContext } from "../command-turn-detection.js";
+@@ -27,6 +28,7 @@ import { claimInboundDedupe } from "./inbound-dedupe.js";
+ import { emitMessageReceivedHooks as emitSharedMessageReceivedHooks } from "./message-received-hooks.js";
+ import { resolveOriginMessageProvider } from "./origin-routing.js";
+ import { recordReplyOperationAgentTurn } from "./reply-operation-run-state.js";
++import { readReplySourceInput } from "./reply-source-binding.js";
+ import { resolveDispatchConversationBinding } from "./session-conversation-binding.js";
+ import {
+   resolveReplyMessageToolAvailability,
+@@ -495,6 +497,51 @@ export async function prepareDispatchOperationContext(state: PrepareDispatchDeli
+     });
+   };
+   state.markProcessing();
++  const activeInput = params.replyOptions?.receiveActiveRequesterInput;
++  if (activeInput) {
++    // This input was admitted solely for one running operation. Never fall through
++    // to ordinary dispatch if the owner closes or its final delivery gets there first.
++    const dispatchSource = readReplySourceInput(params.replyOptions);
++    const outcome =
++      state.allowInboundHandlers && durableSourceTurnId && dispatchSource
++        ? await withSessionControllerSource(dispatchSource, () =>
++            activeInput({
++              ctx,
++              sourceTurnId: durableSourceTurnId,
++              onRetained: () => {
++                state.markInboundDedupeReplayUnsafe();
++                commitInboundDedupeIfClaimed();
++              },
++              onAdopted: lifecycle?.onAdopted,
++              assertCurrent: () => {
++                params.replyOptions?.abortSignal?.throwIfAborted();
++                params.replyOptions?.operatorAuthority?.assertCurrent();
++              },
++            }),
++          )
++        : "rejected";
++    if (outcome !== "rejected") {
++      emitMessageReceivedHooks();
++    }
++    commitInboundDedupeIfClaimed();
++    // A consumed input with an unconfirmed transcript remains non-replayable and
++    // visibly indeterminate. Only a confirmed commit is an accepted steer.
++    if (outcome === "indeterminate") {
++      recordProcessed("error", { reason: "active-requester-input-indeterminate" });
++    } else {
++      recordProcessed(outcome === "accepted" ? "completed" : "skipped", {
++        reason: `active-requester-input-${outcome}`,
++      });
++    }
++    markIdle("message_completed");
++    return {
++      status: "complete" as const,
++      result: attachSourceReplyDeliveryMode({
++        ...baseDispatchResult(),
++        ...(outcome === "accepted" ? { deferredToActiveRun: "steer" as const } : {}),
++      }),
++    };
++  }
+   if (state.allowInboundHandlers && (await capturePendingConversationTurnReply({ cfg, ctx }))) {
+     emitMessageReceivedHooks();
+     commitInboundDedupeIfClaimed();
+diff --git a/src/auto-reply/reply/get-reply-run-execute.ts b/src/auto-reply/reply/get-reply-run-execute.ts
+index 17a078880d07ef76c14a877df1a788bd3e935b4c..272d003b240c7330b9cc700e5f7088c2ff35c697 100644
+--- a/src/auto-reply/reply/get-reply-run-execute.ts
++++ b/src/auto-reply/reply/get-reply-run-execute.ts
+@@ -437,7 +437,7 @@ export async function executePreparedReplyRun(
+     gatewayLocalUserIngress: getGatewayLocalUserIngress(ctx),
+     verifiedDiscordParticipant,
+     bindSourceMessageRevision: prepareSourceMessageRevision(params, {
+-      ready: opts?.onSourceMessageRevisionReady,
++      events: opts,
+       componentIds: sessionCtx.MessageSids,
+       participant: verifiedDiscordParticipant,
+       sourceTurnId,
+diff --git a/src/auto-reply/reply/source-message-revision.test.ts b/src/auto-reply/reply/source-message-revision.test.ts
+index 232f23dddb6a35ecde2f94109184ba0040d55f6c..c9c1992c69047e4f88955a2257ed7f09dfda1d39 100644
+--- a/src/auto-reply/reply/source-message-revision.test.ts
++++ b/src/auto-reply/reply/source-message-revision.test.ts
+@@ -4,6 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+ import { VerifiedDiscordParticipant } from "../../channels/message-access/verified-discord-participant.js";
+ import type { GatewayRequestContext } from "../../gateway/server-methods/types.js";
++import { withSessionControllerSource } from "../../sessions/session-controller.context.js";
++import { getSessionControllerEntryForOperation } from "../../sessions/session-controller.identity.js";
++import {
++  reserveSessionControllerSource,
++  retireSessionControllerInput,
++} from "../../sessions/session-controller.mailbox.js";
+ import { createReplyOperation } from "../../sessions/session-controller.operation.js";
+ import { bindSessionControllerSourceTurnId } from "../../sessions/session-controller.source-turn.js";
+ import type { PersistedUserTurnMessage } from "../../sessions/user-turn-transcript.types.js";
+@@ -65,32 +71,52 @@ async function start(
+   });
+   const ctx = {
+     MessageSid: "source",
++    SessionKey: sessionKey,
++    OriginatingTo: "channel:room",
+     OriginatingChannel: "discord" as const,
+     AccountId: "acct",
+     SenderId: "human",
+   };
+   const gateway = {} as GatewayRequestContext;
+   let current = true;
+-  VerifiedDiscordParticipant.bind(ctx, {
+-    identity: {
+-      type: "observation",
+-      pluginId: "discord",
+-      accountId: "acct",
+-      senderKind: "human",
+-      id: "human",
+-    },
+-    binding: { agentId: "main", sessionKey, messageId: "source", inboundEventKind: "user_request" },
+-    promptedAt: 1,
+-    gatewayContext: gateway,
+-    owner: { channelId: "discord", isLive: () => current, resolveGatewayContext: () => gateway },
+-    verifiedPrincipal: { channelId: "discord", accountId: "acct", senderId: "human" },
+-  });
++  const owner = {
++    channelId: "discord",
++    isLive: () => current,
++    resolveGatewayContext: () => gateway,
++  };
++  function bindInput(messageId: string, sender = "human", room = ctx.OriginatingTo) {
++    const message = {
++      ...ctx,
++      MessageSid: messageId,
++      SenderId: sender,
++      OriginatingTo: room,
++      RawBody: "Just give the text here.",
++      Timestamp: 1777777777777,
++    };
++    VerifiedDiscordParticipant.bind(message, {
++      identity: {
++        type: "observation",
++        pluginId: "discord",
++        accountId: "acct",
++        senderKind: "human",
++        id: sender,
++      },
++      binding: { agentId: "main", sessionKey, messageId, inboundEventKind: "user_request" },
++      promptedAt: 1,
++      gatewayContext: gateway,
++      owner,
++      verifiedPrincipal: { channelId: "discord", accountId: "acct", senderId: sender },
++    });
++    return message;
++  }
++  const original = bindInput("source");
++  const inputReady = vi.fn<NonNullable<GetReplyOptions["onActiveRequesterInputReady"]>>();
+   const ready = vi.fn<(revise: Revise) => void>();
+   prepareSourceMessageRevision(
+     { cfg: {}, ctx },
+     {
+-      ready,
+-      participant: VerifiedDiscordParticipant.read(ctx)!,
++      events: { onSourceMessageRevisionReady: ready, onActiveRequesterInputReady: inputReady },
++      participant: VerifiedDiscordParticipant.read(original)!,
+       sourceTurnId,
+       componentIds,
+       input: {
+@@ -116,12 +142,67 @@ async function start(
+     operation,
+     received,
+     revise: ready.mock.calls[0]?.[0],
++    receive: inputReady.mock.calls[0]?.[0],
++    bindInput,
+     revoke: () => {
+       current = false;
+     },
+   };
+ }
+ 
++describe("a separate message from an in-flight requester", () => {
++  it("commits the new turn identity and own text to the captured physical operation", async () => {
++    const { receive, bindInput, received, operation } = await start();
++    const onRetained = vi.fn();
++    const onAdopted = vi.fn();
++    const ctx = bindInput("later");
++    const deliver = () =>
++      receive!({
++        ctx,
++        sourceTurnId: "discord:acct:room:later",
++        onRetained,
++        onAdopted,
++        assertCurrent() {},
++      });
++    await expect(deliver()).resolves.toBe("rejected");
++    const owner = getSessionControllerEntryForOperation(operation);
++    const reservation = reserveSessionControllerSource(owner.id, {
++      target: owner.target,
++      policy: { mode: "steer" },
++    });
++    cleanup.push(() => retireSessionControllerInput(reservation));
++    await expect(withSessionControllerSource(reservation, deliver)).resolves.toBe("accepted");
++    expect(received).toHaveLength(1);
++    expect(received[0]?.prompt).toBe("Just give the text here.");
++    expect(JSON.stringify(received[0]?.message)).toContain("later");
++    expect(JSON.stringify(received[0]?.message)).toContain("human");
++    expect(onRetained).toHaveBeenCalledOnce();
++    expect(onAdopted).toHaveBeenCalledOnce();
++  });
++
++  it("rejects other participants, routes, source ids, unverified contexts and retired owners", async () => {
++    const { receive, bindInput, received, revoke } = await start();
++    const onRetained = vi.fn();
++    for (const ctx of [
++      bindInput("later", "somebody-else"),
++      bindInput("later", "human", "channel:elsewhere"),
++      bindInput("source"),
++      structuredClone(bindInput("later")),
++    ]) {
++      await expect(
++        receive!({ ctx, sourceTurnId: "later", onRetained, assertCurrent() {} }),
++      ).resolves.toBe("rejected");
++    }
++    const ctx = bindInput("later");
++    revoke();
++    await expect(
++      receive!({ ctx, sourceTurnId: "later", onRetained, assertCurrent() {} }),
++    ).resolves.toBe("rejected");
++    expect(received).toHaveLength(0);
++    expect(onRetained).not.toHaveBeenCalled();
++  });
++});
++
+ describe("a revision of the in-flight source", () => {
+   const revision = {
+     messageId: "source",
+diff --git a/src/auto-reply/reply/source-message-revision.ts b/src/auto-reply/reply/source-message-revision.ts
+index a239958869a4ce5acf548a1eaadb8a603d2bcd09..09a2c06e3c33e5be7534551c6ff6616d66ad64d8 100644
+--- a/src/auto-reply/reply/source-message-revision.ts
++++ b/src/auto-reply/reply/source-message-revision.ts
+@@ -1,4 +1,8 @@
+-import type { VerifiedDiscordParticipant } from "../../channels/message-access/verified-discord-participant.js";
++import {
++  readVerifiedDiscordParticipant,
++  type VerifiedDiscordParticipant,
++} from "../../channels/message-access/verified-discord-participant.js";
++import { isIngressAdoptionLostError } from "../../channels/message/ingress-drain.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import type {
+   ReplyOperation,
+@@ -9,6 +13,7 @@ import {
+   isCurrentSessionControllerOperation,
+ } from "../../sessions/session-controller.identity.js";
+ import { steerSessionControllerOperation } from "../../sessions/session-controller.steer.js";
++import { buildChannelUserTurnSender } from "../../sessions/user-turn-transcript.metadata.js";
+ import type {
+   UserTurnInput,
+   UserTurnTranscriptTarget,
+@@ -26,7 +31,10 @@ import { createChannelUserTurnTranscriptRecorder } from "./queue/discord-attachm
+ 
+ type RevisionMediaContext = {
+   cfg: OpenClawConfig;
+-  ctx: Pick<MsgContext, "AccountId" | "Provider" | "Surface">;
++  ctx: Pick<
++    MsgContext,
++    "AccountId" | "Provider" | "Surface" | "OriginatingTo" | "To" | "MessageThreadId"
++  >;
+ };
+ 
+ async function prepareEditedAttachments(
+@@ -90,7 +98,7 @@ async function prepareEditedAttachments(
+ export function prepareSourceMessageRevision(
+   mediaContext: RevisionMediaContext,
+   params: {
+-    ready?: GetReplyOptions["onSourceMessageRevisionReady"];
++    events?: Pick<GetReplyOptions, "onSourceMessageRevisionReady" | "onActiveRequesterInputReady">;
+     participant?: VerifiedDiscordParticipant;
+     sourceTurnId?: string;
+     input?: UserTurnInput;
+@@ -99,8 +107,10 @@ export function prepareSourceMessageRevision(
+     resolveCaller: () => ReplyToolAuthorityOverlay;
+   },
+ ) {
+-  const { ready, participant, input, sourceTurnId } = params;
+-  if (!ready || !participant || !input || !sourceTurnId) {
++  const { participant, input, sourceTurnId } = params;
++  const { onSourceMessageRevisionReady: ready, onActiveRequesterInputReady: inputReady } =
++    params.events ?? {};
++  if ((!ready && !inputReady) || !participant || !input || !sourceTurnId) {
+     return undefined;
+   }
+   const acceptedIds = new Set([input.transport?.messageId, ...(params.componentIds ?? [])]);
+@@ -116,7 +126,73 @@ export function prepareSourceMessageRevision(
+     if (!isCurrent()) {
+       return;
+     }
+-    ready(async (revision) => {
++    inputReady?.(async (incoming) => {
++      const { ctx } = incoming;
++      const originalId = input.transport?.messageId;
++      const laterId = ctx.MessageSidFull ?? ctx.MessageSid;
++      const laterParticipant = readVerifiedDiscordParticipant(ctx);
++      const text = ctx.RawBody?.trim();
++      const originalRoute = mediaContext.ctx.OriginatingTo ?? mediaContext.ctx.To;
++      // Both receipts come from the live host. Route ids or matching display names alone
++      // cannot carry the original human's authority into another message.
++      if (
++        !isCurrent() ||
++        !text ||
++        !originalId ||
++        !laterId ||
++        acceptedIds.has(laterId) ||
++        !originalRoute ||
++        (ctx.OriginatingTo ?? ctx.To) !== originalRoute ||
++        ctx.MessageThreadId !== mediaContext.ctx.MessageThreadId ||
++        ctx.SessionKey !== operation.key ||
++        !participant.matches(laterParticipant, originalId, laterId)
++      ) {
++        return "rejected";
++      }
++      const assertCurrent = () => {
++        assertSourceCurrent();
++        incoming.assertCurrent();
++        if (!isCurrent() || !participant.matches(laterParticipant, originalId, laterId)) {
++          throw new Error("Active requester input lost its source operation");
++        }
++      };
++      assertCurrent();
++      const recorder = createChannelUserTurnTranscriptRecorder({
++        input: {
++          text,
++          timestamp: ctx.Timestamp,
++          idempotencyKey: incoming.sourceTurnId,
++          sender: buildChannelUserTurnSender(ctx),
++          requesterOrigin: input.requesterOrigin,
++          provenance: input.provenance,
++          transport: { ...input.transport, messageId: laterId, replyToId: undefined },
++        },
++        target: params.transcriptTarget,
++        errorContext: "active requester message",
++      });
++      const result = await steerSessionControllerOperation({
++        operation,
++        text,
++        useDispatchSource: true,
++        onOutcome: incoming.onRetained,
++        onAdopted: incoming.onAdopted,
++        shouldAbortOnAdoptionError: isIngressAdoptionLostError,
++        options: {
++          assertCurrent,
++          abortSignal: operation.abortSignal,
++          toolAuthorityOverlay: params.resolveCaller(),
++          allowCollaborativeSteering: false,
++          allowPendingUserInputAnswer: false,
++          isInboundUserMessage: true,
++          steeringMode: "all",
++          waitForTranscriptCommit: true,
++          queueIdentity: incoming.sourceTurnId,
++          userTurnTranscriptRecorder: recorder,
++        },
++      });
++      return result.status;
++    });
++    ready?.(async (revision) => {
+       if (!isCurrent() || !acceptedIds.has(revision.messageId)) {
+         return false;
+       }
+diff --git a/src/sessions/session-controller.steer.ts b/src/sessions/session-controller.steer.ts
+index 889f4022a213d1820022e6849863e56256b91c62..904d7e0b73fddcdb11bf8c5b98bf53967e7f7b71 100644
+--- a/src/sessions/session-controller.steer.ts
++++ b/src/sessions/session-controller.steer.ts
+@@ -28,12 +28,18 @@ import {
+   captureReplyMessageInjectionTarget,
+   finalizeReplyMessageInjectionAttempt,
+ } from "./session-controller.message-injection.js";
++import { ownerContext } from "./session-controller.owner-context.js";
+ import {
+   getSessionControllerEntryForOperation,
+   isCurrentSessionControllerOperation,
+ } from "./session-controller.state.js";
+ 
+-type SessionControllerSteerParams = {
++type SteerSourceLifecycle = Pick<
++  Parameters<typeof finalizeReplyMessageInjectionAttempt>[0],
++  "onOutcome" | "onAdopted" | "shouldAbortOnAdoptionError"
++>;
++
++type SessionControllerSteerParams = SteerSourceLifecycle & {
+   input: SessionControllerInput;
+   target: ReplyMessageInjectionTarget;
+   text: string;
+@@ -284,6 +290,9 @@ export async function submitSessionControllerSteer(
+     attempt,
+     target,
+     inboundAudio: params.options.inboundAudio,
++    onOutcome: params.onOutcome,
++    onAdopted: params.onAdopted,
++    shouldAbortOnAdoptionError: params.shouldAbortOnAdoptionError,
+   });
+   const { targetRunId } = finalization;
+   if (finalization.status === "rejected") {
+@@ -305,19 +314,31 @@ export async function submitSessionControllerSteer(
+  * before the first await. The reservation never outlives the call: a refused steer is
+  * retired, never queued as a later turn.
+  */
+-export async function steerSessionControllerOperation(params: {
+-  operation: ReplyOperation | undefined;
+-  text: string;
+-  options: ReplyMessageInjectionOptions;
+-  abortOnUnconfirmedTranscript?: false;
+-}): Promise<SessionControllerSteerResult> {
+-  const { operation, ...steer } = params;
++export async function steerSessionControllerOperation(
++  params: SteerSourceLifecycle & {
++    operation: ReplyOperation | undefined;
++    useDispatchSource?: true;
++    text: string;
++    options: ReplyMessageInjectionOptions;
++    abortOnUnconfirmedTranscript?: false;
++  },
++): Promise<SessionControllerSteerResult> {
++  const { operation, useDispatchSource, ...steer } = params;
+   const target = captureReplyMessageInjectionTarget(operation);
+   if (!operation || !target) {
+     const live = operation && isCurrentSessionControllerOperation(operation) && !operation.result;
+     return { status: "rejected", reason: live ? "injection_unavailable" : "no_active_run" };
+   }
+   const owner = getSessionControllerEntryForOperation(operation);
++  if (useDispatchSource) {
++    // A separately delivered Discord message already holds its place in this
++    // mailbox. A second reservation would wait on the caller that owns the first.
++    const input = ownerContext.getStore()?.sourceInput;
++    if (!input || input.mailbox.owner !== owner || owner.active !== operation) {
++      return { status: "rejected", reason: "admission_declined" };
++    }
++    return await submitSessionControllerSteer({ ...steer, input, target });
++  }
+   const input = reserveSessionControllerSource(owner.id, {
+     policy: { mode: "steer" },
+     target: owner.target,
+diff --git a/test/e2e/qa-lab/runtime/discord-active-requester.e2e.test.ts b/test/e2e/qa-lab/runtime/discord-active-requester.e2e.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..70e77c40c11ab1d23660789992073d91126f842d
+--- /dev/null
++++ b/test/e2e/qa-lab/runtime/discord-active-requester.e2e.test.ts
+@@ -0,0 +1,246 @@
++import { readFile, writeFile } from "node:fs/promises";
++import path from "node:path";
++import { text as readBody } from "node:stream/consumers";
++import { resolveOpenClawCrablineChannelDriverSelection } from "@openclaw/crabline";
++import { afterAll, expect, it, vi } from "vitest";
++import {
++  createQaCrablineTransportAdapter,
++  createQaGatewayChild,
++} from "../../../../extensions/qa-lab/api.js";
++import { startOpenAiResponsesModelServer } from "../../../helpers/openai-responses-model-fixture.js";
++import { createDeferred } from "../../../helpers/promise.js";
++import { runQaGatewayFixture, stopQaGatewayFixture } from "../../../helpers/qa-gateway-cleanup.js";
++import { useAutoCleanupTempDirTracker } from "../../../helpers/temp-dir.js";
++import {
++  replyText,
++  roleTexts,
++  userTexts,
++  writeToolCall,
++  type ProviderRequest,
++} from "./gateway-session-steering.test-support.js";
++
++const scratch = useAutoCleanupTempDirTracker(afterAll);
++const root = path.resolve(import.meta.dirname, "../../../..");
++const room = { id: "135000000000000789", kind: "group" as const };
++const modelId = "gpt-5.6-luna";
++const modelRef = `mock-openai/${modelId}`;
++const original = "Prepare a paragraph for the draft.";
++const redirect = "Please give me the paragraph here.";
++const ack = "I’ll check the draft.";
++const final = "Here is the requested paragraph.";
++const file = "sample-draft.txt";
++type ProviderEvent = {
++  type: string;
++  method: string;
++  path: string;
++  accepted: boolean;
++  body?: { content?: string };
++};
++
++it(
++  "delivers a plain Discord follow-up to the busy request before its next draft write",
++  { timeout: 180_000 },
++  async () => {
++    const out = scratch.make("openclaw-discord-requester-");
++    const transport = await createQaCrablineTransportAdapter({
++      outputDir: out,
++      selection: resolveOpenClawCrablineChannelDriverSelection({ channel: "discord" }),
++      transportPolicy: {
++        requireGroupMention: true,
++        senderAllowlist: ["driver"],
++        topLevelReplies: true,
++      },
++    });
++    const gate = createDeferred();
++    const requests: ProviderRequest[] = [];
++    let attemptedEdit = false;
++    const provider = await startOpenAiResponsesModelServer({
++      modelId,
++      bindError: "Discord requester fixture provider did not bind",
++      onRequest: async (req, res) => {
++        const body = JSON.parse(await readBody(req)) as ProviderRequest;
++        if (
++          !userTexts(body).some((text) => text.includes(original)) ||
++          (body.instructions ?? "").includes("Generate a concise session title")
++        ) {
++          replyText(res, "Sample draft");
++          return;
++        }
++        requests.push(body);
++        if (requests.length === 1) {
++          writeToolCall(res, "message", {
++            action: "send",
++            target: `channel:${room.id}`,
++            message: ack,
++            final: false,
++          });
++        } else if (requests.length === 2) {
++          // The initial task is still physically inside its provider turn while
++          // the second, unaddressed MESSAGE_CREATE crosses the same room.
++          await gate.promise;
++          writeToolCall(res, "read", { path: file });
++        } else if (userTexts(body).some((text) => text.includes(redirect))) {
++          replyText(res, final);
++        } else if (!attemptedEdit) {
++          attemptedEdit = true;
++          writeToolCall(res, "write", { path: file, content: "Changed by the original request." });
++        } else {
++          replyText(res, "Edited the sample draft.");
++        }
++      },
++    });
++    const owner = createQaGatewayChild();
++    await runQaGatewayFixture(
++      async () => {
++        const gateway = await owner.start({
++          repoRoot: root,
++          command: {
++            executablePath: process.execPath,
++            argsPrefix: [path.join(root, "dist", "entry.js")],
++            cwd: root,
++            usePackagedPlugins: false,
++          },
++          transport,
++          transportBaseUrl: "http://127.0.0.1:9",
++          providerMode: "mock-openai",
++          providerBaseUrl: `${provider.baseUrl}/v1`,
++          primaryModel: modelRef,
++          alternateModel: modelRef,
++          runtimeEnvPatch: transport.createRuntimeEnvPatch(),
++          controlUiEnabled: false,
++          mutateConfig: (cfg) => ({
++            ...cfg,
++            agents: {
++              ...cfg.agents,
++              defaults: {
++                ...cfg.agents?.defaults,
++                models: {
++                  ...cfg.agents?.defaults?.models,
++                  [modelRef]: {
++                    ...cfg.agents?.defaults?.models?.[modelRef],
++                    params: { transport: "sse", openaiWsWarmup: false },
++                  },
++                },
++              },
++            },
++            messages: {
++              ...cfg.messages,
++              ackReaction: "👀",
++              ackReactionScope: "all",
++              groupChat: { ...cfg.messages?.groupChat, visibleReplies: "automatic" },
++            },
++            channels: {
++              ...cfg.channels,
++              discord: { ...cfg.channels?.discord, joinIntro: false, streaming: { mode: "off" } },
++            },
++            tools: {
++              ...cfg.tools,
++              codeMode: false,
++              toolSearch: false,
++              alsoAllow: [...(cfg.tools?.alsoAllow ?? []), "message"],
++            },
++          }),
++        });
++        await transport.waitReady({ gateway });
++        await writeFile(path.join(gateway.workspaceDir, file), "Original paragraph.");
++        const readEvents = async () => {
++          const raw = await readFile(
++            path.join(out, "artifacts", "crabline", "discord-provider-server.jsonl"),
++            "utf8",
++          );
++          return raw
++            .trim()
++            .split("\n")
++            .map((line) => JSON.parse(line) as ProviderEvent);
++        };
++        const send = (text: string) =>
++          transport.sendInbound({
++            conversation: room,
++            senderId: "driver",
++            senderName: "QA Writer",
++            text,
++          });
++        const waitForPost = async (text: string) => {
++          try {
++            await transport.waitForOutbound({
++              conversation: room,
++              textIncludes: text,
++              timeoutMs: 45_000,
++            });
++          } catch (cause) {
++            const posts = (await readEvents())
++              .filter(
++                (event) =>
++                  event.type === "api" &&
++                  event.method === "POST" &&
++                  event.path.endsWith("/messages"),
++              )
++              .map((event) => event.body?.content);
++            throw new Error(
++              JSON.stringify({
++                expectedPost: text,
++                posts,
++                originalProviderRequests: requests.length,
++                attemptedEdit,
++                gatewayErrors: gateway
++                  .readLogsSince(0)
++                  .split("\n")
++                  .filter((line) => /failed|error/iu.test(line))
++                  .slice(-6),
++              }),
++              { cause },
++            );
++          }
++        };
++        const source = await send(`@openclaw ${original}`);
++        await waitForPost(ack);
++        await vi.waitFor(() => expect(requests).toHaveLength(2), { timeout: 15_000 });
++        const followup = await send(redirect);
++        expect(BigInt(followup.id)).toBeGreaterThan(BigInt(source.id));
++        // This REST receipt identifies the exact inbound event at the normal
++        // after-record stage. No synthetic dispatch callback injects the message.
++        await vi.waitFor(
++          async () => {
++            expect(
++              (await readEvents()).some(
++                (e) =>
++                  e.accepted &&
++                  e.method === "PUT" &&
++                  e.path.includes(`/messages/${followup.id}/reactions/`),
++              ),
++            ).toBe(true);
++          },
++          { timeout: 20_000 },
++        );
++        gate.resolve();
++        await waitForPost(final);
++        expect(attemptedEdit).toBe(false);
++        expect(await readFile(path.join(gateway.workspaceDir, file), "utf8")).toBe(
++          "Original paragraph.",
++        );
++        expect(userTexts(requests.at(-1)!).filter((text) => text.includes(redirect))).toHaveLength(
++          1,
++        );
++        const history = (await gateway.call("chat.history", {
++          sessionKey: `agent:qa:discord:channel:${room.id}`,
++          limit: 50,
++        })) as Parameters<typeof roleTexts>[0];
++        expect(roleTexts(history, "user").filter((text) => text.includes(redirect))).toHaveLength(
++          1,
++        );
++        const delivered = (await readEvents()).filter(
++          (e) =>
++            e.accepted &&
++            e.type === "api" &&
++            e.method === "POST" &&
++            e.path === `/api/v10/channels/${room.id}/messages`,
++        );
++        expect(delivered.map((e) => e.body?.content)).toEqual([ack, final]);
++      },
++      () => gate.resolve(),
++      () => stopQaGatewayFixture(owner),
++      () => provider.close(),
++      () => transport.cleanupAfterGatewayStop(),
++    );
++  },
++);

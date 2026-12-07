@@ -1,0 +1,182 @@
+diff --git a/extensions/discord/README.md b/extensions/discord/README.md
+index 4504f8165bfc565a577757122ba694d4cc2f4623..cecf616f729a3b399f54423fb5d74cc5b72f7251 100644
+--- a/extensions/discord/README.md
++++ b/extensions/discord/README.md
+@@ -16,6 +16,11 @@ openclaw plugins install @openclaw/discord
+ 
+ Configure a Discord bot token and the channels or servers OpenClaw should handle. The plugin lets OpenClaw agents receive Discord messages and respond through the configured Discord app.
+ 
++An ordinary message in an allowed channel carries its Discord sender identity
++to the agent. If the sender has a linked OpenClaw profile, tools can use that
++profile in the permitted conversation. Text commands use the configured command
++permissions.
++
+ Configurations using pre-July-2026 `voice.tts.<provider>` keys or per-channel
+ `allow`/`agentId` fields require an intermediate upgrade. Install OpenClaw
+ `2026.9.7` and run `openclaw doctor --fix` before upgrading again. Current Doctor
+diff --git a/extensions/discord/src/monitor/dm-command-auth.test.ts b/extensions/discord/src/monitor/dm-command-auth.test.ts
+index ce1cda4cbfe3caf52eddfefbe66738a066c7b77e..d70540e70027a6ce70eb6350f08aa8dff9026d4a 100644
+--- a/extensions/discord/src/monitor/dm-command-auth.test.ts
++++ b/extensions/discord/src/monitor/dm-command-auth.test.ts
+@@ -61,6 +61,35 @@ describe("resolveDiscordTextCommandAccess", () => {
+     tag: "alice#0001",
+   };
+ 
++  it.each(["channel", "group"] as const)(
++    "admits ordinary %s text without granting permission to run commands",
++    async (conversationKind) => {
++      const request = {
++        accountId: "default",
++        sender: { ...sender, authorKind: "user" as const },
++        conversationKind,
++        conversationId: "20001",
++        memberAccessConfigured: false,
++        memberAllowed: false,
++        allowNameMatching: false,
++        allowTextCommands: true,
++      };
++      const ordinary = await resolveDiscordTextCommandAccess({
++        ...request,
++        hasControlCommand: false,
++      });
++      expect(ordinary.ingress.admission).toBe("dispatch");
++      expect(ordinary.commandAccess.authorized).toBe(false);
++      expect(ordinary.state.conversationKind).toBe(conversationKind);
++      const command = await resolveDiscordTextCommandAccess({
++        ...request,
++        hasControlCommand: true,
++      });
++      expect(command.ingress.reasonCode).toBe("control_command_unauthorized");
++      expect(command.commandAccess.shouldBlockControlCommand).toBe(true);
++    },
++  );
++
+   it("authorizes guild text commands from owner allowlists", async () => {
+     const result = await resolveDiscordTextCommandAccess({
+       accountId: "default",
+diff --git a/extensions/discord/src/monitor/dm-command-auth.ts b/extensions/discord/src/monitor/dm-command-auth.ts
+index 6453a582c102cabcd37191d0b03435127918ecde..31cff03c7434e9a784d822eeff84701a9d87e936 100644
+--- a/extensions/discord/src/monitor/dm-command-auth.ts
++++ b/extensions/discord/src/monitor/dm-command-auth.ts
+@@ -108,7 +108,7 @@ function createDiscordIngressResolver(params: {
+ 
+ function createDiscordCommandContext(
+   params: DiscordCommandAccessParams,
+-  kind: "direct" | "channel",
++  kind: "direct" | "channel" | "group",
+   defaultId: string,
+ ) {
+   return {
+@@ -162,6 +162,7 @@ export async function resolveDiscordDmCommandAccess(
+ 
+ export async function resolveDiscordTextCommandAccess(
+   params: DiscordCommandAccessParams & {
++    conversationKind?: "channel" | "group";
+     ownerAllowFrom?: string[];
+     memberAccessConfigured: boolean;
+     memberAllowed: boolean;
+@@ -183,11 +184,18 @@ export async function resolveDiscordTextCommandAccess(
+         },
+       ]
+     : [];
+-  return await createDiscordIngressResolver(params).command({
+-    ...createDiscordCommandContext(params, "channel", "discord-command"),
++  // The adapter has checked this guild/channel or group DM. Text enters as a
++  // message; the command gate below owns authorization for typed commands.
++  return await createDiscordIngressResolver(params).message({
++    ...createDiscordCommandContext(params, params.conversationKind ?? "channel", "discord-command"),
++    event: {
++      kind: "message",
++      authMode: params.allowTextCommands && params.hasControlCommand ? "command" : "inbound",
++      mayPair: false,
++    },
+     accessGroupMembership,
+     dmPolicy: "allowlist",
+-    groupPolicy: "allowlist",
++    groupPolicy: params.memberAccessConfigured ? "allowlist" : "open",
+     allowFrom: ownerAllowFrom,
+     groupAllowFrom: commandGroup,
+     command: {
+diff --git a/extensions/discord/src/monitor/message-handler.admission.ts b/extensions/discord/src/monitor/message-handler.admission.ts
+index 7730e84e5ad8c23d4700b0f65d97a6315ac0ca17..46af2071eed9dc24957360cdf5fd79a255a52237 100644
+--- a/extensions/discord/src/monitor/message-handler.admission.ts
++++ b/extensions/discord/src/monitor/message-handler.admission.ts
+@@ -143,6 +143,7 @@ async function resolveDiscordMessageAccess(
+       })
+     : await resolveDiscordTextCommandAccess({
+         ...common,
++        conversationKind: facts.isGroupDm ? "group" : "channel",
+         ownerAllowFrom: policy.allowFrom,
+         memberAccessConfigured: member.hasAccessRestrictions,
+         memberAllowed: member.memberAllowed,
+@@ -156,7 +157,7 @@ async function resolveDiscordMessageAccess(
+     allowTextCommands,
+     allowed: facts.isDirectMessage
+       ? ingress.senderAccess.allowed
+-      : !ingress.commandAccess.shouldBlockControlCommand,
++      : ingress.ingress.admission === "dispatch",
+   };
+ }
+ 
+diff --git a/src/auto-reply/reply/channel-run-admission.discord-recovery.test.ts b/src/auto-reply/reply/channel-run-admission.discord-recovery.test.ts
+index aa539a29089e1b1ea5fc1e62739486bc1acb465e..efc5321532bd2487dd9efd801543f85c095e4c34 100644
+--- a/src/auto-reply/reply/channel-run-admission.discord-recovery.test.ts
++++ b/src/auto-reply/reply/channel-run-admission.discord-recovery.test.ts
+@@ -19,8 +19,11 @@ import { persistGatewaySessionLifecycleEvent } from "../../gateway/session-lifec
+ import { onAgentEvent } from "../../infra/agent-events.js";
+ import type { PluginRuntime } from "../../plugins/runtime/types.js";
+ import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
++import { linkUserChannelIdentity } from "../../state/user-channel-identities.js";
++import { ensureProfileForEmail } from "../../state/user-profiles.js";
+ import { loadBundledPluginFacade } from "../../test-utils/bundled-plugin-public-surface.js";
+ import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
++import { getRequesterProfile } from "../requester-profile.js";
+ import type { ReplyPayload } from "../types.js";
+ import { setupExecutionSuite } from "./agent-runner-execution-suite.test-support.js";
+ import { createFollowupRun } from "./agent-runner-execution.test-support.js";
+@@ -60,8 +63,15 @@ it("records revoked Discord followups once without model or channel effects", as
+   });
+   const { prepareDiscordQueuedAdmission } = await discord.loadDiscordQueuedAdmissionFixture();
+   await withOpenClawTestState({ label: "discord-queued-admission" }, async (testState) => {
++    const person = ensureProfileForEmail("member@example.test");
++    linkUserChannelIdentity(person.id, {
++      channelId: "discord",
++      accountId: "default",
++      senderId: "300000000000000003",
++    });
+     for (const scenario of [
+       "immediate",
++      "queued-open-channel",
+       "queued-allowed",
+       "queued-revoked",
+       "room-allowed",
+@@ -90,7 +100,9 @@ it("records revoked Discord followups once without model or channel effects", as
+               "100000000000000001": {
+                 channels: {
+                   "200000000000000002": {
+-                    users: ["300000000000000003"],
++                    ...(scenario === "queued-open-channel"
++                      ? {}
++                      : { users: ["300000000000000003"] }),
+                     requireMention: false,
+                   },
+                 },
+@@ -121,6 +133,7 @@ it("records revoked Discord followups once without model or channel effects", as
+         policyUnavailable: unavailable,
+       });
+       expect(inboundEventKind).toBe(roomEvent ? "room_event" : "user_request");
++      expect(channelIngress.ingress.admission).toBe("dispatch");
+       const context = host.buildContext({
+         channel: "discord",
+         accountId: "default",
+@@ -133,6 +146,10 @@ it("records revoked Discord followups once without model or channel effects", as
+         reply: { to: "channel:200000000000000002", nativeChannelId: "200000000000000002" },
+         message: { body: "queued request", rawBody: "queued request", inboundEventKind },
+       });
++      if (scenario === "queued-open-channel") {
++        expect(channelIngress.commandAccess.authorized).toBe(false);
++        expect(getRequesterProfile(context)?.id).toBe(person.id);
++      }
+       const followup = createFollowupRun({
+         config: cfg,
+         sessionKey,

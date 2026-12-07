@@ -1,0 +1,536 @@
+diff --git a/src/agents/embedded-agent-runner/run/attempt-result.ts b/src/agents/embedded-agent-runner/run/attempt-result.ts
+index b9f1b8816d78cdb0420d7cd3bb189e96f92c413a..ffb20178170ec83f72ca512ac4a11c60ecbfb2c9 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-result.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-result.ts
+@@ -157,6 +157,7 @@ export function completeEmbeddedAttemptResult(
+       EmbeddedRunAttemptResult,
+       "messagesSnapshot" | "sessionIdUsed" | "sessionFileUsed" | "beforeAgentFinalizeRevisionReason"
+     >,
++  waitingForChildren?: typeof import("./pending-requester-children.js").isWaitingForRequesterChildren,
+ ): EmbeddedRunAttemptWithReceiptEvidence {
+   const { attempt } = input;
+   const { sessionRuntime, bootstrap, systemPrompt } = input.prepared;
+@@ -346,6 +347,9 @@ export function completeEmbeddedAttemptResult(
+     clientToolCalls,
+     yieldDetected: state.yieldDetected || undefined,
+   };
++  if (waitingForChildren?.(result, attempt)) {
++    result.waitingForRequesterChildren = true;
++  }
+   const resultEvidence = { ...result, yieldDetected: state.yieldDetected };
+   // The coarse messaging flag was never terminal evidence at this boundary.
+   const { didSendViaMessagingTool: _coarseDelivery, ...terminalEvidence } = resultEvidence;
+diff --git a/src/agents/embedded-agent-runner/run/attempt-settle.ts b/src/agents/embedded-agent-runner/run/attempt-settle.ts
+index 5695b05ebe31e93c838a0af67e7f466b2de4a10d..60157d9979bb9510153a1e0ed03331fd899efcef 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-settle.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-settle.ts
+@@ -362,13 +362,23 @@ export async function runEmbeddedAttemptSettledPhase(
+   }
+ 
+   const beforeAgentFinalizeRevisionReason = getBeforeAgentFinalizeRevisionReason();
+-  const result = completeEmbeddedAttemptResult(input, settledStream, {
+-    ...promptState,
+-    sessionIdUsed,
+-    sessionFileUsed,
+-    messagesSnapshot,
+-    ...(beforeAgentFinalizeRevisionReason ? { beforeAgentFinalizeRevisionReason } : {}),
+-  });
++  const waitingForChildren =
++    input.attempt.inputProvenance?.kind === "inter_session" &&
++    input.attempt.inputProvenance.sourceTool === "subagent_settle"
++      ? (await import("./pending-requester-children.js")).isWaitingForRequesterChildren
++      : undefined;
++  const result = completeEmbeddedAttemptResult(
++    input,
++    settledStream,
++    {
++      ...promptState,
++      sessionIdUsed,
++      sessionFileUsed,
++      messagesSnapshot,
++      ...(beforeAgentFinalizeRevisionReason ? { beforeAgentFinalizeRevisionReason } : {}),
++    },
++    waitingForChildren,
++  );
+   state.trajectoryEndRecorded = true;
+   return result;
+ }
+diff --git a/src/agents/embedded-agent-runner/run/backend.test.ts b/src/agents/embedded-agent-runner/run/backend.test.ts
+index 26c76b9cf06877c96af22d7b4eb2dc3c06f7dd09..50fc9d4e148066d07c2e7947ac0f58704305609f 100644
+--- a/src/agents/embedded-agent-runner/run/backend.test.ts
++++ b/src/agents/embedded-agent-runner/run/backend.test.ts
+@@ -61,10 +61,12 @@ it.each(["openclaw", "codex"])("rejects forged %s settlement", async (agentHarne
+     agentHarnessId,
+     yieldDetected: true,
+     requesterContinuationSettled: true,
++    waitingForRequesterChildren: true,
+     acceptedSessionSpawns: [accepted],
+   });
+   const result = await runBackend();
+   expect(result.requesterContinuationSettled).toBeUndefined();
++  expect(result.waitingForRequesterChildren).toBeUndefined();
+   expect(result.acceptedSessionSpawns).toEqual([accepted]);
+ });
+ 
+diff --git a/src/agents/embedded-agent-runner/run/backend.ts b/src/agents/embedded-agent-runner/run/backend.ts
+index c18e7a18cffe32b69d3be739b1d4d6d2251fc54d..f66657e264edab5c436e55a569c561b8dca3dc05 100644
+--- a/src/agents/embedded-agent-runner/run/backend.ts
++++ b/src/agents/embedded-agent-runner/run/backend.ts
+@@ -64,8 +64,14 @@ export async function runEmbeddedAttemptWithBackend(
+     modelAttempt: _backendModelAttempt,
+     runtimeModelSelection,
+     requesterContinuationSettled: _backendContinuationSettled,
++    waitingForRequesterChildren: reportedWaiting,
+     ...attempt
+   } = result;
++  const waitingForRequesterChildren =
++    reportedWaiting &&
++    params.inputProvenance?.kind === "inter_session" &&
++    params.inputProvenance.sourceTool === "subagent_settle" &&
++    (await import("./pending-requester-children.js")).isWaitingForRequesterChildren(result, params);
+   const modelAttempt = resolveRuntimeModelAttempt(params.runtimePlan);
+   const acceptedSessionSpawns = mergeAcceptedSessionSpawnsForRun(
+     params.admittedRunContext.operationalRunInstance,
+@@ -73,6 +79,7 @@ export async function runEmbeddedAttemptWithBackend(
+   );
+   return copyCoreTtsAttemptResultProvenance(result, {
+     ...attempt,
++    ...(waitingForRequesterChildren ? { waitingForRequesterChildren: true as const } : {}),
+     ...(acceptedSessionSpawns.length ? { acceptedSessionSpawns } : {}),
+     ...(modelAttempt ? { modelAttempt } : {}),
+     // Only private prepared ownership permits a runtime to select the session model.
+diff --git a/src/agents/embedded-agent-runner/run/incomplete-turn-classification.ts b/src/agents/embedded-agent-runner/run/incomplete-turn-classification.ts
+index a1c20f3f311970c4c970c87cb376a164536fa589..911dfe37ecb6c3b7b5b5e1e5d4c50e412e03d386 100644
+--- a/src/agents/embedded-agent-runner/run/incomplete-turn-classification.ts
++++ b/src/agents/embedded-agent-runner/run/incomplete-turn-classification.ts
+@@ -31,6 +31,7 @@ export type IncompleteTurnAttempt = Pick<
+   | "currentAttemptAssistant"
+   | "currentAttemptCompletedAssistant"
+   | "yieldDetected"
++  | "waitingForRequesterChildren"
+   | "didSendDeterministicApprovalPrompt"
+   | "toolMediaUrls"
+   | "toolAudioAsVoice"
+diff --git a/src/agents/embedded-agent-runner/run/incomplete-turn-recovery.ts b/src/agents/embedded-agent-runner/run/incomplete-turn-recovery.ts
+index b52b231a6fa25b9b4cbe116e4ca0bc699e1a61b8..c01e4734505bf6ec1baf48e2851acdc065dba427 100644
+--- a/src/agents/embedded-agent-runner/run/incomplete-turn-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/incomplete-turn-recovery.ts
+@@ -166,6 +166,16 @@ export function shouldTreatEmptyAssistantReplyAsSilent(params: {
+   timedOut: boolean;
+   attempt: IncompleteTurnAttempt;
+ }): boolean {
++  if (
++    params.attempt.waitingForRequesterChildren &&
++    params.attempt.terminal.kind === "ok" &&
++    !params.attempt.lastToolError &&
++    !params.aborted &&
++    !params.timedOut &&
++    params.payloadCount === 0
++  ) {
++    return true;
++  }
+   if (params.attempt.inputAlreadyDelivered) {
+     return !params.aborted && !params.timedOut && params.attempt.terminal.kind === "ok";
+   }
+diff --git a/src/agents/embedded-agent-runner/run/pending-requester-children.test.ts b/src/agents/embedded-agent-runner/run/pending-requester-children.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a70de28768b761b9845ee794d5edc46bb41a1f3
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/pending-requester-children.test.ts
+@@ -0,0 +1,261 @@
++import { describe, expect, it } from "vitest";
++import { makeTextToolResult } from "../../../../test/helpers/text-tool-result.js";
++import { prepareSystemAgentRunAdmission } from "../../admitted-run-context.js";
++import {
++  makeSettledChild,
++  REQUESTER,
++} from "../../subagents/announce/subagent-announce.requester-settle-wake.test-support.js";
++import { subagentRuns } from "../../subagents/registry/subagent-registry-memory.js";
++import { buildRequesterSettleWakeIdentity } from "../../subagents/registry/subagent-requester-settle-identity.js";
++import {
++  buildEmbeddedRunnerAssistant as assistant,
++  makeEmbeddedRunnerAttempt,
++} from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
++import {
++  resolveSettledTurnFinalizationRequest,
++  shouldTreatEmptyAssistantReplyAsSilent,
++} from "./incomplete-turn-recovery.js";
++import { isWaitingForRequesterChildren } from "./pending-requester-children.js";
++import { prepareTerminalWithSettledTurnFinalization } from "./settled-turn-finalization.js";
++import { createSettledFinalizationTestInput } from "./settled-turn-finalization.test-support.js";
++
++function fixture() {
++  const identity = {
++    requesterSessionKey: REQUESTER,
++    requesterAgentId: "main",
++    batchRunIds: ["earlier"],
++  };
++  const run = {
++    agentId: "main",
++    sessionKey: REQUESTER,
++    runId: buildRequesterSettleWakeIdentity(identity).runId,
++    sessionTarget: {
++      storePath: "/tmp/isolated-settle.sqlite",
++      sessionId: "session",
++      sessionKey: REQUESTER,
++      agentId: "main",
++      sessionFile: "/tmp/isolated-settle.jsonl",
++      expectedLifecycleRevision: "revision",
++    },
++    inputProvenance: { kind: "inter_session" as const, sourceTool: "subagent_settle" },
++  };
++  const common = {
++    requesterAgentId: "main",
++    completionRequesterSessionId: "session",
++    completionRequesterLifecycleRevision: "revision",
++  };
++  const owner = makeSettledChild({
++    ...common,
++    runId: "earlier",
++    requesterSettleWake: { status: "dispatching", attemptCount: 1, batchRunIds: ["earlier"] },
++  });
++  const child = makeSettledChild({
++    ...common,
++    runId: "later",
++    execution: { status: "running", startedAt: Date.now() },
++    requesterSettleWake: { status: "pending", attemptCount: 0, batchRunIds: ["later"] },
++  });
++  const invoke = assistant({
++    stopReason: "toolUse",
++    content: [
++      {
++        type: "toolCall",
++        id: "wait",
++        name: "sessions_yield",
++        arguments: { message: "private note" },
++      },
++    ],
++  });
++  const observed = {
++    runId: child.runId,
++    childSessionKey: child.childSessionKey,
++    state: "running",
++    wakeArmed: true,
++  };
++  const result = {
++    ...makeTextToolResult("wait", "sessions_yield", "", false, 0),
++    details: { status: "already_pending", pendingChildren: [observed] },
++  };
++  const final = assistant({ stopReason: "stop", content: [{ type: "text", text: "" }] });
++  const attempt = makeEmbeddedRunnerAttempt({
++    sessionIdUsed: "session",
++    currentAttemptAssistant: final,
++    lastAssistant: final,
++    messagesSnapshot: [invoke, result, final],
++    toolMetas: [{ toolCallId: "wait", toolName: "sessions_yield" }],
++    itemLifecycle: { startedCount: 1, completedCount: 1, activeCount: 0 },
++  });
++  return { run, owner, child, attempt, observed, final, result, invoke };
++}
++
++describe("requester settlement waiting for another registered wake", () => {
++  it("accepts an empty stop only after the existing-wake receipt, with both cohorts intact", () => {
++    const { run, owner, child, attempt } = fixture();
++    const rows = [owner, child];
++    const emptyReply = {
++      terminalReplyExpectation: "required" as const,
++      payloadCount: 0,
++      aborted: false,
++      timedOut: false,
++      attempt,
++    };
++    expect(shouldTreatEmptyAssistantReplyAsSilent(emptyReply)).toBe(false);
++    expect(isWaitingForRequesterChildren(attempt, run, () => rows)).toBe(true);
++    const waiting = {
++      ...emptyReply,
++      attempt: { ...attempt, waitingForRequesterChildren: true as const },
++    };
++    expect(shouldTreatEmptyAssistantReplyAsSilent(waiting)).toBe(true);
++    expect(shouldTreatEmptyAssistantReplyAsSilent({ ...waiting, payloadCount: 1 })).toBe(false);
++    expect(shouldTreatEmptyAssistantReplyAsSilent({ ...waiting, aborted: true })).toBe(false);
++    expect(shouldTreatEmptyAssistantReplyAsSilent({ ...waiting, timedOut: true })).toBe(false);
++    expect(rows.map((row) => row.requesterSettleWake?.status)).toEqual(["dispatching", "pending"]);
++  });
++  it("skips the corrective model call only for a proven pending wake", async () => {
++    const { attempt, run, owner, child } = fixture();
++    const admission = prepareSystemAgentRunAdmission({}, run.runId, "main", "settlement-wait-test");
++    subagentRuns.set(owner.runId, owner);
++    subagentRuns.set(child.runId, child);
++    try {
++      const input = createSettledFinalizationTestInput(attempt, await admission.admit("embedded"));
++      Object.assign(input.terminalBase.runParams, {
++        sourceReplyDeliveryMode: "automatic",
++        terminalReplyExpectation: "required",
++        trigger: "user",
++      });
++      const before = resolveSettledTurnFinalizationRequest({
++        runParams: input.terminalBase.runParams,
++        attempt,
++        activeErrorContext: input.terminalBase.activeErrorContext,
++        modelApi: input.finalization.modelApi,
++        executionContract: input.finalization.executionContract,
++        hasTerminalToolPresentation: false,
++        payloadsWithToolMedia: [],
++        terminalState: input.initial.terminalState,
++        settledTurnFinalizationAvailable: true,
++        replyDeliveryState: "missing",
++      });
++      expect(before).toBeTruthy();
++      if (isWaitingForRequesterChildren(attempt, run)) {
++        attempt.waitingForRequesterChildren = true;
++      }
++      const after = await prepareTerminalWithSettledTurnFinalization(input);
++      expect(after.finalizationOutcome).toBe("not-attempted");
++      expect(input.finalization.harness.finalizeSettledTurn).not.toHaveBeenCalled();
++    } finally {
++      subagentRuns.delete(owner.runId);
++      subagentRuns.delete(child.runId);
++      admission.close();
++    }
++  });
++  it("keeps the final from the last armed wake on the normal delivery path", async () => {
++    const { run, child } = fixture();
++    const ending = makeSettledChild({
++      ...child,
++      execution: { status: "terminal", endedAt: Date.now() },
++      requesterSettleWake: { status: "dispatching", attemptCount: 1, batchRunIds: [child.runId] },
++    });
++    const next = {
++      ...run,
++      runId: buildRequesterSettleWakeIdentity({
++        requesterSessionKey: REQUESTER,
++        requesterAgentId: "main",
++        batchRunIds: [child.runId],
++      }).runId,
++    };
++    const final = assistant({ content: [{ type: "text", text: "The finished result." }] });
++    const attempt = makeEmbeddedRunnerAttempt({
++      lastAssistant: final,
++      currentAttemptAssistant: final,
++      currentAttemptCompletedAssistant: final,
++      messagesSnapshot: [final],
++      assistantTexts: ["The finished result."],
++    });
++    const admission = prepareSystemAgentRunAdmission(
++      {},
++      next.runId,
++      "main",
++      "settlement-final-test",
++    );
++    subagentRuns.set(ending.runId, ending);
++    try {
++      expect(isWaitingForRequesterChildren(attempt, next)).toBe(false);
++      const input = createSettledFinalizationTestInput(attempt, await admission.admit("embedded"));
++      Object.assign(input.terminalBase.runParams, {
++        terminalReplyExpectation: "required",
++        trigger: "user",
++      });
++      const result = await prepareTerminalWithSettledTurnFinalization(input);
++      expect(result.finalizationOutcome).toBe("not-attempted");
++      expect(result.prepared.finalAssistantVisibleText).toBe("The finished result.");
++    } finally {
++      subagentRuns.delete(ending.runId);
++      admission.close();
++    }
++  });
++  it.each([
++    "final",
++    "error",
++    "cancel",
++    "unarmed",
++    "paused",
++    "foreign",
++    "stale",
++    "self",
++    "no next wake",
++    "later tool",
++    "later user",
++    "missing call",
++    "other turn",
++    "never armed",
++  ] as const)("preserves ordinary completion for %s", (scenario) => {
++    const { run, owner, child, attempt, final, result, observed } = fixture();
++    let rows = [owner, child];
++    switch (scenario) {
++      case "final":
++        final.content = [{ type: "text", text: "The final result." }];
++        break;
++      case "error":
++        result.isError = true;
++        break;
++      case "cancel":
++        child.suppressCompletionDelivery = true;
++        break;
++      case "unarmed":
++        child.requesterSettleWake = undefined;
++        break;
++      case "paused":
++        child.pauseReason = "sessions_yield";
++        break;
++      case "foreign":
++        child.requesterSessionKey = "agent:other:main";
++        break;
++      case "stale":
++        child.completionRequesterLifecycleRevision = "old";
++        break;
++      case "self":
++        observed.runId = owner.runId;
++        observed.childSessionKey = owner.childSessionKey;
++        break;
++      case "no next wake":
++        rows = [owner];
++        break;
++      case "later tool":
++        attempt.messagesSnapshot.push(makeTextToolResult("next", "read", "done", false, 0));
++        break;
++      case "later user":
++        attempt.messagesSnapshot.push({ role: "user", content: "New question", timestamp: 1 });
++        break;
++      case "missing call":
++        attempt.toolMetas = [];
++        break;
++      case "other turn":
++        run.runId = "unrelated";
++        break;
++      case "never armed":
++        observed.wakeArmed = false;
++        break;
++    }
++    expect(isWaitingForRequesterChildren(attempt, run, () => rows)).toBe(false);
++  });
++});
+diff --git a/src/agents/embedded-agent-runner/run/pending-requester-children.ts b/src/agents/embedded-agent-runner/run/pending-requester-children.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..04d968ad07b0095a0df1ef72a481a7f8ad070da9
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/pending-requester-children.ts
+@@ -0,0 +1,116 @@
++import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
++import { getSubagentRunsForRequesterSession } from "../../subagents/registry/subagent-registry-memory.js";
++import { listUnsettledRequesterChildrenInRuns } from "../../subagents/registry/subagent-registry-requester-yield.js";
++import type { SubagentRunRecord } from "../../subagents/registry/subagent-registry.types.js";
++import { isRequesterSettleWakeForRun } from "../../subagents/registry/subagent-requester-settle-identity.js";
++import {
++  classifyAssistantTurn,
++  hasComposedVisibleAnswerAfterSettledTools,
++} from "./incomplete-turn-classification.js";
++import { resolveSettledToolBatchEvidence } from "./incomplete-turn-recovery.js";
++import type { EmbeddedRunAttemptParams, EmbeddedRunAttemptResult } from "./types.js";
++
++/** A successful, otherwise-empty settlement may wait for an independently armed child. */
++export function isWaitingForRequesterChildren(
++  attempt: EmbeddedRunAttemptResult,
++  run: Pick<
++    EmbeddedRunAttemptParams,
++    "sessionKey" | "inputProvenance" | "agentId" | "runId" | "sessionTarget"
++  >,
++  readRows = getSubagentRunsForRequesterSession,
++): boolean {
++  if (
++    run.inputProvenance?.kind !== "inter_session" ||
++    run.inputProvenance.sourceTool !== "subagent_settle" ||
++    !run.sessionKey ||
++    !run.sessionTarget?.expectedLifecycleRevision ||
++    attempt.terminal.kind !== "ok" ||
++    attempt.lastToolError ||
++    attempt.yieldDetected ||
++    attempt.clientToolCalls?.length
++  ) {
++    return false;
++  }
++  const final = classifyAssistantTurn({ attempt, payloadCount: 0 });
++  if (
++    final.assistant?.stopReason !== "stop" ||
++    final.visibleText ||
++    hasComposedVisibleAnswerAfterSettledTools(attempt)
++  ) {
++    return false;
++  }
++  const batch = resolveSettledToolBatchEvidence(attempt);
++  const calls = batch.assistant?.content?.filter((block) => block.type === "toolCall");
++  const call = calls?.[0];
++  if (
++    !batch.allToolsProvenSettled ||
++    calls?.length !== 1 ||
++    call?.name !== "sessions_yield" ||
++    !attempt.toolMetas.some(
++      (meta) => meta.toolCallId === call.id && meta.toolName === call.name && !meta.isError,
++    ) ||
++    call.arguments.waitFor ||
++    call.arguments.acknowledgment
++  ) {
++    return false;
++  }
++  const result = attempt.messagesSnapshot.findLast((message) => message.role === "toolResult");
++  if (
++    result?.role !== "toolResult" ||
++    result.toolName !== call.name ||
++    result.toolCallId !== call.id ||
++    result.isError
++  ) {
++    return false;
++  }
++  const details = asOptionalRecord(result.details);
++  if (details?.status !== "already_pending" || !Array.isArray(details.pendingChildren)) {
++    return false;
++  }
++  const rows = new Map([...readRows(run.sessionKey)].map((row) => [row.runId, row]));
++  const sameIncarnation = (row: SubagentRunRecord) =>
++    row.requesterSessionKey === run.sessionKey &&
++    row.completionRequesterSessionId === attempt.sessionIdUsed &&
++    row.completionRequesterLifecycleRevision === run.sessionTarget?.expectedLifecycleRevision;
++  const owner = [...rows.values()].find(
++    (row) =>
++      sameIncarnation(row) &&
++      row.requesterSettleWake?.status === "dispatching" &&
++      isRequesterSettleWakeForRun({
++        entry: row,
++        runId: run.runId,
++        requesterSessionKey: row.requesterSessionKey,
++        requesterAgentId: run.agentId ?? row.requesterAgentId,
++        runsById: rows,
++      }),
++  );
++  if (!owner) {
++    return false;
++  }
++  const observed = new Map(
++    details.pendingChildren.flatMap((value) => {
++      const child = asOptionalRecord(value);
++      return child?.wakeArmed === true &&
++        (child.state === "running" || child.state === "completing")
++        ? [[child.runId, child.childSessionKey] as const]
++        : [];
++    }),
++  );
++  return listUnsettledRequesterChildrenInRuns({
++    requesterSessionKey: run.sessionKey,
++    requesterAgentId: run.agentId ?? owner.requesterAgentId,
++    excludeRequesterTurnRunId: run.runId,
++    runs: rows,
++  }).some((child) => {
++    const row = rows.get(child.runId);
++    return (
++      child.wakeArmed &&
++      child.state !== "paused" &&
++      observed.get(child.runId) === child.childSessionKey &&
++      row !== undefined &&
++      row.pauseReason !== "sessions_yield" &&
++      sameIncarnation(row) &&
++      row.requesterStorePath === owner.requesterStorePath
++    );
++  });
++}
+diff --git a/src/agents/embedded-agent-runner/run/types.ts b/src/agents/embedded-agent-runner/run/types.ts
+index fecee328ec76573eabe3d640a38a98607b920c0e..a79c5438e748e6858a63c7dbe4dba6c5f83c0351 100644
+--- a/src/agents/embedded-agent-runner/run/types.ts
++++ b/src/agents/embedded-agent-runner/run/types.ts
+@@ -484,6 +484,8 @@ export type EmbeddedRunAttemptResult = {
+   clientToolCalls?: Array<{ name: string; params: Record<string, unknown> }>;
+   /** True when sessions_yield tool was called during this attempt. */
+   yieldDetected?: boolean;
++  /** Current settlement explicitly deferred to an independently armed requester wake. */
++  waitingForRequesterChildren?: true;
+   /** Explicit user-facing waiting status supplied to sessions_yield. */
+   yieldAcknowledgment?: string;
+   /** The registry accepted this attempt's explicit incoming-message wait. */
