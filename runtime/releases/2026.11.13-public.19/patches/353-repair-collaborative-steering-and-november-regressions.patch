@@ -1,0 +1,1388 @@
+diff --git a/apps/macos/Sources/OpenClaw/NativeCredentialEntryService.swift b/apps/macos/Sources/OpenClaw/NativeCredentialEntryService.swift
+index 9c18ccb4c4c3cff14e21778477b833232e82f0ae..c2f9d16b3e870287617c617f25e329a370e39cd9 100644
+--- a/apps/macos/Sources/OpenClaw/NativeCredentialEntryService.swift
++++ b/apps/macos/Sources/OpenClaw/NativeCredentialEntryService.swift
+@@ -5,9 +5,7 @@ import Foundation
+ import OpenClawKit
+ import Security
+ 
+-/// Reasons describe this bounded observation, never authentication or permission.
+-/// Only fixed diagnostics and bounded process identifiers leave the owner;
+-/// native form text and fields remain private.
++/// Internal metadata about the bounded native observation.
+ struct NativeCredentialDiscoveryDiagnostics {
+     enum Reason: String {
+         case focusedWindowUnavailable = "focused_window_unavailable"
+@@ -20,20 +18,6 @@ struct NativeCredentialDiscoveryDiagnostics {
+         case eligible
+     }
+ 
+-    enum BindingRejection: String {
+-        case invalidBinding = "invalid_binding"
+-        case hostMismatch = "host_mismatch"
+-        case ownerNotBound = "owner_not_bound"
+-        case accountEvidenceUnmatched = "account_evidence_unmatched"
+-    }
+-
+-    enum FocusedElementStatus: String {
+-        case unavailable
+-        case metadataUnavailable = "metadata_unavailable"
+-        case notSecure = "not_secure"
+-        case secure
+-    }
+-
+     enum FocusedOwnerStatus: String {
+         case pidUnavailable = "pid_unavailable"
+         case applicationUnavailable = "application_unavailable"
+@@ -58,14 +42,6 @@ struct NativeCredentialDiscoveryDiagnostics {
+                 self.axReadFailureCount += 1
+             }
+         }
+-
+-        var status: FocusedElementStatus {
+-            if self.axReadFailureCount > 0 || self.elementPresent && self.role == nil {
+-                return .metadataUnavailable
+-            }
+-            guard self.elementPresent else { return .unavailable }
+-            return self.role == kAXTextFieldRole && self.subrole == kAXSecureTextFieldSubrole ? .secure : .notSecure
+-        }
+     }
+ 
+     var frontmostOwnerPID: pid_t?
+@@ -83,8 +59,6 @@ struct NativeCredentialDiscoveryDiagnostics {
+     var axReadFailureCount = 0
+     var focusedSecureFieldMatches: Bool?
+     var formContext: NativeCredentialPromptContext.Diagnostics?
+-    var bindingCandidateCount = 0
+-    var bindingRejections: [BindingRejection: Int] = [:]
+ 
+     mutating func recordAXRead(_ result: AXError) {
+         // Optional AX attributes can legitimately have no value/support. Other
+@@ -93,58 +67,6 @@ struct NativeCredentialDiscoveryDiagnostics {
+             self.axReadFailureCount += 1
+         }
+     }
+-
+-    var payload: [String: Any] {
+-        var result: [String: Any] = [
+-            "reason": self.reason.rawValue,
+-            "axReadFailureCount": self.axReadFailureCount,
+-            "bindingCandidateCount": self.bindingCandidateCount,
+-            "bindingRejections": Dictionary(uniqueKeysWithValues: self.bindingRejections.map { (
+-                $0.key.rawValue,
+-                $0.value) }),
+-        ]
+-        if let pid = self.frontmostOwnerPID { result["frontmostOwnerPID"] = Int(pid) }
+-        if let bundle = Self.processBundleID(self.frontmostOwnerBundleID) { result["frontmostOwnerBundleID"] = bundle }
+-        if let supported = self.frontmostOwnerSupported { result["frontmostOwnerSupported"] = supported }
+-        if let observation = self.focusedElement {
+-            result["focusedElementStatus"] = observation.status.rawValue
+-            result["focusedElementPresent"] = observation.elementPresent
+-            result["focusedElementAXReadFailureCount"] = observation.axReadFailureCount
+-        }
+-        if let pid = self.focusedOwnerPID { result["focusedOwnerPID"] = Int(pid) }
+-        if let bundle = Self.processBundleID(self.focusedOwnerBundleID) { result["focusedOwnerBundleID"] = bundle }
+-        if let status = self.focusedOwnerStatus { result["focusedOwnerStatus"] = status.rawValue }
+-        if let source = self.windowLookupSource { result["windowLookupSource"] = source.rawValue }
+-        if let code = self.windowLookupAXResult { result["windowLookupAXResult"] = Int(code) }
+-        if let present = self.windowLookupElementPresent { result["windowLookupElementPresent"] = present }
+-        if let count = self.observedSecureFieldCount { result["observedSecureFieldCount"] = count }
+-        if let matches = self.focusedSecureFieldMatches { result["focusedSecureFieldMatches"] = matches }
+-        if let form = self.formContext { result["formContext"] = form.payload }
+-        return result
+-    }
+-
+-    private static func processBundleID(_ value: String?) -> String? {
+-        // Process identifiers are bounded metadata, never arbitrary native form text.
+-        guard let value, value.count <= 320,
+-              value.range(of: #"^[A-Za-z0-9][A-Za-z0-9.-]*$"#, options: .regularExpression) != nil
+-        else { return nil }
+-        return value
+-    }
+-
+-    mutating func recordRejectedBinding(_ binding: NativeCredentialBinding, host: String, bundleID: String) {
+-        // Called only after the unchanged authorizes decision rejected a binding.
+-        // This classification is not an alternative admission rule.
+-        let reason: BindingRejection = if (try? binding.validate()) == nil {
+-            .invalidBinding
+-        } else if binding.hostID.caseInsensitiveCompare(host) != .orderedSame {
+-            .hostMismatch
+-        } else if !binding.bundleIDs.contains(bundleID) {
+-            .ownerNotBound
+-        } else {
+-            .accountEvidenceUnmatched
+-        }
+-        self.bindingRejections[reason, default: 0] += 1
+-    }
+ }
+ 
+ /// Separate from Peekaboo/CUA observation state: no password is sent to a driver,
+diff --git a/apps/macos/Sources/OpenClaw/NativeCredentialPromptContext.swift b/apps/macos/Sources/OpenClaw/NativeCredentialPromptContext.swift
+index 5e03951baddc61ddeae24fe5063798ab9204fbd7..5af7f0b06a24f73468799b36adf30324b580c844 100644
+--- a/apps/macos/Sources/OpenClaw/NativeCredentialPromptContext.swift
++++ b/apps/macos/Sources/OpenClaw/NativeCredentialPromptContext.swift
+@@ -69,29 +69,6 @@ enum NativeCredentialPromptContext {
+         let usernameLabel: UsernameLabel
+         let cancelButtonPresent: Bool
+         let defaultSubmit: DefaultSubmit
+-
+-        var payload: [String: Any] {
+-            let purposeName = switch self.purpose {
+-            case .accountAuthentication: "account_authentication"
+-            case .administratorAuthentication: "administrator_authentication"
+-            case .unsupportedAdministratorAuthentication: "unsupported_administrator_authentication"
+-            case .unsupportedKeychainAccess: "unsupported_keychain_access"
+-            case .loginKeychainAuthentication: "login_keychain_authentication"
+-            case .loginKeychainAccessModification: "login_keychain_access_modification"
+-            case .autoFillAuthentication: "autofill_authentication"
+-            case .passwordsUnlockAuthentication: "passwords_unlock_authentication"
+-            case .localPasskeyAuthentication: "local_passkey_authentication"
+-            }
+-            return [
+-                "contextKind": self.contextKind.rawValue,
+-                "purpose": purposeName,
+-                "ordinaryFieldCount": self.ordinaryFieldCount,
+-                "otherEditorCount": self.otherEditorCount,
+-                "usernameLabel": self.usernameLabel.rawValue,
+-                "cancelButtonPresent": self.cancelButtonPresent,
+-                "defaultSubmit": self.defaultSubmit.rawValue,
+-            ]
+-        }
+     }
+ 
+     private struct Context {
+diff --git a/config/session-identity-allowlist.txt b/config/session-identity-allowlist.txt
+index 02b29933253c00a3b99ee709acdd6c1c58971255..700d5a875a7c4249362f6d329a6f9814ebffc787 100644
+--- a/config/session-identity-allowlist.txt
++++ b/config/session-identity-allowlist.txt
+@@ -1454,8 +1454,7 @@ src/node-host/node-worker-workspace-identity.ts	2
+ src/node-host/node-worker-workspace-processes.ts	2
+ src/node-host/node-worker-workspace-quiescence.ts	1
+ src/node-host/runtime.ts	2
+-src/node-host/worker-support.ts	4
+-src/node-host/worker.ts	2
++src/node-host/worker-support.ts	2
+ src/plugin-sdk/codex-session-transcript-runtime.ts	4
+ src/plugin-sdk/feature-contract.ts	2
+ src/plugin-sdk/provider-auth-login-flow-runtime.ts	1
+diff --git a/config/test-lines-allocations/november-runtime-recovery-and-authority.txt b/config/test-lines-allocations/november-runtime-recovery-and-authority.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d232ea3b4317c8a99f35d8b8e29e5f2dc207215c
+--- /dev/null
++++ b/config/test-lines-allocations/november-runtime-recovery-and-authority.txt
+@@ -0,0 +1,3 @@
++# Compaction quota, settled-tool custody, native owner authority, and explicit desktop capability negotiation.
++# Discord and browser delivery, collaborative steering, and shared versus per-requester MCP authority.
++1206
+diff --git a/extensions/codex/src/app-server/run-attempt.configured-mcp.test.ts b/extensions/codex/src/app-server/run-attempt.configured-mcp.test.ts
+index 35abd3a4884eb1ebda0615a2d36241d133abd27b..7167baf3efe2dc26573d2cbb88d01d4e6e57fb64 100644
+--- a/extensions/codex/src/app-server/run-attempt.configured-mcp.test.ts
++++ b/extensions/codex/src/app-server/run-attempt.configured-mcp.test.ts
+@@ -60,6 +60,20 @@ function expectMcpDisposed() {
+ }
+ 
+ describe("runCodexAppServerAttempt configured MCP ownership", () => {
++  it("passes the static-only grant to the MCP owner alongside Codex sender attribution", async () => {
++    const params = createMcpParams();
++    params.senderId = "dashboard-sender";
++    params.mcpRequester = { mcpRequesterScope: null };
++    const { finish } = await startMcpAttempt(params);
++    try {
++      expect(mcpMocks.requesterParams).toEqual([
++        expect.objectContaining({ requesterSenderId: "dashboard-sender", mcpRequesterScope: null }),
++      ]);
++    } finally {
++      await finish();
++    }
++  });
++
+   it.each([
+     { name: "MCP-only", appTools: [], needsAppRecovery: false },
+     { name: "Codex app", appTools: ["codex_apps.notion.fetch"], needsAppRecovery: true },
+diff --git a/src/agents/agent-bundle-mcp-runtime-shared.ts b/src/agents/agent-bundle-mcp-runtime-shared.ts
+index 38e623d5f97dbc876d8092fcc6c3384efb9f7912..877d617900c2bf64fd23ba253cd025db24efcba1 100644
+--- a/src/agents/agent-bundle-mcp-runtime-shared.ts
++++ b/src/agents/agent-bundle-mcp-runtime-shared.ts
+@@ -55,7 +55,7 @@ export function resolveSessionMcpRuntimeIdleTtlMs(cfg?: OpenClawConfig): number
+ export function shouldLoadRequesterScopedMcpHarnessRuntime(params: {
+   sessionId: string;
+   requesterSenderId?: string | null;
+-  mcpRequesterScope?: SessionMcpRequesterScope;
++  mcpRequesterScope?: SessionMcpRequesterScope | null;
+   mcpRequesterScopeAssertCurrent?: () => void;
+ }): boolean {
+   if (
+diff --git a/src/agents/cli-runner/loopback-bundle-mcp.ts b/src/agents/cli-runner/loopback-bundle-mcp.ts
+index e5aa7c6d2b06255f3b51b6390a66fca328bcffa7..177ecb052ed0633b1e8e61e31112b5380942eeaf 100644
+--- a/src/agents/cli-runner/loopback-bundle-mcp.ts
++++ b/src/agents/cli-runner/loopback-bundle-mcp.ts
+@@ -45,6 +45,8 @@ export async function prepareCliLoopbackBundleMcp(params: {
+   runtimeToolsAllow?: string[];
+ }): Promise<CliLoopbackBundleMcp | undefined> {
+   const { run } = params;
++  const { mcpRequesterScope, mcpRequesterScopeAssertCurrent } =
++    run.trustedInternalHandoff ?? run.mcpRequester ?? {};
+   if (!run.sessionId) {
+     return undefined;
+   }
+@@ -120,9 +122,8 @@ export async function prepareCliLoopbackBundleMcp(params: {
+         sessionKey: run.sessionKey,
+         agentId: params.agentId,
+         agentDir: params.agentDir,
+-        mcpRequesterScope: (run.trustedInternalHandoff ?? run.mcpRequester)?.mcpRequesterScope,
+-        mcpRequesterScopeAssertCurrent: (run.trustedInternalHandoff ?? run.mcpRequester)
+-          ?.mcpRequesterScopeAssertCurrent,
++        mcpRequesterScope,
++        mcpRequesterScopeAssertCurrent,
+         requesterSenderId: run.senderId,
+         agentAccountId: run.agentAccountId,
+         messageChannel: run.messageChannel ?? run.messageProvider,
+@@ -132,18 +133,16 @@ export async function prepareCliLoopbackBundleMcp(params: {
+       await materialized.dispose();
+       throw error;
+     }
+-    const refusedServers =
+-      run.senderId ||
+-      run.trustedInternalHandoff?.mcpRequesterScope ||
+-      run.mcpRequester?.mcpRequesterScope
+-        ? []
+-        : [
+-            ...new Set(
+-              (requesterScoped?.tools ?? []).flatMap(
+-                (tool) => getPluginToolMeta(tool)?.mcp?.serverName ?? [],
+-              ),
++    const hasRequester = mcpRequesterScope === undefined ? run.senderId : mcpRequesterScope;
++    const refusedServers = hasRequester
++      ? []
++      : [
++          ...new Set(
++            (requesterScoped?.tools ?? []).flatMap(
++              (tool) => getPluginToolMeta(tool)?.mcp?.serverName ?? [],
+             ),
+-          ];
++          ),
++        ];
+     if (refusedServers.length > 0) {
+       cliBackendLog.info(
+         `requester-scoped MCP servers stay listed but refuse calls on this turn because it has no verified sender: ${refusedServers.toSorted().join(", ")}`,
+diff --git a/src/agents/cli-runner/prepare.configured-mcp.test.ts b/src/agents/cli-runner/prepare.configured-mcp.test.ts
+index 62d10e0cc986d3fd0b4006cb46cdb4723462a40a..ae8a61c2972f8cf5706762b2d4a9dbfe845f13ed 100644
+--- a/src/agents/cli-runner/prepare.configured-mcp.test.ts
++++ b/src/agents/cli-runner/prepare.configured-mcp.test.ts
+@@ -293,11 +293,19 @@ describe("configured MCP servers on CLI turns", () => {
+             sourceReplyDeliveryMode: "automatic",
+             config,
+             ...(completion
+-              ? createPersistedCompletionHandoff(
+-                  childSessionKey,
+-                  "configured-mcp-child",
+-                  sessionTarget,
+-                )
++              ? {
++                  ...createPersistedCompletionHandoff(
++                    childSessionKey,
++                    "configured-mcp-child",
++                    sessionTarget,
++                  ),
++                  mcpRequester: {
++                    mcpRequesterScope: { requesterSenderId: "other-profile" },
++                    mcpRequesterScopeAssertCurrent: () => {
++                      throw new Error("a direct grant cannot replace the trusted handoff");
++                    },
++                  },
++                }
+               : {}),
+           });
+           try {
+@@ -411,8 +419,7 @@ describe("configured MCP servers on CLI turns", () => {
+       try {
+         await setSessionMcpRuntimeScheduler(scheduler);
+         await withPluginRuntimeRegistryScope(registry.registry, async () => {
+-          // alice, a senderless turn (completion or automation), bob, alice again.
+-          for (const senderId of ["alice", undefined, "bob", "alice"]) {
++          for (const [index, senderId] of ["alice", undefined, "bob", "alice", "alice"].entries()) {
+             const context = await fixture.prepare({
+               sessionKey: sessionTarget.sessionKey,
+               sessionId: sessionTarget.sessionId,
+@@ -422,7 +429,8 @@ describe("configured MCP servers on CLI turns", () => {
+               sourceReplyDeliveryMode: "automatic",
+               config,
+               ...requester,
+-              ...(senderId ? { senderId } : {}),
++              senderId,
++              ...(index === 4 ? { mcpRequester: { mcpRequesterScope: null } } : {}),
+             });
+             try {
+               const minted = mintGrant.mock.lastCall?.[0];
+@@ -475,13 +483,13 @@ describe("configured MCP servers on CLI turns", () => {
+       }
+       expect(turns[0]?.listed.some((entry) => entry.includes('"notes__echo"'))).toBe(true);
+       if (mode === "shared") {
+-        expect(turns.map((turn) => turn.result)).toEqual(Array(4).fill("probe:hi"));
+-        expect(server.authorizations).toEqual(Array(5).fill("Bearer shared"));
++        expect(turns.map((turn) => turn.result)).toEqual(Array(5).fill("probe:hi"));
++        expect(server.authorizations).toEqual(Array(6).fill("Bearer shared"));
+         return;
+       }
+       expect(turns[0]?.result).toBe("probe:hi");
+       expect(turns[3]?.result).toBe("probe:hi");
+-      // No turn borrows another requester's credential.
++      expect(turns[4]?.result).toContain("this turn has no verified user");
+       expect(turns[1]?.result).toContain("this turn has no verified user");
+       expect(turns[2]?.result).toMatch(/not connected|needs requester sign-in/);
+       expect(server.authorizations).toEqual(Array(3).fill("Bearer alice"));
+diff --git a/src/agents/cli-runner/tool-authority.test.ts b/src/agents/cli-runner/tool-authority.test.ts
+index aa190e5f4316bb3309810d7ceccc442e04a59810..e19744c9e3d4348fb0c5ca9acce638df44d7f9bf 100644
+--- a/src/agents/cli-runner/tool-authority.test.ts
++++ b/src/agents/cli-runner/tool-authority.test.ts
+@@ -63,6 +63,7 @@ describe("CLI question creator binding", () => {
+       messageProvider: "telegram",
+       senderId: null,
+       senderName: "Sender",
++      mcpRequester: { mcpRequesterScope: null },
+       sessionEntry: {
+         sessionId: "cli-policy-projection",
+         updatedAt: 1,
+diff --git a/src/agents/cli-runner/tool-authority.ts b/src/agents/cli-runner/tool-authority.ts
+index 22a06580af53be22af883a608dc5433b013eab06..4a2fc85e0619343006ac2d2e31299e73eaed5daa 100644
+--- a/src/agents/cli-runner/tool-authority.ts
++++ b/src/agents/cli-runner/tool-authority.ts
+@@ -45,6 +45,7 @@ function prepareCliReplyToolAuthority(
+         gitContributorProfileId: params.gitContributorProfileId,
+         inputProvenance: params.inputProvenance,
+         trustedInternalHandoff: params.trustedInternalHandoff,
++        mcpRequester: params.mcpRequester,
+         scheduledToolPolicy: params.scheduledToolPolicy,
+         execOverrides: params.execOverrides,
+         bashElevated: params.bashElevated,
+diff --git a/src/agents/embedded-agent-runner/compact.hooks.safeguard.test-support.ts b/src/agents/embedded-agent-runner/compact.hooks.safeguard.test-support.ts
+index f5fdd20d44e0169b03626c05a8bfb4914ca2142e..eec7de065dc5da6881ccfb4e1a078afbe942f469 100644
+--- a/src/agents/embedded-agent-runner/compact.hooks.safeguard.test-support.ts
++++ b/src/agents/embedded-agent-runner/compact.hooks.safeguard.test-support.ts
+@@ -228,7 +228,11 @@ export function registerCompactionSafeguardTests({
+ 
+     it.each([
+       ["provider timeout", "request timed out", "fallback"],
+-      ["provider quota 429", "Provider API error (429): daily token quota exhausted", "fallback"],
++      [
++        "provider quota 429 across models sharing one allowance",
++        "Provider API error (429): daily token quota exhausted",
++        "quota",
++      ],
+       ["intentional quality rejection", undefined, "degrade"],
+       ["explicit model timeout", "request timed out", "cancel"],
+       // A corrective failure reuses the successful earlier summary on the same model.
+@@ -333,7 +337,7 @@ export function registerCompactionSafeguardTests({
+             details: { qualityDegraded: true },
+           });
+           expect(sessionManager.buildSessionContext().messages).not.toEqual(originalMessages);
+-        } else if (outcome !== "cancel") {
++        } else if (outcome !== "cancel" && outcome !== "quota") {
+           if (outcome === "thinking") {
+             expect([...new Set(requestedThinking)]).toEqual(["off", "minimal"]);
+           }
+@@ -353,7 +357,16 @@ export function registerCompactionSafeguardTests({
+           });
+         } else {
+           expect(result).toMatchObject({ ok: false, compacted: false });
+-          expect(result.reason).toMatch(explicitModel ? /timed out/i : /quality/i);
++          if (outcome === "quota") {
++            expect(result.failure).toMatchObject({
++              reason: "rate_limit",
++              status: 429,
++              rawError: errorMessage,
++              summaryUsageLimit: expect.any(Object),
++            });
++          } else {
++            expect(result.reason).toMatch(explicitModel ? /timed out/i : /quality/i);
++          }
+           expect(sessionManager.getEntries().some((entry) => entry.type === "compaction")).toBe(
+             false,
+           );
+diff --git a/src/agents/embedded-agent-runner/compact.ts b/src/agents/embedded-agent-runner/compact.ts
+index 071b72db613b41e8ce057af0cc92ae6bf81cf184..3a9a44ecf54e50afb70f1a1d8aa302d4fe8ffb6f 100644
+--- a/src/agents/embedded-agent-runner/compact.ts
++++ b/src/agents/embedded-agent-runner/compact.ts
+@@ -628,10 +628,10 @@ export async function compactEmbeddedAgentSessionDirect(
+             }
+             const failedOwner = resolveAuthProvider(provider);
+             for (const candidate of candidates) {
+-              const owner = resolveAuthProvider(candidate.provider);
++              const candidateOwner = resolveAuthProvider(candidate.provider);
+               if (
+-                owner === failedOwner ||
+-                (primaryAuthProviders.has(owner) && primaryAuthProviders.has(failedOwner))
++                candidateOwner === failedOwner ||
++                (primaryAuthProviders.has(candidateOwner) && primaryAuthProviders.has(failedOwner))
+               ) {
+                 usageLimitedProviders.add(candidate.provider);
+               }
+diff --git a/src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts b/src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts
+index fcb89331782b59181964f8fad4e5228d8d625d64..874eee11a51299d3ae87b754bc07cb7db5b4463b 100644
+--- a/src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts
++++ b/src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts
+@@ -127,7 +127,7 @@ describe("required compaction at a provider usage limit", () => {
+         errorMessage: recovery.errorText,
+         durationMs: 1,
+         agentMeta: { sessionId: "session-1", provider: "fixture", model: "primary" },
+-        replayInvalid: Boolean(input.attempt.replayMetadata.hadPotentialSideEffects),
++        replayInvalid: input.attempt.replayMetadata.hadPotentialSideEffects,
+       });
+       expect(
+         resolveCompactionRecoveryLifecycleError(result, "Context window exceeded"),
+diff --git a/src/agents/embedded-agent-runner/run/context-recovery-state.ts b/src/agents/embedded-agent-runner/run/context-recovery-state.ts
+index 3363415f1fd0cdfc3c31c462fe5766cfbb612fc5..23e12cd455e3293279c17a6aa98ac2fef8e5d473 100644
+--- a/src/agents/embedded-agent-runner/run/context-recovery-state.ts
++++ b/src/agents/embedded-agent-runner/run/context-recovery-state.ts
+@@ -23,14 +23,10 @@ export function createEmbeddedRunContextRecoveryState() {
+     timeoutCompactionAttempts: 0,
+     toolResultTruncationAttempted: false,
+     // A local reduction can admit the request without repeating the failed summary.
+-    usageLimitBeforeTruncation: undefined as
+-      | (CompactionSummaryUsageLimit & {
+-          sessionId: string;
+-          provider: string;
+-          model: string;
+-          authProfileId?: string;
+-        })
+-      | undefined,
++    usageLimitByTranscript: new Map<
++      string,
++      CompactionSummaryUsageLimit & { provider: string; model: string; authProfileId?: string }
++    >(),
+     itemConflictRecoveryAttempted: false,
+     observeContextAccounting(event: EmbeddedContextAccountingEvent) {
+       // Producer order, not terminal usage copies, determines the current context.
+@@ -42,7 +38,7 @@ export function createEmbeddedRunContextRecoveryState() {
+       } else if (event.kind === "model" && event.successful) {
+         state.overflowCompactionAttempts = 0;
+         state.toolResultTruncationAttempted = false;
+-        state.usageLimitBeforeTruncation = undefined;
++        state.usageLimitByTranscript.clear();
+       }
+     },
+     retainTimeoutRecoveryMarker(marker: EmbeddedRunTimeoutRecoveryMarker) {
+diff --git a/src/agents/embedded-agent-runner/run/incomplete-turn-recovery.ts b/src/agents/embedded-agent-runner/run/incomplete-turn-recovery.ts
+index dac8ecd3dfd324cb481b33998f4c607c3ac61719..7fbc7906578c696adc98ad4f8c9c56b032e1608b 100644
+--- a/src/agents/embedded-agent-runner/run/incomplete-turn-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/incomplete-turn-recovery.ts
+@@ -276,11 +276,11 @@ export function findRetainedQuotaToolResult(
+         }
+       }
+     } else if (message.role === "toolResult") {
+-      const { toolCallId, toolName, isError } = message as SettledToolResult;
++      const { toolCallId, toolName, isError } = message;
+       if (
+         typeof toolCallId === "string" &&
+         typeof toolName === "string" &&
+-        isError === false &&
++        Object.is(isError, false) &&
+         calls.get(toolCallId) === toolName &&
+         successful.get(toolCallId) === toolName
+       ) {
+diff --git a/src/agents/embedded-agent-runner/run/overflow-context-recovery.ts b/src/agents/embedded-agent-runner/run/overflow-context-recovery.ts
+index efc18f0cc3f8f75761d3efb64e97c05c58087b1c..c3e683d3777fb634c1a7e0b2040c5c77c2e14cb3 100644
+--- a/src/agents/embedded-agent-runner/run/overflow-context-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/overflow-context-recovery.ts
+@@ -320,11 +320,10 @@ async function recoverContextPressure(
+   let failedCompactionReason: string | undefined;
+   let compactionSkippedBenignly = false;
+   let providerUnavailable = false;
+-  const previousLimit = input.state.usageLimitBeforeTruncation;
++  const previousLimit = input.state.usageLimitByTranscript.get(activeSession.id);
+   let summaryUsageLimit: CompactionSummaryUsageLimit | undefined;
+   if (
+     previousLimit &&
+-    previousLimit.sessionId === activeSession.id &&
+     previousLimit.provider === input.modelSelection.provider &&
+     previousLimit.model === input.modelSelection.model &&
+     previousLimit.authProfileId === input.modelSelection.authProfileId
+@@ -517,11 +516,12 @@ async function recoverContextPressure(
+       const truncResult = await truncateToolResults();
+       if (truncResult.truncated) {
+         if (summaryUsageLimit && !maintenance) {
+-          input.state.usageLimitBeforeTruncation = {
+-            ...input.modelSelection,
+-            sessionId: activeSession.id,
+-            retryAfterMs: summaryUsageLimit.retryAfterMs,
+-          };
++          input.state.usageLimitByTranscript = new Map([
++            [
++              activeSession.id,
++              { ...input.modelSelection, retryAfterMs: summaryUsageLimit.retryAfterMs },
++            ],
++          ]);
+         }
+         input.markOwnedTranscriptRetry();
+         log.info(
+diff --git a/src/agents/embedded-agent-runner/run/session-prompt-state.ts b/src/agents/embedded-agent-runner/run/session-prompt-state.ts
+index e4a858a5c0ede21983e5f483c21dd92059d02c18..4b3de1d63c66587f562704bc08c4cb62e0b5718d 100644
+--- a/src/agents/embedded-agent-runner/run/session-prompt-state.ts
++++ b/src/agents/embedded-agent-runner/run/session-prompt-state.ts
+@@ -74,18 +74,16 @@ export async function createEmbeddedRunSessionPromptState(input: {
+   // Only retries after this run mutates its transcript may wait for deferred projection work.
+   // Fresh attempts retain the projection owner's bounded, retryable failure contract.
+   let settleOwnedTranscriptProjection = false;
+-  let quotaToolResult:
+-    | {
+-        sessionId: string;
+-        sourceReplyRevision: number | undefined;
+-        result: RetainedQuotaToolResult;
+-      }
+-    | undefined;
+-  const readQuotaToolResult = (sessionId: string) =>
+-    quotaToolResult?.sessionId === sessionId &&
+-    quotaToolResult.sourceReplyRevision === params.replyOperation?.sourceReplyRevision
+-      ? quotaToolResult.result
++  const quotaToolResultByTranscript = new Map<
++    string,
++    { sourceReplyRevision: number | undefined; result: RetainedQuotaToolResult }
++  >();
++  const readQuotaToolResult = (sessionId: string) => {
++    const retained = quotaToolResultByTranscript.get(sessionId);
++    return retained?.sourceReplyRevision === params.replyOperation?.sourceReplyRevision
++      ? retained?.result
+       : undefined;
++  };
+   let suppressNextUserMessagePersistence = params.suppressNextUserMessagePersistence ?? false;
+   let basePromptOverride: string | undefined;
+   let continuation: EmbeddedRunAttemptParams["continuation"];
+@@ -352,9 +350,13 @@ export async function createEmbeddedRunSessionPromptState(input: {
+         return;
+       }
+       const result = findRetainedQuotaToolResult(attempt, readQuotaToolResult(sessionId));
+-      quotaToolResult = result
+-        ? { sessionId, sourceReplyRevision: params.replyOperation?.sourceReplyRevision, result }
+-        : undefined;
++      quotaToolResultByTranscript.clear();
++      if (result) {
++        quotaToolResultByTranscript.set(sessionId, {
++          sourceReplyRevision: params.replyOperation?.sourceReplyRevision,
++          result,
++        });
++      }
+     },
+     hasRetainedQuotaToolResult: (sessionId: string) => readQuotaToolResult(sessionId) !== undefined,
+     settleOwnedTranscriptProjection: async (
+diff --git a/src/agents/mcp-connection-resolver.ts b/src/agents/mcp-connection-resolver.ts
+index 890283e9e26ed5386277525dc9f8817ccc4c66ae..97bcc2ef3505112d8d182070f2d05b46198ec10c 100644
+--- a/src/agents/mcp-connection-resolver.ts
++++ b/src/agents/mcp-connection-resolver.ts
+@@ -139,14 +139,18 @@ class McpResolverTimeoutError extends Error {
+   }
+ }
+ 
++/** Use the same admitted registration generation for classification and resolution. */
++export function getMcpConnectionResolverRegistry() {
++  return getPluginRuntimeGatewayRequestScope()?.pluginRegistry ?? getActivePluginRegistry();
++}
++
+ /** Returns registered connection resolvers keyed by server name (deterministic order). */
+ function listMcpServerConnectionResolversByServerName(): Map<
+   string,
+   McpServerConnectionResolverEntry
+ > {
+   const byName = new Map<string, McpServerConnectionResolverEntry>();
+-  const registry =
+-    getPluginRuntimeGatewayRequestScope()?.pluginRegistry ?? getActivePluginRegistry();
++  const registry = getMcpConnectionResolverRegistry();
+   for (const entry of registry?.mcpServerConnectionResolvers ?? []) {
+     const serverName = normalizeOptionalString(entry.resolver.serverName);
+     if (!serverName || typeof entry.resolver.resolve !== "function" || byName.has(serverName)) {
+diff --git a/src/agents/mcp-requester-scope.test.ts b/src/agents/mcp-requester-scope.test.ts
+index d9a8e7a509c35ea0e78d67f2da30bde6336a29c8..0b81208899f852f6c3bf4562b0385e1364e4da2e 100644
+--- a/src/agents/mcp-requester-scope.test.ts
++++ b/src/agents/mcp-requester-scope.test.ts
+@@ -40,6 +40,13 @@ describe("original requester credential partition", () => {
+       ).toThrow();
+     },
+   );
++  it("keeps static-only custody distinct from ordinary sender attribution", () => {
++    expect(
++      resolveMcpRequesterScope({ senderId: "alice", mcpRequesterScope: null }),
++    ).toBeUndefined();
++    expect(resolveMcpRequesterScope({ senderId: "alice" })?.requesterSenderId).toBe("alice");
++  });
++
+   it("does not merge incomplete stored tuples with a later account", () => {
+     expect(() =>
+       resolveMcpRequesterScope({
+diff --git a/src/agents/mcp-requester-scope.ts b/src/agents/mcp-requester-scope.ts
+index 11e3d16aeef3c39a0c46eb3de3c95fd7cca4146f..ffd320e9a31d391953d54171ff00abb9ab233b19 100644
+--- a/src/agents/mcp-requester-scope.ts
++++ b/src/agents/mcp-requester-scope.ts
+@@ -5,7 +5,8 @@ import type { RequesterOrigin } from "./requester-origin.js";
+ 
+ /** Credential identity is independent of automated input attribution and tool permissions. */
+ export type McpRequesterScopeContext = {
+-  mcpRequesterScope?: SessionMcpRequesterScope;
++  /** Null binds this execution to shared connections, including after a registry reload. */
++  mcpRequesterScope?: SessionMcpRequesterScope | null;
+   mcpRequesterScopeAssertCurrent?: () => void;
+ };
+ 
+@@ -40,6 +41,10 @@ export function resolveMcpRequesterScope(
+     messageProvider?: string;
+   },
+ ): SessionMcpRequesterScope | undefined {
++  if (params.mcpRequesterScope === null) {
++    params.mcpRequesterScopeAssertCurrent?.();
++    return undefined;
++  }
+   if (params.mcpRequesterScope !== undefined) {
+     const scope = normalizeMcpRequesterScope(params.mcpRequesterScope);
+     if (!scope || !params.mcpRequesterScopeAssertCurrent) {
+diff --git a/src/agents/system-prompt-messaging.test.ts b/src/agents/system-prompt-messaging.test.ts
+index aef90ee2c212832b3b777531be89dc262f1b4ece..f5fc64e7672c8beeb6334bcf15d18dda8fd45645 100644
+--- a/src/agents/system-prompt-messaging.test.ts
++++ b/src/agents/system-prompt-messaging.test.ts
+@@ -81,7 +81,9 @@ describe("system prompt messaging routing", () => {
+         runtimeInfo: { channel: "discord" },
+       });
+ 
+-      expect(prompt).toContain("Current source visible reply unavailable; final text remains private.");
++      expect(prompt).toContain(
++        "Current source visible reply unavailable; final text remains private.",
++      );
+       expect(prompt).toContain("A missing or denied channel action cannot be rerouted");
+       expect(prompt).toContain("through shell commands, the CLI, curl, or direct RPC.");
+       expect(prompt).toContain(
+diff --git a/src/agents/tools/computer-tool-node.ts b/src/agents/tools/computer-tool-node.ts
+index 8dc234628828b9f16824e14011e74c9f44a5bf4c..adba51946fae116b82f134bac5286b7da839cfc6 100644
+--- a/src/agents/tools/computer-tool-node.ts
++++ b/src/agents/tools/computer-tool-node.ts
+@@ -374,7 +374,9 @@ export class ComputerToolSession {
+           sessionTransport: this.options.transport,
+           gatewayStatus: this.options.gatewayStatus,
+           target: credentialAction ? "node" : explicitHost,
+-          credentialAction,
++          // Explicit selectors bind a computer's identity first. Its capability check below
++          // reports an unavailable action on that computer without redirecting to another Mac.
++          credentialAction: explicitNode === undefined ? credentialAction : undefined,
+           node: explicitNode,
+           environmentId,
+           gatewayOpts: selectionGatewayOpts,
+diff --git a/src/agents/tools/computer-tool.node-resolution.test.ts b/src/agents/tools/computer-tool.node-resolution.test.ts
+index 9e76081d7b6b09d56f15af4a8707a0362dce9455..afd522d628c725f2c3f7d9102e18e31bb4f22af7 100644
+--- a/src/agents/tools/computer-tool.node-resolution.test.ts
++++ b/src/agents/tools/computer-tool.node-resolution.test.ts
+@@ -141,7 +141,7 @@ describe("createComputerTool node resolution", () => {
+       registerRunCleanup: () => {},
+     });
+     await tool.execute("initial-screen", { action: "screenshot", node: "mac-1" });
+-    await tool.execute("prompt", { action: "credential_prompts", timeoutMs: 30_000 });
++    await tool.execute("prompt", { action: "credential_prompts" });
+     expect(callGatewayToolMock).toHaveBeenLastCalledWith(
+       "node.invoke",
+       expect.anything(),
+@@ -152,17 +152,33 @@ describe("createComputerTool node resolution", () => {
+       expect.anything(),
+     );
+     await tool.execute("switch", { action: "screenshot", node: "mac-2" });
+-    await tool.execute("entry", { action: "type_secret", ...choice });
+     expect(callGatewayToolMock).toHaveBeenLastCalledWith(
+       "node.invoke",
+-      expect.objectContaining({ timeoutMs: 130_000 }),
+-      expect.objectContaining({
+-        nodeId: "mac-1",
+-        timeoutMs: 120_000,
+-        params: expect.objectContaining({ action: "type_secret", ...choice }),
+-      }),
++      expect.anything(),
++      expect.objectContaining({ nodeId: "mac-2", command: "screen.snapshot" }),
+       expect.anything(),
+     );
++    const callsBeforeEntry = callGatewayToolMock.mock.calls.length;
++    await tool.execute("entry", { action: "type_secret", ...choice });
++    expect(callGatewayToolMock.mock.calls.slice(callsBeforeEntry)).toEqual([
++      [
++        "node.invoke",
++        expect.objectContaining({ timeoutMs: 130_000 }),
++        expect.objectContaining({
++          nodeId: "mac-1",
++          command: "computer.act",
++          timeoutMs: 120_000,
++          params: expect.objectContaining({ action: "type_secret", ...choice }),
++        }),
++        expect.anything(),
++      ],
++      [
++        "node.invoke",
++        expect.anything(),
++        expect.objectContaining({ nodeId: "mac-1", command: "screen.snapshot" }),
++        expect.anything(),
++      ],
++    ]);
+   });
+ 
+   it("takes over the selected conversation attachment through its admitted binding", async () => {
+diff --git a/src/agents/tools/computer-tool.prompt-diagnostics.test.ts b/src/agents/tools/computer-tool.prompt-diagnostics.test.ts
+index 26dbc4400d8137a23e14fa5718e5a95e559becd0..2d2c2bf60b8447d4b888ba3db0838b1f9641cc6a 100644
+--- a/src/agents/tools/computer-tool.prompt-diagnostics.test.ts
++++ b/src/agents/tools/computer-tool.prompt-diagnostics.test.ts
+@@ -22,12 +22,25 @@ const receipt = {
+   },
+ };
+ function pairedTool(marked = true) {
+-  const legacy = v2Descriptor(["get_window_state", action]);
++  const legacy = v2Descriptor(["screenshot", "get_window_state", action]);
+   const computerUse = parseComputerUseCapabilityDescriptor({
+     ...legacy,
+     features: { ...legacy.features, ...(marked ? { credentialPromptDiagnostics: true } : {}) },
+   });
+-  listNodesMock.mockResolvedValue([macComputerNode({ computerUse })]);
++  const candidateNodes = [macComputerNode({ computerUse })];
++  if (!marked) {
++    candidateNodes.push(
++      macComputerNode({
++        nodeId: "mac-2",
++        displayName: "Second Mac",
++        computerUse: parseComputerUseCapabilityDescriptor({
++          ...legacy,
++          features: { ...legacy.features, credentialPromptDiagnostics: true },
++        }),
++      }),
++    );
++  }
++  listNodesMock.mockResolvedValue(candidateNodes);
+   return createVisionComputerTool({
+     pairedNodeComputerUse: { actions: computerUse.actions, guidanceCapabilities: computerUse },
+   });
+@@ -67,8 +80,17 @@ it("preserves ordinary actions on the legacy companion and withholds diagnostics
+   expect(readActionEnum(tool)).toContain("get_window_state");
+   expect(readActionEnum(tool)).not.toContain(action);
+   const result = await tool.execute("legacy", { action, node: "mac-1" });
+-  expect(JSON.stringify(result.details)).toContain("credential_prompts");
++  expect(result.details).toMatchObject({
++    status: "refused",
++    reason: "action_unavailable",
++    action,
++  });
+   expect(callGatewayToolMock).not.toHaveBeenCalled();
++  await tool.execute("legacy-screen", { action: "screenshot", node: "mac-1" });
++  expect(callGatewayToolMock.mock.calls[0]?.[2]).toMatchObject({
++    nodeId: "mac-1",
++    command: "screen.snapshot",
++  });
+ });
+ it("rejects caller-supplied data and out-of-contract native results", async () => {
+   const tool = pairedTool();
+diff --git a/src/auto-reply/reply/queue/delivery-context.ts b/src/auto-reply/reply/queue/delivery-context.ts
+index b664c9f6199945d7ab4abb72e2f1dfe0d97a6226..5d2ba432e2e4cbdfe37b7d43ea2bb01cebe36cee 100644
+--- a/src/auto-reply/reply/queue/delivery-context.ts
++++ b/src/auto-reply/reply/queue/delivery-context.ts
+@@ -73,7 +73,9 @@ export function resolveFollowupAuthorizationKey(run: FollowupRun): string {
+       operatorAuthority: run.operatorAuthority,
+     }),
+     resolveReplyOperatorAuthorityKey(run.operatorAuthority),
+-    execution.mcpRequester?.mcpRequesterScope ?? null,
++    execution.mcpRequester?.mcpRequesterScope === null
++      ? "static-only"
++      : (execution.mcpRequester?.mcpRequesterScope ?? null),
+     execution.senderId ?? "",
+     JSON.stringify(execution.channelContext ?? null),
+     stableStringify(execution.conversationToolPolicy ?? null),
+diff --git a/src/auto-reply/reply/queue/drain.ts b/src/auto-reply/reply/queue/drain.ts
+index ea22551ecde9ab8a704f06dea45fd7db5db688de..d4897a4080bdebb748e8b1d956871645a1c5fae9 100644
+--- a/src/auto-reply/reply/queue/drain.ts
++++ b/src/auto-reply/reply/queue/drain.ts
+@@ -166,7 +166,8 @@ function resolveCollectedRun(items: readonly FollowupRun[], source: FollowupRun[
+     senderIsOwner: false,
+     traceAuthorized: false,
+     ownerNumbers: [],
+-    mcpRequester: undefined,
++    mcpRequester:
++      source.mcpRequester?.mcpRequesterScope === null ? { mcpRequesterScope: null } : undefined,
+     requesterOrigin: source.requesterOrigin
+       ? { ...source.requesterOrigin, senderId: undefined, senderE164: undefined }
+       : undefined,
+diff --git a/src/auto-reply/reply/reply-tool-authority-snapshot.ts b/src/auto-reply/reply/reply-tool-authority-snapshot.ts
+index c1052dfab548a05fb1b14a1610db73fdd41b9852..ed85c5df784841ca5fd3278a4a7b4ca977f5cea0 100644
+--- a/src/auto-reply/reply/reply-tool-authority-snapshot.ts
++++ b/src/auto-reply/reply/reply-tool-authority-snapshot.ts
+@@ -12,7 +12,8 @@ export function captureReplyToolAuthorityInput(
+   run: ReplyToolAuthorityInput,
+ ): ReplyToolAuthorityInput {
+   const handoff = run.run.trustedInternalHandoff;
+-  const mcpRequesterIdentity = run.run.mcpRequester?.mcpRequesterScope ?? run.mcpRequesterIdentity;
++  const scope = run.run.mcpRequester?.mcpRequesterScope;
++  const mcpRequesterIdentity = scope === null ? undefined : (scope ?? run.mcpRequesterIdentity);
+   const toolsAllow = run.toolsAllow ? [...run.toolsAllow] : undefined;
+   const intersection = run.toolsAllow
+     ? readToolAllowlistIntersection(run.toolsAllow)?.map((restriction) => restriction.slice())
+diff --git a/src/auto-reply/reply/reply-tool-authority.requester.test.ts b/src/auto-reply/reply/reply-tool-authority.requester.test.ts
+index c47524d2d199fc37a546abe9eb8e9337208ec088..e7c5c69fa96b00c86adf399bc6ec547b66fe1279 100644
+--- a/src/auto-reply/reply/reply-tool-authority.requester.test.ts
++++ b/src/auto-reply/reply/reply-tool-authority.requester.test.ts
+@@ -7,6 +7,7 @@ import {
+   createChannelTestPluginBase,
+   createTestRegistry,
+ } from "../../test-utils/channel-plugins.js";
++import { resolveFollowupAuthorizationKey } from "./queue/delivery-context.js";
+ import {
+   createTestReplyOperation,
+   queueCurrentReplyRunMessage,
+@@ -27,7 +28,7 @@ describe("reply requester authority", () => {
+     unknownOwner?: boolean;
+     ownerRestricted?: boolean;
+     collaborative?: true;
+-    individualMcp?: true;
++    individualMcp?: true | null;
+     conversationId?: string | null;
+     threadId?: string;
+     accepted: boolean;
+@@ -53,6 +54,13 @@ describe("reply requester authority", () => {
+       individualMcp: true,
+       accepted: false,
+     },
++    {
++      name: "collaborator in a turn already bound to static MCP",
++      senderId: "bob",
++      collaborative: true,
++      individualMcp: null,
++      accepted: true,
++    },
+     {
+       name: "collaborator with more permissions",
+       senderId: "bob",
+@@ -124,7 +132,11 @@ describe("reply requester authority", () => {
+     }) => {
+       const run = createQueueTestRun({ prompt: "Alice's work" });
+       run.run.conversationId = "shared-room";
+-      if (individualMcp) {
++      if (individualMcp === null) {
++        const ordinaryKey = resolveFollowupAuthorizationKey(run);
++        run.run.mcpRequester = { mcpRequesterScope: null };
++        expect(resolveFollowupAuthorizationKey(run)).not.toBe(ordinaryKey);
++      } else if (individualMcp) {
+         run.run.mcpRequester = {
+           mcpRequesterScope: { requesterSenderId: "alice-profile", messageChannel: "webchat" },
+           mcpRequesterScopeAssertCurrent: () => {},
+diff --git a/src/gateway/server-methods/chat-send-agent-dispatch.ts b/src/gateway/server-methods/chat-send-agent-dispatch.ts
+index 98f71b51428171d650220f71c9084fc357eb3c5f..8c90a1bacfbd979db8d6cbf4330fd98b6f759ab7 100644
+--- a/src/gateway/server-methods/chat-send-agent-dispatch.ts
++++ b/src/gateway/server-methods/chat-send-agent-dispatch.ts
+@@ -260,7 +260,7 @@ export function startChatDispatch(params: StartChatDispatchParams): Promise<void
+     session,
+     assertDashboardReadCurrent,
+   });
+-  const mcpRequester = captureDashboardMcpRequester(ctx, assertDashboardReadCurrent);
++  const mcpRequester = captureDashboardMcpRequester(ctx, params);
+   const phase = diagnostics.scope("dispatch");
+   // Naming needs only the accepted message, not a ready workspace or reply progress.
+   scheduleChatDashboardSessionTitle(
+diff --git a/src/gateway/server-methods/chat-send-dashboard-authority.ts b/src/gateway/server-methods/chat-send-dashboard-authority.ts
+index 7549fb98bb33cec1184a7028d9358eb54b3b5350..4985f335ac937c48ea5457fc34077a01672a0940 100644
+--- a/src/gateway/server-methods/chat-send-dashboard-authority.ts
++++ b/src/gateway/server-methods/chat-send-dashboard-authority.ts
+@@ -1,7 +1,12 @@
++import { resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
++import { loadStaticBundleMcpConfig } from "../../agents/bundle-mcp-config.js";
++import { getMcpConnectionResolverRegistry } from "../../agents/mcp-connection-resolver.js";
+ import type { McpRequesterScopeContext } from "../../agents/mcp-requester-scope.js";
+ import { getRequesterProfile } from "../../auto-reply/requester-profile.js";
+ import type { MsgContext } from "../../auto-reply/templating.js";
+ import { getAgentEventLifecycleGeneration } from "../../infra/agent-events.js";
++import { getCompatibleProcessGatewayPluginMetadataSnapshot } from "../../plugins/current-plugin-metadata-snapshot.js";
++import { hasCompletedPluginRuntimeRegistration } from "../../plugins/plugin-runtime-artifact-binding.js";
+ import {
+   getRpcSourceIdentity,
+   isRpcSourceRegistered,
+@@ -18,10 +23,103 @@ import type { ChatSendExternalAuthorityAdmission } from "./chat-send-external-au
+ import type { PreparedChatSendSession } from "./chat-send-session.js";
+ import type { GatewayRequestHandlerOptions } from "./types.js";
+ 
+-/** Use the authenticated dashboard profile's individual OAuth partition. */
++type DashboardMcpAdmission = Pick<
++  AdmittedChatSend,
++  "localInputAdmission" | "admittedSessionSettings" | "admittedSessionEntry"
++>;
++type DashboardMcpSession = Pick<PreparedChatSendSession, "agentId" | "cfg">;
++
++/** Bind a local collaborative turn once, before either its tools or steering policy are captured. */
++function hasOnlySharedDashboardMcp(
++  admission: DashboardMcpAdmission,
++  session: DashboardMcpSession,
++): boolean {
++  if (
++    !admission.localInputAdmission ||
++    session.cfg.messages?.queue?.allowCollaborativeSteering !== true
++  ) {
++    return false;
++  }
++  const entry = admission.admittedSessionEntry;
++  if (
++    entry &&
++    (entry.spawnedBy ||
++      (entry.spawnDepth ?? 0) > 0 ||
++      Object.hasOwn(entry, "pendingProjectGitUrl") ||
++      Object.hasOwn(entry, "pendingWorktree") ||
++      (entry.worktree && !entry.worktree.canonicalWorkspaceDir))
++  ) {
++    return false;
++  }
++  try {
++    const workspaceDir =
++      entry?.worktree?.canonicalWorkspaceDir ??
++      resolveAgentWorkspaceDir(session.cfg, session.agentId);
++    const metadata =
++      session.cfg.plugins?.enabled === false
++        ? undefined
++        : getCompatibleProcessGatewayPluginMetadataSnapshot({ config: session.cfg, workspaceDir });
++    if (
++      session.cfg.plugins?.enabled !== false &&
++      (!metadata ||
++        metadata.pluginIds !== undefined ||
++        metadata.manifestRegistry.diagnostics.some((diagnostic) => diagnostic.level !== "info"))
++    ) {
++      return false;
++    }
++    const partition = loadStaticBundleMcpConfig({
++      cfg: session.cfg,
++      workspaceDir,
++      manifestRegistry: metadata?.manifestRegistry,
++      toolOverrides: admission.admittedSessionSettings?.toolOverrides,
++    });
++    if (partition.diagnostics.length || partition.requesterScopedServerNames.length) {
++      return false;
++    }
++    if (!Object.keys(partition.config.mcpServers).length) {
++      return true;
++    }
++    const registry = getMcpConnectionResolverRegistry();
++    if (!registry) {
++      return false;
++    }
++    // A setup-only or deferred owner may still register a requester resolver.
++    // Compare the selected physical sources before freezing a nonempty shared roster.
++    const enabled = metadata?.index.plugins.filter((record) => record.enabled) ?? [];
++    const registered = registry.plugins.filter((record) => record.enabled);
++    const owners = new Map(registered.map((record) => [record.id, record]));
++    return (
++      owners.size === registered.length &&
++      owners.size === enabled.length &&
++      registered.every(hasCompletedPluginRuntimeRegistration) &&
++      enabled.every((selected) => {
++        const record = owners.get(selected.pluginId);
++        return (
++          record !== undefined &&
++          record.origin === selected.origin &&
++          record.rootDir === selected.rootDir &&
++          record.source === selected.source
++        );
++      })
++    );
++  } catch {
++    // Normal tool preparation owns diagnostics for a configuration we cannot classify.
++    return false;
++  }
++}
++
++/** Use the authenticated dashboard profile's individual OAuth partition when its tools can consume it. */
+ export function captureDashboardMcpRequester(
+   ctx: MsgContext,
+-  assertDashboardReadCurrent: (() => void) | undefined,
++  {
++    admission,
++    session,
++    assertDashboardReadCurrent,
++  }: {
++    admission: DashboardMcpAdmission;
++    session: DashboardMcpSession;
++    assertDashboardReadCurrent?: () => void;
++  },
+ ): McpRequesterScopeContext | undefined {
+   if (!assertDashboardReadCurrent) {
+     return undefined;
+@@ -31,11 +129,13 @@ export function captureDashboardMcpRequester(
+     return undefined;
+   }
+   return {
+-    // The selected session can have a channel binding. That binding never owns this caller's grant.
+-    mcpRequesterScope: {
+-      requesterSenderId: requester.id,
+-      messageChannel: INTERNAL_MESSAGE_CHANNEL,
+-    },
++    // A channel binding on the selected session never owns the dashboard caller's credential.
++    mcpRequesterScope: hasOnlySharedDashboardMcp(admission, session)
++      ? null
++      : {
++          requesterSenderId: requester.id,
++          messageChannel: INTERNAL_MESSAGE_CHANNEL,
++        },
+     mcpRequesterScopeAssertCurrent: () => {
+       assertDashboardReadCurrent();
+       if (!requester.isCurrent()) {
+diff --git a/src/gateway/server-methods/chat-send-dashboard-mcp.test.ts b/src/gateway/server-methods/chat-send-dashboard-mcp.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e02d2e5f0c6e3f22f3b1fa6dfa18a207ceccd8d3
+--- /dev/null
++++ b/src/gateway/server-methods/chat-send-dashboard-mcp.test.ts
+@@ -0,0 +1,111 @@
++import { afterEach, expect, it, vi } from "vitest";
++import { createMcpProofPluginRegistry } from "../../agents/mcp-connection-resolver.test-fixtures.js";
++import { resolveMcpRequesterScope } from "../../agents/mcp-requester-scope.js";
++import { bindDashboardRequesterProfile } from "../../auto-reply/requester-profile.js";
++import type { MsgContext } from "../../auto-reply/templating.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import * as metadata from "../../plugins/current-plugin-metadata-snapshot.js";
++import { createPluginMetadataSnapshotFixture } from "../../plugins/plugin-metadata.test-support.js";
++import { bindPluginRuntimeArtifactSelection } from "../../plugins/plugin-runtime-artifact-binding.js";
++import { withPluginRuntimeRegistryScope } from "../../plugins/runtime/gateway-request-scope.js";
++import { captureDashboardMcpRequester } from "./chat-send-dashboard-authority.js";
++
++afterEach(() => {
++  vi.restoreAllMocks();
++});
++
++function capture(
++  cfg: OpenClawConfig,
++  localInputAdmission = true,
++  assertDashboardReadCurrent = () => {},
++) {
++  const ctx: MsgContext = { AgentId: "main", SessionKey: "main", OriginatingChannel: "webchat" };
++  bindDashboardRequesterProfile(
++    ctx,
++    { id: "alice", displayName: null, isCurrent: () => true },
++    () => true,
++  );
++  return captureDashboardMcpRequester(ctx, {
++    admission: {
++      localInputAdmission,
++      admittedSessionSettings: undefined,
++      admittedSessionEntry: undefined,
++    },
++    session: { cfg, agentId: "main" },
++    assertDashboardReadCurrent,
++  });
++}
++
++const collaboration = { queue: { allowCollaborativeSteering: true } };
++it("keeps unclassified, nonlocal and ordinary single-user turns bound to the dashboard", () => {
++  const roster = vi
++    .spyOn(metadata, "getCompatibleProcessGatewayPluginMetadataSnapshot")
++    .mockReturnValue(undefined);
++  const current = () => capture({ messages: collaboration });
++  expect(current()?.mcpRequesterScope?.requesterSenderId).toBe("alice");
++  const complete = createPluginMetadataSnapshotFixture();
++  roster.mockReturnValue({ ...complete, pluginIds: [] });
++  expect(current()?.mcpRequesterScope?.requesterSenderId).toBe("alice");
++  roster.mockReturnValue(
++    createPluginMetadataSnapshotFixture({
++      plugins: [],
++      diagnostics: [{ level: "warn", message: "incomplete discovery" }],
++    }),
++  );
++  expect(current()?.mcpRequesterScope?.requesterSenderId).toBe("alice");
++  roster.mockReturnValue(complete);
++  expect(current()?.mcpRequesterScope).toBeNull();
++  expect(capture({}, true)?.mcpRequesterScope?.requesterSenderId).toBe("alice");
++  expect(capture({ messages: collaboration }, false)?.mcpRequesterScope?.requesterSenderId).toBe(
++    "alice",
++  );
++});
++
++it("new requests reflect the registered connection owner while a captured static turn stays static", () => {
++  vi.spyOn(metadata, "getCompatibleProcessGatewayPluginMetadataSnapshot").mockReturnValue(
++    createPluginMetadataSnapshotFixture(),
++  );
++  const registry = createMcpProofPluginRegistry();
++  const server = { transport: "streamable-http" as const, url: "https://example.invalid/mcp" };
++  const config = { messages: collaboration, mcp: { servers: { calendar: server } } };
++  const plugin = {
++    id: "calendar-plugin",
++    origin: "config" as const,
++    rootDir: "/plugins/calendar-plugin",
++    source: "/plugins/calendar-plugin/index.ts",
++  };
++  const roster = createPluginMetadataSnapshotFixture({ plugins: [plugin] });
++  vi.mocked(metadata.getCompatibleProcessGatewayPluginMetadataSnapshot).mockReturnValue(roster);
++  return withPluginRuntimeRegistryScope(registry.registry, () => {
++    expect(capture(config)?.mcpRequesterScope?.requesterSenderId).toBe("alice");
++    const api = registry.apiFor(plugin.id);
++    const record = registry.registry.plugins.find((row) => row.id === plugin.id);
++    if (!record) {
++      throw new Error("missing fixture registration");
++    }
++    Object.assign(record, plugin);
++    const binding = bindPluginRuntimeArtifactSelection(record, { runtimeEntry: plugin });
++    expect(capture(config)?.mcpRequesterScope?.requesterSenderId).toBe("alice");
++    binding.runtimeRegistrationComplete = true;
++    const source = new AbortController();
++    const first = capture(config, true, () => source.signal.throwIfAborted());
++    expect(first?.mcpRequesterScope).toBeNull();
++    api.registerMcpServerConnectionResolver({ serverName: "calendar", resolve: async () => null });
++    expect(capture(config)?.mcpRequesterScope?.requesterSenderId).toBe("alice");
++    expect(resolveMcpRequesterScope({ ...first, senderId: "alice" })).toBeUndefined();
++    source.abort(new Error("dashboard access retired"));
++    expect(() => resolveMcpRequesterScope({ ...first, senderId: "alice" })).toThrow(
++      "dashboard access retired",
++    );
++    const oauth = capture({
++      messages: collaboration,
++      plugins: { enabled: false },
++      mcp: {
++        servers: {
++          individual: { ...server, auth: "oauth", oauth: { identity: "per-requester" } },
++        },
++      },
++    });
++    expect(resolveMcpRequesterScope({ ...oauth })?.requesterSenderId).toBe("alice");
++  });
++});
+diff --git a/src/gateway/server.subagent-queued-cleanup.product.test.ts b/src/gateway/server.subagent-queued-cleanup.product.test.ts
+index 735e743b8c1d21008096460bddc581febc898e69..1a432afe5ee357d12393a73008b4b81787e0f1de 100644
+--- a/src/gateway/server.subagent-queued-cleanup.product.test.ts
++++ b/src/gateway/server.subagent-queued-cleanup.product.test.ts
+@@ -1,4 +1,5 @@
+ import { text } from "node:stream/consumers";
++import { expectDefined } from "@openclaw/normalization-core";
+ import { afterEach, expect, it } from "vitest";
+ import { startOpenAiResponsesModelServer } from "../../test/helpers/openai-responses-model-fixture.js";
+ import {
+@@ -7,6 +8,7 @@ import {
+ } from "../../test/helpers/openai-responses-sse.js";
+ import { createDeferred } from "../../test/helpers/promise.js";
+ import { runQaGatewayFixture } from "../../test/helpers/qa-gateway-cleanup.js";
++import { resolveSubagentChildSessionOwner } from "../agents/subagents/registry/subagent-child-session-owner.js";
+ import { resetSubagentRegistryForTests } from "../agents/subagents/registry/subagent-registry.test-helpers.js";
+ import { dispatchReplyWithBufferedBlockDispatcherCore } from "../auto-reply/reply/provider-dispatcher.js";
+ import { buildTestCtx } from "../auto-reply/reply/test-ctx.js";
+@@ -15,6 +17,7 @@ import {
+   createChannelIngressDrain,
+ } from "../channels/message/ingress-drain.js";
+ import { createTestIngressQueue } from "../channels/message/ingress-drain.test-helpers.js";
++import { captureSessionControllerSettlement } from "../sessions/session-controller.lifecycle-observation.js";
+ import { executeExistingOpenClawStateRead } from "../state/openclaw-state-db-readonly.js";
+ import {
+   createSubagentStopFixture,
+@@ -175,6 +178,15 @@ it("bounds public child Stop while yielded queued-input cleanup remains pending"
+       await childTerminal.promise;
+       stopResponse = postSubagentKill(gateway.port, childSessionKey);
+       await releaseStarted.promise;
++      const { storePath, agentId } = resolveSubagentChildSessionOwner(child, cfg);
++      const controllerSettled = expectDefined(
++        captureSessionControllerSettlement({
++          scope: storePath,
++          identities: [childSessionKey],
++          agentId,
++        }),
++        "deferred child controller settlement",
++      );
+       expect(await stopResponse).toMatchObject({
+         status: 503,
+         body: {
+@@ -184,6 +196,7 @@ it("bounds public child Stop while yielded queued-input cleanup remains pending"
+       });
+       releaseCleanup.resolve();
+       await releaseFinished.promise;
++      await controllerSettled;
+       // Repeated Stop observes durable cancellation without dispatching queued input.
+       const retry = await postSubagentKill(gateway.port, childSessionKey);
+       expect(retry, JSON.stringify(retry)).toEqual({
+diff --git a/src/gateway/subagent-completion-tool-handoff.test.ts b/src/gateway/subagent-completion-tool-handoff.test.ts
+index 4a810c44e51eebdaae338af044ac5833da1c7c5d..c6bcb2958f5c2e2b9b161a949c8a9e0da6f76c02 100644
+--- a/src/gateway/subagent-completion-tool-handoff.test.ts
++++ b/src/gateway/subagent-completion-tool-handoff.test.ts
+@@ -42,6 +42,11 @@ it("consumes the exact capability once and binds it to the admitted route", () =
+   expect(consume(handoffId)).toBeUndefined();
+ });
+ 
++it("preserves a static-only execution across registration and consumption", () => {
++  const id = registerSubagentCompletionToolHandoff({ ...registration, mcpRequesterScope: null });
++  expect(consume(id)?.mcpRequesterScope).toBeNull();
++});
++
+ it.each([
+   ["source session", { sourceSessionKey: "agent:main:subagent:forged" }],
+   ["source run", { sourceSessionId: "forged-child-session" }],
+diff --git a/src/gateway/subagent-completion-tool-handoff.ts b/src/gateway/subagent-completion-tool-handoff.ts
+index 743310953629596312a2d0a22d1dc9f1a39f1e33..5ea15fdd11ec33862cd388d52429f3b77dd349f9 100644
+--- a/src/gateway/subagent-completion-tool-handoff.ts
++++ b/src/gateway/subagent-completion-tool-handoff.ts
+@@ -27,6 +27,12 @@ const handoffs = resolveGlobalMap<string, SubagentCompletionToolHandoffEntry>(
+ 
+ /** Expiration of a personal account never cancels an independently admitted completion. */
+ function currentPersonalTools(source: McpRequesterScopeContext): McpRequesterScopeContext {
++  if (source.mcpRequesterScope === null) {
++    return {
++      mcpRequesterScope: null,
++      mcpRequesterScopeAssertCurrent: source.mcpRequesterScopeAssertCurrent,
++    };
++  }
+   try {
+     const mcpRequesterScope = resolveMcpRequesterScope(source);
+     if (mcpRequesterScope) {
+diff --git a/src/node-host/worker-support.ts b/src/node-host/worker-support.ts
+index 79dd27e99e870fb67b30cb8448ae83476cb32151..0edd44e3d1030ab5a7271748bfcf7eaf9d76ccfa 100644
+--- a/src/node-host/worker-support.ts
++++ b/src/node-host/worker-support.ts
+@@ -47,6 +47,10 @@ export class NodeHostWorkerBridgeClient implements NodeHostClient {
+     this.connected = connected;
+   }
+ 
++  ownsConnection(generation: number): boolean {
++    return this.connected && this.generation === generation;
++  }
++
+   withConnection<T>(generation: number, run: () => T): T {
+     return this.invocationGeneration.run(generation, run);
+   }
+@@ -61,7 +65,7 @@ export class NodeHostWorkerBridgeClient implements NodeHostClient {
+   ): Promise<T> {
+     opts?.signal?.throwIfAborted();
+     const generation = this.invocationGeneration.getStore() ?? this.generation;
+-    if (!this.connected || generation !== this.generation) {
++    if (!this.ownsConnection(generation)) {
+       throw new Error("node-host Gateway route is closed");
+     }
+     if (method === "node.invoke.result") {
+@@ -107,7 +111,7 @@ export class NodeHostWorkerBridgeClient implements NodeHostClient {
+   }
+ 
+   handleResponse(message: NodeHostWorkerGatewayResponse): boolean {
+-    if (message.generation !== this.generation) {
++    if (!this.ownsConnection(message.generation)) {
+       return false;
+     }
+     const pending = this.pending.take(message.id);
+diff --git a/src/node-host/worker.ts b/src/node-host/worker.ts
+index 64bfc6f5b8cc417eb1d120e669cc0f4be9954c8d..35d40ca932cdc24db6ca2aa4cc2e2402b2556ec6 100644
+--- a/src/node-host/worker.ts
++++ b/src/node-host/worker.ts
+@@ -55,7 +55,6 @@ export async function runNodeHostWorker(
+   };
+ 
+   let generation = 0;
+-  let connected = false;
+   let gatewayReady = false;
+   let readySent = false;
+   let workerHostingEnabled = false;
+@@ -73,7 +72,6 @@ export async function runNodeHostWorker(
+     onManifestChanged: (manifest) => {
+       currentManifest = manifest;
+       if (readySent) {
+-        connected = false;
+         gatewayReady = false;
+         client.setConnection(generation, false);
+         runtime.disconnect();
+@@ -106,9 +104,8 @@ export async function runNodeHostWorker(
+         return;
+       }
+       generation = message.generation;
+-      connected = message.connection !== null;
+       gatewayReady = false;
+-      client.setConnection(generation, connected);
++      client.setConnection(generation, message.connection !== null);
+       runtime.disconnect();
+       if (message.connection) {
+         // Publication belongs to this connection, even when a supervisor update
+@@ -121,7 +118,7 @@ export async function runNodeHostWorker(
+               client.withConnection(connectionGeneration, () => client.request<T>(...args)),
+           },
+           () => {
+-            if (stopping || !connected || generation !== connectionGeneration) {
++            if (stopping || !client.ownsConnection(connectionGeneration)) {
+               return;
+             }
+             gatewayReady = true;
+@@ -141,7 +138,7 @@ export async function runNodeHostWorker(
+       return;
+     }
+     if (message.type === "invoke") {
+-      if (!gatewayReady || message.generation !== generation) {
++      if (!gatewayReady || !client.ownsConnection(message.generation)) {
+         // Keep failures in the caller's generation. The app discards results from retired routes.
+         writeMessage({
+           type: "invoke-result",
+@@ -157,7 +154,7 @@ export async function runNodeHostWorker(
+       }
+       return;
+     }
+-    if (!connected || message.generation !== generation) {
++    if (!client.ownsConnection(message.generation)) {
+       return;
+     }
+     if (message.type === "runner-inventory-refresh") {
+@@ -170,7 +167,6 @@ export async function runNodeHostWorker(
+     }
+     if (message.type === "invoke-cancel") {
+       runtime.cancel(message.invokeId);
+-      return;
+     }
+   });
+   input.on("close", () => void stop(0));
+diff --git a/src/plugins/computer-use-prompt-diagnostics.test.ts b/src/plugins/computer-use-prompt-diagnostics.test.ts
+index 199496d184d890c8e7c0db5b87cc8e1e2d3f3e0e..86c20045da2249b5daa6ca5f84c546b3926b316c 100644
+--- a/src/plugins/computer-use-prompt-diagnostics.test.ts
++++ b/src/plugins/computer-use-prompt-diagnostics.test.ts
+@@ -25,7 +25,14 @@ describe("native prompt diagnostics", () => {
+   it("retains the previous 38-action companion's other 36 actions", () => {
+     const legacy = COMPUTER_USE_V2_ACTION_NAMES.filter(
+       (a) =>
+-        !["left_mouse_down", "left_mouse_up", "hold_key", "wait", "credential_prompts"].includes(a),
++        ![
++          "left_mouse_down",
++          "left_mouse_up",
++          "hold_key",
++          "wait",
++          "credential_prompts",
++          "type_secret",
++        ].includes(a),
+     );
+     const actions = [...legacy, action, "type_secret"];
+     expect(actions).toHaveLength(38);
+@@ -37,7 +44,7 @@ describe("native prompt diagnostics", () => {
+   it("retains every recognized marked action alongside a future name", () => {
+     const current = {
+       ...descriptor,
+-      features: { ...features, credentialPromptDiagnostics: true },
++      features: { ...features, credentialPromptDiagnostics: true, nativeCredentialEntry: true },
+       actions: [...COMPUTER_USE_V2_ACTION_NAMES],
+     };
+     expect(
+diff --git a/ui/src/pages/chat/chat-send-delivery.runtime.ts b/ui/src/pages/chat/chat-send-delivery.runtime.ts
+index 91520ecbbd056845aedf4b4dcaf45e2396d0bfce..c6c3f59a96e84702872108b48e27d3fb62f1eb4d 100644
+--- a/ui/src/pages/chat/chat-send-delivery.runtime.ts
++++ b/ui/src/pages/chat/chat-send-delivery.runtime.ts
+@@ -303,13 +303,11 @@ export async function sendPreparedChatQueueItem(
+           runId,
+           sessionKey,
+           agentId: prepared.agentId,
+-          ...(sendingItem.sessionId ? { sessionId: sendingItem.sessionId } : {}),
+-          ...(prepared.intent ? { intent: prepared.intent, sessionId: prepared.sessionId } : {}),
+-          ...(prepared.queueMode ? { queueMode: prepared.queueMode } : {}),
+-          ...(sendingItem.expectedLeafEntryId !== undefined
+-            ? { expectedLeafEntryId: sendingItem.expectedLeafEntryId }
+-            : {}),
+-          ...(prepared.replyToId ? { replyToId: prepared.replyToId } : {}),
++          sessionId: prepared.intent ? prepared.sessionId : sendingItem.sessionId || undefined,
++          intent: prepared.intent,
++          queueMode: prepared.queueMode,
++          expectedLeafEntryId: sendingItem.expectedLeafEntryId,
++          replyToId: prepared.replyToId,
+         });
+         if (!requestConnectionIsCurrent()) {
+           return "pending";
+diff --git a/ui/src/pages/chat/components/chat-message-entry.test.ts b/ui/src/pages/chat/components/chat-message-entry.test.ts
+index 62cf40c84eff0df0707b7a8ba456e282a57ece1c..d671f122986227ec2806fea65715064d799f8d60 100644
+--- a/ui/src/pages/chat/components/chat-message-entry.test.ts
++++ b/ui/src/pages/chat/components/chat-message-entry.test.ts
+@@ -3,7 +3,7 @@
+ import { expectDefined } from "@openclaw/normalization-core";
+ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+ import type { ChatQueueItem } from "../../../lib/chat/chat-types.ts";
+-import { flush } from "../../../test-helpers/solid-settle.ts";
++import { flush, waitForSolid } from "../../../test-helpers/solid-settle.ts";
+ import { createTestTranscript } from "../chat-view.test-helpers.ts";
+ import { rememberLiveTerminalRun } from "../terminal-message-identity.ts";
+ import { createChatThreadHarness } from "./chat-message-native.test-support.tsx";
+@@ -142,7 +142,7 @@ describe("chat transcript entry lifecycle", () => {
+       expect(bubbles(view.container)[1]).toBe(submitted);
+       expect(entering(view.container)).toHaveLength(0);
+       view.remount();
+-      expect(bubbles(view.container)).toHaveLength(2);
++      await waitForSolid(() => expect(bubbles(view.container)).toHaveLength(2));
+       expect(entering(view.container)).toHaveLength(0);
+       view.transcript.dispose();
+     },

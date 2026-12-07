@@ -28,6 +28,7 @@ Earlier changes are summarized in the [history index](../docs/history/README.md)
 | OpenClaw 2026.11.13, edition 16 | Codex 0.172 | [Source eb20d349 and Darwin/companion f7d06988](releases/2026.11.13-public.16/README.md) |
 | OpenClaw 2026.11.13, edition 17 | Codex 0.172 | [Source 90b98ca7 and Darwin/companion 646cb4bb](releases/2026.11.13-public.17/README.md) |
 | OpenClaw 2026.11.13, edition 18 | Codex 0.172 | [Source fd8b3278 and Darwin/companion 30215d30](releases/2026.11.13-public.18/README.md) |
+| OpenClaw 2026.11.13, edition 19 | Codex 0.172 | [Source 2124b2cd and Darwin/companion 9ac14336](releases/2026.11.13-public.19/README.md) |
 | OpenClaw 2026.10.4, R96 | Codex 0.160 | [R96 reference manifest](manifest.json) |
 
 The earlier November 13 reference reconstructs source `f6ecb7b2` and Darwin/companion `8239cfb2`. [November 13 edition 2](releases/2026.11.13-public.2/README.md)

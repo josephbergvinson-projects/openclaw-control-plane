@@ -1,0 +1,167 @@
+diff --git a/config/test-lines-allocations/discord-channel-lifecycle.txt b/config/test-lines-allocations/discord-channel-lifecycle.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b9026d8e2aa237955be84bd9e06954bdd343190
+--- /dev/null
++++ b/config/test-lines-allocations/discord-channel-lifecycle.txt
+@@ -0,0 +1 @@
++63
+diff --git a/src/agents/embedded-agent-runner/run/pending-requester-children.test.ts b/src/agents/embedded-agent-runner/run/pending-requester-children.test.ts
+index 4a70de28768b761b9845ee794d5edc46bb41a1f3..a2b76f3cc61b368e2bacee9387632070922fce5e 100644
+--- a/src/agents/embedded-agent-runner/run/pending-requester-children.test.ts
++++ b/src/agents/embedded-agent-runner/run/pending-requester-children.test.ts
+@@ -111,6 +111,30 @@ describe("requester settlement waiting for another registered wake", () => {
+     expect(shouldTreatEmptyAssistantReplyAsSilent({ ...waiting, timedOut: true })).toBe(false);
+     expect(rows.map((row) => row.requesterSettleWake?.status)).toEqual(["dispatching", "pending"]);
+   });
++  it("recognizes a revisionless session only under the admitted writer of this exact wake", () => {
++    const { run, owner, child, attempt } = fixture();
++    const rows = [owner, child].map((row) => ({
++      ...row,
++      completionRequesterLifecycleRevision: undefined,
++    }));
++    const target = {
++      ...run.sessionTarget,
++      expectedLifecycleRevision: undefined,
++      expectedWriterRunId: run.runId,
++    };
++    const matches = (sessionTarget: typeof target) =>
++      isWaitingForRequesterChildren(attempt, { ...run, sessionTarget }, () => rows);
++    expect(matches(target)).toBe(true);
++    expect(matches({ ...target, expectedWriterRunId: "superseded" })).toBe(false);
++    expect(matches({ ...target, sessionId: "replaced" })).toBe(false);
++    expect(matches({ ...target, sessionKey: "different-conversation" })).toBe(false);
++    expect(
++      isWaitingForRequesterChildren(attempt, { ...run, sessionTarget: target }, () => [
++        owner,
++        child,
++      ]),
++    ).toBe(false);
++  });
+   it("skips the corrective model call only for a proven pending wake", async () => {
+     const { attempt, run, owner, child } = fixture();
+     const admission = prepareSystemAgentRunAdmission({}, run.runId, "main", "settlement-wait-test");
+diff --git a/src/agents/embedded-agent-runner/run/pending-requester-children.ts b/src/agents/embedded-agent-runner/run/pending-requester-children.ts
+index 04d968ad07b0095a0df1ef72a481a7f8ad070da9..c228be1d4962f3ae6222b2aa2d36605b8188ebef 100644
+--- a/src/agents/embedded-agent-runner/run/pending-requester-children.ts
++++ b/src/agents/embedded-agent-runner/run/pending-requester-children.ts
+@@ -19,11 +19,16 @@ export function isWaitingForRequesterChildren(
+   >,
+   readRows = getSubagentRunsForRequesterSession,
+ ): boolean {
++  const target = run.sessionTarget;
+   if (
+     run.inputProvenance?.kind !== "inter_session" ||
+     run.inputProvenance.sourceTool !== "subagent_settle" ||
+     !run.sessionKey ||
+-    !run.sessionTarget?.expectedLifecycleRevision ||
++    !target ||
++    target.sessionKey !== run.sessionKey ||
++    target.sessionId !== attempt.sessionIdUsed ||
++    // Fresh Discord sessions can have a writer claim before their first lifecycle revision.
++    (target.expectedLifecycleRevision == null && target.expectedWriterRunId !== run.runId) ||
+     attempt.terminal.kind !== "ok" ||
+     attempt.lastToolError ||
+     attempt.yieldDetected ||
+@@ -71,7 +76,7 @@ export function isWaitingForRequesterChildren(
+   const sameIncarnation = (row: SubagentRunRecord) =>
+     row.requesterSessionKey === run.sessionKey &&
+     row.completionRequesterSessionId === attempt.sessionIdUsed &&
+-    row.completionRequesterLifecycleRevision === run.sessionTarget?.expectedLifecycleRevision;
++    row.completionRequesterLifecycleRevision === (target.expectedLifecycleRevision ?? undefined);
+   const owner = [...rows.values()].find(
+     (row) =>
+       sameIncarnation(row) &&
+diff --git a/src/config/sessions/session-accessor.inbound-provenance.test.ts b/src/config/sessions/session-accessor.inbound-provenance.test.ts
+index 624349303daf890f8aa9fa126730fa16c199708d..d165468bbb6fb203f78b3f306d5621b697e13aab 100644
+--- a/src/config/sessions/session-accessor.inbound-provenance.test.ts
++++ b/src/config/sessions/session-accessor.inbound-provenance.test.ts
+@@ -1,7 +1,12 @@
+ import { expect, it } from "vitest";
+ import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+ import { resolveDefaultSessionStorePath } from "./paths.js";
+-import { loadSessionEntry, updateSessionLastRoute } from "./session-accessor.sqlite-entry.js";
++import {
++  loadSessionEntry,
++  recordInboundSessionMeta,
++  updateSessionLastRoute,
++  upsertSessionEntryCore,
++} from "./session-accessor.sqlite-entry.js";
+ 
+ it("does not stamp a conversation route or blank name as the creating actor", async () => {
+   await withOpenClawTestState({ scenario: "minimal" }, async () => {
+@@ -50,3 +55,37 @@ it("does not stamp a conversation route or blank name as the creating actor", as
+     expect(senderless?.createdActor).toBeUndefined();
+   });
+ });
++
++it("assigns a lifecycle revision at channel creation and preserves it across other route writes", async () => {
++  await withOpenClawTestState({ scenario: "minimal" }, async () => {
++    const storePath = resolveDefaultSessionStorePath("main");
++    const ctx = { From: "webchat:room", SenderId: "webchat:participant" };
++    const scope = (suffix: string) => ({
++      storePath,
++      sessionKey: "agent:main:webchat:dm:" + suffix,
++    });
++    const metadata = (suffix: string) => recordInboundSessionMeta({ ...scope(suffix), ctx });
++    const route = (suffix: string) =>
++      updateSessionLastRoute({ ...scope(suffix), channel: "webchat", to: ctx.From, ctx });
++    const first = await metadata("metadata-first");
++    const second = await route("route-first");
++    expect(first?.lifecycleRevision).toEqual(expect.any(String));
++    expect(second?.lifecycleRevision).toEqual(expect.any(String));
++    expect(second?.lifecycleRevision).not.toBe(first?.lifecycleRevision);
++    await route("metadata-first");
++    await metadata("route-first");
++    expect(loadSessionEntry(scope("metadata-first"))?.lifecycleRevision).toBe(
++      first?.lifecycleRevision,
++    );
++    expect(loadSessionEntry(scope("route-first"))?.lifecycleRevision).toBe(
++      second?.lifecycleRevision,
++    );
++
++    await upsertSessionEntryCore(scope("legacy"), { sessionId: "historic-session" });
++    await metadata("legacy");
++    await route("legacy");
++    const legacy = loadSessionEntry(scope("legacy"));
++    expect(legacy?.sessionId).toBe("historic-session");
++    expect(legacy?.lifecycleRevision).toBeUndefined();
++  });
++});
+diff --git a/src/config/sessions/session-accessor.sqlite-entry.ts b/src/config/sessions/session-accessor.sqlite-entry.ts
+index 8ef34aa5c0478f76b956e73c94c26517aa6731be..157015f07dbad21e35895706ed709ba5f0b8c1e6 100644
+--- a/src/config/sessions/session-accessor.sqlite-entry.ts
++++ b/src/config/sessions/session-accessor.sqlite-entry.ts
+@@ -1,3 +1,4 @@
++import { randomUUID } from "node:crypto";
+ import { normalizeInternalTurnContext } from "../../auto-reply/internal-turn-source.js";
+ import { coerceRequiredSqliteNumber as sqliteNumber } from "../../infra/sqlite-number.js";
+ import { emitSessionLifecycleEvent } from "../../sessions/session-lifecycle-events.js";
+@@ -624,6 +625,10 @@ async function patchSqliteSessionEntrySnapshot(
+   return committed;
+ }
+ 
++function createInboundSessionEntry(): SessionEntry {
++  return mergeSessionEntry(undefined, { lifecycleRevision: randomUUID() });
++}
++
+ export async function recordInboundSessionMeta(
+   input: RecordInboundSessionMetaParams,
+ ): Promise<SessionEntry | null> {
+@@ -651,7 +656,7 @@ export async function recordInboundSessionMeta(
+               scope: "session-entry",
+             })
+         : undefined,
+-      fallbackEntry: input.createIfMissing === false ? undefined : mergeSessionEntry(undefined, {}),
++      fallbackEntry: input.createIfMissing === false ? undefined : createInboundSessionEntry(),
+     },
+   );
+ }
+@@ -713,7 +718,7 @@ export async function updateSessionLastRouteInScope(
+       preserveActivity: true,
+       ...commitGuard,
+       workerGuard: { ...routeGuard, ...commitGuard.workerGuard },
+-      ...(createIfMissing ? { fallbackEntry: mergeSessionEntry(undefined, {}) } : {}),
++      ...(createIfMissing ? { fallbackEntry: createInboundSessionEntry() } : {}),
+     },
+     scope.databaseAgentId,
+   );

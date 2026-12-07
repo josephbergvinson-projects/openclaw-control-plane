@@ -1,0 +1,472 @@
+diff --git a/extensions/codex/src/app-server/run-attempt-tool-setup.ts b/extensions/codex/src/app-server/run-attempt-tool-setup.ts
+index 0c5c460e624718be33ff4a4c0ab33298df5425e1..5b38e7cb575da6e9d336db804e3d187623f26eb4 100644
+--- a/extensions/codex/src/app-server/run-attempt-tool-setup.ts
++++ b/extensions/codex/src/app-server/run-attempt-tool-setup.ts
+@@ -304,7 +304,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+         const errors = settled.flatMap((result) =>
+           result.status === "rejected" ? [result.reason] : [],
+         );
+-        if (params.oneShotCliRun && errors.length) {
++        if (errors.length > 0) {
+           throw new AggregateError(errors, "Codex tool cleanup failed");
+         }
+       });
+diff --git a/extensions/codex/src/app-server/run-attempt.computer-use.test.ts b/extensions/codex/src/app-server/run-attempt.computer-use.test.ts
+index fc531411b57cd4c0ff8fa4111d1675a4f849b258..5905279486e73fc388ca9f8252ffd178f71190f2 100644
+--- a/extensions/codex/src/app-server/run-attempt.computer-use.test.ts
++++ b/extensions/codex/src/app-server/run-attempt.computer-use.test.ts
+@@ -1,7 +1,10 @@
+ import path from "node:path";
++import { embeddedAgentLog } from "openclaw/plugin-sdk/agent-harness-runtime";
++import { awaitGateBeforeSettlement } from "openclaw/plugin-sdk/test-fixtures";
+ import { expect, it, vi } from "vitest";
+ import { readAttemptTerminal } from "./attempt-terminal.test-helper.js";
+ import * as elicitationBridge from "./elicitation-bridge.js";
++import { setCodexTestToolFactory } from "./host-capability.test-support.js";
+ import {
+   pluginDetail,
+   pluginInstalled,
+@@ -10,9 +13,12 @@ import {
+ } from "./plugin-inventory.test-helpers.js";
+ import { requestParams } from "./run-attempt-continuity.test-support.js";
+ import {
++  createCodexRuntimePlanFixture,
++  createRuntimeDynamicTool,
+   createStartedThreadHarness,
+   createTestParams,
+   runCodexAppServerAttempt,
++  setCodexTestModelSupportsTools,
+   setupRunAttemptTestHooks,
+   tempDir,
+ } from "./run-attempt-test-harness.js";
+@@ -94,3 +100,35 @@ it("routes Computer Use MCP elicitations through the native bridge", async () =>
+   abortController.abort("user_cancelled");
+   expect(readAttemptTerminal(await run).promptError).toBeNull();
+ });
++
++it("reports failed tool cleanup after an ordinary completed turn", async () => {
++  const close = vi.fn(async () => {
++    throw new Error("desktop close was not confirmed");
++  });
++  const params = createTestParams();
++  params.runtimePlan = createCodexRuntimePlanFixture();
++  setCodexTestModelSupportsTools(params, true);
++  setCodexTestToolFactory(params, (options) => {
++    options?.registerRunCleanup?.(close);
++    return [createRuntimeDynamicTool("computer")];
++  });
++  const warning = vi.spyOn(embeddedAgentLog, "warn");
++  const harness = createStartedThreadHarness();
++
++  const run = runCodexAppServerAttempt(params);
++  await awaitGateBeforeSettlement(
++    harness.waitForMethod("turn/start"),
++    run,
++    "Codex attempt settled before turn/start",
++  );
++  await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
++  expect(readAttemptTerminal(await run)).toMatchObject({
++    promptError: null,
++    aborted: false,
++    timedOut: false,
++  });
++  expect(close).toHaveBeenCalledExactlyOnceWith("completion");
++  expect(warning).toHaveBeenCalledWith(
++    expect.stringContaining("step=codex-dynamic-tool-cleanup error=Codex tool cleanup failed"),
++  );
++});
+diff --git a/src/agents/tools/computer-tool-node.ts b/src/agents/tools/computer-tool-node.ts
+index 701bc88c64c74300c37805002edcbd99507eb04a..7b3be3ed157ac9b567e29324686d54bd7a0becd5 100644
+--- a/src/agents/tools/computer-tool-node.ts
++++ b/src/agents/tools/computer-tool-node.ts
+@@ -131,6 +131,7 @@ export class ComputerToolSession {
+   private heldButtonTarget: ComputerTarget | undefined;
+   private readonly executionTargets = new Map<string, ComputerBinding>();
+   private readonly cleanupBindings = new Set<ComputerBinding>();
++  private closed = false;
+   private disposePromise: Promise<void> | undefined;
+ 
+   constructor(
+@@ -149,7 +150,7 @@ export class ComputerToolSession {
+   }
+ 
+   private assertOpen(): void {
+-    if (this.disposePromise) {
++    if (this.closed) {
+       throw new Error("computer: execution is closed");
+     }
+   }
+@@ -637,39 +638,69 @@ export class ComputerToolSession {
+     if (this.disposePromise) {
+       return await this.disposePromise;
+     }
++    this.closed = true;
+     this.disposePromise = this.options
+       .getOperationQueue()
+       .catch(() => {})
+       .then(async () => {
+         // Distinct preparations can share a host; only identical bindings share cleanup.
+-        const targets = [...new Set([...this.executionTargets.values(), ...this.cleanupBindings])];
++        for (const binding of this.executionTargets.values()) {
++          this.cleanupBindings.add(binding);
++        }
+         this.executionTargets.clear();
+-        this.cleanupBindings.clear();
+         const results = await Promise.allSettled(
+-          targets.map(async (binding) => {
+-            await binding.invoke({
+-              command: COMPUTER_ACT_COMMAND,
+-              commandParams: {
+-                action: "__close_execution",
+-                executionId: this.options.executionId,
+-                reason,
+-              },
+-              idempotencyKey: `computer.close:${this.options.executionId}:${computerHostKey(binding.host)}`,
+-            });
++          [...this.cleanupBindings].map(async (binding) => {
++            const pairedNode =
++              !this.options.transport &&
++              binding.host.host === "node" &&
++              binding.host.environmentId === undefined;
++            // The run owner invokes cleanup once. Retry a paired-node close here,
++            // not an input action or a new execution that could steal another owner.
++            for (let attempt = 0; ; attempt++) {
++              try {
++                await binding.invoke({
++                  command: COMPUTER_ACT_COMMAND,
++                  commandParams: {
++                    action: "__close_execution",
++                    executionId: this.options.executionId,
++                    reason,
++                  },
++                  // Native receipts cache failures too. The exact execution-scoped
++                  // close is idempotent, but each delivery attempt needs a fresh receipt.
++                  idempotencyKey: `computer.close:${this.options.executionId}:${crypto.randomUUID()}`,
++                });
++                break;
++              } catch (error) {
++                const details = gatewayRequestDetails(error);
++                const nodeError = details?.nodeError;
++                // Disconnect cleanup belongs to the node. Bound desktops must still
++                // report every failure to their owning session/environment lifecycle.
++                if (
++                  pairedNode &&
++                  isRecord(nodeError) &&
++                  (nodeError.code === "NOT_CONNECTED" || nodeError.code === "DISCONNECTED")
++                ) {
++                  break;
++                }
++                if (!pairedNode || attempt > 0) {
++                  throw error;
++                }
++              }
++            }
++            this.cleanupBindings.delete(binding);
+           }),
+         );
+-        // Ordinary paired nodes can disconnect during best-effort cleanup.
+-        // A bound session owner must observe cleanup failure before acknowledging its turn.
+-        const ownsCleanup = (binding: ComputerBinding | undefined) =>
+-          this.options.transport ||
+-          binding?.host.host === "gateway" ||
+-          (binding?.host.host === "node" && binding.host.environmentId !== undefined);
+-        const failures = results.flatMap((result, index) =>
+-          result.status === "rejected" && ownsCleanup(targets[index]) ? [result.reason] : [],
++        const failures = results.flatMap((result) =>
++          result.status === "rejected" ? [result.reason] : [],
+         );
+         if (failures.length > 0) {
+           throw new AggregateError(failures, "computer: session desktop cleanup failed");
+         }
++      })
++      .catch((error: unknown) => {
++        // Keep failed bindings retryable without reopening tool/input admission.
++        this.disposePromise = undefined;
++        throw error;
+       });
+     return await this.disposePromise;
+   }
+diff --git a/src/agents/tools/computer-tool.cleanup.test.ts b/src/agents/tools/computer-tool.cleanup.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..160e755e06968d6dfa7a336e86a36f9282a96010
+--- /dev/null
++++ b/src/agents/tools/computer-tool.cleanup.test.ts
+@@ -0,0 +1,239 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { registerComputerUseProvider } from "../../plugins/computer-use-registration.js";
++import type { OpenClawPluginNodeHostCommand } from "../../plugins/types.node-host.js";
++import { createDeferredCore } from "../../shared/deferred.js";
++import {
++  callGatewayToolMock,
++  createVisionComputerTool,
++  listNodesMock,
++  macComputerNode,
++  resetComputerToolMocks,
++  screenshotPayload,
++  v2Descriptor,
++} from "./computer-tool.test-helpers.js";
++
++type Invocation = {
++  nodeId: string;
++  command: string;
++  params: Record<string, unknown>;
++  idempotencyKey: string;
++};
++
++function providerFixture() {
++  const commands = new Map<string, OpenClawPluginNodeHostCommand>();
++  const act = vi.fn(async () => JSON.stringify({ ok: true }));
++  const close = vi.fn(async (_reason: string) => {});
++  const openExecution = vi.fn(async () => ({
++    snapshot: async () => JSON.stringify(screenshotPayload().payload),
++    act,
++    close,
++  }));
++  registerComputerUseProvider(
++    { registerNodeHostCommand: (command) => commands.set(command.command, command) },
++    {
++      id: "fixture",
++      label: "Fixture",
++      isAvailable: () => true,
++      capabilities: () => v2Descriptor(["screenshot", "type"]),
++      openExecution,
++    },
++  );
++  return {
++    act,
++    close,
++    openExecution,
++    invoke: async (request: Invocation) => {
++      const command = commands.get(request.command);
++      if (!command) {
++        throw new Error("Unexpected fixture command");
++      }
++      return { payload: JSON.parse(await command.handle(JSON.stringify(request.params))) };
++    },
++  };
++}
++
++function ownedTool() {
++  let cleanup: ((reason: string) => Promise<void>) | undefined;
++  const tool = createVisionComputerTool({
++    registerRunCleanup: (registered) => {
++      cleanup = registered;
++    },
++  });
++  if (!cleanup) {
++    throw new Error("Computer cleanup not registered");
++  }
++  return { tool, cleanup };
++}
++
++function closeRequests(): Invocation[] {
++  return callGatewayToolMock.mock.calls
++    .map((call) => call[2] as Invocation)
++    .filter((request) => request.params.action === "__close_execution");
++}
++
++describe("computer execution cleanup", () => {
++  beforeEach(resetComputerToolMocks);
++
++  it.each(["delivery", "provider"] as const)(
++    "recovers a transient %s close failure before the run cleanup returns",
++    async (failureAt) => {
++      const provider = providerFixture();
++      const failure = new Error("temporary close failure");
++      if (failureAt === "provider") {
++        provider.close.mockRejectedValueOnce(failure);
++      }
++      // macOS receipts retain failed computer.act responses as well as successes.
++      const receipts = new Map<string, Promise<unknown>>();
++      let failDelivery = failureAt === "delivery";
++      callGatewayToolMock.mockImplementation(async (_method, _options, request: Invocation) => {
++        const previous = receipts.get(request.idempotencyKey);
++        if (previous) {
++          return await previous;
++        }
++        const result = (async () => {
++          if (request.params.action === "__close_execution" && failDelivery) {
++            failDelivery = false;
++            throw failure;
++          }
++          return await provider.invoke(request);
++        })();
++        receipts.set(request.idempotencyKey, result);
++        return await result;
++      });
++      const first = ownedTool();
++      await first.tool.execute("input", { action: "type", text: "exactly once" });
++      const next = ownedTool();
++      await expect(next.tool.execute("busy", { action: "screenshot" })).rejects.toThrow(
++        "COMPUTER_HOST_BUSY",
++      );
++
++      await Promise.all([first.cleanup("completion"), first.cleanup("cancel")]);
++      await expect(
++        next.tool.execute("after-cleanup", { action: "screenshot" }),
++      ).resolves.toBeDefined();
++      expect(provider.act).toHaveBeenCalledOnce();
++      expect(provider.close).toHaveBeenCalledTimes(failureAt === "delivery" ? 1 : 2);
++      const requests = closeRequests();
++      expect(requests).toHaveLength(2);
++      expect(requests[0]?.params).toEqual(requests[1]?.params);
++      expect(requests[0]?.idempotencyKey).not.toBe(requests[1]?.idempotencyKey);
++      await first.cleanup("cancel");
++      expect(closeRequests()).toHaveLength(2);
++      await next.cleanup("completion");
++    },
++  );
++
++  it("retries only failed bindings on a later dispose and never reopens input admission", async () => {
++    const firstProvider = providerFixture();
++    const secondProvider = providerFixture();
++    const failure = new Error("close transport unavailable");
++    let failing = true;
++    listNodesMock.mockResolvedValue([
++      macComputerNode(),
++      macComputerNode({ nodeId: "mac-2", displayName: "Second desktop" }),
++    ]);
++    callGatewayToolMock.mockImplementation(async (_method, _options, request: Invocation) => {
++      if (request.nodeId === "mac-2" && request.params.action === "__close_execution" && failing) {
++        throw failure;
++      }
++      return await (request.nodeId === "mac-1" ? firstProvider : secondProvider).invoke(request);
++    });
++    const { tool, cleanup } = ownedTool();
++    await tool.execute("first", { action: "screenshot", node: "mac-1" });
++    await tool.execute("second", { action: "screenshot", node: "mac-2" });
++    const outcomes = await Promise.allSettled([cleanup("completion"), cleanup("cancel")]);
++    expect(outcomes).toEqual([
++      { status: "rejected", reason: expect.objectContaining({ errors: [failure] }) },
++      { status: "rejected", reason: expect.objectContaining({ errors: [failure] }) },
++    ]);
++    expect(closeRequests().map((request) => request.nodeId)).toEqual(["mac-1", "mac-2", "mac-2"]);
++    await expect(tool.execute("retained", { action: "type", text: "unsafe" })).rejects.toThrow(
++      "computer: execution is closed",
++    );
++    failing = false;
++    await cleanup("cancel");
++    await cleanup("completion");
++    expect(firstProvider.close).toHaveBeenCalledOnce();
++    expect(secondProvider.close).toHaveBeenCalledOnce();
++    expect(firstProvider.act).not.toHaveBeenCalled();
++    expect(secondProvider.act).not.toHaveBeenCalled();
++    expect(closeRequests().map((request) => request.nodeId)).toEqual([
++      "mac-1",
++      "mac-2",
++      "mac-2",
++      "mac-2",
++    ]);
++    expect(new Set(closeRequests().map((request) => request.idempotencyKey)).size).toBe(4);
++  });
++
++  it.each(["NOT_CONNECTED", "DISCONNECTED"])(
++    "leaves confirmed %s cleanup to the ordinary node's disconnect lifecycle",
++    async (code) => {
++      const provider = providerFixture();
++      const failure = Object.assign(new Error("node disconnected"), {
++        name: "GatewayClientRequestError",
++        details: { nodeError: { code } },
++      });
++      callGatewayToolMock.mockImplementation(async (_method, _options, request: Invocation) => {
++        if (request.params.action === "__close_execution") {
++          throw failure;
++        }
++        return await provider.invoke(request);
++      });
++      const { tool, cleanup } = ownedTool();
++      await tool.execute("observe", { action: "screenshot" });
++      await cleanup("completion");
++      await cleanup("cancel");
++      expect(closeRequests()).toHaveLength(1);
++      expect(provider.close).not.toHaveBeenCalled();
++    },
++  );
++
++  it("does not close a successor when the previous close succeeded but its reply was lost", async () => {
++    const provider = providerFixture();
++    const next = ownedTool();
++    let loseReply = true;
++    callGatewayToolMock.mockImplementation(async (_method, _options, request: Invocation) => {
++      const result = await provider.invoke(request);
++      if (request.params.action === "__close_execution" && loseReply) {
++        loseReply = false;
++        await next.tool.execute("successor", { action: "screenshot" });
++        throw new Error("close acknowledgment lost");
++      }
++      return result;
++    });
++    const first = ownedTool();
++    await first.tool.execute("first", { action: "screenshot" });
++    await first.cleanup("completion");
++    expect(closeRequests()).toHaveLength(2);
++    expect(provider.close).toHaveBeenCalledOnce();
++    await expect(next.tool.execute("still-owned", { action: "screenshot" })).resolves.toBeDefined();
++    expect(provider.openExecution).toHaveBeenCalledTimes(2);
++    await next.cleanup("completion");
++  });
++
++  it("joins in-flight input before retrying cleanup and does not repeat that input", async () => {
++    const provider = providerFixture();
++    const started = createDeferredCore();
++    const finish = createDeferredCore();
++    provider.act.mockImplementationOnce(async () => {
++      started.resolve();
++      await finish.promise;
++      return JSON.stringify({ ok: true });
++    });
++    provider.close.mockRejectedValueOnce(new Error("transient close failure"));
++    callGatewayToolMock.mockImplementation(
++      async (_method, _options, request: Invocation) => await provider.invoke(request),
++    );
++    const { tool, cleanup } = ownedTool();
++    const input = tool.execute("input", { action: "type", text: "once" });
++    await started.promise;
++    const closing = cleanup("cancel");
++    expect(provider.close).not.toHaveBeenCalled();
++    finish.resolve();
++    await input;
++    await closing;
++    expect(provider.act).toHaveBeenCalledOnce();
++    expect(provider.close).toHaveBeenCalledTimes(2);
++  });
++});
+diff --git a/src/agents/tools/computer-tool.node-resolution.test.ts b/src/agents/tools/computer-tool.node-resolution.test.ts
+index 4c7f62872dec70301c17d7643e8a6ba4eb832951..8eb353759ce8683f5808a14028395bfe685dbd5a 100644
+--- a/src/agents/tools/computer-tool.node-resolution.test.ts
++++ b/src/agents/tools/computer-tool.node-resolution.test.ts
+@@ -390,7 +390,8 @@ describe("createComputerTool node resolution", () => {
+         await cleanup("cancellation").catch(() => {});
+ 
+         expect(h.nativeExecutionIds).toEqual([]);
+-        expect.soft(close).toHaveBeenCalledExactlyOnceWith("execution-complete");
++        expect.soft(close).toHaveBeenCalledTimes(closeFails ? 2 : 1);
++        expect.soft(close).toHaveBeenLastCalledWith("execution-complete");
+         expect.soft(outcome).toMatchObject(
+           closeFails
+             ? {
+@@ -513,7 +514,11 @@ describe("createComputerTool node resolution", () => {
+         // keeps an earlier binding. Run cleanup must release all of those owners.
+         expect
+           .soft(closeAttempts.mock.calls.map(([index]) => index).toSorted((a, b) => a - b))
+-          .toEqual(preparations.map((_prepared, index) => index));
++          .toEqual(
++            [...preparations.map((_prepared, index) => index), ...(closeFails ? [1] : [])].toSorted(
++              (a, b) => a - b,
++            ),
++          );
+         expect(operations()).toEqual(nextAction === "screenshot" ? ["snapshot", "close"] : []);
+         if (nextAction === "screenshot") {
+           expect(h.nativeExecutionIds).toHaveLength(2);
+@@ -536,7 +541,10 @@ describe("createComputerTool node resolution", () => {
+   it.each(["paired", "session"] as const)(
+     "reports cleanup failure only to the bound owner of a %s desktop",
+     async (targetScope) => {
+-      const failure = new Error("desktop disconnected during cleanup");
++      const failure = Object.assign(new Error("desktop disconnected during cleanup"), {
++        name: "GatewayClientRequestError",
++        details: { nodeError: { code: "DISCONNECTED" } },
++      });
+       listNodesMock.mockResolvedValue([macComputerNode()]);
+       callGatewayToolMock.mockImplementation(async (_method, _opts, body) => {
+         if (body.command === "computer.act") {

@@ -1,0 +1,281 @@
+diff --git a/extensions/crabbox/src/crabbox-worker-heartbeat.ts b/extensions/crabbox/src/crabbox-worker-heartbeat.ts
+index cc744cae0dc9d7a80a0f15cda9e09e5cf5d7191d..c010f0209817391dfc8ae5a26fee03a473ccaf55 100644
+--- a/extensions/crabbox/src/crabbox-worker-heartbeat.ts
++++ b/extensions/crabbox/src/crabbox-worker-heartbeat.ts
+@@ -1,4 +1,4 @@
+-import type { SpawnResult } from "openclaw/plugin-sdk/process-runtime";
++import { withCommandProcessScope, type SpawnResult } from "openclaw/plugin-sdk/process-runtime";
+ import {
+   crabboxCommandError,
+   runCrabboxCommandWithCoordinatorRetry,
+@@ -70,14 +70,28 @@ export function createCrabboxHeartbeatManager(dependencies: { warn: (message: st
+     }
+     entry.timer = setTimeout(() => {
+       entry.timer = undefined;
+-      entry.pending = heartbeat(entry);
++      // A bounded command result can precede child/tree cleanup. Join the owner
++      // before scheduling the next renewal or allowing a replacement to start.
++      entry.pending = withCommandProcessScope(() => heartbeat(entry)).then((retry) => {
++        if (retry) {
++          schedule(entry);
++        }
++      });
++      void entry.pending.catch((error: unknown) => {
++        entry.controller.abort();
++        warn(
++          entry,
++          error instanceof Error ? error.message : "Crabbox heartbeat cleanup failed",
++          false,
++        );
++      });
+     }, delayMs);
+     entry.timer.unref?.();
+   };
+ 
+-  const heartbeat = async (entry: HeartbeatEntry): Promise<void> => {
++  const heartbeat = async (entry: HeartbeatEntry): Promise<boolean> => {
+     if (!isCurrent(entry)) {
+-      return;
++      return false;
+     }
+     let result: SpawnResult;
+     const startedAt = Date.now();
+@@ -103,11 +117,10 @@ export function createCrabboxHeartbeatManager(dependencies: { warn: (message: st
+         entry.failureWarned = true;
+         warn(entry, error instanceof Error ? error.message : "Crabbox heartbeat failed");
+       }
+-      schedule(entry);
+-      return;
++      return true;
+     }
+     if (!isCurrent(entry)) {
+-      return;
++      return false;
+     }
+     if (result.termination === "exit" && result.code === 0) {
+       try {
+@@ -130,12 +143,10 @@ export function createCrabboxHeartbeatManager(dependencies: { warn: (message: st
+           );
+         }
+         entry.failureWarned = true;
+-        schedule(entry);
+-        return;
++        return true;
+       }
+       entry.failureWarned = false;
+-      schedule(entry);
+-      return;
++      return true;
+     }
+     if (providerDoesNotSupportHeartbeat(result)) {
+       warn(
+@@ -143,14 +154,14 @@ export function createCrabboxHeartbeatManager(dependencies: { warn: (message: st
+         `Crabbox provider ${entry.provider} does not support heartbeat for worker lease ${entry.id}`,
+         false,
+       );
+-      return;
++      return false;
+     }
+     if (!entry.failureWarned) {
+       entry.failureWarned = true;
+       const message = crabboxCommandError("heartbeat", result).message;
+       warn(entry, message.replace("(timeout)", `(timeout after ${Date.now() - startedAt} ms)`));
+     }
+-    schedule(entry);
++    return true;
+   };
+ 
+   const stop = async (leaseId: string): Promise<void> => {
+@@ -162,12 +173,9 @@ export function createCrabboxHeartbeatManager(dependencies: { warn: (message: st
+     clearTimeout(entry.timer);
+     // Keep the closed owner visible until its child settles: later stop/dispose
+     // must join it, and same-lease inspection must not start another heartbeat.
+-    try {
+-      await entry.pending;
+-    } finally {
+-      if (entries.get(leaseId) === entry) {
+-        entries.delete(leaseId);
+-      }
++    await entry.pending;
++    if (entries.get(leaseId) === entry) {
++      entries.delete(leaseId);
+     }
+   };
+ 
+diff --git a/test/plugins/crabbox-service-replacement.test.ts b/test/plugins/crabbox-service-replacement.test.ts
+index 908b00586398c738692ba4123edd8dea8c5cd21f..6dceee961de37b7c15e701cd4c68b15c05fffd32 100644
+--- a/test/plugins/crabbox-service-replacement.test.ts
++++ b/test/plugins/crabbox-service-replacement.test.ts
+@@ -1,3 +1,4 @@
++import { setImmediate as nextTurn } from "node:timers/promises";
+ import { fileURLToPath } from "node:url";
+ import type { WorkerProvider } from "openclaw/plugin-sdk/plugin-entry";
+ import * as processRuntime from "openclaw/plugin-sdk/process-runtime";
+@@ -5,13 +6,62 @@ import { expect, it, vi } from "vitest";
+ import crabboxPlugin from "../../extensions/crabbox/index.js";
+ import { PLUGIN_SERVICE_REPLACEMENT_STOP_TIMEOUT_MS } from "../../src/plugins/services.js";
+ import { startPluginServices } from "../../src/plugins/services.test-support.js";
++import * as commandIdentity from "../../src/process/command-process-identity.js";
++import { retainCommandProcessCleanup } from "../../src/process/exec-spawn.js";
+ import { createDeferredCore } from "../../src/shared/deferred.js";
+ import { createServiceRegistry } from "./service-registry.test-support.js";
+ 
++function leaseResponse(argv: readonly string[]): processRuntime.SpawnResult {
++  return {
++    stdout:
++      argv[1] === "--version"
++        ? "999.0.0"
++        : JSON.stringify({
++            id: "cbx_replacement",
++            providerMetadata: { instanceProfileAttached: false },
++            ready: true,
++            state: "running",
++          }),
++    stderr: "",
++    code: 0,
++    signal: null,
++    killed: false,
++    termination: "exit",
++  };
++}
++
++async function startService() {
++  let provider!: WorkerProvider;
++  const { api, registry } = createServiceRegistry("crabbox", {
++    source: "test",
++    rootDir: fileURLToPath(new URL("../../extensions/crabbox/", import.meta.url)),
++    registerWorkerProvider: (registered) => {
++      provider = registered;
++    },
++  });
++  crabboxPlugin.register(api);
++  const handle = await startPluginServices({ registry, config: {} });
++  const lease = {
++    leaseId: "cbx_replacement",
++    profile: { binary: "/mock/crabbox", provider: "aws", idleTimeout: "12s", ttl: "24h" },
++  };
++  return { handle, inspect: () => provider.inspect(lease) };
++}
++
+ it("settles an active Crabbox heartbeat before strict replacement completes", async () => {
+   const started = createDeferredCore();
+   const finished = createDeferredCore<processRuntime.SpawnResult>();
+   const cleanup = new AbortController();
++  const releaseIdentity = createDeferredCore();
++  const readIdentity = commandIdentity.readCommandProcessStartTime;
++  const identity = vi.spyOn(commandIdentity, "readCommandProcessStartTime");
++  if (process.platform === "linux") {
++    identity.mockImplementationOnce(async (...args) => {
++      const observed = await readIdentity(...args);
++      await releaseIdentity.promise;
++      return observed;
++    });
++  }
+   const commands: Array<Promise<processRuntime.SpawnResult>> = [];
+   const runCommand = processRuntime.runCommandWithTimeout;
+   const childScript = `
+@@ -47,58 +97,71 @@ it("settles an active Crabbox heartbeat before strict replacement completes", as
+         }, finished.reject);
+         return await command;
+       }
+-      return {
+-        stdout:
+-          argv[1] === "--version"
+-            ? "999.0.0"
+-            : JSON.stringify({
+-                id: "cbx_replacement",
+-                providerMetadata: { instanceProfileAttached: false },
+-                ready: true,
+-                state: "running",
+-              }),
+-        stderr: "",
+-        code: 0,
+-        signal: null,
+-        killed: false,
+-        termination: "exit",
+-      };
++      return leaseResponse(argv);
+     });
+-  let provider!: WorkerProvider;
+-  const { api, registry } = createServiceRegistry("crabbox", {
+-    source: "test",
+-    rootDir: fileURLToPath(new URL("../../extensions/crabbox/", import.meta.url)),
+-    registerWorkerProvider: (registered) => {
+-      provider = registered;
+-    },
+-  });
+-  crabboxPlugin.register(api);
+-  const handle = await startPluginServices({ registry, config: {} });
+-  const lease = {
+-    leaseId: "cbx_replacement",
+-    profile: { binary: "/mock/crabbox", provider: "aws", idleTimeout: "12s", ttl: "24h" },
+-  };
++  const { handle, inspect } = await startService();
+   try {
+-    await provider.inspect(lease);
++    await inspect();
+     await Promise.race([started.promise, finished.promise]);
+     expect(childSettled, "heartbeat exited before readiness").toBe(false);
+-    await handle.stop({
++    const stopping = handle.stop({
+       strict: true,
+       deadlineAtMs: Date.now() + PLUGIN_SERVICE_REPLACEMENT_STOP_TIMEOUT_MS,
+     });
++    if (process.platform === "linux") {
++      await finished.promise;
++      // The bounded runner result is already available, but PID admission is held.
++      expect(await Promise.race([stopping.then(() => "stopped"), nextTurn("pending")])).toBe(
++        "pending",
++      );
++    }
++    releaseIdentity.resolve();
++    await stopping;
+     expect(childSettled).toBe(true);
+     const result = await finished.promise;
+     expect(result).toMatchObject({ pid: expect.any(Number), termination: "signal" });
+     expect(processRuntime.isPidDefinitelyDead(result.pid!)).toBe(true);
+ 
+     vi.useFakeTimers();
+-    await provider.inspect(lease);
++    await inspect();
+     await vi.advanceTimersByTimeAsync(15_000);
+     expect(runner.mock.calls.filter(([argv]) => argv[1] === "heartbeat")).toHaveLength(1);
+   } finally {
+     vi.useRealTimers();
++    releaseIdentity.resolve();
+     cleanup.abort();
+     await Promise.allSettled([handle.stop(), ...commands]);
++    identity.mockRestore();
++    runner.mockRestore();
++  }
++});
++
++it("retains uncertain heartbeat cleanup across disposal attempts", async () => {
++  const commandReturned = createDeferredCore();
++  const cleanup = createDeferredCore<"uncertain">();
++  const runner = vi
++    .spyOn(processRuntime, "runCommandWithTimeout")
++    .mockImplementation(async (argv) => {
++      if (argv[1] === "heartbeat") {
++        retainCommandProcessCleanup(cleanup.promise);
++        commandReturned.resolve();
++      }
++      return leaseResponse(argv);
++    });
++  const { handle, inspect } = await startService();
++  try {
++    await inspect();
++    await commandReturned.promise;
++    const stopping = handle.stop({ strict: true });
++    cleanup.resolve("uncertain");
++    await expect(stopping).rejects.toThrow("plugin service replacement cleanup failed");
++    await expect(handle.stop({ strict: true })).rejects.toThrow(
++      "plugin service replacement cleanup failed",
++    );
++    expect(runner.mock.calls.filter(([argv]) => argv[1] === "heartbeat")).toHaveLength(1);
++  } finally {
++    cleanup.resolve("uncertain");
++    await handle.stop().catch(() => {});
+     runner.mockRestore();
+   }
+ });

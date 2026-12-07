@@ -1,0 +1,599 @@
+diff --git a/config/test-lines-allocations/discord-long-interruption.txt b/config/test-lines-allocations/discord-long-interruption.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..84df3526d808244511707ba9f610794cfb3096e6
+--- /dev/null
++++ b/config/test-lines-allocations/discord-long-interruption.txt
+@@ -0,0 +1 @@
++87
+diff --git a/extensions/discord/src/monitor/outage-history.test-helpers.ts b/extensions/discord/src/monitor/outage-history.test-helpers.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd7d4ae7bd98dc10af69aa051fa56aaa97b85405
+--- /dev/null
++++ b/extensions/discord/src/monitor/outage-history.test-helpers.ts
+@@ -0,0 +1,155 @@
++import {
++  ChannelType,
++  MessageType,
++  type APIChannel,
++  type APIMessage,
++  type AuditLogEvent,
++} from "discord-api-types/v10";
++import { vi } from "vitest";
++import type { Client } from "../internal/discord.js";
++import type { DiscordLivePolicy } from "./live-policy.js";
++import { reconcileDiscordOutage } from "./outage-history.js";
++
++const from = Date.UTC(2026, 10, 18, 16, 34);
++const id = (offset: number) => ((BigInt(from - 1_420_070_400_000 + offset) << 22n) + 1n).toString();
++const guildId = id(-10_000),
++  channelId = id(-9_000),
++  bot = id(-8_000),
++  owner = id(-7_000);
++function message(offset: number, author: string, content: string, ref?: APIMessage) {
++  return {
++    id: id(offset),
++    channel_id: channelId,
++    author: { id: author, username: author === bot ? "assistant" : "person", bot: author === bot },
++    type: ref ? MessageType.Reply : MessageType.Default,
++    content,
++    mentions: [],
++    mention_everyone: false,
++    mention_roles: [],
++    ...(ref ? { message_reference: { message_id: ref.id }, referenced_message: ref } : {}),
++  } as unknown as APIMessage;
++}
++
++type HistoryQuery = { after?: string; before?: string; action_type?: AuditLogEvent };
++
++function fixture(
++  rows: APIMessage[],
++  options: {
++    denied?: boolean;
++    live?: boolean;
++    admitted?: string[];
++    requireMention?: boolean;
++    channels?: number;
++    failRead?: boolean;
++    unrelatedGuild?: boolean;
++    lostAnchor?: boolean;
++    unsealed?: boolean;
++    ignored?: boolean;
++    alreadyOwned?: boolean;
++  } = {},
++) {
++  const channel = {
++    id: channelId,
++    guild_id: guildId,
++    type: ChannelType.GuildText,
++    last_message_id: rows.at(-1)!.id,
++    permission_overwrites: [],
++  } as unknown as APIChannel;
++  const rest = {
++    get: vi.fn(async (path: string, query?: HistoryQuery): Promise<unknown> => {
++      if (path === `/guilds/${guildId}/channels`) {
++        return [
++          channel,
++          ...Array.from({ length: options.channels ?? 0 }, (_, n) => ({
++            ...channel,
++            id: id(-999_000 - n),
++            last_message_id: id(-10),
++          })),
++        ];
++      }
++      if (path === `/guilds/${guildId}/threads/active`) {
++        return { threads: [] };
++      }
++      if (path === `/channels/${channelId}`) {
++        return channel;
++      }
++      if (decodeURIComponent(path) === "/users/@me") {
++        return { id: bot };
++      }
++      if (path === `/guilds/${guildId}`) {
++        return {
++          id: guildId,
++          owner_id: bot,
++          roles: [
++            {
++              id: guildId,
++              permissions: options.denied ? "0" : String((1n << 10n) | (1n << 16n)),
++            },
++          ],
++          ...(options.denied ? { owner_id: owner } : {}),
++        };
++      }
++      if (path.startsWith(`/guilds/${guildId}/members/`)) {
++        return { roles: [] };
++      }
++      if (path === `/channels/${channelId}/messages`) {
++        if (options.failRead) {
++          throw new Error("history read failed");
++        }
++        return rows
++          .filter((row) => !query?.after || BigInt(row.id) > BigInt(query.after))
++          .toReversed();
++      }
++      throw new Error(`Unexpected history request ${path}`);
++    }),
++  };
++  const policy = {
++    cfg: { commands: { ownerAllowFrom: [`discord:${owner}`] } },
++    accountId: "fixture",
++    guildEntries: {
++      [guildId]: {
++        requireMention: options.requireMention ?? false,
++        users: options.unrelatedGuild ? [id(-500), id(-501)] : [owner],
++        channels: { "*": {} },
++      },
++    },
++    groupPolicy: "allowlist",
++    isCurrent: () => true,
++  } as unknown as DiscordLivePolicy;
++  const warn = vi.fn(),
++    submitted: APIMessage[] = [];
++  const common = {
++    botUserId: bot,
++    client: { rest, options: { token: "fixture-token" } } as unknown as Client,
++    readPolicy: async () => policy,
++    ownsCheckpoint: async () => true,
++    findAdmittedIds: async (ids: readonly string[]) =>
++      ids.filter((i) => (i === id(-5) && !options.lostAnchor) || options.admitted?.includes(i)),
++    accept: async (raw: APIMessage) => {
++      if (options.ignored) {
++        return "ignored" as const;
++      }
++      if (options.alreadyOwned) {
++        return "already-owned" as const;
++      }
++      submitted.push(raw);
++      return "accepted" as const;
++    },
++    warn,
++    report: vi.fn(),
++  };
++  const reconcile = (offlineMinutes = 14) =>
++    reconcileDiscordOutage({
++      ...common,
++      from,
++      to: from + offlineMinutes * 60_000,
++      knownChannels: [],
++      drainedAt: options.unsealed ? undefined : from,
++      drainedThrough: options.unsealed ? undefined : id(-5),
++      current: () => true,
++      liveSinceReady: () => options.live ?? false,
++    });
++  return { rest, warn, submitted, reconcile, common, policy };
++}
++
++export { bot, channelId, fixture, from, guildId, id, message, owner };
+diff --git a/extensions/discord/src/monitor/outage-history.test.ts b/extensions/discord/src/monitor/outage-history.test.ts
+index e8a7826581331bd6697593f388b9763cd78fc574..53ef074d119daf93613d100485dd91924ee46383 100644
+--- a/extensions/discord/src/monitor/outage-history.test.ts
++++ b/extensions/discord/src/monitor/outage-history.test.ts
+@@ -2,8 +2,6 @@ import {
+   AuditLogEvent,
+   ChannelType,
+   GatewayDispatchEvents,
+-  MessageType,
+-  type APIChannel,
+   type APIMessage,
+ } from "discord-api-types/v10";
+ import {
+@@ -12,157 +10,24 @@ import {
+ } from "openclaw/plugin-sdk/plugin-state-test-runtime";
+ import { createOpenClawTestState, type OpenClawTestState } from "openclaw/plugin-sdk/test-state";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+-import { DiscordError, type Client } from "../internal/discord.js";
++import { DiscordError } from "../internal/discord.js";
+ import { mapGatewayDispatchData } from "../internal/gateway-dispatch.js";
+ import type { DiscordMessageEvent } from "./listeners.js";
+-import type { DiscordLivePolicy } from "./live-policy.js";
+ import { resolveDiscordMessageText } from "./message-text.js";
+ import { reconcileDiscordOutage } from "./outage-history.js";
++import {
++  bot,
++  channelId,
++  fixture,
++  from,
++  guildId,
++  id,
++  message,
++  owner,
++} from "./outage-history.test-helpers.js";
+ import { createDiscordOutageRecovery } from "./outage.js";
+ import { resolveReplyContext } from "./reply-context.js";
+ 
+-const from = Date.UTC(2026, 10, 18, 16, 34);
+-const id = (offset: number) => ((BigInt(from - 1_420_070_400_000 + offset) << 22n) + 1n).toString();
+-const guildId = id(-10_000),
+-  channelId = id(-9_000),
+-  bot = id(-8_000),
+-  owner = id(-7_000);
+-function message(offset: number, author: string, content: string, ref?: APIMessage) {
+-  return {
+-    id: id(offset),
+-    channel_id: channelId,
+-    author: { id: author, username: author === bot ? "assistant" : "person", bot: author === bot },
+-    type: ref ? MessageType.Reply : MessageType.Default,
+-    content,
+-    mentions: [],
+-    mention_everyone: false,
+-    mention_roles: [],
+-    ...(ref ? { message_reference: { message_id: ref.id }, referenced_message: ref } : {}),
+-  } as unknown as APIMessage;
+-}
+-
+-type HistoryQuery = { after?: string; before?: string; action_type?: AuditLogEvent };
+-
+-function fixture(
+-  rows: APIMessage[],
+-  options: {
+-    denied?: boolean;
+-    live?: boolean;
+-    admitted?: string[];
+-    requireMention?: boolean;
+-    channels?: number;
+-    failRead?: boolean;
+-    unrelatedGuild?: boolean;
+-    lostAnchor?: boolean;
+-    unsealed?: boolean;
+-    ignored?: boolean;
+-    alreadyOwned?: boolean;
+-  } = {},
+-) {
+-  const channel = {
+-    id: channelId,
+-    guild_id: guildId,
+-    type: ChannelType.GuildText,
+-    last_message_id: rows.at(-1)!.id,
+-    permission_overwrites: [],
+-  } as unknown as APIChannel;
+-  const rest = {
+-    get: vi.fn(async (path: string, query?: HistoryQuery): Promise<unknown> => {
+-      if (path === `/guilds/${guildId}/channels`) {
+-        return [
+-          channel,
+-          ...Array.from({ length: options.channels ?? 0 }, (_, n) => ({
+-            ...channel,
+-            id: id(-999_000 - n),
+-            last_message_id: id(-10),
+-          })),
+-        ];
+-      }
+-      if (path === `/guilds/${guildId}/threads/active`) {
+-        return { threads: [] };
+-      }
+-      if (path === `/channels/${channelId}`) {
+-        return channel;
+-      }
+-      if (decodeURIComponent(path) === "/users/@me") {
+-        return { id: bot };
+-      }
+-      if (path === `/guilds/${guildId}`) {
+-        return {
+-          id: guildId,
+-          owner_id: bot,
+-          roles: [
+-            {
+-              id: guildId,
+-              permissions: options.denied ? "0" : String((1n << 10n) | (1n << 16n)),
+-            },
+-          ],
+-          ...(options.denied ? { owner_id: owner } : {}),
+-        };
+-      }
+-      if (path.startsWith(`/guilds/${guildId}/members/`)) {
+-        return { roles: [] };
+-      }
+-      if (path === `/channels/${channelId}/messages`) {
+-        if (options.failRead) {
+-          throw new Error("history read failed");
+-        }
+-        return rows
+-          .filter((row) => !query?.after || BigInt(row.id) > BigInt(query.after))
+-          .toReversed();
+-      }
+-      throw new Error(`Unexpected history request ${path}`);
+-    }),
+-  };
+-  const policy = {
+-    cfg: { commands: { ownerAllowFrom: [`discord:${owner}`] } },
+-    accountId: "fixture",
+-    guildEntries: {
+-      [guildId]: {
+-        requireMention: options.requireMention ?? false,
+-        users: options.unrelatedGuild ? [id(-500), id(-501)] : [owner],
+-        channels: { "*": {} },
+-      },
+-    },
+-    groupPolicy: "allowlist",
+-    isCurrent: () => true,
+-  } as unknown as DiscordLivePolicy;
+-  const warn = vi.fn(),
+-    submitted: APIMessage[] = [];
+-  const common = {
+-    botUserId: bot,
+-    client: { rest, options: { token: "fixture-token" } } as unknown as Client,
+-    readPolicy: async () => policy,
+-    ownsCheckpoint: async () => true,
+-    findAdmittedIds: async (ids: readonly string[]) =>
+-      ids.filter((i) => (i === id(-5) && !options.lostAnchor) || options.admitted?.includes(i)),
+-    accept: async (raw: APIMessage) => {
+-      if (options.ignored) {
+-        return "ignored" as const;
+-      }
+-      if (options.alreadyOwned) {
+-        return "already-owned" as const;
+-      }
+-      submitted.push(raw);
+-      return "accepted" as const;
+-    },
+-    warn,
+-    report: vi.fn(),
+-  };
+-  const reconcile = () =>
+-    reconcileDiscordOutage({
+-      ...common,
+-      from,
+-      to: from + 14 * 60_000,
+-      knownChannels: [],
+-      drainedAt: options.unsealed ? undefined : from,
+-      drainedThrough: options.unsealed ? undefined : id(-5),
+-      current: () => true,
+-      liveSinceReady: () => options.live ?? false,
+-    });
+-  return { rest, warn, submitted, reconcile, common, policy };
+-}
+-
+ describe("Discord offline interval", () => {
+   it("finds an unmentioned owner request in a new permitted channel and excludes ambient traffic", async () => {
+     const missed = message(1, owner, "Please inspect the build.");
+@@ -172,6 +37,51 @@ describe("Discord offline interval", () => {
+     expect(h.submitted).toEqual([{ ...missed, guild_id: guildId, member: { roles: [] } }]);
+   });
+ 
++  describe("complete history across a long interruption", () => {
++    const minute = 60_000;
++    const early = message(minute, owner, "Describe the build.");
++    const question = message(114 * minute, owner, "What is the current build status?");
++    const earlyStop = message(minute, owner, "Stop");
++    it.each([
++      { label: "unadmitted early Stop", prior: earlyStop, reason: "automatic admission window" },
++      { label: "independent early request", prior: early, reason: "multiple requests" },
++    ])("identifies the $label and its follow-up for review", async ({ prior, reason }) => {
++      const h = fixture([prior, question]);
++      await h.reconcile(115);
++      expect(h.submitted).toEqual([]);
++      expect(h.warn).toHaveBeenCalledWith(expect.stringContaining(prior.id + ", " + question.id));
++      expect(h.warn).toHaveBeenCalledWith(expect.stringContaining(reason));
++    });
++
++    it.each([
++      { offset: 55 * minute - 1, admit: false },
++      { offset: 55 * minute, admit: true },
++    ])(
++      "qualifies standalone sources by their creation time ($offset ms)",
++      async ({ offset, admit }) => {
++        const row = message(offset, owner, "Describe the build.");
++        const h = fixture([row]);
++        await h.reconcile(115);
++        expect(h.submitted.map((source) => source.id)).toEqual(admit ? [row.id] : []);
++        if (!admit) {
++          expect(h.warn).toHaveBeenCalledWith(expect.stringContaining(row.id));
++          expect(h.warn).toHaveBeenCalledWith(
++            expect.stringContaining("automatic admission window"),
++          );
++        }
++      },
++    );
++
++    it("holds a recent source when the full page cannot establish the whole history", async () => {
++      const other = id(-101);
++      const ambient = Array.from({ length: 49 }, (_, i) => message(i + 1, other, "Hello."));
++      const h = fixture([...ambient, question]);
++      await h.reconcile(115);
++      expect(h.submitted).toEqual([]);
++      expect(h.warn).toHaveBeenCalledWith(expect.stringContaining("incomplete or inconsistent"));
++    });
++  });
++
+   it.each(["lostAnchor", "unsealed", "ignored"] as const)(
+     "reports exact source IDs with no false admission on %s",
+     async (kind) => {
+@@ -220,12 +130,20 @@ describe("Discord offline interval", () => {
+     expect(h.warn).toHaveBeenCalledWith(expect.stringContaining("source content is unavailable"));
+   });
+ 
+-  it.each(["stop", "correction"] as const)("admits only the current %s", async (kind) => {
++  it.each([
++    ["stop", 14],
++    ["stop", 115],
++    ["correction", 14],
++    ["correction", 115],
++  ] as const)("admits only the current %s after %i minutes", async (kind, minutes) => {
+     const missed = message(1, owner, "Inspect A.");
++    const offset = (minutes - 1) * 60_000;
+     const current =
+-      kind === "stop" ? message(2, owner, "stop") : message(2, owner, "Use three instead.", missed);
++      kind === "stop"
++        ? message(offset, owner, "stop")
++        : message(offset, owner, "Use three instead.", missed);
+     const h = fixture([missed, current]);
+-    await h.reconcile();
++    await h.reconcile(minutes);
+     expect(h.warn).not.toHaveBeenCalled();
+     expect(h.submitted.map((row) => row.id)).toEqual([current.id]);
+     if (kind === "correction") {
+@@ -265,18 +183,21 @@ describe("Discord offline interval", () => {
+     },
+   );
+ 
+-  it("continues after a previously admitted Stop without retrying superseded work", async () => {
+-    const earlier = message(1, owner, "Inspect A.");
+-    const stop = message(2, owner, "Stop");
+-    const status = message(3, owner, "What happened?", stop);
+-    const h = fixture([earlier, stop, status], { admitted: [stop.id] });
+-    await h.reconcile();
+-    expect(h.submitted.map((row) => row.id)).toEqual([status.id]);
+-    const settled = fixture([earlier, stop, status], { admitted: [stop.id, status.id] });
+-    await settled.reconcile();
+-    expect(settled.submitted).toEqual([]);
+-    expect(settled.warn).not.toHaveBeenCalled();
+-  });
++  it.each([14, 115])(
++    "continues after a previously admitted Stop without retrying superseded work (%i minutes)",
++    async (minutes) => {
++      const earlier = message(1, owner, "Inspect A.");
++      const stop = message(2, owner, "Stop");
++      const status = message((minutes - 1) * 60_000, owner, "What happened?", stop);
++      const h = fixture([earlier, stop, status], { admitted: [stop.id] });
++      await h.reconcile(minutes);
++      expect(h.submitted.map((row) => row.id)).toEqual([status.id]);
++      const settled = fixture([earlier, stop, status], { admitted: [stop.id, status.id] });
++      await settled.reconcile(minutes);
++      expect(settled.submitted).toEqual([]);
++      expect(settled.warn).not.toHaveBeenCalled();
++    },
++  );
+ 
+   it("admits Stop while holding ambiguous subsequent requests for reconciliation", async () => {
+     const stop = message(1, owner, "Stop");
+@@ -286,16 +207,19 @@ describe("Discord offline interval", () => {
+     expect(h.warn).toHaveBeenCalledWith(expect.stringContaining("multiple requests"));
+   });
+ 
+-  it("holds the follow-up if a previously owned message may have been edited into Stop", async () => {
+-    const earlier = message(1, owner, "Inspect A.");
+-    const edited = message(2, owner, "Stop");
+-    edited.edited_timestamp = new Date(from + 3).toISOString();
+-    const status = message(4, owner, "What happened?", edited);
+-    const h = fixture([earlier, edited, status], { admitted: [edited.id] });
+-    await h.reconcile();
+-    expect(h.submitted).toEqual([]);
+-    expect(h.warn).toHaveBeenCalledWith(expect.stringContaining("was edited"));
+-  });
++  it.each([14, 115])(
++    "holds the follow-up if a previously owned message may have been edited into Stop (%i minutes)",
++    async (minutes) => {
++      const earlier = message(1, owner, "Inspect A.");
++      const edited = message(2, owner, "Stop");
++      edited.edited_timestamp = new Date(from + 3).toISOString();
++      const status = message((minutes - 1) * 60_000, owner, "What happened?", edited);
++      const h = fixture([earlier, edited, status], { admitted: [edited.id] });
++      await h.reconcile(minutes);
++      expect(h.submitted).toEqual([]);
++      expect(h.warn).toHaveBeenCalledWith(expect.stringContaining("was edited"));
++    },
++  );
+ 
+   it("withholds the follow-up when Stop admission is unconfirmed", async () => {
+     const stop = message(1, owner, "Stop");
+@@ -596,24 +520,31 @@ describe("Discord provider connection checkpoint", () => {
+     } as unknown as Store;
+   }
+ 
+-  it("establishes the first baseline, then recovers one ordinary request after a clean disconnect", async () => {
+-    const clock = vi.spyOn(Date, "now").mockReturnValue(from - 10);
+-    const h = fixture([message(1, owner, "inspect A")]);
+-    const opts = { ...h.common, accountId: "fixture", channelStore, store: state() };
+-    const initial = createDiscordOutageRecovery(opts);
+-    await initial.connected(false);
+-    expect(h.rest.get).not.toHaveBeenCalled();
+-    clock.mockReturnValue(from);
+-    initial.seen(Object.assign(message(-5, owner, "previous"), { guild_id: guildId }));
+-    await initial.close(true);
+-    clock.mockReturnValue(from + 14 * 60_000);
+-    const replacement = createDiscordOutageRecovery(opts);
+-    await replacement.connected(false);
+-    await replacement.connected(false);
+-    expect(h.submitted.map((row) => row.id)).toEqual([id(1)]);
+-    expect(h.warn).not.toHaveBeenCalled();
+-    await replacement.close();
+-  });
++  it.each([
++    { minutes: 14, sourceOffset: 1 },
++    { minutes: 115, sourceOffset: 114 * 60_000 },
++  ])(
++    "recovers a fresh owner message once after a $minutes-minute clean interruption",
++    async ({ minutes, sourceOffset }) => {
++      const clock = vi.spyOn(Date, "now").mockReturnValue(from - 10);
++      const recent = message(sourceOffset, owner, "What is the current build status?");
++      const h = fixture([recent]);
++      const opts = { ...h.common, accountId: "fixture", channelStore, store: state() };
++      const initial = createDiscordOutageRecovery(opts);
++      await initial.connected(false);
++      expect(h.rest.get).not.toHaveBeenCalled();
++      clock.mockReturnValue(from);
++      initial.seen(Object.assign(message(-5, owner, "previous"), { guild_id: guildId }));
++      await initial.close(true);
++      clock.mockReturnValue(from + minutes * 60_000);
++      const replacement = createDiscordOutageRecovery(opts);
++      await replacement.connected(false);
++      await replacement.connected(false);
++      expect(h.submitted.map((row) => row.id)).toEqual([recent.id]);
++      expect(h.warn).not.toHaveBeenCalled();
++      await replacement.close();
++    },
++  );
+ 
+   it.each([
+     { sourceOffset: 1, recover: false },
+diff --git a/extensions/discord/src/monitor/outage-history.ts b/extensions/discord/src/monitor/outage-history.ts
+index f4bd95d02bbd0b77dfe3ac12eb80e2fb2acb52d2..04e7260972f43b6dbcc50f9d1b3d3f879da06c37 100644
+--- a/extensions/discord/src/monitor/outage-history.ts
++++ b/extensions/discord/src/monitor/outage-history.ts
+@@ -32,7 +32,7 @@ import type { DiscordOutageLane } from "./outage.js";
+ 
+ const EPOCH = 1_420_070_400_000;
+ const MAX_MESSAGES = 50;
+-export const MAX_DISCORD_OUTAGE_MS = 60 * 60 * 1000;
++const MAX_REQUEST_AGE_MS = 60 * 60 * 1000;
+ 
+ type HistoryMessage = APIMessage & { guild_id?: string };
+ type OutageCandidate = { row: HistoryMessage; direct: boolean };
+@@ -160,10 +160,9 @@ export async function reconcileDiscordOutage(params: {
+     !Number.isSafeInteger(params.from) ||
+     !Number.isSafeInteger(params.to) ||
+     params.from < EPOCH ||
+-    params.from > params.to ||
+-    params.to - params.from > MAX_DISCORD_OUTAGE_MS
++    params.from > params.to
+   ) {
+-    params.warn("The offline interval exceeds the bounded history window.");
++    params.warn("The offline interval has invalid timestamps.");
+     return;
+   }
+   const policy = await params.readPolicy();
+@@ -195,6 +194,7 @@ export async function reconcileDiscordOutage(params: {
+   };
+   const after = (BigInt(Math.max(0, Math.floor(params.from) - EPOCH)) << 22n).toString();
+   const until = BigInt(Math.floor(params.to) - EPOCH + 1) << 22n;
++  const oldestAutomaticId = BigInt(params.to - EPOCH - MAX_REQUEST_AGE_MS) << 22n;
+   const owners = normalizeDiscordAllowList(policy.cfg.commands?.ownerAllowFrom?.map(String), [
+     "discord:",
+     "user:",
+@@ -388,6 +388,12 @@ export async function reconcileDiscordOutage(params: {
+       }
+       const decision = selectDiscordOutageRequests(entries, params.botUserId, owned);
+       for (const row of decision.rows ?? []) {
++        // Inspect the whole interval first. An older outstanding Stop still gates a newer request.
++        if (BigInt(row.id) < oldestAutomaticId) {
++          throw new HistoryGap(
++            `source ${row.id} is older than the one-hour automatic admission window`,
++          );
++        }
+         if (
+           !anchor ||
+           !snowflake.test(anchor) ||
+diff --git a/extensions/discord/src/test-support/provider.test-support.ts b/extensions/discord/src/test-support/provider.test-support.ts
+index e9cbc609f1aff394e8bb70f064ec2e3e433bf8c0..a8e147397d2a814fb778c467672ee561da804a89 100644
+--- a/extensions/discord/src/test-support/provider.test-support.ts
++++ b/extensions/discord/src/test-support/provider.test-support.ts
+@@ -486,6 +486,7 @@ vi.mock(buildDiscordSourceModuleId("monitor/gateway-plugin.js"), () => ({
+ vi.mock(buildDiscordSourceModuleId("monitor/listeners.js"), () => ({
+   DiscordInteractionListener: function DiscordInteractionListener() {},
+   DiscordMessageListener: function DiscordMessageListener() {},
++  DiscordMessageUpdateListener: function DiscordMessageUpdateListener() {},
+   DiscordPresenceListener: function DiscordPresenceListener() {},
+   DiscordReactionListener: function DiscordReactionListener() {},
+   DiscordReactionRemoveListener: function DiscordReactionRemoveListener() {},

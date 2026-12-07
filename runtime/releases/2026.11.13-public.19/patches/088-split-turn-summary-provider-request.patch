@@ -1,0 +1,500 @@
+diff --git a/src/agents/agent-hooks/compaction-safeguard.degraded-fallback.test.ts b/src/agents/agent-hooks/compaction-safeguard.degraded-fallback.test.ts
+index 9b4bd0e613f2f2a4271632a49b244a6fbb26f10b..0c2648957bfa571370a36a05d04e7a8e25a0339b 100644
+--- a/src/agents/agent-hooks/compaction-safeguard.degraded-fallback.test.ts
++++ b/src/agents/agent-hooks/compaction-safeguard.degraded-fallback.test.ts
+@@ -121,7 +121,7 @@ it("keeps the stronger summary when a corrective retry loses context", async ()
+   expect(summarize).toHaveBeenCalledTimes(2);
+ });
+ 
+-it("keeps generated split-turn context when a terminal audit trims the suffix", async () => {
++it("keeps the generated split-turn result when a terminal audit trims verbatim excerpts", async () => {
+   const latestAsk = "roll back the api deployment and confirm health";
+   const activeTurn = "Active turn: rolled back api-7 and is waiting on the health check.";
+   const files = (kind: string) =>
+@@ -130,11 +130,7 @@ it("keeps generated split-turn context when a terminal audit trims the suffix",
+     userMessage(`turn ${turn} ${"u".repeat(700)}`, 2 * turn + 1),
+     castAgentMessage(timestampedTextAssistant(`reply ${turn} ${"r".repeat(700)}`, 2 * turn + 2)),
+   ]).flat();
+-  summarize.mockImplementation(async (params) =>
+-    params.summaryPrompt?.kind === "custom"
+-      ? "Core summary without headings"
+-      : `${activeTurn} ${"z".repeat(MAX_COMPACTION_SUMMARY_CHARS)}`,
+-  );
++  summarize.mockResolvedValue(`Core summary without headings. ${activeTurn}`);
+ 
+   const event = compactionEvent({
+     preparation: {
+@@ -145,17 +141,17 @@ it("keeps generated split-turn context when a terminal audit trims the suffix",
+   });
+   Object.assign(event.preparation.fileOps, { read: files("read"), edited: files("edit") });
+   const summary = await degradedSummary(event, { recentTurnsPreserve: 12 });
+-  // Capping the suffix by its tail used to drop the active split turn first.
++  // Retaining excerpts and file operations must preserve the active-turn result.
+   expectSummaryContains(
+     summary,
+-    `**Turn Context (split turn):**\n\n${activeTurn}`,
++    activeTurn,
+     latestAsk,
+     CONTEXT_TRUNCATED_MARKER.trim(),
+     "reply 13 ",
+   );
+ });
+ 
+-it("keeps required file operations when a large split-turn summary meets a large body", async () => {
++it("keeps required file operations when the combined summary is large", async () => {
+   const files = Array.from({ length: 40 }, (_, index) => `/srv/app/module-${index}.ts`);
+   summarize.mockImplementation(async ({ summaryPrompt }) =>
+     summaryPrompt?.kind === "custom"
+@@ -166,7 +162,7 @@ it("keeps required file operations when a large split-turn summary meets a large
+   const event = compactionEvent({ messageText: "roll back the api", preparation: prefix });
+   Object.assign(event.preparation.fileOps, { read: files, edited: files.map((f) => `${f}.bak`) });
+   const { result } = await runCompaction(qualitySession({ qualityGuardMaxRetries: 0 }), event);
+-  // The split-turn summary yields from its head; required tail sections stay.
++  // Required tail sections survive capping the combined summary.
+   const { summary } = expectCompactionResult(result);
+   expectSummaryContains(summary, "Keep the rollout plan.", "<read-files>", "<modified-files>");
+ });
+diff --git a/src/agents/agent-hooks/compaction-safeguard.provider-requests.test.ts b/src/agents/agent-hooks/compaction-safeguard.provider-requests.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e05dc729b52fc1813d348a27120c8ef38e02531
+--- /dev/null
++++ b/src/agents/agent-hooks/compaction-safeguard.provider-requests.test.ts
+@@ -0,0 +1,263 @@
++import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
++import { createAssistantMessageEventStream } from "openclaw/plugin-sdk/llm";
++import { afterEach, describe, expect, it } from "vitest";
++import { resetPluginRuntimeStateForTest } from "../../plugins/runtime.js";
++import * as actualCompactionModule from "../compaction.js";
++import { createZeroUsageFixture } from "../test-helpers/usage-fixtures.js";
++import { consumeCompactionSafeguardCancellation } from "./compaction-safeguard-runtime.js";
++import {
++  configuredSession,
++  createAnthropicModelFixture,
++  createCompactionEvent,
++  createQualityGuardSessionManager,
++  expectCompactionResult,
++  runCompactionScenario,
++  structuredSummary,
++  toolCallMessage,
++  toolResultMessage,
++  testing,
++  userMessage,
++} from "./compaction-safeguard.test-support.js";
++
++const { MAX_COMPACTION_SUMMARY_CHARS } = testing;
++
++afterEach(() => {
++  testing.setSummarizeCompactionHistoryForTest();
++  resetPluginRuntimeStateForTest();
++});
++
++describe("compaction-safeguard provider requests", () => {
++  it.each([false, true])(
++    "summarizes the prepared context in one canonical request (prefix=%s)",
++    async (prefix) => {
++      testing.setSummarizeCompactionHistoryForTest(actualCompactionModule.summarizeCompactionHistory);
++      const model = createAnthropicModelFixture({
++        api: "test-api" as never,
++        baseUrl: "",
++        reasoning: true,
++      });
++      const sessionManager = configuredSession({ model, recentTurnsPreserve: 0 });
++
++      const providerPrompts: string[] = [];
++      const providerBudgets: Array<number | undefined> = [];
++      const streamFn: StreamFn = (_activeModel, context, options) => {
++        expect(options?.reasoning).toBe("high");
++        providerPrompts.push(JSON.stringify(context));
++        providerBudgets.push(options?.maxTokens);
++        const stream = createAssistantMessageEventStream();
++        stream.push({
++          type: "done",
++          reason: "stop",
++          message: {
++            role: "assistant",
++            content: [{ type: "text", text: "provider summary" }],
++            api: model.api,
++            provider: model.provider,
++            model: model.id,
++            usage: createZeroUsageFixture(),
++            stopReason: "stop",
++            timestamp: 1,
++          },
++        });
++        stream.end();
++        return stream;
++      };
++      const event = {
++        ...createCompactionEvent({
++          messageText: "summarize me: receipt_90210",
++          tokensBefore: 1_000,
++        }),
++        customInstructions: "Keep the deployment decision.",
++        thinkingLevel: "high" as const,
++        streamFn,
++      };
++      const preparation = {
++        ...event.preparation,
++        isSplitTurn: prefix,
++        messagesToSummarize: prefix ? [] : event.preparation.messagesToSummarize,
++        turnPrefixMessages: prefix ? event.preparation.messagesToSummarize : [],
++        previousSummary: prefix ? undefined : "Earlier deployment decision: use canary staging.",
++      };
++
++      const { result } = await runCompactionScenario(sessionManager, { ...event, preparation });
++
++      expect(result.cancel).not.toBe(true);
++      expect(result.compaction?.summary).toContain("provider summary");
++      expect(result.compaction?.summary).not.toContain("Earlier deployment decision");
++      expect(providerPrompts).toHaveLength(1);
++      for (const prompt of providerPrompts) {
++        expect(prompt).toContain("[User]: summarize me");
++        expect(prompt).toContain("receipt_90210");
++        expect(prompt).toContain("Keep the deployment decision.");
++        expect(prompt).toContain(
++          `Keep the final summary body within ${MAX_COMPACTION_SUMMARY_CHARS} UTF-16 code units.`,
++        );
++        expect(prompt).toContain("Use tool results to update task status");
++        expect(prompt).toContain("Record completed requests outside ## Pending user asks");
++        expect(prompt).toContain("Preserve all opaque identifiers exactly");
++        expect(prompt).not.toContain("## Goal");
++        expect(prompt).not.toContain("## Constraints & Preferences");
++        expect(prompt).toContain("## Pending user asks");
++        expect(prompt).not.toContain("## Original Request");
++      }
++      expect(providerBudgets).toEqual([3_200]);
++      if (!prefix) {
++        expect(providerPrompts[0]).toContain("Earlier deployment decision: use canary staging.");
++      }
++    },
++  );
++
++  it.each([
++    { earlierContext: "history", needsRepair: false },
++    { earlierContext: "previous summary", needsRepair: false },
++    { earlierContext: "history", needsRepair: true },
++    { earlierContext: "previous summary", needsRepair: true },
++  ] as const)(
++    "retains split-turn corrections after $earlierContext (repair=$needsRepair)",
++    async ({ earlierContext, needsRepair }) => {
++      testing.setSummarizeCompactionHistoryForTest(actualCompactionModule.summarizeCompactionHistory);
++      const model = createAnthropicModelFixture({ api: "test-api" as never, baseUrl: "" });
++      const sessionManager = createQualityGuardSessionManager({
++        model,
++        qualityGuardMaxRetries: needsRepair ? 1 : 0,
++      });
++      const oldIntent = "Publish the release notes publicly after my final review.";
++      const correction =
++        "My review is complete. Keep the release notes private; cancel publication.";
++      const completedEffect = "Private release notes saved; public publication cancelled.";
++      const unrelatedPending = "Translate the installation guide.";
++      const compactionFocus = "Keep the audience decision and the pending translation.";
++      const previousSummary = structuredSummary({ asks: `${oldIntent}\n${unrelatedPending}` });
++      const canonicalSummary = structuredSummary({
++        decisions: completedEffect,
++        rules: "Keep the release notes private.",
++        asks: unrelatedPending,
++      });
++      const providerPrompts: string[] = [];
++      const streamFn: StreamFn = (_activeModel, context) => {
++        providerPrompts.push(JSON.stringify(context));
++        const stream = createAssistantMessageEventStream();
++        stream.push({
++          type: "done",
++          reason: "stop",
++          message: {
++            role: "assistant",
++            content: [
++              {
++                type: "text",
++                text:
++                  needsRepair && providerPrompts.length === 1
++                    ? "Summary without required sections."
++                    : canonicalSummary,
++              },
++            ],
++            api: model.api,
++            provider: model.provider,
++            model: model.id,
++            usage: createZeroUsageFixture(),
++            stopReason: "stop",
++            timestamp: 1,
++          },
++        });
++        stream.end();
++        return stream;
++      };
++      const event = createCompactionEvent({
++        customInstructions: compactionFocus,
++        preparation: {
++          messagesToSummarize:
++            earlierContext === "history"
++              ? [userMessage(`${oldIntent}\n${unrelatedPending}`, 1)]
++              : [],
++          previousSummary: earlierContext === "previous summary" ? previousSummary : undefined,
++          turnPrefixMessages: [
++            userMessage(correction, 2),
++            toolCallMessage("call_save", "edit", 3),
++            toolResultMessage("call_save", completedEffect, { toolName: "edit", timestamp: 4 }),
++          ],
++          isSplitTurn: true,
++        },
++      });
++
++      const { result } = await runCompactionScenario(sessionManager, { ...event, streamFn });
++
++      const canonicalPrompt = providerPrompts[0];
++      if (canonicalPrompt === undefined) {
++        throw new Error("Expected a canonical summary provider request");
++      }
++      // Inspect the real serialized provider request, not the mocked staged-summarizer input.
++      expect(canonicalPrompt).toContain(oldIntent);
++      expect(canonicalPrompt).toContain(correction);
++      expect(canonicalPrompt).toContain(`[Tool result]: ${completedEffect}`);
++      expect(canonicalPrompt).toContain(unrelatedPending);
++      expect(canonicalPrompt).toContain("## Pending user asks");
++      expect(canonicalPrompt).not.toContain("## Original Request");
++      expect(canonicalPrompt.indexOf(oldIntent)).toBeLessThan(canonicalPrompt.indexOf(correction));
++      expect(providerPrompts).toHaveLength(needsRepair ? 2 : 1);
++      for (const prompt of providerPrompts) {
++        expect(prompt).toContain(compactionFocus);
++        expect(prompt).toContain(oldIntent);
++        expect(prompt).toContain(correction);
++        expect(prompt).toContain(`[Tool result]: ${completedEffect}`);
++        expect(prompt).toContain(unrelatedPending);
++        expect(prompt).not.toContain("## Original Request");
++      }
++      if (needsRepair) {
++        expect(providerPrompts[1]).toContain("Quality check feedback");
++        expect(providerPrompts[1]).toContain("missing_section");
++      }
++      const summary = expectCompactionResult(result).summary;
++      expect(summary).toContain(`## Decisions\n${completedEffect}`);
++      expect(summary).toContain(`## Pending user asks\n${unrelatedPending}`);
++      expect(summary).not.toContain(oldIntent);
++      expect(summary).not.toContain("**Turn Context (split turn):**");
++      for (const heading of structuredSummary().split("\n").filter((line) => line.startsWith("## "))) {
++        expect(summary.split("\n").filter((line) => line === heading)).toHaveLength(1);
++      }
++    },
++  );
++
++  it("surfaces a total provider failure and leaves the safeguard transcript unchanged", async () => {
++    testing.setSummarizeCompactionHistoryForTest(actualCompactionModule.summarizeCompactionHistory);
++    const model = createAnthropicModelFixture({
++      api: "test-api" as never,
++      baseUrl: "",
++    });
++    const sessionManager = configuredSession({ model, recentTurnsPreserve: 0 });
++
++    const streamFn: StreamFn = () => {
++      const stream = createAssistantMessageEventStream();
++      stream.push({
++        type: "error",
++        reason: "error",
++        error: {
++          role: "assistant",
++          content: [],
++          api: model.api,
++          provider: model.provider,
++          model: model.id,
++          usage: createZeroUsageFixture(),
++          stopReason: "error",
++          errorMessage: "Cannot convert undefined or null to object",
++          timestamp: 1,
++        },
++      });
++      stream.end();
++      return stream;
++    };
++    const event = {
++      ...createCompactionEvent({ messageText: "summarize me", tokensBefore: 1_000 }),
++      streamFn,
++    };
++    const transcriptBefore = structuredClone(event.preparation.messagesToSummarize);
++
++    const { result } = await runCompactionScenario(sessionManager, event);
++
++    expect(result).toEqual({ cancel: true });
++    expect(result).not.toHaveProperty("compaction");
++    expect(event.preparation.messagesToSummarize).toStrictEqual(transcriptBefore);
++    expect(consumeCompactionSafeguardCancellation(sessionManager)?.reason).toContain(
++      "Cannot convert undefined or null to object",
++    );
++  });
++});
+diff --git a/src/agents/agent-hooks/compaction-safeguard.ts b/src/agents/agent-hooks/compaction-safeguard.ts
+index 1b6c29bee062a78a8573633011edaeeef0242d34..3a30d2af66da3689ef8244063634f8f68d12aad7 100644
+--- a/src/agents/agent-hooks/compaction-safeguard.ts
++++ b/src/agents/agent-hooks/compaction-safeguard.ts
+@@ -54,7 +54,6 @@ import {
+   buildCompactionStructureInstructions,
+   buildStructuredFallbackSummary,
+   extractOpaqueIdentifiers,
+-  formatGeneratedSplitTurnSection,
+   resolveQualityGuardMaxRetries,
+   resolveSummaryReserveTokens,
+   wrapUntrustedInstructionBlock,
+@@ -75,7 +74,6 @@ type CompactionLoss =
+   | "summary-tail"
+   | "suffix-head"
+   | "split-turn-head"
+-  | "split-turn-tail"
+   | "preserved-turn-head"
+   | "identifier-retention"
+   | "quality-retention";
+@@ -249,17 +247,19 @@ export async function executeCompactionSafeguard(
+   const qualityGuardEnabled = runtime?.qualityGuardEnabled ?? false;
+   const providerId = runtime?.provider;
+   const recentTurnsPreserve = resolveRecentTurnsPreserve(runtime?.recentTurnsPreserve);
+-  const structuredInstructions = buildCompactionStructureInstructions(
+-    customInstructions,
+-    summarizationInstructions,
+-    latestUnresolvedUserRequest,
+-  );
++  const structuredInstructions = [
++    buildCompactionStructureInstructions(
++      customInstructions,
++      summarizationInstructions,
++      latestUnresolvedUserRequest,
++    ),
++    `Keep the final summary body within ${maxSummaryChars} UTF-16 code units.`,
++  ].join("\n");
+   let workspaceContextPromise: Promise<string> | undefined;
+   const finalizeSummaryText = async (
+     body: string,
+     sections: {
+       splitTurnSection?: ContextSection;
+-      generatedSplitTurnSection?: string;
+       preservedTurnsSection?: ContextSection;
+     },
+     producerLosses: ReadonlySet<CompactionLoss> = new Set(),
+@@ -274,7 +274,6 @@ export async function executeCompactionSafeguard(
+     const parts = {
+       preservedTurnsSection: sections.preservedTurnsSection,
+       splitTurnSection: sections.splitTurnSection,
+-      generatedSplitTurnSection: sections.generatedSplitTurnSection,
+       toolFailureSection,
+       fileOpsSummary,
+       workspaceContext: await workspaceContextPromise,
+@@ -487,7 +486,6 @@ export async function executeCompactionSafeguard(
+     const reconciliationCount = prepared
+       ? prepared.facts.reconciliationCount
+       : summaryFacts.reconciliationMessages.length;
+-    const turnPrefixCount = prepared?.facts.turnPrefixCount ?? turnPrefixMessages.length;
+ 
+     let correctiveInstructions = "";
+     const totalAttempts = qualityGuardEnabled ? qualityGuardMaxRetries + 1 : 1;
+@@ -501,11 +499,10 @@ export async function executeCompactionSafeguard(
+     };
+ 
+     for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+-      let splitTurnSectionLocal = "";
+-      let splitTurnSummaryLocal = "";
+       let historySummary = "";
+-      const producerLosses = new Set<CompactionLoss>();
+       try {
++        // The selected history already includes its split-turn prefix in order.
++        // Reconcile earlier decisions with later corrections and tool effects together.
+         historySummary =
+           reconciliationCount > 0
+             ? await (prepared
+@@ -523,40 +520,6 @@ export async function executeCompactionSafeguard(
+             : buildStructuredFallbackSummary(previousSummary);
+ 
+         historySummary = reconcileRequestSelection(historySummary);
+-
+-        if (preparation.isSplitTurn && turnPrefixCount > 0) {
+-          const splitTurnFocusLabel = "Additional context from /compact";
+-          const splitTurnFocus = wrapUntrustedInstructionBlock(
+-            splitTurnFocusLabel,
+-            customInstructions,
+-          );
+-          const prefixSummary = await (prepared
+-            ? prepared.summarize("turnPrefix", {
+-                ...llmSummaryParams,
+-                summaryPrompt: { kind: "turn-prefix" },
+-                customInstructions: [splitTurnFocus, correctiveInstructions]
+-                  .filter(Boolean)
+-                  .join("\n\n"),
+-                previousSummary: undefined,
+-              })
+-            : compactionSafeguardDeps.summarizeCompactionHistory({
+-                ...llmSummaryParams,
+-                messages: turnPrefixMessages,
+-                summaryPrompt: { kind: "turn-prefix" },
+-                customInstructions: [splitTurnFocus, correctiveInstructions]
+-                  .filter(Boolean)
+-                  .join("\n\n"),
+-                previousSummary: undefined,
+-              }));
+-          splitTurnSummaryLocal = prefixSummary;
+-          splitTurnSectionLocal = formatGeneratedSplitTurnSection(
+-            prefixSummary,
+-            () => {
+-              producerLosses.add("split-turn-tail");
+-            },
+-            splitTurnContextChars,
+-          );
+-        }
+       } catch (attemptError) {
+         if (signal?.aborted) {
+           signal.throwIfAborted();
+@@ -569,24 +532,13 @@ export async function executeCompactionSafeguard(
+         }
+         throw attemptError;
+       }
+-      const unbudgetedSummary = appendSummarySection(
+-        historySummary,
+-        splitTurnSectionLocal ? `\n\n${splitTurnSectionLocal}` : "",
+-      );
+-      const structuralSummary = qualityGuardEnabled ? historySummary : unbudgetedSummary;
+       const finalized = await finalizeSummaryText(
+-        structuralSummary,
+-        {
+-          generatedSplitTurnSection:
+-            qualityGuardEnabled && splitTurnSectionLocal
+-              ? `\n\n${splitTurnSectionLocal}`
+-              : undefined,
+-          preservedTurnsSection: preservedTurnsSectionLocal,
+-        },
+-        producerLosses,
++        historySummary,
++        { preservedTurnsSection: preservedTurnsSectionLocal },
++        undefined,
+         qualityGuardEnabled
+           ? {
+-              auditSummary: unbudgetedSummary,
++              auditSummary: historySummary,
+               identifiers,
+               latestAsk: latestUserAsk,
+               latestAskInRetainedTurn,
+@@ -603,11 +555,10 @@ export async function executeCompactionSafeguard(
+       const quality = auditSummaryQuality({
+         summary: finalized.summary,
+         structuralSummary: finalized.structuralSummary,
+-        sourceSummaries: [historySummary, splitTurnSummaryLocal].filter(Boolean),
++        sourceSummaries: [historySummary],
+         identifiers,
+         latestAsk: latestUserAsk,
+         latestUnresolvedUserRequest,
+-        retainedTurnSummary: latestAskInRetainedTurn ? splitTurnSummaryLocal : undefined,
+         identifierPolicy,
+       });
+       if (quality.ok && !finalized.qualityRetentionInfeasible) {
+@@ -619,13 +570,8 @@ export async function executeCompactionSafeguard(
+         // previous summary is only a fallback for an empty generated body.
+         const recovered = await finalizeSummaryText(
+           buildStructuredFallbackSummary(historySummary.trim() || previousSummary),
+-          {
+-            generatedSplitTurnSection: splitTurnSectionLocal
+-              ? `\n\n${splitTurnSectionLocal}`
+-              : undefined,
+-            preservedTurnsSection: preservedTurnsSectionLocal,
+-          },
+-          producerLosses,
++          { preservedTurnsSection: preservedTurnsSectionLocal },
++          undefined,
+           {
+             identifiers,
+             latestAsk: latestUserAsk,

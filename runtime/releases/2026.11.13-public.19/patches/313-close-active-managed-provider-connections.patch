@@ -1,0 +1,184 @@
+diff --git a/src/infra/net/fetch-guard.release.test.ts b/src/infra/net/fetch-guard.release.test.ts
+index 9e3c00f6e67bd44ff76fb324f4fe9d89a550d8aa..c5a9e97b8c0bceb0dbf15e744ac4bfca3f362d45 100644
+--- a/src/infra/net/fetch-guard.release.test.ts
++++ b/src/infra/net/fetch-guard.release.test.ts
+@@ -95,6 +95,35 @@ describe("guarded request release", () => {
+     );
+   });
+ 
++  it("closes the pooled peer with an unread response before its caller releases the body", async () => {
++    const peerClosed = createDeferredCore();
++    const pool = new PinnedDispatcherPool();
++    const caller = new AbortController();
++    await withServer(
++      (request, response) => {
++        request.socket.once("close", () => peerClosed.resolve());
++        response.write("still open");
++      },
++      async (url) => {
++        const result = await fetchWithSsrFGuard({
++          url,
++          signal: caller.signal,
++          dispatcherPool: pool,
++          policy: { allowPrivateNetwork: true },
++        });
++        try {
++          expect(result.response.status).toBe(200);
++          await pool.closeAll();
++          await withinDeadline(peerClosed.promise);
++          expect(caller.signal.aborted).toBe(false);
++        } finally {
++          await result.release();
++          await pool.closeAll();
++        }
++      },
++    );
++  });
++
+   it.each(["unread", "prefix", "overflow", "wrapped", "binary"] as const)(
+     "ends only the %s request while a captured sibling keeps its pooled transport",
+     async (readerKind) => {
+diff --git a/src/infra/net/fetch-guard.ts b/src/infra/net/fetch-guard.ts
+index 8403d3a50ff300e665d60e8b09bac3f2b83bc497..63eaedbb98ce9f993254e588138276ae25dd9408 100644
+--- a/src/infra/net/fetch-guard.ts
++++ b/src/infra/net/fetch-guard.ts
+@@ -641,13 +641,18 @@ async function fetchWithSsrFGuardInternal(
+         }
+       }
+ 
++      const hopSignals = [requestController.signal];
++      if (signal) {
++        hopSignals.push(signal);
++      }
++      if (dispatcherLease) {
++        hopSignals.push(dispatcherLease.shutdownSignal);
++      }
+       const init: DispatcherAwareRequestInit = {
+         ...(currentInit ? { ...currentInit } : {}),
+         redirect: "manual",
+         ...(dispatcher ? { dispatcher } : {}),
+-        signal: signal
+-          ? AbortSignal.any([signal, requestController.signal])
+-          : requestController.signal,
++        signal: hopSignals.length === 1 ? requestController.signal : AbortSignal.any(hopSignals),
+       };
+       let captureBody = currentInit?.body ?? null;
+       if (init.body instanceof Blob) {
+diff --git a/src/infra/net/pinned-dispatcher-pool.test.ts b/src/infra/net/pinned-dispatcher-pool.test.ts
+index c63d0b2d0c3d0e5e667f79dbb0d381ec95f73549..2ae655c9893280a3d1dde5d1320831ac9c0a97ad 100644
+--- a/src/infra/net/pinned-dispatcher-pool.test.ts
++++ b/src/infra/net/pinned-dispatcher-pool.test.ts
+@@ -1,4 +1,5 @@
+ import { AsyncLocalStorage } from "node:async_hooks";
++import { setImmediate } from "node:timers/promises";
+ import type { Dispatcher } from "undici";
+ import { expect, it, vi } from "vitest";
+ import { createDeferredCore } from "../../shared/deferred.js";
+@@ -32,6 +33,25 @@ it("keeps separate active pins open through shutdown", async () => {
+   expectClosed(1);
+ });
+ 
++it("makes concurrent shutdown owners join the same dispatcher close", async () => {
++  const closing = createDeferredCore();
++  const ended = createDeferredCore();
++  const pool = new PinnedDispatcherPool();
++  const close = vi.fn(async () => {
++    closing.resolve();
++    await ended.promise;
++  });
++  pool.acquire({ key: "held", createDispatcher: () => ({ close }) as unknown as Dispatcher });
++  const first = pool.closeAll();
++  await closing.promise;
++  const second = pool.closeAll();
++  const settledBeforeClose = await Promise.race([second.then(() => true), setImmediate(false)]);
++  ended.resolve();
++  await Promise.all([first, second]);
++  expect(settledBeforeClose).toBe(false);
++  expect(close).toHaveBeenCalledOnce();
++});
++
+ it("falls back to caller-owned dispatchers when capacity is fully leased", async () => {
+   const { pool, create, acquire, expectClosed } = poolFixture();
+   const leases = Array.from({ length: 16 }, (_, i) => acquire(`origin-${i}/pin-${i}`));
+diff --git a/src/infra/net/pinned-dispatcher-pool.ts b/src/infra/net/pinned-dispatcher-pool.ts
+index 8f3a22b39ac95b12e3be928ef015f9b354d6f28e..af1f0e86bb12e279eff46e0f23c5120e69a2cfd1 100644
+--- a/src/infra/net/pinned-dispatcher-pool.ts
++++ b/src/infra/net/pinned-dispatcher-pool.ts
+@@ -12,6 +12,7 @@ const runInDispatcherPoolContext = AsyncLocalStorage.snapshot();
+ export type PinnedDispatcherLease = {
+   dispatcher: Dispatcher;
+   reused: boolean;
++  shutdownSignal: AbortSignal;
+   release: () => Promise<void>;
+ };
+ 
+@@ -31,13 +32,14 @@ type PinnedDispatcherPoolEntry = {
+  */
+ export class PinnedDispatcherPool {
+   private readonly entries = new Map<string, PinnedDispatcherPoolEntry>();
+-  private closed = false;
++  private readonly shutdown = new AbortController();
++  private closePromise?: Promise<void>;
+ 
+   acquire(params: {
+     key: string;
+     createDispatcher: () => Dispatcher;
+   }): PinnedDispatcherLease | undefined {
+-    if (this.closed) {
++    if (this.shutdown.signal.aborted) {
+       return undefined;
+     }
+ 
+@@ -72,19 +74,22 @@ export class PinnedDispatcherPool {
+     return this.createLease(entry, false);
+   }
+ 
+-  async closeAll(): Promise<void> {
+-    this.closed = true;
+-    const entries = [...this.entries.values()];
+-    this.entries.clear();
+-    await Promise.all(
+-      entries.map((entry) => {
+-        clearTimeout(entry.idleTimer);
+-        entry.idleTimer = undefined;
+-        // Explicit lifecycle shutdown is bounded by closeDispatcher and must not
+-        // wait indefinitely for an abandoned response-body finalizer.
+-        return this.startClose(entry);
+-      }),
+-    );
++  closeAll(): Promise<void> {
++    // Publish the shared close before abort listeners or another shutdown owner can re-enter.
++    this.closePromise ??= Promise.resolve().then(async () => {
++      const entries = [...this.entries.values()];
++      this.entries.clear();
++      await Promise.all(
++        entries.map((entry) => {
++          clearTimeout(entry.idleTimer);
++          entry.idleTimer = undefined;
++          return this.startClose(entry);
++        }),
++      );
++    });
++    // End this generation's requests before Undici's graceful close detaches its clients.
++    this.shutdown.abort();
++    return this.closePromise;
+   }
+ 
+   private createLease(entry: PinnedDispatcherPoolEntry, reused: boolean): PinnedDispatcherLease {
+@@ -92,6 +97,7 @@ export class PinnedDispatcherPool {
+     return {
+       dispatcher: entry.dispatcher,
+       reused,
++      shutdownSignal: this.shutdown.signal,
+       release: async () => {
+         if (released) {
+           return;
+@@ -101,7 +107,7 @@ export class PinnedDispatcherPool {
+         if (entry.activeLeases > 0) {
+           return;
+         }
+-        if (this.closed || this.entries.get(entry.key) !== entry) {
++        if (this.shutdown.signal.aborted || this.entries.get(entry.key) !== entry) {
+           await this.startClose(entry);
+           return;
+         }
