@@ -1,0 +1,171 @@
+name: Rebuild OpenClaw 2026.12.7 public edition 1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PACKET: runtime/releases/2026.12.7-public.1
+
+jobs:
+  rebuild:
+    if: github.run_attempt == 1
+    name: December ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: checks
+            runner: blacksmith-16vcpu-ubuntu-2404
+            timeout: 75
+          - target: build
+            runner: blacksmith-8vcpu-ubuntu-2404
+            timeout: 90
+          - target: darwin-arm64
+            runner: blacksmith-6vcpu-macos-26
+            timeout: 60
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the packet toolchain
+        id: runtime
+        run: python3 -B scripts/runtime_ci_config.py --package-dir "$PACKET" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ steps.runtime.outputs.node }}
+          package-manager-cache: false
+      - name: Install the pinned pnpm toolchain
+        env:
+          PNPM_VERSION: ${{ steps.runtime.outputs.pnpm }}
+        run: npm install --global "pnpm@$PNPM_VERSION"
+      - name: Replay the exact source and native distribution
+        env:
+          UPSTREAM: ${{ steps.runtime.outputs.repository }}
+          TAG: ${{ steps.runtime.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/openclaw"
+          git clone --no-local --depth 1 --branch "$TAG" "$UPSTREAM" "$source_dir"
+          native=()
+          if [[ "$TARGET" == darwin-arm64 ]]; then
+            test "$(uname -m)" = arm64
+            native+=(--native-distribution --native-companion)
+          fi
+          python3 -B scripts/reconstruct_runtime.py "$source_dir" --package-dir "$PACKET" --apply "${native[@]}"
+          git -C "$source_dir" -c user.name='Release verification' -c user.email='reference-verification@users.noreply.github.com' -c core.hooksPath=/dev/null commit -m 'Reconstruct reviewed December source'
+      - name: Install the reconstructed package graph
+        working-directory: ${{ runner.temp }}/openclaw
+        run: pnpm install --frozen-lockfile
+      - name: Install the upstream check prerequisite
+        if: matrix.target == 'checks'
+        uses: openclaw/openclaw/.github/actions/setup-ripgrep@d8f98b6c6bcc6296fef81a2347bf6121138738d6
+      - name: Run the upstream checks selected by the actual port
+        if: matrix.target == 'checks'
+        working-directory: ${{ runner.temp }}/openclaw
+        env:
+          GOMAXPROCS: '4'
+          RAYON_NUM_THREADS: '4'
+          TAG: ${{ steps.runtime.outputs.tag }}
+        run: pnpm check:changed --base "$TAG" --head HEAD
+      - name: Build the runtime and read the CLI version
+        if: matrix.target == 'build'
+        working-directory: ${{ runner.temp }}/openclaw
+        run: |
+          pnpm build
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { readFileSync } from 'node:fs';
+          const built = JSON.parse(readFileSync('dist/build-info.json', 'utf8'));
+          assert.equal(built.commit, execFileSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).trim());
+          assert.equal(built.version, JSON.parse(readFileSync('package.json', 'utf8')).version);
+          assert.ok(built.buildId);
+          JS
+          node openclaw.mjs --version
+      - name: Exercise delivery, requester binding and scheduled child resumption
+        if: matrix.target == 'build'
+        working-directory: ${{ runner.temp }}/openclaw
+        run: |
+          pnpm test:serial \
+            extensions/web-readability/web-content-extractor.test.ts \
+            extensions/discord/src/monitor/source-message-revisions.test.ts \
+            extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts \
+            src/agents/tools/web-fetch-visibility.test.ts \
+            src/agents/mcp-oauth-fetch.test.ts \
+            src/channels/message-access/x-requester.test.ts \
+            src/agents/embedded-agent-runner/requester-run-settlement.test.ts \
+            src/agents/subagents/announce/subagent-announce.requester-settle-cross-turn.test.ts \
+            src/agents/openclaw-tools.requester-yield.test.ts \
+            src/agents/cli-runner/bundle-mcp.requester-lifecycle.test.ts \
+            src/agents/tools/in-process-gateway.test.ts \
+            src/agents/bash-tools.exec-notify.owner-continuation.test.ts \
+            src/commands/doctor-session-entry-state.capture.test.ts \
+            src/infra/state-migrations.media-persistence.bounded.test.ts \
+            src/cron/isolated-agent/run.operator-source-child.test.ts \
+            src/cron/isolated-agent/run.delivery-cancellation.test.ts \
+            src/cron/isolated-agent/run.terminal-error-identity.test.ts \
+            src/cron/isolated-agent/delivery-dispatch.automation-yield.test.ts \
+            src/cron/execution-context-invalid-source.test.ts \
+            extensions/browser/src/browser/session-tab-registry.sqlite.test.ts
+      - name: Exercise the frozen Mac app and native OpenClaw owners
+        if: matrix.target == 'darwin-arm64'
+        working-directory: ${{ runner.temp }}/openclaw
+        env:
+          OPENCLAW_TEST_WORKERS: '1'
+          RUST_MIN_STACK: '8388608'
+        run: |
+          pnpm test:serial \
+            test/scripts/desktop-runtime-plugins.test.ts \
+            src/agents/tools/gateway-caller-context.test.ts \
+            extensions/codex/src/session-catalog-node-source.test.ts \
+            extensions/codex/src/session-catalog-source-backoff.test.ts \
+            extensions/codex/src/app-server/installed-probe.test.ts \
+            extensions/codex/src/app-server/native-execution-policy.authority-chain.test.ts
+          pnpm exec vitest run test/scripts/mac-runtime.test.ts --maxWorkers 1 -t "stages the Codex runtime and prunes only bundled TUI voice"
+      - name: Reopen the two lock-pinned Darwin worker archives offline
+        if: matrix.target == 'darwin-arm64'
+        working-directory: ${{ runner.temp }}/openclaw
+        run: |
+          for mode in prime offline; do
+            node --import ./scripts/tsx.mjs --input-type=module - "$mode" <<'JS'
+          import assert from 'node:assert/strict';
+          import { prepareWorkerDarwinNativeAssets } from './scripts/lib/fs-safe-worker-native-assets.mts';
+          import { resolveFsSafePackageManifest } from './scripts/lib/fs-safe-windows-helper-asset.mts';
+          if (process.argv[2] === 'offline') {
+            globalThis.fetch = () => { throw new Error('unexpected fetch while reopening worker archives'); };
+          }
+          const root = process.cwd();
+          const assets = await prepareWorkerDarwinNativeAssets(root, resolveFsSafePackageManifest(root));
+          assert.deepEqual(assets.map(asset => asset.fileName).sort(), ['fs-safe-darwin-arm64.node', 'fs-safe-darwin-x64.node']);
+          JS
+          done
+      - name: Initialize the exact native executable through the OpenClaw host
+        if: matrix.target == 'darwin-arm64'
+        working-directory: ${{ runner.temp }}/openclaw
+        run: |
+          node --import ./scripts/tsx.mjs --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import path from 'node:path';
+          import { resolveManagedCodexNativeCommand, resolveManagedCodexPackageEntrypoint } from './extensions/codex/src/app-server/managed-binary.ts';
+          import { probeCodexAppServerHandshake } from './extensions/codex/src/app-server/installed-probe.ts';
+          const packageOwner = path.resolve('extensions/codex');
+          const launcher = resolveManagedCodexPackageEntrypoint(packageOwner);
+          assert.ok(launcher);
+          const command = resolveManagedCodexNativeCommand(launcher);
+          assert.ok(command);
+          const provenancePath = path.join(process.env.GITHUB_WORKSPACE, process.env.PACKET, 'native175/native175-provenance.json');
+          const provenance = JSON.parse(readFileSync(provenancePath, 'utf8'));
+          const executable = provenance.package.members.find(row => row.path === 'package/vendor/aarch64-apple-darwin/bin/codex');
+          assert.equal(createHash('sha256').update(readFileSync(command)).digest('hex'), executable.sha256);
+          const version = await probeCodexAppServerHandshake(command, 20000);
+          assert.match(version, /^0\.175\.0(?:$|[-+])/u);
+          console.log('Verified the maintained Darwin executable and received its app-server initialize response');
+          JS

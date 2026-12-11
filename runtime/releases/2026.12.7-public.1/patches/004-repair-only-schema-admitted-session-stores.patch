@@ -1,0 +1,207 @@
+diff --git a/src/commands/doctor-config-preflight.ts b/src/commands/doctor-config-preflight.ts
+index 4d2b0db368a76b73e18222181ca8666e534e64c0..567c574b3227cb6ceb0597dab3b9c0fe61250263 100644
+--- a/src/commands/doctor-config-preflight.ts
++++ b/src/commands/doctor-config-preflight.ts
+@@ -12,6 +12,10 @@ import { describeConfigSnapshotInputChange } from "../config/snapshot-inputs.js"
+ import type { ConfigFileSnapshot } from "../config/types.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { isTruthyEnvValue } from "../infra/env.js";
++import { resolveIdentityPathViaExistingAncestorSync } from "../infra/path-existence.js";
++import { isPathInside } from "../infra/path-guards.js";
++import { normalizeDatabasePath } from "../infra/sqlite-worker-identity.js";
++import type { AgentDatabaseMigrationTarget } from "../infra/state-migrations.media-persistence-targets.js";
+ import { throwIfDoctorStateMigrationRefused } from "../infra/state-migrations.messages.js";
+ import type {
+   LegacyStateMigrationStepReceipt,
+@@ -484,17 +488,46 @@ async function runDoctorConfigPreflightOperation(
+   ) {
+     const { migrateLegacyMediaPersistence } =
+       await import("../infra/state-migrations.media-persistence.js");
++    const discovery = options.agentDatabaseMigrationDiscovery;
++    const stateDir = resolveStateDir(process.env);
++    const stateIdentity = resolveIdentityPathViaExistingAncestorSync(stateDir);
++    let admittedTargets: readonly AgentDatabaseMigrationTarget[] = [];
+     noteDoctorStateMigrationResult(
+       await measurePreflightStep("media-persistence-migration", () =>
+-        migrateLegacyMediaPersistence({ env: process.env, integrityCheck: options.integrityCheck }),
++        migrateLegacyMediaPersistence({
++          env: process.env,
++          integrityCheck: options.integrityCheck,
++          configuredAgentDatabaseTargets:
++            discovery?.stateDir === stateDir
++              ? discovery.configuredAgentDatabaseTargets.filter(
++                  ({ path }) =>
++                    isPathInside(stateDir, path) &&
++                    isPathInside(stateIdentity, resolveIdentityPathViaExistingAncestorSync(path)),
++                )
++              : undefined,
++          onAdmittedTargets: (targets) => {
++            admittedTargets = targets;
++          },
++        }),
+       ),
+     );
++    // Without a validated config, the media owner still decides which stores are safe
++    // for canonical row repair. Rediscovery here can reintroduce deferred stores.
+     const { repairLegacySessionEntryStates } = await import("./doctor-session-delivery-state.js");
+     const entryState = await repairLegacySessionEntryStates({
+       apply: true,
+       cfg: automaticConfigRepair?.config ?? baseConfig,
+       env: process.env,
+       integrityCheck: options.integrityCheck,
++      targets: admittedTargets
++        .filter(
++          (target) => !inspectedSessionEntryPaths.includes(normalizeDatabasePath(target.realPath)),
++        )
++        .map((target) => ({
++          agentId: target.agentId,
++          storePath: target.path,
++          sqlitePath: target.path,
++        })),
+     });
+     preflightWarnings.push(...(entryState.warnings ?? []));
+   }
+diff --git a/src/commands/doctor-session-entry-state.capture.test.ts b/src/commands/doctor-session-entry-state.capture.test.ts
+index 171ccaf89fdbb1a674894e86c8dab4d92d34210b..aa0d51570f1749480e5da1864597db3dce64f58f 100644
+--- a/src/commands/doctor-session-entry-state.capture.test.ts
++++ b/src/commands/doctor-session-entry-state.capture.test.ts
+@@ -1,19 +1,25 @@
+ import fs from "node:fs";
+ import path from "node:path";
+-import type { DatabaseSync } from "node:sqlite";
++import { DatabaseSync } from "node:sqlite";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import { expectBytesEqual } from "../../test/helpers/file-snapshots.js";
+ import * as nodeSqlite from "../infra/node-sqlite.js";
+ import * as snapshotSource from "../infra/sqlite-snapshot-source.js";
+ import { readDatabasePathIdentitySync } from "../infra/sqlite-worker-identity.js";
++import { prepareAgentDatabaseMigrationDiscovery } from "../infra/state-migrations.media-persistence-targets.js";
+ import { readUpdateDatabaseGenerations } from "../infra/update-database-generations.js";
+ import { createUpdateDoctorDatabaseWriteCapture } from "../infra/update-doctor-result.js";
+-import { closeOpenClawAgentDatabasesForTest } from "../state/openclaw-agent-db.js";
++import {
++  closeOpenClawAgentDatabasesForTest,
++  OPENCLAW_AGENT_SCHEMA_VERSION,
++} from "../state/openclaw-agent-db.js";
++import { OPENCLAW_AGENT_SCHEMA_V25_SQL } from "../state/openclaw-agent-schema-v25.test-support.js";
+ import { createOpenClawDatabaseMaintenanceScope } from "../state/openclaw-state-db-async-lifecycle.js";
+ import {
+   createOpenClawTestState,
+   type OpenClawTestState,
+ } from "../test-utils/openclaw-test-state.js";
++import { runDoctorConfigPreflight } from "./doctor-config-preflight.js";
+ import { repairLegacySessionEntryStates } from "./doctor-session-delivery-state.js";
+ import {
+   seedSessionEntry,
+@@ -41,6 +47,111 @@ const repair = (apply: boolean, authority?: DoctorSqliteMaintenanceAuthority) =>
+ const seedEntry = (key: string, fields: Record<string, unknown>) =>
+   seedSessionEntry(state.env, key, fields);
+ 
++function seedHistoricalAgent(agentDir: string) {
++  const pathname = path.join(agentDir, "openclaw-agent.sqlite");
++  fs.mkdirSync(path.dirname(pathname), { recursive: true, mode: 0o700 });
++  using database = new DatabaseSync(pathname);
++  database.exec(OPENCLAW_AGENT_SCHEMA_V25_SQL);
++  database.exec("PRAGMA user_version = 25");
++  database.exec(`INSERT INTO schema_meta
++      (meta_key, role, schema_version, agent_id, app_version, created_at, updated_at)
++      VALUES ('primary', 'agent', 25, 'main', '2026.10.9', 1, 1)`);
++  const entry = { sessionId: "historical", updatedAt: 42, pendingFinalDelivery: true };
++  database
++    .prepare(`INSERT INTO session_nodes
++      (session_key, current_session_id, entry_json, updated_at) VALUES ('agent:main:historical', ?, ?, 42)`)
++    .run(entry.sessionId, JSON.stringify(entry));
++  database
++    .prepare(`INSERT INTO session_windows
++      (session_id, session_key, session_scope, created_at, updated_at)
++      VALUES (?, 'agent:main:historical', 'conversation', 42, 42)`)
++    .run(entry.sessionId);
++  fs.chmodSync(pathname, 0o600);
++  return pathname;
++}
++
++async function runCopiedDoctorWithUnresolvedConfig(pathname: string) {
++  closeOpenClawAgentDatabasesForTest();
++  await state.writeConfig({
++    gateway: { mode: "local", port: "unresolved-runtime-port" },
++    plugins: { enabled: false },
++    agents: { ownership: "explicit", entries: { main: {} } },
++    session: { store: path.join(path.dirname(pathname), "sessions.json") },
++  });
++  const agentDatabaseMigrationDiscovery = prepareAgentDatabaseMigrationDiscovery({
++    env: state.env,
++    configuredAgentDatabaseTargets: [{ agentId: "main", path: pathname }],
++  });
++  vi.stubEnv("OPENCLAW_DISABLE_BUNDLED_PLUGINS", "1");
++  vi.stubEnv("OPENCLAW_UPDATE_IN_PROGRESS", "1");
++  vi.stubEnv("OPENCLAW_UPDATE_POST_CORE_CONVERGENCE", "1");
++  vi.stubEnv("OPENCLAW_UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE", "1");
++  try {
++    return await withMaintenance(async (authority) => {
++      const scope = createOpenClawDatabaseMaintenanceScope({
++        schemaMaintenance: true,
++        assertOwnerCurrent: () => authority.assertCurrent(),
++      });
++      return await scope
++        .run(async () => {
++          const result = await runDoctorConfigPreflight({
++            observe: false,
++            retiredStateAdmitted: true,
++            invocationPurpose: "doctor",
++            repairPrefixedConfig: true,
++            doctorOnlyStateMigrations: true,
++            agentDatabaseMigrationDiscovery,
++          });
++          await result.pluginCache?.[Symbol.asyncDispose]();
++          return result;
++        })
++        .finally(() => scope.close());
++    });
++  } finally {
++    vi.unstubAllEnvs();
++  }
++}
++
++it("uses the schema owner's admitted stores for entry repair when config is unresolved", async () => {
++  const current = seedEntry("mixed-schema", { pendingFinalDelivery: true });
++  const older = seedHistoricalAgent(state.statePath("custom-store"));
++  await runCopiedDoctorWithUnresolvedConfig(older);
++  using historical = new DatabaseSync(older, { readOnly: true });
++  expect(historical.prepare("PRAGMA user_version").get()?.user_version).toBe(
++    OPENCLAW_AGENT_SCHEMA_VERSION,
++  );
++  const historicalEntry = historical.prepare("SELECT entry_json FROM session_nodes").get();
++  expect(JSON.parse(String(historicalEntry?.entry_json))).toMatchObject({
++    pendingFinalDelivery: { kind: "transport-only" },
++  });
++  expect(current.read()).toMatchObject({ pendingFinalDelivery: { kind: "transport-only" } });
++});
++
++it("preserves unsupported newer stores during copied Doctor repair", async () => {
++  const current = seedEntry("mixed-schema", { pendingFinalDelivery: true });
++  closeOpenClawAgentDatabasesForTest();
++  const newer = state.statePath("custom-store", "openclaw-agent.sqlite");
++  fs.mkdirSync(path.dirname(newer), { recursive: true, mode: 0o700 });
++  fs.copyFileSync(current.databasePath, newer);
++  {
++    using writer = new DatabaseSync(newer);
++    const version = OPENCLAW_AGENT_SCHEMA_VERSION + 1;
++    writer.exec(
++      `ALTER TABLE schema_meta ADD COLUMN min_reader INTEGER; PRAGMA user_version = ${version}`,
++    );
++    writer
++      .prepare("UPDATE schema_meta SET schema_version = ?, min_reader = ?")
++      .run(version, version);
++  }
++  const originalBytes = fs.readFileSync(newer);
++
++  const result = await runCopiedDoctorWithUnresolvedConfig(newer);
++
++  expect(result.stateMigrationUnsettled).toBe(true);
++  expectBytesEqual(fs.readFileSync(newer), originalBytes, "unsupported newer database");
++  expect(current.read()).toMatchObject({ pendingFinalDelivery: { kind: "transport-only" } });
++});
++
+ it("closes a captured journal inspection reader before removing its private snapshot", async () => {
+   const legacy = seedEntry("captured-inspection", { pendingFinalDelivery: true });
+   // A rollback journal still requires private recovery, even under stopped-writer custody.
