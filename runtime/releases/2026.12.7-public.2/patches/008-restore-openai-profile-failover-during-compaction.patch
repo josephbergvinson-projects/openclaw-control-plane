@@ -1,0 +1,768 @@
+diff --git a/src/agents/embedded-agent-runner/compact.auth-fallback.test.ts b/src/agents/embedded-agent-runner/compact.auth-fallback.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb3220a760cb9a439d308c2be045d50d0f10cb7b
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/compact.auth-fallback.test.ts
+@@ -0,0 +1,219 @@
++import { join } from "node:path";
++import { expectDefined } from "@openclaw/normalization-core";
++import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { SummaryProviderError } from "../../../packages/agent-core/src/harness/types.js";
++import { useSessionStoreTempDirs } from "../../test-utils/session-state-cleanup.js";
++import { createOAuthRefreshCredential } from "../auth-profiles/credential-fixtures.test-support.js";
++import type { AuthProfileStore } from "../auth-profiles/types.js";
++import { makeAssistantMessageFixture } from "../test-helpers/assistant-message-fixtures.js";
++import {
++  acquireAgentRunPreparedModelRuntimeMock,
++  ensureAuthProfileStoreMock,
++  getApiKeyForModelMock,
++  loadCompactHooksHarness,
++  resetCompactHooksHarnessMocks,
++  resolveModelAsyncMock,
++  resolveModelMock,
++  sessionCompactImpl,
++  sessionMessages,
++} from "./compact.hooks.harness.js";
++import { createCompactHooksResolvedModel } from "./compact.hooks.metadata.test-support.js";
++
++const { compactEmbeddedAgentSessionDirect } = await loadCompactHooksHarness();
++const [authProfiles, { upsertSessionEntryCore }, { AsyncWorkScope }] = await Promise.all([
++  import("../auth-profiles.js"),
++  import("../../config/sessions/session-accessor.js"),
++  import("../../shared/async-work-scope.js"),
++]);
++const tempDirs = useSessionStoreTempDirs(afterAll, "openclaw-compaction-auth-fallback-");
++
++const cooldownMs = 3_600_000;
++
++function usageLimitReached() {
++  return new SummaryProviderError(
++    "Summarization failed",
++    makeAssistantMessageFixture({
++      model: "gpt-test",
++      api: "openai-chatgpt-responses",
++      errorMessage: "429 The usage limit has been reached",
++      errorType: "usage_limit_reached",
++      retryAfterMs: cooldownMs,
++    }),
++  );
++}
++
++describe("direct compaction prepared credential fallback", () => {
++  let workspaceDir: string;
++  let store: AuthProfileStore;
++
++  beforeEach(() => {
++    workspaceDir = tempDirs.make();
++    resetCompactHooksHarnessMocks(workspaceDir);
++    resolveModelMock.mockImplementation((provider, model) => {
++      const resolved = createCompactHooksResolvedModel(provider, model);
++      return {
++        ...resolved,
++        model: {
++          ...resolved.model,
++          api: "openai-chatgpt-responses",
++          baseUrl: "https://chatgpt.com/backend-api/codex",
++        },
++      };
++    });
++    store = {
++      version: 1,
++      profiles: {
++        "openai:first": createOAuthRefreshCredential({ access: "test-first" }),
++        "openai:second": createOAuthRefreshCredential({ access: "test-second" }),
++        "openai:outside": createOAuthRefreshCredential({ access: "test-outside" }),
++      },
++      order: { openai: ["openai:first", "openai:second"] },
++    };
++    ensureAuthProfileStoreMock.mockReturnValue(store);
++    getApiKeyForModelMock.mockImplementation(async (params) => ({
++      apiKey: `key-${params?.profileId}`,
++      mode: "oauth",
++      source: `profile:${params?.profileId}`,
++      ...(params?.profileId ? { profileId: params.profileId } : {}),
++    }));
++    // Observe the native usage owner without writing a host auth profile store.
++    vi.spyOn(authProfiles, "markAuthProfileFailure").mockResolvedValue();
++    vi.spyOn(authProfiles, "markAuthProfileSuccess").mockResolvedValue();
++  });
++  afterEach(() => vi.restoreAllMocks());
++
++  async function compact(source: "auto" | "user" = "auto") {
++    const sessionTarget = {
++      agentId: "main",
++      sessionId: "compaction-auth-fallback",
++      sessionKey: "agent:main:compaction-auth-fallback",
++      storePath: join(workspaceDir, "sessions.sqlite"),
++    };
++    await upsertSessionEntryCore(sessionTarget, {
++      sessionId: sessionTarget.sessionId,
++      updatedAt: 1,
++    });
++    const config = {
++      agents: { defaults: { model: { primary: "openai/gpt-test", fallbacks: [] } } },
++    };
++    const originalConfig = structuredClone(config);
++    const scope = new AsyncWorkScope();
++    try {
++      return await scope.run(() =>
++        compactEmbeddedAgentSessionDirect({
++          ...sessionTarget,
++          sessionTarget,
++          sessionFile: sessionTarget.sessionKey,
++          workspaceDir,
++          provider: "openai",
++          model: "gpt-test",
++          authProfileId: "openai:first",
++          authProfileIdSource: source,
++          modelFallbacksOverride: [],
++          trigger: "budget",
++          forcePreflight: true,
++          preflightRequired: true,
++          config,
++        }),
++      );
++    } finally {
++      await AsyncWorkScope.runWhenAllIdle(
++        () => [scope],
++        () => scope.drain(),
++      );
++      expect(config).toEqual(originalConfig);
++      // Credential attempts must retain one admitted immutable runtime generation.
++      expect(acquireAgentRunPreparedModelRuntimeMock).toHaveBeenCalledOnce();
++      const lease = await expectDefined(
++        acquireAgentRunPreparedModelRuntimeMock.mock.results[0]?.value,
++        "prepared compaction runtime lease",
++      );
++      expect(lease[Symbol.asyncDispose]).toHaveBeenCalledOnce();
++      for (const [provider, model] of resolveModelAsyncMock.mock.calls) {
++        expect([provider, model]).toEqual(["openai", "gpt-test"]);
++      }
++    }
++  }
++
++  it("advances to the next authorized credential after quota with no model fallback", async () => {
++    sessionCompactImpl.mockRejectedValueOnce(usageLimitReached());
++
++    const result = await compact();
++    expect(result, result.reason).toMatchObject({ ok: true, compacted: true });
++
++    expect(sessionCompactImpl).toHaveBeenCalledTimes(2);
++    expect(getApiKeyForModelMock.mock.calls.map(([params]) => params?.profileId)).toEqual([
++      "openai:first",
++      "openai:second",
++    ]);
++    expect(authProfiles.markAuthProfileFailure).toHaveBeenCalledWith(
++      expect.objectContaining({
++        profileId: "openai:first",
++        reason: "rate_limit",
++        retryAfterMs: cooldownMs,
++      }),
++    );
++    expect(authProfiles.markAuthProfileFailure).toHaveBeenCalledOnce();
++    expect(authProfiles.markAuthProfileSuccess).toHaveBeenCalledWith(
++      expect.objectContaining({ provider: "openai", profileId: "openai:second" }),
++    );
++  });
++
++  it("preserves original history when all prepared authorized credentials fail", async () => {
++    const originalHistory = structuredClone(sessionMessages);
++    sessionCompactImpl.mockRejectedValue(usageLimitReached());
++
++    expect(await compact()).toMatchObject({
++      ok: false,
++      compacted: false,
++      failure: { reason: "rate_limit", summaryUsageLimit: { retryAfterMs: cooldownMs } },
++    });
++
++    expect(sessionCompactImpl).toHaveBeenCalledTimes(2);
++    expect(sessionMessages).toEqual(originalHistory);
++    expect(getApiKeyForModelMock.mock.calls.map(([params]) => params?.profileId)).toEqual([
++      "openai:first",
++      "openai:second",
++    ]);
++  });
++
++  it("keeps an explicitly pinned credential on execution quota failure", async () => {
++    sessionCompactImpl.mockRejectedValue(usageLimitReached());
++
++    expect(await compact("user")).toMatchObject({ ok: false, compacted: false });
++
++    expect(sessionCompactImpl).toHaveBeenCalledOnce();
++    expect(getApiKeyForModelMock.mock.calls.map(([params]) => params?.profileId)).toEqual([
++      "openai:first",
++    ]);
++  });
++
++  it("rechecks cooldown before starting a later prepared credential", async () => {
++    sessionCompactImpl.mockImplementation(async () => {
++      store.usageStats = { "openai:second": { cooldownUntil: Date.now() + 60_000 } };
++      throw usageLimitReached();
++    });
++
++    expect(await compact()).toMatchObject({ ok: false, compacted: false });
++
++    expect(sessionCompactImpl).toHaveBeenCalledOnce();
++    expect(getApiKeyForModelMock.mock.calls.map(([params]) => params?.profileId)).toEqual([
++      "openai:first",
++    ]);
++  });
++
++  it.each(["Compaction cancelled", "Summary quality guard rejected the result"])(
++    "does not rotate credentials or mark quota for non-auth failure: %s",
++    async (reason) => {
++      sessionCompactImpl.mockRejectedValue(new Error(reason));
++
++      expect(await compact()).toMatchObject({ ok: false, compacted: false });
++
++      expect(sessionCompactImpl).toHaveBeenCalledOnce();
++      expect(getApiKeyForModelMock.mock.calls.map(([params]) => params?.profileId)).toEqual([
++        "openai:first",
++      ]);
++      expect(authProfiles.markAuthProfileFailure).not.toHaveBeenCalled();
++    },
++  );
++});
+diff --git a/src/agents/embedded-agent-runner/direct-compaction-preparation.ts b/src/agents/embedded-agent-runner/direct-compaction-preparation.ts
+index 217260d68bd4ede0f3d8e697673f2fd9f0e2ece9..1c57c9c3f02a7ff19dd9a781771c665c20f1190b 100644
+--- a/src/agents/embedded-agent-runner/direct-compaction-preparation.ts
++++ b/src/agents/embedded-agent-runner/direct-compaction-preparation.ts
+@@ -433,6 +433,7 @@ export async function prepareDirectCompactionAttempt(
+         modelRegistry,
+         runtimeModel,
+         apiKeyInfo,
++        runtimeAuthProfileStore,
+         runtimeApiKey,
+         resolvedRuntimeAuthPlan,
+         hasRuntimeAuthExchange,
+diff --git a/src/agents/embedded-agent-runner/direct-compaction.ts b/src/agents/embedded-agent-runner/direct-compaction.ts
+index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..0731c0cefff3045cd406877e4e4f9aa61d6a24e4 100644
+--- a/src/agents/embedded-agent-runner/direct-compaction.ts
++++ b/src/agents/embedded-agent-runner/direct-compaction.ts
+@@ -6,6 +6,11 @@ import {
+   getAsyncWorkSignal,
+ } from "../../shared/async-work-scope.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
++import {
++  isProfileInCooldown,
++  markAuthProfileFailure,
++  markAuthProfileSuccess,
++} from "../auth-profiles.js";
+ import { hasModelFallbackStop } from "../failover-error.js";
+ import { executePreparedCompactionSession } from "./compaction-session-execution.js";
+ import {
+@@ -16,6 +21,7 @@ import {
+   buildPreparedCompactionRuntime,
+   type PreparedCompactionCleanup,
+ } from "./prepared-compaction-runtime.js";
++import { readCompactionAccountingRecorder } from "./run/compaction-accounting-bridge.js";
+ import type { EmbeddedAgentCompactResult } from "./types.js";
+ 
+ export async function compactEmbeddedAgentSessionDirectOnce(
+@@ -32,29 +38,121 @@ export async function compactEmbeddedAgentSessionDirectOnce(
+   const context = work.run(() => AsyncLocalStorage.snapshot());
+   const cleanupWork = new AsyncWorkScope();
+   const cleanupContext = cleanupWork.run(() => AsyncLocalStorage.snapshot());
+-  let cleanup: PreparedCompactionCleanup | undefined;
+-  let releaseSandbox = () => {};
++  const resources: {
++    cleanup?: PreparedCompactionCleanup;
++    releaseSandbox: () => void;
++  }[] = [];
+   const runAttempt = async () => {
+-    const preparation = await prepareDirectCompactionAttempt({
+-      ...params,
+-      abortSignal: work.signal,
+-    });
+-    if (!preparation.ok) {
+-      return preparation.result;
+-    }
+-    releaseSandbox = preparation.value.releaseSandbox;
+-    try {
+-      const runtime = await buildPreparedCompactionRuntime(preparation.value, (preparedCleanup) => {
+-        cleanup = preparedCleanup;
++    let attemptParams = params;
++    let lastFailure: EmbeddedAgentCompactResult | undefined;
++    for (;;) {
++      work.signal.throwIfAborted();
++      const preparation = await prepareDirectCompactionAttempt({
++        ...attemptParams,
++        abortSignal: work.signal,
+       });
+-      return await executePreparedCompactionSession(runtime);
+-    } catch (err) {
+-      if (hasModelFallbackStop(err)) {
+-        throw err;
++      if (!preparation.ok) {
++        return lastFailure ?? preparation.result;
+       }
+-      return preparation.value.fail(formatErrorMessage(err), err);
+-    } finally {
+-      cleanup?.restoreSkillEnvironment();
++      const prepared = preparation.value;
++      const resource: (typeof resources)[number] = { releaseSandbox: prepared.releaseSandbox };
++      resources.push(resource);
++      let result: EmbeddedAgentCompactResult;
++      try {
++        const runtime = await buildPreparedCompactionRuntime(prepared, (preparedCleanup) => {
++          resource.cleanup = preparedCleanup;
++        });
++        result = await executePreparedCompactionSession(runtime);
++      } catch (err) {
++        if (hasModelFallbackStop(err)) {
++          throw err;
++        }
++        result = prepared.fail(formatErrorMessage(err), err);
++      } finally {
++        resource.cleanup?.restoreSkillEnvironment();
++      }
++      work.signal.throwIfAborted();
++
++      const { profileId } = prepared.apiKeyInfo;
++      const store = prepared.runtimeAuthProfileStore;
++      if (result.ok) {
++        if (result.compacted && profileId) {
++          await markAuthProfileSuccess({
++            store,
++            provider: prepared.provider,
++            profileId,
++            agentDir: prepared.agentDir,
++          });
++        }
++        return result;
++      }
++      const failure = result.failure;
++      const reason = failure?.reason;
++      if (
++        result.compacted ||
++        !profileId ||
++        (reason !== "auth" &&
++          reason !== "auth_permanent" &&
++          reason !== "billing" &&
++          reason !== "rate_limit")
++      ) {
++        return result;
++      }
++      await markAuthProfileFailure({
++        store,
++        profileId,
++        reason,
++        cfg: params.config,
++        agentDir: prepared.agentDir,
++        runId: prepared.runId,
++        modelId: prepared.modelId,
++        message: failure?.rawError,
++        retryAfterMs: failure?.summaryUsageLimit?.retryAfterMs,
++      });
++      work.signal.throwIfAborted();
++
++      const plan = prepared.resolvedRuntimeAuthPlan;
++      if (plan.forwardedAuthProfileSource === "auto") {
++        readCompactionAccountingRecorder(
++          params.contextEngineRuntimeContext,
++        )?.recordUnavailableAuthProfile?.({
++          provider: prepared.provider,
++          model: prepared.modelId,
++          profileId,
++        });
++      }
++      const candidates = plan.forwardedAuthProfileCandidateIds ?? [];
++      const position = candidates.indexOf(profileId);
++      if (
++        params.authProfileIdSource === "user" ||
++        plan.forwardedAuthProfileSource !== "auto" ||
++        position < 0
++      ) {
++        return result;
++      }
++      // Retry only profiles prepared for this route. Health can change while a
++      // summary is running, so skip any peer now in cooldown.
++      const remaining = candidates
++        .slice(position + 1)
++        .filter((candidate) => !isProfileInCooldown(store, candidate, undefined, prepared.modelId));
++      const nextProfile = remaining[0];
++      if (!nextProfile) {
++        return result;
++      }
++      lastFailure = result;
++      attemptParams = {
++        ...params,
++        authProfileId: nextProfile,
++        authProfileIdSource: "auto",
++        runtimeAuthPlan: {
++          ...plan,
++          forwardedAuthProfileId: nextProfile,
++          forwardedAuthProfileCandidateIds: remaining,
++          selectedAuthMode: undefined,
++          selectedAuthFlow: undefined,
++          credentialSource: undefined,
++        },
++      };
+     }
+   };
+   void trackOwner(async () => {
+@@ -79,7 +177,18 @@ export async function compactEmbeddedAgentSessionDirectOnce(
+         );
+         await AsyncWorkScope.runWhenAllIdle(
+           () => [work],
+-          () => cleanupWork.track(() => cleanupContext(() => cleanup?.disposeToolRuntimes())),
++          () =>
++            cleanupWork.track(() =>
++              cleanupContext(async () => {
++                const disposals = await Promise.allSettled(
++                  resources.map(async ({ cleanup }) => cleanup?.disposeToolRuntimes()),
++                );
++                const failure = disposals.find((disposal) => disposal.status === "rejected");
++                if (failure) {
++                  throw failure.reason;
++                }
++              }),
++            ),
+         );
+       } finally {
+         try {
+@@ -93,8 +202,13 @@ export async function compactEmbeddedAgentSessionDirectOnce(
+               Promise.all([context(() => work.drain()), cleanupContext(() => cleanupWork.drain())]),
+           );
+         } finally {
+-          releaseSandbox();
+-          cancellationSignal?.removeEventListener("abort", closeWork);
++          try {
++            for (const resource of resources) {
++              resource.releaseSandbox();
++            }
++          } finally {
++            cancellationSignal?.removeEventListener("abort", closeWork);
++          }
+         }
+       }
+     }
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.test.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.test.ts
+index ed7d938678cef7dc84dd85de8546a0516934b73a..f187021295f847bb81a6fab91debabc69d088612 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.test.ts
+@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { projectProviderError } from "../../../../packages/ai/src/utils/provider-error.js";
+ import { createTempDirTracker } from "../../../../test/helpers/temp-dir.js";
+ import { makeTextToolResult } from "../../../../test/helpers/text-tool-result.js";
++import type { ContextEngine } from "../../../context-engine/types.js";
+ import {
+   clearAgentRunContext,
+   getAgentRunContext,
+@@ -25,6 +26,8 @@ import {
+   makeEmbeddedRunnerAttempt,
+ } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
+ import { normalizeUsage } from "../../usage.js";
++import { makeCompactionSuccess, makeOverflowError } from "../run.overflow-compaction.fixture.js";
++import { createRecoveryDefaults, createRecoveryOwner } from "../run.recovery.test-support.js";
+ import { createUsageAccumulator } from "../usage-accumulator.js";
+ import { recoverEmbeddedRunAttempt } from "./attempt-recovery.js";
+ import {
+@@ -37,8 +40,10 @@ import {
+   recoverAfterTransportDrop,
+   type TransportDropScenario,
+ } from "./attempt-recovery.test-support.js";
++import { readCompactionAccountingRecorder } from "./compaction-accounting-bridge.js";
+ import { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
+ import { buildEmbeddedRunPayloads } from "./payloads.js";
++import { PREEMPTIVE_OVERFLOW_ERROR_TEXT } from "./preemptive-compaction.js";
+ import { createEmbeddedRunSessionPromptState } from "./session-prompt-state.js";
+ import { MAX_PREPARED_RUNTIME_SUPERSEDED_RETRIES } from "./superseded-runtime-recovery.js";
+ import { resolveEmbeddedRunAttemptTerminalState } from "./terminal-outcome.js";
+@@ -1040,6 +1045,116 @@ describe("recoverEmbeddedRunAttempt", () => {
+     expectNoProfileFailure(exhausted);
+   });
+ 
++  it.each([
++    { label: "matching automatic account", shouldRotate: true },
++    { label: "explicit foreground pin", pinned: true, shouldRotate: false },
++    { label: "different compaction model", otherModel: true, shouldRotate: false },
++    { label: "different compaction provider", otherProvider: true, shouldRotate: false },
++    { label: "unrelated rejected account", otherProfile: true, shouldRotate: false },
++  ])("scopes the compacted-transcript retry to the $label", async (scenario) => {
++    const profileId = "openai:foreground";
++    const otherProfileId = "openai:compaction";
++    const provider = "openai";
++    const model = "synthetic-model";
++    const overflowError = makeOverflowError(PREEMPTIVE_OVERFLOW_ERROR_TEXT);
++    const assistant = buildEmbeddedRunnerAssistant({ provider, model });
++    const attempt = makeEmbeddedRunnerAttempt({
++      terminal: { kind: "failed", source: "precheck", error: overflowError },
++      preflightRecovery: { pressure: "overflow", route: "compact_only" },
++      replayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
++      currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
++    });
++    const input = terminalRecoveryInput("compaction-auth-retry", attempt, assistant);
++    const compact = vi.fn<ContextEngine["compact"]>(async ({ runtimeContext }) => {
++      const recorder = readCompactionAccountingRecorder(runtimeContext);
++      expect(recorder?.recordUnavailableAuthProfile).toBeDefined();
++      recorder?.recordUnavailableAuthProfile?.({
++        provider: scenario.otherProvider ? "other-provider" : provider,
++        model: scenario.otherModel ? "other-model" : model,
++        profileId: scenario.otherProfile ? otherProfileId : profileId,
++      });
++      recorder?.recordUnavailableAuthProfile?.({ provider, model, profileId: otherProfileId });
++      recorder?.recordCompaction?.({
++        compactionKind: "context-engine",
++        tokensBefore: 400,
++        tokensAfter: 200,
++      });
++      return makeCompactionSuccess({
++        summary: "compacted history",
++        tokensBefore: 400,
++        tokensAfter: 200,
++      });
++    });
++    const advanceAttemptAuthProfile = vi.fn(async (_excluded?: ReadonlySet<string>) => true);
++    const recoveryDefaults = createRecoveryDefaults(compact, () => ownerInput);
++    const ownerInput = {
++      ...recoveryDefaults,
++      modelSelection: { provider, model, authProfileId: profileId, authProfileIdSource: "auto" },
++    } as Parameters<typeof createRecoveryOwner>[0];
++    const markOwnedTranscriptRetry = vi.fn();
++
++    const recovery = await recoverEmbeddedRunAttempt({
++      ...input,
++      runInput: {
++        ...input.runInput,
++        runParams: {
++          ...recoveryDefaults.runParams,
++          ...input.runInput.runParams,
++          agentId: "main",
++          sessionPersistence: "detached",
++        },
++        laneController: { throwIfAborted: vi.fn() },
++      },
++      preparedRuntime: {
++        ...input.preparedRuntime,
++        genericCompactionRecoveryAllowed: true,
++        lockedProfileId: scenario.pinned ? profileId : undefined,
++        advanceAttemptAuthProfile,
++        snapshot: () => ({
++          ...input.preparedRuntime.snapshot(),
++          agentHarness: { id: "openclaw" },
++          contextTokenBudget: recoveryDefaults.contextTokenBudget,
++          lastProfileId: profileId,
++          activePreparedAuthPlan: { forwardedAuthProfileSource: "auto" },
++        }),
++      },
++      contextEngine: recoveryDefaults.contextEngine,
++      compactionRuntime: {
++        ...recoveryDefaults,
++        prepareRecoveryOwner: () => createRecoveryOwner(ownerInput),
++      },
++      buildRuntimeSettings: recoveryDefaults.buildRuntimeSettings,
++      resolveContextEnginePluginId: recoveryDefaults.resolveContextEnginePluginId,
++      sessionPromptState: {
++        ...input.sessionPromptState,
++        sessionId: ownerInput.getActiveSession().id,
++        markOwnedTranscriptRetry,
++        prepareCompactedTranscriptRetry: recoveryDefaults.prepareCompactedTranscriptRetry,
++      },
++      failoverRetryController: { maybeRetryTransient: vi.fn(async () => false) },
++      contextRecoveryState: recoveryDefaults.state,
++      lastRunPromptUsage: undefined,
++      runtimeAuthRetry: false,
++      codexAppServerRecoveryRetryAvailable: false,
++      codexAppServerRecoveryRetries: 0,
++      lastRetryFailoverReason: null,
++      traceAttempts: [],
++      sessionAgentId: "main",
++    } as never);
++
++    expect(recovery).toMatchObject({ action: "retry" });
++    expect(compact).toHaveBeenCalledOnce();
++    expect(markOwnedTranscriptRetry).toHaveBeenCalledOnce();
++    expect(recoveryDefaults.prepareCompactedTranscriptRetry).toHaveBeenCalledOnce();
++    if (scenario.shouldRotate) {
++      expect(advanceAttemptAuthProfile).toHaveBeenCalledExactlyOnceWith(
++        new Set([profileId, otherProfileId]),
++      );
++    } else {
++      expect(advanceAttemptAuthProfile).not.toHaveBeenCalled();
++    }
++  });
++
+   it("bypasses prompt failover for an operation-scoped compaction failure", async () => {
+     const promptFailover = vi.fn(async () => {
+       throw new Error("prompt failover must not run");
+diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.ts
+index 0b04724a9476e30ff1c3b8bd2765e2da4a0a13db..166d21fe48c89fdb79e89192ea19a0c0a7d003ba 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-recovery.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-recovery.ts
+@@ -31,6 +31,7 @@ import type { NormalizedEmbeddedRunAttempt } from "./attempt-normalization.js";
+ import { hasAsyncActivity, isCurrentAttemptReplaySafe } from "./attempt-terminal-evidence.js";
+ import { buildEmbeddedRunBlockedResult } from "./blocked-run-result.js";
+ import { resolveCodexAppServerRecoveryRetry } from "./codex-app-server-recovery.js";
++import type { CompactionUnavailableAuthProfile } from "./compaction-accounting-bridge.js";
+ import { resolveCompactionLiveModelSelection } from "./compaction-live-model-selection.js";
+ import type { createEmbeddedRunCompactionRuntime } from "./compaction-runtime.js";
+ import type { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
+@@ -415,6 +416,27 @@ export async function recoverEmbeddedRunAttempt(input: {
+     },
+     requested: currentAttemptReplaySafe ? requestedSelection : undefined,
+   });
++  const unavailableCompactionProfiles = new Set<string>();
++  const recordUnavailableAuthProfile = ({
++    provider,
++    model,
++    profileId,
++  }: CompactionUnavailableAuthProfile) => {
++    if (provider === preparedRuntime.provider && model === preparedRuntime.modelId) {
++      unavailableCompactionProfiles.add(profileId);
++    }
++  };
++  const advanceAfterCompaction = async () => {
++    if (
++      runtime.lastProfileId &&
++      unavailableCompactionProfiles.has(runtime.lastProfileId) &&
++      !preparedRuntime.lockedProfileId &&
++      runtime.activePreparedAuthPlan.forwardedAuthProfileSource === "auto"
++    ) {
++      runInput.laneController.throwIfAborted();
++      await preparedRuntime.advanceAttemptAuthProfile(unavailableCompactionProfiles);
++    }
++  };
+   const commonRecoveryInput = {
+     runInput,
+     runParams: params,
+@@ -442,6 +464,7 @@ export async function recoverEmbeddedRunAttempt(input: {
+     }),
+     prepareCompactedTranscriptRetry: sessionPromptState.prepareCompactedTranscriptRetry,
+     usageAccumulator: input.usageAccumulator,
++    recordUnavailableAuthProfile,
+   };
+   if (
+     (currentAttemptReplaySafe || canContinueSettledMidTurnOverflow) &&
+@@ -455,6 +478,7 @@ export async function recoverEmbeddedRunAttempt(input: {
+       lastRunPromptUsage: input.lastRunPromptUsage,
+     }))
+   ) {
++    await advanceAfterCompaction();
+     recordRecoveryDecision("accepted", "timeout_recovery");
+     return retry();
+   }
+@@ -679,6 +703,7 @@ export async function recoverEmbeddedRunAttempt(input: {
+       }),
+   });
+   if (overflowRecovery.action === "retry") {
++    await advanceAfterCompaction();
+     recordRecoveryDecision(
+       "accepted",
+       boundaryMaintenance ? "boundary_maintenance" : "overflow_recovery",
+diff --git a/src/agents/embedded-agent-runner/run/auth-controller.ts b/src/agents/embedded-agent-runner/run/auth-controller.ts
+index 47a6e11d2dbe872a13609e4a11a4cff7031957c1..8af91e19a4b32c4279bfb4aaf4448ea1646a3d2a 100644
+--- a/src/agents/embedded-agent-runner/run/auth-controller.ts
++++ b/src/agents/embedded-agent-runner/run/auth-controller.ts
+@@ -635,12 +635,14 @@ export function createEmbeddedRunAuthController(params: EmbeddedRunAuthControlle
+     state.models.effective = attachProviderRequestAuth(state.models.effective, requestAuth);
+   };
+ 
+-  const advanceAuthProfile = async (): Promise<boolean> => {
++  const advanceAuthProfile = async (excludedProfileIds?: ReadonlySet<string>): Promise<boolean> => {
+     const advanced = await advanceAuthProfileCandidate({
+       candidates: params.profileCandidates,
+       state,
+       isAvailable: (candidate) =>
+-        !candidate || !isProfileInCooldown(params.authStore, candidate, undefined, params.modelId),
++        !candidate ||
++        (!excludedProfileIds?.has(candidate) &&
++          !isProfileInCooldown(params.authStore, candidate, undefined, params.modelId)),
+       tryPrepare: async (candidate, index) => {
+         try {
+           await applyApiKeyInfo(candidate, index);
+diff --git a/src/agents/embedded-agent-runner/run/compaction-accounting-bridge.ts b/src/agents/embedded-agent-runner/run/compaction-accounting-bridge.ts
+index 728e9d1af93c9f0bd011d9e9578b43b4e9927551..43d5a7fd15c6c0c9557804e267fc45e24e1742e1 100644
+--- a/src/agents/embedded-agent-runner/run/compaction-accounting-bridge.ts
++++ b/src/agents/embedded-agent-runner/run/compaction-accounting-bridge.ts
+@@ -37,6 +37,12 @@ export type CompactionAccountingReceipt = {
+   details?: unknown;
+ };
+ 
++export type CompactionUnavailableAuthProfile = {
++  provider: string;
++  model: string;
++  profileId: string;
++};
++
+ /** The manual lifecycle owner retains this view until its compaction settles. */
+ export type PreparedCompactionSession = {
+   sessionTarget: SessionTranscriptRuntimeTarget;
+@@ -69,6 +75,7 @@ type CompactionAccountingRecorder = CompactionRequestConstraints & {
+   recordCompaction?: (receipt: CompactionAccountingReceipt) => void;
+   /** Provider facts for a failed compaction; the public engine result carries only its reason. */
+   recordFailure?: (failure: NonNullable<EmbeddedAgentCompactResult["failure"]>) => void;
++  recordUnavailableAuthProfile?: (profile: CompactionUnavailableAuthProfile) => void;
+ };
+ 
+ // Bind to the actual invocation context after watchdog projection. Public
+diff --git a/src/agents/embedded-agent-runner/run/compaction-runtime.ts b/src/agents/embedded-agent-runner/run/compaction-runtime.ts
+index 43f435a40d5e68fdc2460b85bb26c626baa397fc..a910c7eb0e8d276f44962b505842b600ea278cec 100644
+--- a/src/agents/embedded-agent-runner/run/compaction-runtime.ts
++++ b/src/agents/embedded-agent-runner/run/compaction-runtime.ts
+@@ -44,7 +44,10 @@ import { log } from "../logger.js";
+ import { declarePromptHistoryRewrite } from "../prompt-cache-observability.js";
+ import type { EmbeddedAgentCompactResult } from "../types.js";
+ import { mergeUsageIntoAccumulator, type UsageAccumulator } from "../usage-accumulator.js";
+-import { attachCompactionAccountingRecorder } from "./compaction-accounting-bridge.js";
++import {
++  attachCompactionAccountingRecorder,
++  type CompactionUnavailableAuthProfile,
++} from "./compaction-accounting-bridge.js";
+ import type { resolveCompactionLiveModelSelection } from "./compaction-live-model-selection.js";
+ import type { EmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
+ import { outsideExecutionCapacity } from "./execution-capacity.js";
+@@ -87,6 +90,7 @@ export type EmbeddedRunCompactionRecoveryInput = {
+   };
+   prepareCompactedTranscriptRetry: (assertActive: () => void) => Promise<void>;
+   usageAccumulator: UsageAccumulator;
++  recordUnavailableAuthProfile?: (profile: CompactionUnavailableAuthProfile) => void;
+ } & ReturnType<typeof createEmbeddedRunCompactionRuntime>;
+ 
+ type RecoveryCompactionRequest = {
+@@ -296,6 +300,7 @@ async function executeRecoveryCompaction(
+                 recordFailure: (recorded) => {
+                   failure = recorded;
+                 },
++                recordUnavailableAuthProfile: input.recordUnavailableAuthProfile,
+               });
+             }
+             return input.contextEngine.compact(backendParams);
+diff --git a/src/agents/embedded-agent-runner/run/runtime-preparation.ts b/src/agents/embedded-agent-runner/run/runtime-preparation.ts
+index 2f81463d7dbfcf24a7a3b70d6450513716b220cb..a0474258a7aa18ef0e5f94b13b20c87f2943cf15 100644
+--- a/src/agents/embedded-agent-runner/run/runtime-preparation.ts
++++ b/src/agents/embedded-agent-runner/run/runtime-preparation.ts
+@@ -369,7 +369,9 @@ export async function prepareEmbeddedRunTransport(input: {
+       log,
+       allowTransientCooldownProbe: params.allowTransientCooldownProbe === true,
+     });
+-    const advancePluginHarnessAuthAttempt = async (): Promise<boolean> => {
++    const advancePluginHarnessAuthAttempt = async (
++      excludedProfileIds?: ReadonlySet<string>,
++    ): Promise<boolean> => {
+       if (!pluginHarnessOwnsTransport) {
+         return false;
+       }
+@@ -383,7 +385,7 @@ export async function prepareEmbeddedRunTransport(input: {
+           continue;
+         }
+         const candidate = candidateAttempt.profileId;
+-        if (!admitAuthProfile(candidate)) {
++        if ((candidate && excludedProfileIds?.has(candidate)) || !admitAuthProfile(candidate)) {
+           continue;
+         }
+         if (
+diff --git a/src/agents/embedded-agent-runner/run/runtime.ts b/src/agents/embedded-agent-runner/run/runtime.ts
+index 56ce9657c9d94af0d3ad44260a051bb1d3f3dabf..afcf259b625341bcb14f0f2c7839b7df39a766b5 100644
+--- a/src/agents/embedded-agent-runner/run/runtime.ts
++++ b/src/agents/embedded-agent-runner/run/runtime.ts
+@@ -114,7 +114,8 @@ export async function prepareEmbeddedRunRuntime(
+       get profileFailureStore() {
+         return transport.profileFailureStore;
+       },
+-      advanceAttemptAuthProfile: () => transport.advanceAttemptAuthProfile(),
++      advanceAttemptAuthProfile: (excludedProfileIds?: ReadonlySet<string>) =>
++        transport.advanceAttemptAuthProfile(excludedProfileIds),
+       maybeRefreshRuntimeAuthForAuthError: (
+         ...args: Parameters<typeof initial.maybeRefreshRuntimeAuthForAuthError>
+       ) => transport.maybeRefreshRuntimeAuthForAuthError(...args),
