@@ -1,0 +1,4242 @@
+diff --git a/docs/.generated/config-baseline.counts.json b/docs/.generated/config-baseline.counts.json
+index 06d2608c020efdeaedc0d470f66e8464edf521c6..8e3f50a36f49351fd6d3756e9d9664bb0fc98500 100644
+--- a/docs/.generated/config-baseline.counts.json
++++ b/docs/.generated/config-baseline.counts.json
+@@ -1,5 +1,5 @@
+ {
+-  "core": 2688,
++  "core": 2689,
+   "channel": 4017,
+   "plugin": 5665
+ }
+diff --git a/docs/.generated/config-baseline.sha256 b/docs/.generated/config-baseline.sha256
+index 21d76b4fe579684dc2157266b42f09c4a1d96484..8c30ddb8f8ebd1b0b9698cae737c3d117b874cf9 100644
+--- a/docs/.generated/config-baseline.sha256
++++ b/docs/.generated/config-baseline.sha256
+@@ -1,4 +1,4 @@
+-ea3440bdbf045c3c121bdf361803fa2caab4843b6c385abaeeedae8a8f7d2fbd  config-baseline.json
+-b3d2946064dac2545cf5b6a5ac7dc48dad9d4966df267b86516940fac790ed21  config-baseline.core.json
++8b06f0ab142879676bc9613e96b68700e7dd0da7c90d49c0a4d895dd0036dfa3  config-baseline.json
++1d3caad51e04fa1c357baf8f12be8de6c3edae74442c57aa7c35e0a7a67708c3  config-baseline.core.json
+ 70ca8edcbe5df00966048728c0c9119165f75179ed660d3a12798552f449eaf5  config-baseline.channel.json
+ d5fab8378339cb59c7d712d35fb06015e02dc0e5edf09ee59efd567fd8bf8d53  config-baseline.plugin.json
+diff --git a/extensions/discord/src/monitor/native-command-context.ts b/extensions/discord/src/monitor/native-command-context.ts
+index a6701f2dff8804578affd416f0910538e7d8e8f7..c896d63855d658af5341adc623756eace14e09e2 100644
+--- a/extensions/discord/src/monitor/native-command-context.ts
++++ b/extensions/discord/src/monitor/native-command-context.ts
+@@ -115,6 +115,7 @@ export async function buildDiscordNativeInteractionContext(params: {
+       contextBinding: {
+         agentId,
+         sessionKey: targets.sessionKey,
++        commandTargetSessionKey: targets.commandTargetSessionKey,
+         nativeChannelId: channelId,
+         messageId: interactionId,
+         inboundEventKind: "user_request",
+diff --git a/scripts/lib/desktop-runtime-plugins.mjs b/scripts/lib/desktop-runtime-plugins.mjs
+index bb21d844c2126bf4490c12e7572463d09b72d949..e63d05ee9eb67181d5bba6825ffe9af5b2ec88c1 100644
+--- a/scripts/lib/desktop-runtime-plugins.mjs
++++ b/scripts/lib/desktop-runtime-plugins.mjs
+@@ -1,8 +1,15 @@
+ import { execFileSync } from "node:child_process";
++import { createHash } from "node:crypto";
+ import fs from "node:fs";
+ import path from "node:path";
+ import { fileURLToPath } from "node:url";
+ import { ensureOpenClawExtensionAlias } from "./bundled-plugin-sdk-alias.mjs";
++import {
++  parsePnpmLockfileSections,
++  pnpmLockfileDocuments,
++  readPnpmLockfilePackageMetadata,
++  resolveSnapshot,
++} from "./pnpm-lockfile-documents.mjs";
+ import { resolveReleaseTagPackageIdentity } from "./release-version.mjs";
+ import { collectRootPackageExcludedExtensionDirs } from "./root-package-bundled-plugin-excludes.mjs";
+ 
+@@ -173,6 +180,137 @@ export function planDesktopRuntimePlugins(root, { pluginIds: selectedIds } = {})
+   return { commit, releaseTag: null, pluginIds, allPluginBytes };
+ }
+ 
++const CODEX_PACKAGE = "@openai/codex";
++
++function inside(root, target) {
++  const relative = path.relative(root, target);
++  return (
++    relative.length > 0 &&
++    relative !== ".." &&
++    !relative.startsWith(`..${path.sep}`) &&
++    !path.isAbsolute(relative)
++  );
++}
++
++function installedDependency(root, from, name) {
++  const directory = dependencyRoot(from, name);
++  if (!directory || !inside(root, directory)) {
++    throw new Error(`Missing ${name} inside staged desktop package.`);
++  }
++  const manifest = readJson(path.join(directory, "package.json"));
++  return { directory, manifest };
++}
++
++function exactNativePlatform(manifest, cpu) {
++  return (
++    manifest.name === CODEX_PACKAGE &&
++    manifest.os?.length === 1 &&
++    manifest.os[0] === "darwin" &&
++    manifest.cpu?.length === 1 &&
++    manifest.cpu[0] === cpu
++  );
++}
++
++/** Preserve a source-selected native npm alias that the isolated npm install cannot see. */
++export async function stageDesktopCodexNative(source, installed, plan, arch) {
++  if (!plan.pluginIds.includes("codex")) {
++    return;
++  }
++  const cpu = arch === "x86_64" ? "x64" : arch;
++  if (cpu !== "arm64" && cpu !== "x64") {
++    throw new Error(`Unsupported desktop Codex architecture ${arch}.`);
++  }
++  const alias = `@openai/codex-darwin-${cpu}`;
++  const lock = parsePnpmLockfileSections(
++    pnpmLockfileDocuments(fs.readFileSync(path.join(source, "pnpm-lock.yaml"), "utf8"))
++      .dependencies,
++  );
++  const wrapper = lock.importerRoots
++    .get("extensions/codex")
++    ?.get("dependencies")
++    ?.find(({ dependencyName }) => dependencyName === CODEX_PACKAGE);
++  if (!wrapper) {
++    return;
++  }
++  const wrapperSnapshot = resolveSnapshot({ ...wrapper, snapshots: lock.snapshots });
++  const nativeReference =
++    wrapperSnapshot && lock.snapshots[wrapperSnapshot.snapshotKey].optionalDependencies?.[alias];
++  if (!wrapperSnapshot || !nativeReference) {
++    return;
++  }
++  const nativeSnapshot = resolveSnapshot({
++    dependencyName: alias,
++    reference: nativeReference,
++    snapshots: lock.snapshots,
++    includeLocal: true,
++  });
++  if (!nativeSnapshot.version.startsWith("file:")) {
++    return;
++  }
++
++  const root = fs.realpathSync(installed);
++  const plugin = path.join(root, "dist/extensions/codex");
++  const pluginManifest = readJson(path.join(plugin, "package.json"));
++  const launcher = installedDependency(root, plugin, CODEX_PACKAGE);
++  const stockVersion = `${wrapperSnapshot.version}-darwin-${cpu}`;
++  if (
++    launcher.manifest.name !== CODEX_PACKAGE ||
++    launcher.manifest.version !== wrapperSnapshot.version ||
++    pluginManifest.dependencies?.[CODEX_PACKAGE] !== wrapper.specifier ||
++    launcher.manifest.optionalDependencies?.[alias] !== `npm:${CODEX_PACKAGE}@${stockVersion}`
++  ) {
++    throw new Error("Installed desktop Codex wrapper differs from its source lock and plugin.");
++  }
++  const target = installedDependency(root, launcher.directory, alias);
++  if (!exactNativePlatform(target.manifest, cpu) || target.manifest.version !== stockVersion) {
++    throw new Error(`Installed desktop Codex alias does not match ${alias}@${stockVersion}.`);
++  }
++  const { version, resolution } = readPnpmLockfilePackageMetadata(
++    lock.packageBlocks.get(nativeSnapshot.snapshotKey),
++  );
++  if (
++    nativeSnapshot.packageName !== CODEX_PACKAGE ||
++    !version ||
++    resolution?.tarball !== nativeSnapshot.version ||
++    !/^sha512-[A-Za-z0-9+/]{86}==$/u.test(resolution.integrity ?? "")
++  ) {
++    throw new Error(`Missing exact source archive identity for ${alias}.`);
++  }
++  const sourceRoot = fs.realpathSync(source);
++  const archive = fs.realpathSync(path.resolve(sourceRoot, resolution.tarball.slice(5)));
++  if (!inside(sourceRoot, archive)) {
++    throw new Error(`Selected desktop Codex archive is outside source for ${alias}.`);
++  }
++  const hash = createHash("sha512");
++  for await (const bytes of fs.createReadStream(archive)) {
++    hash.update(bytes);
++  }
++  if (`sha512-${hash.digest("base64")}` !== resolution.integrity) {
++    throw new Error(`Selected desktop Codex archive failed lock integrity for ${alias}.`);
++  }
++
++  const temp = fs.mkdtempSync(path.join(path.dirname(target.directory), ".codex-native-"));
++  try {
++    execFileSync("tar", ["-xzf", archive, "-C", temp, "--strip-components=1"]);
++    const manifest = readJson(path.join(temp, "package.json"));
++    const triple = cpu === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
++    const binary = fs.lstatSync(path.join(temp, "vendor", triple, "bin/codex"));
++    if (
++      !exactNativePlatform(manifest, cpu) ||
++      manifest.version !== version ||
++      !binary.isFile() ||
++      !(binary.mode & 0o111)
++    ) {
++      throw new Error(`Selected desktop Codex archive does not match ${alias}@${version}.`);
++    }
++    fs.rmSync(target.directory, { recursive: true });
++    fs.renameSync(temp, target.directory);
++  } finally {
++    fs.rmSync(temp, { recursive: true, force: true });
++  }
++  return { alias, version };
++}
++
+ /** Stamp installed artifacts only, preserving release source and build-info bytes. */
+ export function stampDesktopRuntimePlugins(packageRoot, plan) {
+   if (plan.pluginIds.length === 0) {
+@@ -206,14 +344,19 @@ export function stampDesktopRuntimePlugins(packageRoot, plan) {
+ // Importers may pass a non-path argv[1] (for example `node --eval ... <url>`).
+ const entry = process.argv[1];
+ if (entry && fs.existsSync(entry) && fs.realpathSync(entry) === fileURLToPath(import.meta.url)) {
+-  const [operation, root, planFile] = process.argv.slice(2);
++  const [operation, root, planFile, source, arch] = process.argv.slice(2);
+   if (operation === "plan") {
+     console.log(JSON.stringify(planDesktopRuntimePlugins(root)));
++  } else if (operation === "stage-codex-native") {
++    const staged = await stageDesktopCodexNative(source, root, readJson(planFile), arch);
++    if (staged) {
++      console.error(`Staged source-selected ${staged.alias}@${staged.version}.`);
++    }
+   } else if (operation === "stamp") {
+     stampDesktopRuntimePlugins(root, readJson(planFile));
+   } else {
+     throw new Error(
+-      "Usage: desktop-runtime-plugins.mjs plan <source> | stamp <installed-package> <plan.json>",
++      "Usage: desktop-runtime-plugins.mjs plan <source> | stamp <installed-package> <plan.json> | stage-codex-native <installed-package> <plan.json> <source> <arch>",
+     );
+   }
+ }
+diff --git a/scripts/lib/pnpm-lockfile-documents.mjs b/scripts/lib/pnpm-lockfile-documents.mjs
+index 127876f3a424b1fa59b8e4c9a8375449265767d2..4ccc41fdabaf7701ae1706e5fb100907fe814918 100644
+--- a/scripts/lib/pnpm-lockfile-documents.mjs
++++ b/scripts/lib/pnpm-lockfile-documents.mjs
+@@ -297,6 +297,19 @@ export function parsePnpmLockfileSections(lockfileText) {
+   };
+ }
+ 
++export function readPnpmLockfilePackageMetadata(block) {
++  const fields = children(block, 4);
++  const resolution = fields.get("resolution");
++  return {
++    version: parseYamlScalar(fields.get("version")?.value ?? ""),
++    resolution: resolution?.value
++      ? parseInlineYamlMap(resolution.value)
++      : Object.fromEntries(
++          [...children(resolution, 6)].map(([key, entry]) => [key, parseYamlScalar(entry.value)]),
++        ),
++  };
++}
++
+ function* snapshotKeyCandidates(dependencyName, reference) {
+   yield `${dependencyName}@${reference}`;
+   yield reference;
+diff --git a/scripts/stage-mac-runtime.sh b/scripts/stage-mac-runtime.sh
+index b96a8a241db15ceb98007a876412575b023a5a8f..ac3c17c1e63180b71077525f40988035c9997db9 100755
+--- a/scripts/stage-mac-runtime.sh
++++ b/scripts/stage-mac-runtime.sh
+@@ -69,6 +69,8 @@ env -i HOME="$SCRATCH/home" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+   ' bash "$ROOT_DIR" "$SCRATCH" "$TARBALL" "$STAGE" "$@"
+ 
+ for arch in "$@"; do
++node "$ROOT_DIR/scripts/lib/desktop-runtime-plugins.mjs" stage-codex-native \
++  "$STAGE/installed-$arch/lib/node_modules/openclaw" "$SCRATCH/plugins.json" "$ROOT_DIR" "$arch"
+ node "$ROOT_DIR/scripts/lib/desktop-runtime-plugins.mjs" stamp \
+   "$STAGE/installed-$arch/lib/node_modules/openclaw" "$SCRATCH/plugins.json"
+ node - "$STAGE/installed-$arch/lib/node_modules/openclaw" "$arch" "$SCRATCH/plugins.json" <<'JS'
+diff --git a/src/agents/agent-tools.assembly.ts b/src/agents/agent-tools.assembly.ts
+index 568291469be2b43a0fb4323740ce6aa702a7d600..d35aba106951a5d887a16db8219018d382966773 100644
+--- a/src/agents/agent-tools.assembly.ts
++++ b/src/agents/agent-tools.assembly.ts
+@@ -13,12 +13,13 @@
+  * their application. Sync and async callers share the same assembly.
+  */
+ import { messageToolOwnsVisibleReply } from "../auto-reply/source-reply-delivery-mode.js";
++import { recordCallablePersonalReads } from "../channels/message-access/retained-personal-read.js";
+ import { createRuntimeConfigReader } from "../config/runtime-snapshot.js";
+ import { readScheduledToolTargets } from "../cron/execution-context-registry.js";
+ import { resolveEventSessionRoutingPolicy } from "../infra/event-session-routing.js";
+ import { mergeGatewayAgentCliPath } from "../infra/openclaw-cli-shim.js";
+ import { appendRuntimePluginToolGrant } from "../plugins/tool-grant-allowlist.js";
+-import { getPluginToolMeta } from "../plugins/tool-metadata.js";
++import { callablePersonalReads, getPluginToolMeta } from "../plugins/tool-metadata.js";
+ import { readSessionForkSource } from "../sessions/input-provenance.js";
+ import type { SkillSnapshot } from "../skills/types.js";
+ import { resolveGatewayMessageChannel } from "../utils/message-channel.js";
+@@ -657,6 +658,11 @@ export function* assembleOpenClawCodingTools(
+     hostSystemTurn: isHostSystemTurn(options ?? {}),
+   });
+   assertMemoryFlushPersistenceToolAvailable(authorizedTools, options?.memoryFlushTools);
++  recordCallablePersonalReads(
++    options?.operationalRunInstance,
++    callablePersonalReads(authorizedTools),
++    options?.taskAbortSignal,
++  );
+   authorizedTools.forEach(bindAssembledAgentToolActionDescriptor);
+ 
+   // Any turn can create children, including a turn that is itself a child.
+diff --git a/src/agents/agent-tools.options.ts b/src/agents/agent-tools.options.ts
+index 6088d82ddb3180e32e130694037f2919021a4ae8..8cf200c6ebef5a29e0bbf388c98e099973754c5d 100644
+--- a/src/agents/agent-tools.options.ts
++++ b/src/agents/agent-tools.options.ts
+@@ -68,6 +68,8 @@ export type OpenClawCodingToolsOptions = {
+   requireWorkspaceOnly?: true;
+   sessionPermissionPolicy?: PreparedSessionPermissionPolicy;
+   abortSignal?: AbortSignal;
++  /** Host-owned lifetime of personal reads transferred to accepted child or continuation work. */
++  taskAbortSignal?: AbortSignal;
+   /** Disable hook-owned diagnostics when an outer runtime owns tool diagnostics. */
+   emitBeforeToolCallDiagnostics?: boolean;
+   /** Attempt-local authority to start or redirect delegated work. */
+@@ -171,5 +173,5 @@ export type InternalCodingToolsOptions = OpenClawCodingToolsOptions & {
+ 
+ export type PluginCodingToolsOptions = Omit<
+   OpenClawCodingToolsOptions,
+-  "sessionReadScopeKey" | "onProgressCardPlanSaved" | "onWebSearchConfiguration"
++  "sessionReadScopeKey" | "onProgressCardPlanSaved" | "onWebSearchConfiguration" | "taskAbortSignal"
+ >;
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
+index ebd3877eb790edbc885968a9e34ae5e836a22d20..9e5903bd8495cdba61f7f2b033f82f47e555e483 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
+@@ -385,6 +385,7 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+   const constructTools = async (
+     sessionPermissionPolicy: PreparedSessionPermissionPolicy | undefined,
+     abortSignal: AbortSignal,
++    retainedReadSignal: AbortSignal,
+   ) => {
+     webSearchUnconfigured = false;
+     messageToolAvailable = true;
+@@ -463,6 +464,9 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+         githubPublicationConfigurationAware:
+           !isRawModelRun && attempt.operation !== "settled-tool-finalization" ? true : undefined,
+         abortSignal,
++        taskAbortSignal: attempt.abortSignal
++          ? AbortSignal.any([attempt.abortSignal, retainedReadSignal])
++          : retainedReadSignal,
+         deferToolAbortWrapping: true,
+         skillLibraryAuthoring: attempt.skillLibraryAuthoring,
+         modelCompat: extractModelCompat(attempt.model),
+@@ -538,6 +542,9 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+     return toolsRaw;
+   };
+   let toolAbortController = new AbortController();
++  // Accepted private reads outlive ordinary tool cleanup, but lose their
++  // source when the task is cancelled or this generation is superseded.
++  let retainedReadGeneration = new AbortController();
+   let toolAbortSignal = AbortSignal.any([
+     params.runAbortController.signal,
+     toolAbortController.signal,
+@@ -546,6 +553,9 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+     ...(attempt.permissionChange?.baseExecOverrides ?? attempt.execOverrides),
+   };
+   const releaseTools = async (reason: string) => {
++    if (reason !== "completion") {
++      retainedReadGeneration.abort("Personal read tool generation retired");
++    }
+     toolAbortController.abort();
+     // Retained cancellation signals must not keep this run's lazy stack frames alive.
+     materializeErrorStack(toolAbortController.signal.reason);
+@@ -558,7 +568,11 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+ 
+   // Until preparation returns, the attempt cannot own these registered resources.
+   try {
+-    const toolsRaw = await constructTools(params.setup.sessionPermissionPolicy, toolAbortSignal);
++    const toolsRaw = await constructTools(
++      params.setup.sessionPermissionPolicy,
++      toolAbortSignal,
++      retainedReadGeneration.signal,
++    );
+     return {
+       bindRunAbortDeadline: (source: () => number | undefined) => {
+         getRunAbortDeadlineAtMs = source;
+@@ -573,12 +587,14 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+       ) => {
+         // Revoke prepared calls before resolving approval waiters; their old
+         // signal must already be closed when an allowed decision wakes them.
++        retainedReadGeneration.abort("Personal read tool generation retired");
+         toolAbortController.abort(createCodeModePermissionChangeReason());
+         materializeErrorStack(toolAbortController.signal.reason);
+         revokeApprovals();
+         retireToolGeneration("cancel");
+         params.runAbortController.signal.throwIfAborted();
+         toolAbortController = new AbortController();
++        retainedReadGeneration = new AbortController();
+         toolAbortSignal = AbortSignal.any([
+           params.runAbortController.signal,
+           toolAbortController.signal,
+@@ -594,7 +610,11 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+           sandboxAvailable: params.setup.sandbox?.enabled === true,
+           execOverrides: attempt.execOverrides,
+         });
+-        const nextTools = await constructTools(permission, toolAbortSignal);
++        const nextTools = await constructTools(
++          permission,
++          toolAbortSignal,
++          retainedReadGeneration.signal,
++        );
+         toolsRaw.splice(0, toolsRaw.length, ...nextTools);
+       },
+       get webSearchUnconfigured() {
+diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.web-search.test.ts b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.web-search.test.ts
+index be1120efbb52c28dc13df58e1c70e9234c9804b1..6cea121fafc45810b1328fd47f1c90a9a9f1bab2 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.web-search.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.web-search.test.ts
+@@ -152,6 +152,32 @@ it.each(["completion", "permission change"] as const)(
+   },
+ );
+ 
++it.each(["completion", "permission change"] as const)(
++  "keeps verified requester custody separate from tool cleanup on %s",
++  async (reason) => {
++    const task = new AbortController();
++    await using fixture = await createFixture({ abortSignal: task.signal });
++    const signal = codingTools.mock.calls[0]?.[0]?.taskAbortSignal;
++    assert(signal);
++    const catalog = fixture.result.toolAbortSignal;
++    expect(signal).not.toBe(catalog);
++    if (reason === "completion") {
++      await fixture.result.releaseTools(reason);
++      expect(catalog.aborted).toBe(true);
++      expect(signal.aborted).toBe(false);
++      task.abort(new Error("operator Stop"));
++      expect(signal.aborted).toBe(true);
++    } else {
++      await fixture.result.refreshPermissionMode(null, () => {
++        expect(signal.aborted).toBe(true);
++      });
++      const replacement = codingTools.mock.calls.at(-1)?.[0]?.taskAbortSignal;
++      expect(replacement?.aborted).toBe(false);
++      expect(task.signal.aborted).toBe(false);
++    }
++  },
++);
++
+ it.each(
+   (["built-in", "catalog"] as const).flatMap((surface) =>
+     (["retired source", "capture invalidated"] as const).map((outcome) => ({ surface, outcome })),
+diff --git a/src/agents/harness/host-capability.node-authority.test.ts b/src/agents/harness/host-capability.node-authority.test.ts
+index a08b914c7767607a963394472ad0776ef79f8847..95f51f7c4d4e8852234cecc43d02fceec817aa13 100644
+--- a/src/agents/harness/host-capability.node-authority.test.ts
++++ b/src/agents/harness/host-capability.node-authority.test.ts
+@@ -64,6 +64,7 @@ it.each(["durable", "incognito"])(
+           "admission",
+           "restart",
+           "session",
++          "permission",
+           "placement",
+           "gateway",
+           "plugin",
+@@ -167,6 +168,12 @@ it.each(["durable", "incognito"])(
+                   case "session":
+                     await upsertSessionEntryCore(sessionTarget, { sessionId: "replacement" });
+                     break;
++                  case "permission":
++                    await upsertSessionEntryCore(sessionTarget, { permissionMode: "workspace" });
++                    expect(() =>
++                      placementGrantAuthority?.assertCurrent(placementGrantRequest),
++                    ).not.toThrow();
++                    break;
+                   case "placement":
+                     placementActive = false;
+                     break;
+diff --git a/src/agents/harness/host-capability.tool-policy-scope.test.ts b/src/agents/harness/host-capability.tool-policy-scope.test.ts
+index 8f12b2c1ab0fc2b81c0e3c62d4bcc5922d0e76bd..28e1a4c49e8d0d6fe9f9d492a6c3929c8112988e 100644
+--- a/src/agents/harness/host-capability.tool-policy-scope.test.ts
++++ b/src/agents/harness/host-capability.tool-policy-scope.test.ts
+@@ -1,7 +1,14 @@
+ import { afterEach, expect, it, vi } from "vitest";
++import {
++  bindWorkerPersonalRead,
++  capturePrivateWorkerReads,
++  getWorkerPersonalRead,
++} from "../../channels/message-access/retained-personal-read.js";
+ import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../config/config.js";
+ import { resetAgentRunRegistryForTest } from "../../infra/agent-run-registry.js";
++import { setPluginToolMeta } from "../../plugins/tool-metadata.js";
+ import * as pluginTools from "../openclaw-plugin-tools.js";
++import { createOperationalRunInstanceRef } from "../operational-run-instance.js";
+ import { createStubTool } from "../test-helpers/agent-tool-stubs.js";
+ import { getGatewayToolCallerIdentity } from "../tools/gateway-caller-context.js";
+ import { createAdmittedHostCapabilityTestFixture } from "./host-capability.test-support.js";
+@@ -69,3 +76,83 @@ it.for([
+ ] as const)("uses the host-prepared $hostScope policy scope", async ({ hostScope, scoped }) => {
+   expect(await observeScoped(hostScope)).toBe(scoped);
+ });
++
++it("keeps an admitted private worker through native tool teardown, but withdraws it on Stop", async () => {
++  setRuntimeConfigSnapshot({});
++  const task = new AbortController();
++  const catalog = new AbortController();
++  const destination = { channel: "discord", to: "user:123" };
++  const registration = {};
++  const scope = { profileId: "fixture" };
++  const tool = createStubTool("read_record");
++  setPluginToolMeta(
++    tool,
++    { pluginId: "reader", optional: false },
++    {
++      registration,
++      sources: [
++        {
++          scope,
++          route: { agentId: "main", sessionKey: KEY, delivery: destination },
++          isCurrent: () => true,
++        },
++      ],
++    },
++  );
++  vi.spyOn(pluginTools, "resolveOpenClawPluginToolsForOptionsAsync").mockResolvedValue([tool]);
++  const host = await createAdmittedHostCapabilityTestFixture({
++    runId: "native-private-parent",
++    agentId: "main",
++    sessionId: "native-parent-session",
++    sessionKey: KEY,
++    workspaceDir: "/workspace",
++    abortSignal: task.signal,
++  });
++  hosts.push(host);
++  const tools = await host.hostCapabilities.createToolSurfaceAsync!({
++    sessionKey: KEY,
++    runSessionKey: KEY,
++    abortSignal: catalog.signal,
++    runtimeToolAllowlist: [tool.name],
++    includeCoreTools: false,
++    toolConstructionPlan: {
++      includeBaseCodingTools: false,
++      includeShellTools: false,
++      includeChannelTools: false,
++      includeOpenClawTools: false,
++      includePluginTools: true,
++    },
++  });
++  expect(tools.some((candidate) => candidate.name === tool.name)).toBe(true);
++  const source = capturePrivateWorkerReads(
++    host.admittedRunContext.operationalRunInstance,
++    "main",
++    KEY,
++    destination,
++    destination,
++  );
++  if (!source) {
++    throw new Error("Expected the native assembler to publish the callable personal read.");
++  }
++  const runId = "worker";
++  const worker = createOperationalRunInstanceRef(runId);
++  const target = {
++    sessionKey: "agent:main:subagent:private",
++    sessionId: "worker-incarnation",
++    runId,
++    destination,
++  };
++  bindWorkerPersonalRead(worker, source, target, () => {});
++  const check = getWorkerPersonalRead(worker)?.({
++    registration,
++    scope,
++    agentId: "main",
++    ...target,
++  });
++  expect(check).toBeTypeOf("function");
++  catalog.abort();
++  host.closeHost();
++  expect(check).not.toThrow();
++  task.abort(new Error("operator Stop"));
++  expect(check).toThrow("Original personal requester changed");
++});
+diff --git a/src/agents/harness/host-capability.ts b/src/agents/harness/host-capability.ts
+index 84bca9530de0af3080dbfe55cef48d15a0bb0178..c86ce67cfe67c9c6ca466932bb04e12107b4de95 100644
+--- a/src/agents/harness/host-capability.ts
++++ b/src/agents/harness/host-capability.ts
+@@ -419,6 +419,7 @@ export function createAgentHarnessHostCapabilities(params: AgentHarnessHostCapab
+         ),
+         skillUsagePaths: options?.skillUsagePaths ?? skillUsagePaths,
+         operationalRunInstance,
++        taskAbortSignal: attemptSignal,
+         pluginExecutionAuthority: callerIdentity?.operatorAuthority,
+         pluginExecutionSkillsSnapshot: skillsSnapshot,
+         assertInvocationCurrent: assertCurrent,
+diff --git a/src/agents/harness/node-execution-authority.ts b/src/agents/harness/node-execution-authority.ts
+index dada8fe25552936f33aca8f0dd40b3bc4243942a..81da510fa2ff28d3e46eb64259109f631ebc4fbd 100644
+--- a/src/agents/harness/node-execution-authority.ts
++++ b/src/agents/harness/node-execution-authority.ts
+@@ -1,3 +1,4 @@
++import { isConfiguredCommandOwner } from "../../auto-reply/command-owner-facts.js";
+ import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
+ import { resolveSqliteSessionKey } from "../../config/sessions/session-accessor.sqlite-scope.js";
+ import {
+@@ -5,6 +6,7 @@ import {
+   readCapturedSessionActorEntry,
+ } from "../../config/sessions/session-actor-storage-binding.js";
+ import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
++import type { InternalSessionEntry } from "../../config/sessions/types.js";
+ import { SessionRowProjectionBinding } from "../../gateway/session-row-projection-binding.js";
+ import { capturePluginLifecycleAuthority } from "../../plugins/registry-lifecycle.js";
+ import { getActivePluginRegistry } from "../../plugins/runtime.js";
+@@ -12,7 +14,13 @@ import {
+   getGatewayContextResolver,
+   getPluginRuntimeGatewayRequestScope,
+ } from "../../plugins/runtime/gateway-request-scope.js";
++import { isInternalMessageChannel } from "../../utils/message-channel.js";
++import {
++  assertAdmittedRunOperatorAuthority,
++  readAdmittedRunOperatorAuthority,
++} from "../admitted-run-context.js";
+ import type { EmbeddedRunAttemptParams } from "../embedded-agent-runner/run/types.js";
++import { resolveOwnerPermissionMode } from "../owner-permission-default.js";
+ 
+ type HostAttempt = Partial<EmbeddedRunAttemptParams> &
+   Pick<EmbeddedRunAttemptParams, "admittedRunContext" | "runId">;
+@@ -84,6 +92,7 @@ export async function createSessionNodeAuthorities(
+   };
+   const projected = source ? undefined : readProjected();
+   let retained: ReturnType<typeof retainPreparedSessionEntryPredicate> | undefined;
++  let retainedFull: ReturnType<typeof retainPreparedSessionEntryPredicate> | undefined;
+   let sessionAllowed = false;
+   if (!source && !projected) {
+     try {
+@@ -103,16 +112,53 @@ export async function createSessionNodeAuthorities(
+             ...predicate,
+             matches: (before, after) => before?.sessionId === after?.sessionId,
+           });
++          if (admittedFull) {
++            retainedFull = retainPreparedSessionEntryPredicate({
++              ...predicate,
++              matches: (before, after) =>
++                before?.sessionId === after?.sessionId &&
++                before?.permissionMode === after?.permissionMode &&
++                before?.spawnedBy === after?.spawnedBy,
++            });
++          }
+         }
+       });
+     } catch (error) {
+       retained?.release();
++      retainedFull?.release();
+       throw error;
+     }
+   }
++  const isCurrentFull = (entry: InternalSessionEntry | undefined) => {
++    const operator = readAdmittedRunOperatorAuthority(attempt.admittedRunContext);
++    if (operator) {
++      assertAdmittedRunOperatorAuthority(operator);
++    }
++    if (entry?.permissionMode !== undefined) {
++      return entry.permissionMode === "full";
++    }
++    const cfg = context.getRuntimeConfig();
++    const currentOwner =
++      attempt.senderIsOwner === true &&
++      (operator?.grant.owner === true ||
++        isInternalMessageChannel(attempt.messageProvider) ||
++        isConfiguredCommandOwner(cfg, {
++          channel: attempt.messageProvider,
++          accountId: attempt.agentAccountId,
++          senderId: attempt.senderId ?? undefined,
++          senderE164: attempt.senderE164 ?? undefined,
++        }));
++    return (
++      resolveOwnerPermissionMode({
++        cfg,
++        senderIsOwner: currentOwner,
++        inputProvenance: attempt.inputProvenance,
++        spawnedBy: entry?.spawnedBy,
++      }) === "full"
++    );
++  };
+   const assertRequestCurrent = (request: SessionNodeRequest) => {
+     assertActive();
+-    // Full is the attempt's admitted mode; only the session occurrence is re-read here.
+     const entry = source
+       ? readCapturedSessionActorEntry(source, session.sessionKey)
+       : projected
+@@ -131,6 +177,10 @@ export async function createSessionNodeAuthorities(
+       (resolveContext && resolveContext() !== context) ||
+       request.pluginId !== pluginId ||
+       !currentSessionAllowed ||
++      (request.source === "session-full" &&
++        (source || projected
++          ? !isCurrentFull(entry)
++          : !retainedFull?.isCurrent() || !isCurrentFull(retainedFull.readRetainedEntry()))) ||
+       request.workspace.sessionKey !== attempt.sessionKey ||
+       request.workspace.sessionId !== attempt.sessionId
+     ) {
+@@ -154,6 +204,7 @@ export async function createSessionNodeAuthorities(
+   return {
+     release: () => {
+       retained?.release();
++      retainedFull?.release();
+     },
+     invokeWithSessionNodeAuthority,
+     nodePlacementGrantAuthority: {
+diff --git a/src/agents/openclaw-plugin-tools.ts b/src/agents/openclaw-plugin-tools.ts
+index 68bf5eab15c1a939137f28d572443d78a4771e59..94735dcf2a341d82fd9587e73ee8413f87ae0f33 100644
+--- a/src/agents/openclaw-plugin-tools.ts
++++ b/src/agents/openclaw-plugin-tools.ts
+@@ -4,6 +4,7 @@ import { getAgentToolAssistantTurnId } from "../../packages/agent-core/src/tool-
+ import { getRuntimeConfigSnapshot, selectLiveRuntimeConfig } from "../config/config.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import {
++  capturePersonalRequesterRead,
+   resolveMessageActionTurnAuthorization,
+   resolveMessageActionTurnCapability,
+   selectMessageActionRequesterIdentity,
+@@ -485,8 +486,36 @@ function* resolveOpenClawPluginToolSteps(
+     ? () => caller.approvalSignals?.forEach((signal) => signal.throwIfAborted())
+     : undefined;
+   const assertRequestCurrent = params.options?.assertInvocationCurrent;
++  const { agentId, sessionKey, sessionId, deliveryContext, requesterSenderId } =
++    pluginToolInputs.context;
++  const options = params.options;
++  const captureRequester =
++    agentId && sessionKey && deliveryContext && options?.messageActionTurnCapability
++      ? (scope: { profileId: string; discordGuildId?: string }) =>
++          capturePersonalRequesterRead(
++            {
++              token: options.messageActionTurnCapability,
++              agentId,
++              sessionKey: options.agentSessionKey ?? sessionKey,
++              sessionId,
++              runId: options.runId,
++            },
++            {
++              agentId,
++              sessionKey,
++              delivery: { ...deliveryContext },
++              senderId: requesterSenderId,
++              messageId:
++                options.currentMessageId === undefined
++                  ? undefined
++                  : String(options.currentMessageId),
++            },
++            scope,
++          )
++      : undefined;
+   const resolution = {
+     ...pluginToolInputs,
++    capturePersonalRequesterRead: captureRequester,
+     bindExecutionCapabilities: preparePluginToolExecutionCapabilities({
+       sandbox: params.options?.sandbox?.enabled ? params.options.sandbox : undefined,
+       skillsSnapshot: params.options?.pluginExecutionSkillsSnapshot,
+diff --git a/src/agents/openclaw-tools.plugin-context.ts b/src/agents/openclaw-tools.plugin-context.ts
+index 30f7177705d1f74a7c6d82bd17807005108ffd63..ab2d780a542963075935375010e8a52e23b5fd80 100644
+--- a/src/agents/openclaw-tools.plugin-context.ts
++++ b/src/agents/openclaw-tools.plugin-context.ts
+@@ -25,6 +25,7 @@ export type OpenClawPluginToolOptions = Pick<
+   | "agentTo"
+   | "currentMessagingTarget"
+   | "currentChannelId"
++  | "currentMessageId"
+   | "agentThreadId"
+   | "approvalReviewerDeviceIds"
+   | "nativeChannelId"
+diff --git a/src/agents/owner-permission-default.ts b/src/agents/owner-permission-default.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8fb734e6b662bd388f5d59994bc9238da246ff0
+--- /dev/null
++++ b/src/agents/owner-permission-default.ts
+@@ -0,0 +1,26 @@
++import type { SessionPermissionMode } from "../../packages/gateway-protocol/src/schema/sessions-row.js";
++import type { OpenClawConfig } from "../config/types.openclaw.js";
++import type { InputProvenance } from "../sessions/input-provenance.js";
++
++/** Resolve only from the admission owner's authenticated identity, never prompt or route text. */
++export function resolveOwnerPermissionMode(params: {
++  cfg: OpenClawConfig | undefined;
++  permissionMode?: SessionPermissionMode;
++  senderIsOwner: boolean;
++  internalTurn?: boolean;
++  inputProvenance?: InputProvenance;
++  spawnedBy?: string | null;
++}): SessionPermissionMode | undefined {
++  if (params.permissionMode !== undefined) {
++    return params.permissionMode;
++  }
++  if (
++    !params.senderIsOwner ||
++    params.internalTurn ||
++    params.spawnedBy ||
++    (params.inputProvenance !== undefined && params.inputProvenance.kind !== "external_user")
++  ) {
++    return undefined;
++  }
++  return params.cfg?.agents?.defaults?.ownerPermissionMode;
++}
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-receipt.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-receipt.ts
+index 9342295096d5b73ad3e948087a401863eec24869..b28a3f266120a69052a140a4068d822958b5e79a 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-receipt.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-receipt.ts
+@@ -1,10 +1,57 @@
++import { bindRetainedPersonalReads } from "../../../channels/message-access/retained-personal-read.js";
+ import type {
+   CapturedSessionEntryCurrentRead,
+   SessionEntryCurrentFacts,
+ } from "../../../config/sessions/session-entry-current.types.js";
+ import { isIncognitoSessionKey } from "../../../routing/session-key.js";
++import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
+ import { evaluateGatewayToolCallerReceiptAdmission } from "../../tools/gateway-caller-context.js";
+ import type { GatewayToolCallerReceiptAdmission } from "../../tools/gateway-caller-receipt.types.js";
++import { subagentRuns } from "../registry/subagent-registry-memory.js";
++import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
++
++/** A matching completion receipt can reissue only already admitted personal reads. */
++export function bindRequesterSettlePersonalRead(params: {
++  receipt: GatewayToolCallerReceiptAdmission;
++  records: readonly SubagentRunRecord[];
++  sessionKey: string;
++  sessionId: string;
++  runId: string;
++  destination?: DeliveryContext;
++  assertCurrent: () => void;
++}): void {
++  const destination = params.destination;
++  if (!destination?.channel || !destination.to || params.records.length === 0) {
++    return;
++  }
++  try {
++    const owners = params.records.map((row) =>
++      subagentRuns.capturePersonalReadParent(row, params.sessionKey, params.sessionId),
++    );
++    const issuer = owners[0]?.instance;
++    if (!issuer || owners.some((owner) => owner?.instance !== issuer)) {
++      return;
++    }
++    bindRetainedPersonalReads(
++      params.receipt,
++      issuer,
++      {
++        sessionId: params.sessionId,
++        sessionKey: params.sessionKey,
++        runId: params.runId,
++        destination,
++      },
++      () => {
++        params.assertCurrent();
++        for (const owner of owners) {
++          owner?.assertCurrent();
++        }
++      },
++    );
++  } catch {
++    // Ordinary completion can still use its separately admitted tools.
++  }
++}
+ 
+ /** Admission follows the requester in its current store. */
+ export function createRequesterSettleReceiptAdmission(params: {
+diff --git a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+index c80d8d812cac54f2606255e813b27095cded0e12..58381ab36fd66467bb9c37ae1376bed5f510a52e 100644
+--- a/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
++++ b/src/agents/subagents/announce/subagent-announce.requester-settle-wake.ts
+@@ -60,7 +60,10 @@ import {
+ } from "./subagent-announce-output.js";
+ import { createRequesterDescendantReader } from "./subagent-announce.requester-settle-descendants.js";
+ import { buildRequesterSettleWakeMessage } from "./subagent-announce.requester-settle-message.js";
+-import { createRequesterSettleReceiptAdmission } from "./subagent-announce.requester-settle-receipt.js";
++import {
++  bindRequesterSettlePersonalRead,
++  createRequesterSettleReceiptAdmission,
++} from "./subagent-announce.requester-settle-receipt.js";
+ import {
+   readSharedBatchState,
+   createRequesterSettleBatchCompletion,
+@@ -460,6 +463,21 @@ async function maybeWakeRequesterAfterAllChildrenSettledBound(
+       deliveryRoute: normalizeDeliveryContext(params.requesterOrigin),
+     });
+     const requesterSessionOrigin = continuationCaller.deliveryRoute;
++    if (!pauseNotice) {
++      bindRequesterSettlePersonalRead({
++        receipt: sourceReceiptAdmission,
++        records: completionRows,
++        sessionKey: requesterSessionKey,
++        sessionId: requesterEntry.sessionId,
++        runId: directIdempotencyKey,
++        destination: requesterSessionOrigin,
++        assertCurrent() {
++          if (!isSourceSessionEffectsAllowed()) {
++            throw new Error("Original requester settlement is no longer current.");
++          }
++        },
++      });
++    }
+     const directOrigin = resolveAnnounceOrigin(requesterEntry, requesterSessionOrigin);
+     // The request hash covers raw input, before transcript hooks. Keep those exact bytes
+     // in the wake owner; the accepted transcript may contain only the hook's projection.
+diff --git a/src/agents/subagents/registry/subagent-registry-memory.ts b/src/agents/subagents/registry/subagent-registry-memory.ts
+index 0d468adddfbeaf6da10912506a59275a6e9788a8..3fc20a2f89eadd9bb11fb39ef99910a83c1d6114 100644
+--- a/src/agents/subagents/registry/subagent-registry-memory.ts
++++ b/src/agents/subagents/registry/subagent-registry-memory.ts
+@@ -1,5 +1,6 @@
+ import { isDeepStrictEqual } from "node:util";
+ import { revokeGoalContinuationReturn } from "../../../auto-reply/reply/goal-continuation-return.js";
++import { hasCallablePersonalReads } from "../../../channels/message-access/retained-personal-read.js";
+ import { prepareGatewayContextBindingOwner } from "../../../plugins/runtime/gateway-context-binding-owner.js";
+ import {
+   bindGatewayContextResolver,
+@@ -305,6 +306,11 @@ class SubagentRunMap extends Map<string, SubagentRunRecord> {
+       authority: source,
+       entry,
+       requesterRunInstance,
++      personalReadParent:
++        requesterRunInstance?.runId === entry.requesterTurnRunId &&
++        hasCallablePersonalReads(requesterRunInstance)
++          ? requesterRunInstance
++          : undefined,
+       requesterCompletion,
+       producingRunModel,
+       stop: () => source.signal.removeEventListener("abort", revoked),
+@@ -332,6 +338,40 @@ class SubagentRunMap extends Map<string, SubagentRunRecord> {
+       : undefined;
+   }
+ 
++  /** Reclaim only the parent run that owns this exact authenticated completion. */
++  capturePersonalReadParent(observed: SubagentRunRecord, sessionKey: string, sessionId: string) {
++    const entry = getCurrentSubagentRunOwner(this, observed);
++    const custody = entry && this.completionAuthorities.get(getSubagentRunRuntimeKey(entry));
++    const instance = custody?.personalReadParent;
++    if (
++      !entry ||
++      !custody ||
++      !instance ||
++      (entry.requesterTurnRunId !== undefined && entry.requesterTurnRunId !== instance.runId) ||
++      entry.requesterSessionKey !== sessionKey ||
++      entry.completionRequesterSessionId !== sessionId
++    ) {
++      return undefined;
++    }
++    const assertCurrent = () => {
++      const current = getCurrentSubagentRunOwner(this, observed);
++      if (
++        !current ||
++        this.completionAuthorities.get(getSubagentRunRuntimeKey(current)) !== custody ||
++        custody.personalReadParent !== instance ||
++        (current.requesterTurnRunId !== undefined &&
++          current.requesterTurnRunId !== instance.runId) ||
++        current.requesterSessionKey !== sessionKey ||
++        current.completionRequesterSessionId !== sessionId
++      ) {
++        throw new Error("Original personal requester completion owner changed.");
++      }
++      custody.authority.assertCurrent();
++    };
++    assertCurrent();
++    return { instance, assertCurrent };
++  }
++
+   /** Completion follows task adoption without changing the original execution receipt. */
+   getRequesterCompletion(entry: SubagentRunRecord) {
+     return isSameSubagentRunOwner(this.get(entry.runId), entry)
+diff --git a/src/agents/subagents/registry/subagent-registry-memory.types.ts b/src/agents/subagents/registry/subagent-registry-memory.types.ts
+index 8cc6208259bf3036d0ff84f579ee307cb507c53c..b09c25340389abbc546bb71b8e3f7ebfddebf4fd 100644
+--- a/src/agents/subagents/registry/subagent-registry-memory.types.ts
++++ b/src/agents/subagents/registry/subagent-registry-memory.types.ts
+@@ -8,6 +8,8 @@ export type SubagentCompletionCustody = {
+   authority: NonNullable<Awaited<ReturnType<typeof captureOperatorToolGatewayContinuationContext>>>;
+   entry: SubagentRunRecord;
+   requesterRunInstance?: OperationalRunInstanceRef;
++  /** The exact original tool-bearing parent remains distinct from later steering. */
++  personalReadParent?: OperationalRunInstanceRef;
+   requesterCompletion?: Readonly<{ runId: string; ended?: true }>;
+   /** The spawning run's model; the completion turn uses it in place of the agent default. */
+   producingRunModel?: ModelRef;
+diff --git a/src/agents/subagents/spawn/subagent-spawn-gateway.ts b/src/agents/subagents/spawn/subagent-spawn-gateway.ts
+index 926dfe4447774205fcfc1c2defa7a9083467339a..b7a65d5b4b09c0cafdd17e6963f1cdd763e77365 100644
+--- a/src/agents/subagents/spawn/subagent-spawn-gateway.ts
++++ b/src/agents/subagents/spawn/subagent-spawn-gateway.ts
+@@ -75,6 +75,7 @@ export function captureSubagentSpawnGatewayContext() {
+     gatewayContextResolver,
+     operatorAuthority,
+     requester,
++    requestingRun: gatewayCaller?.operationalRunInstance,
+     // Personal-tool selection changes authority, not who caused this delegation.
+     creatorProfileId: requesterCreatorProfileId(gatewayCaller?.requesterOrigin),
+   };
+diff --git a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
+index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..f3335ff4bc53bb26c6278c306723ab377d55d98e 100644
+--- a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
++++ b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
+@@ -1,9 +1,14 @@
++import { capturePrivateWorkerReads } from "../../../channels/message-access/retained-personal-read.js";
+ import type { SessionEntry } from "../../../config/sessions/types.js";
+-import type { FreshChildSession } from "../../../gateway/in-process-session-run.js";
++import type {
++  FreshChildSession,
++  PreparedSessionRun,
++} from "../../../gateway/in-process-session-run.js";
+ import { stringifyRouteThreadId } from "../../../plugin-sdk/channel-route.js";
+ import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
+ import type { AdmittedRunOperatorAuthority } from "../../admitted-run-context.js";
+ import type { BootstrapContextMode } from "../../bootstrap-files.js";
++import type { OperationalRunInstanceRef } from "../../operational-run-instance.js";
+ import type { RequesterOrigin } from "../../requester-origin.js";
+ import { normalizeSpawnedRunMetadata } from "../../spawned-context.js";
+ import type { SubagentLaunchAuthorization } from "./subagent-launch-authorization.js";
+@@ -25,6 +30,13 @@ export function buildSubagentLaunchRequest(params: {
+     freshChild?: FreshChildSession;
+   };
+   childSessionOrigin?: DeliveryContext;
++  parent?: {
++    run?: OperationalRunInstanceRef;
++    agentId: string;
++    targetAgentId: string;
++    returnSessionKey: string;
++    completionTarget?: "parent";
++  };
+   childIdem: string;
+   outputSchema?: Record<string, unknown>;
+   childSystemPrompt: string;
+@@ -92,27 +104,45 @@ export function buildSubagentLaunchRequest(params: {
+     timeoutMs: resolveSubagentAgentGatewayTimeoutMs(params.runTimeoutSeconds),
+   };
+   const childEntry = params.childSession.entry;
++  const progressOrigin = {
++    channel: params.requesterOrigin?.channel,
++    accountId: params.requesterOrigin?.accountId,
++    to: params.currentMessagingTarget ?? params.requesterOrigin?.to,
++    threadId: params.requesterOrigin?.threadId,
++    channelId: params.currentChannelId,
++    messageId: params.currentMessageId,
++  };
++  const parent = params.parent;
++  const personalReadSource =
++    parent?.run &&
++    (collect || (params.completionMode === "announce" && parent.completionTarget === "parent")) &&
++    parent.agentId === parent.targetAgentId &&
++    params.spawnedByKey &&
++    params.spawnedByKey === parent.returnSessionKey
++      ? capturePrivateWorkerReads(
++          parent.run,
++          parent.agentId,
++          params.spawnedByKey,
++          params.requesterOrigin,
++          progressOrigin,
++        )
++      : undefined;
++  // Private admission facts stay attached to the live launch.
++  const preparedLaunch: PreparedSessionRun | undefined =
++    childEntry?.sessionId && childEntry.lifecycleRevision
++      ? {
++          sessionKey: params.childSessionKey,
++          sessionId: childEntry.sessionId,
++          lifecycleRevision: childEntry.lifecycleRevision,
++          runId: params.childIdem,
++          freshChild: params.childSession.freshChild,
++          personalReadSource,
++        }
++      : undefined;
+   return {
+     childLaunch,
+-    // Private admission facts stay attached to the live launch.
+-    preparedLaunch:
+-      childEntry?.sessionId && childEntry.lifecycleRevision
+-        ? {
+-            sessionKey: params.childSessionKey,
+-            sessionId: childEntry.sessionId,
+-            lifecycleRevision: childEntry.lifecycleRevision,
+-            runId: params.childIdem,
+-            freshChild: params.childSession.freshChild,
+-          }
+-        : undefined,
+-    progressOrigin: {
+-      channel: params.requesterOrigin?.channel,
+-      accountId: params.requesterOrigin?.accountId,
+-      to: params.currentMessagingTarget ?? params.requesterOrigin?.to,
+-      threadId: params.requesterOrigin?.threadId,
+-      channelId: params.currentChannelId,
+-      messageId: params.currentMessageId,
+-    },
++    preparedLaunch,
++    progressOrigin,
+     spawnedMetadata,
+   };
+ }
+diff --git a/src/agents/subagents/spawn/subagent-spawn.ts b/src/agents/subagents/spawn/subagent-spawn.ts
+index 1a9030ccef39829b2fb7172cf1d4a98973b95fa2..5fba1eaa20b59c81f10cd63d1e72dcb31fd9caad 100644
+--- a/src/agents/subagents/spawn/subagent-spawn.ts
++++ b/src/agents/subagents/spawn/subagent-spawn.ts
+@@ -85,7 +85,7 @@ export async function spawnSubagentDirect(
+   if (!requestResolution.ok) {
+     return requestResolution.result;
+   }
+-  const { gatewayContextResolver, operatorAuthority, requester, creatorProfileId } =
++  const { gatewayContextResolver, operatorAuthority, requester, requestingRun, creatorProfileId } =
+     requestResolution.resolved.gateway;
+   const withOperatorAuthority = bindSubagentSpawnOperatorAuthority(
+     requestResolution.resolved.gateway,
+@@ -368,6 +368,13 @@ export async function spawnSubagentDirect(
+       childSessionKey,
+       childSession: { entry: childEntry, freshChild: initialSession.freshChild },
+       childSessionOrigin,
++      parent: {
++        run: requestingRun,
++        agentId: requesterAgentId,
++        targetAgentId,
++        returnSessionKey: ownership.completionRequesterSessionKey,
++        completionTarget: params.completionTarget,
++      },
+       childIdem,
+       outputSchema: params.outputSchema,
+       childSystemPrompt,
+diff --git a/src/auto-reply/reply/agent-runner-cli-candidate.ts b/src/auto-reply/reply/agent-runner-cli-candidate.ts
+index 957539b58a914f33c54e2622c4fae01951e3125e..a9fbf93ae17c0af7f6542d8c15ff2bd14c461cd8 100644
+--- a/src/auto-reply/reply/agent-runner-cli-candidate.ts
++++ b/src/auto-reply/reply/agent-runner-cli-candidate.ts
+@@ -22,12 +22,17 @@ import {
+ } from "../../agents/media-generation-activity.js";
+ import { resolveCyberAccessProgramForProvider } from "../../agents/model-catalog-access-programs.js";
+ import { findModelByNativeAlias, findModelInCatalog } from "../../agents/model-catalog-lookup.js";
++import { resolveOwnerPermissionMode } from "../../agents/owner-permission-default.js";
+ import { assertParticipationRuntime } from "../../agents/participation-ceiling.js";
++import { createAgentRunSupersededAbortError } from "../../agents/run-termination.js";
+ import { createUnrecordedScheduledAccountRefusal } from "../../agents/scheduled-unrecorded-account.js";
+ import { normalizeChatType } from "../../channels/chat-type.js";
++import { getRuntimeConfigSnapshot } from "../../config/runtime-snapshot.js";
+ import { resolveCollapsedSessionAuthPinSource } from "../../config/sessions/auth-profile-override-provenance.js";
+ import { followsSessionInferenceAccount } from "../../cron/inference-binding.js";
+ import { shouldPreserveUserFacingSessionStateForInputProvenance } from "../../sessions/input-provenance.js";
++import { isInternalMessageChannel } from "../../utils/message-channel.js";
++import { isConfiguredCommandOwner } from "../command-owner-facts.js";
+ import { createAgentLifecycleTerminalBackstop } from "./agent-lifecycle-terminal.js";
+ import { resolveRunAuthProfile } from "./agent-runner-auth-profile.js";
+ import {
+@@ -65,7 +70,8 @@ export async function runCliFallbackCandidate(
+     onCompactionAccounting: (fact: CompactionAccountingFact) => void;
+   },
+ ): ReturnType<typeof runCliAgentWithLifecycle> {
+-  assertParticipationRuntime(readRunOperatorAuthority(params)?.participationCeiling, "cli");
++  const operatorAuthority = readRunOperatorAuthority(params);
++  assertParticipationRuntime(operatorAuthority?.participationCeiling, "cli");
+   const accessProgram = resolveCyberAccessProgramForProvider(
+     params.candidateRun.cyberAccessProgram,
+     params.provider,
+@@ -339,6 +345,48 @@ export async function runCliFallbackCandidate(
+         let droppedCliSessionReplacement = false;
+         await params.prepareAgentRunStart();
+         assertSettlementCurrent();
++        let permissionSessionEntry = sessionEntry;
++        if (sessionEntry && sessionEntry.permissionMode === undefined) {
++          const { run, currentInboundEventKind } = turn.followupRun;
++          const admittedOwnerDefault = resolveOwnerPermissionMode({
++            cfg: params.runtimeConfig,
++            senderIsOwner: run.senderIsOwner === true,
++            inputProvenance: run.inputProvenance,
++            spawnedBy: sessionEntry.spawnedBy,
++            internalTurn:
++              currentInboundEventKind === "room_event" ||
++              resolveReplyRunTrigger(turn) !== "user" ||
++              turn.sessionCtx.InternalTurnSource !== undefined ||
++              turn.sessionCtx.SenderIsBot === true,
++          });
++          if (admittedOwnerDefault !== undefined && admittedOwnerDefault === run.permissionMode) {
++            // Placement can wait. Start the CLI only while the accepted owner default is current.
++            operatorAuthority?.signal?.throwIfAborted();
++            const config = getRuntimeConfigSnapshot();
++            const channelOwner = operatorAuthority?.channelOwner;
++            let currentOwner = operatorAuthority?.grant.owner;
++            if (config && (channelOwner || currentOwner === undefined)) {
++              currentOwner =
++                (!channelOwner && isInternalMessageChannel(hookMessageProvider)) ||
++                isConfiguredCommandOwner(config, {
++                  channel: channelOwner?.channelId ?? hookMessageProvider,
++                  accountId: channelOwner?.accountId ?? run.agentAccountId,
++                  senderId: channelOwner?.senderId ?? run.senderId,
++                  senderE164: run.senderE164,
++                });
++            }
++            if (
++              resolveOwnerPermissionMode({
++                cfg: config ?? undefined,
++                senderIsOwner: currentOwner === true,
++              }) !== admittedOwnerDefault
++            ) {
++              throw createAgentRunSupersededAbortError();
++            }
++            // Only the invocation sees the inherited mode. Settlement keeps the stored row.
++            permissionSessionEntry = { ...sessionEntry, permissionMode: admittedOwnerDefault };
++          }
++        }
+         const candidateResult = await runCliAgentWithLifecycle({
+           runId: params.runId,
+           lifecycleGeneration: params.lifecycleGeneration,
+@@ -471,7 +519,7 @@ export async function runCliFallbackCandidate(
+               : {}),
+             sessionKey,
+             sessionTarget,
+-            sessionEntry,
++            sessionEntry: permissionSessionEntry,
+             chatType:
+               normalizeChatType(turn.followupRun.originatingChatType) ??
+               normalizeChatType(turn.sessionCtx.ChatType) ??
+diff --git a/src/auto-reply/reply/agent-runner-execution-cli-sessions.test.ts b/src/auto-reply/reply/agent-runner-execution-cli-sessions.test.ts
+index 987fba30ab7fd330560464ce4805ec77d071ecc9..fb4bd7f64d90438488110c189d24c9945ffee557 100644
+--- a/src/auto-reply/reply/agent-runner-execution-cli-sessions.test.ts
++++ b/src/auto-reply/reply/agent-runner-execution-cli-sessions.test.ts
+@@ -2,12 +2,14 @@ import "./agent-runner-execution.test-support.js"; // Register mocks before eage
+ import path from "node:path";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { createDeferred } from "../../../test/helpers/promise.js";
++import { createTestOperatorAuthority } from "../../agents/admitted-run-context.test-support.js";
+ import { prepareCliPromptImagePayload } from "../../agents/cli-runner/helpers.js";
+ import type { RunCliAgentParams } from "../../agents/cli-runner/types.js";
+ import { detectAndLoadPromptImages } from "../../agents/embedded-agent-runner/run/images.js";
+ import { FailoverError } from "../../agents/failover-error.js";
+ import { registerGeneratedMediaTaskActivity } from "../../agents/media-generation-activity.js";
+ import { resetGeneratedMediaTaskActivityForTests } from "../../agents/media-generation-activity.test-support.js";
++import { setRuntimeConfigSnapshot } from "../../config/runtime-snapshot.js";
+ import type { SessionEntry } from "../../config/sessions.js";
+ import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
+ import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../../plugins/runtime.js";
+@@ -41,6 +43,96 @@ function rejectUnexpectedCompactionSuccessor(): never {
+ }
+ 
+ describe("executeAgentTurn: CLI session routing", () => {
++  it.each([
++    { surface: "webchat", senderIsOwner: true, storedMode: undefined, invocationMode: "full" },
++    { surface: "discord", senderIsOwner: true, storedMode: undefined, invocationMode: "full" },
++    { surface: "webchat", senderIsOwner: true, storedMode: "guarded", invocationMode: "guarded" },
++    { surface: "webchat", senderIsOwner: false, storedMode: undefined, invocationMode: undefined },
++  ] as const)(
++    "passes permission $invocationMode to a $surface CLI turn with persisted mode $storedMode",
++    async ({ surface, senderIsOwner, storedMode, invocationMode }) => {
++      const followupRun = createCliRun("claude-cli", "claude-sonnet-4-6");
++      followupRun.run.config = {
++        agents: { defaults: { ownerPermissionMode: "full" } },
++        commands: { ownerAllowFrom: ["discord:111"] },
++      };
++      followupRun.run.senderIsOwner = senderIsOwner;
++      followupRun.run.senderId = "111";
++      followupRun.run.inputProvenance = { kind: "external_user" };
++      followupRun.run.permissionMode = invocationMode;
++      followupRun.originatingChannel = surface;
++      if (surface === "webchat") {
++        followupRun.operatorAuthority = createTestOperatorAuthority({
++          profileId: "dashboard-requester",
++          scopes: senderIsOwner ? ["operator.admin"] : ["operator.write"],
++        });
++      }
++      state.runCliAgentMock.mockResolvedValueOnce({ payloads: [{ text: "done" }], meta: {} });
++      const sessionEntry: SessionEntry = Object.freeze({
++        sessionId: followupRun.run.sessionId,
++        updatedAt: 1,
++        ...(storedMode ? { permissionMode: storedMode } : {}),
++      });
++      const executeAgentTurn = await getExecuteAgentTurnForTest();
++
++      const result = await executeAgentTurn({
++        ...createMinimalRunAgentTurnParams({ followupRun }),
++        getActiveSessionEntry: () => sessionEntry,
++      });
++
++      expect(result.kind).toBe("success");
++      expect(state.runCliAgentMock).toHaveBeenCalledOnce();
++      expect(state.runCliAgentMock.mock.calls[0]?.[0]?.sessionEntry?.permissionMode).toBe(
++        invocationMode,
++      );
++      expect(sessionEntry.permissionMode).toBe(storedMode);
++    },
++  );
++
++  it.each(["owner default", "configured owner"] as const)(
++    "supersedes a CLI turn when its %s is withdrawn while placement waits",
++    async (withdrawn) => {
++      const followupRun = createCliRun("claude-cli", "claude-sonnet-4-6");
++      followupRun.run.config = {
++        agents: { defaults: { ownerPermissionMode: "full" } },
++        commands: { ownerAllowFrom: ["discord:111"] },
++      };
++      followupRun.run.senderIsOwner = true;
++      followupRun.run.senderId = "111";
++      followupRun.run.inputProvenance = { kind: "external_user" };
++      followupRun.run.permissionMode = "full";
++      followupRun.originatingChannel = "discord";
++      state.runCliAgentMock.mockResolvedValueOnce({ payloads: [{ text: "done" }], meta: {} });
++      const sessionEntry: SessionEntry = { sessionId: followupRun.run.sessionId, updatedAt: 1 };
++      const restoreAdmission = installSessionPlacementAdmissionProvider({
++        assertCompactionSuccessorAllowed: rejectUnexpectedCompactionSuccessor,
++        executeLocalTurn: async (_claim, runLocal) => {
++          setRuntimeConfigSnapshot(
++            withdrawn === "owner default"
++              ? { commands: followupRun.run.config.commands }
++              : {
++                  agents: followupRun.run.config.agents,
++                  commands: { ownerAllowFrom: ["discord:222"] },
++                },
++          );
++          return await runLocal();
++        },
++        executeTurn: async (_claim, _params, runLocal) => await runLocal(),
++      });
++      try {
++        const executeAgentTurn = await getExecuteAgentTurnForTest();
++        const result = await executeAgentTurn({
++          ...createMinimalRunAgentTurnParams({ followupRun }),
++          getActiveSessionEntry: () => sessionEntry,
++        });
++        expect(result.kind).not.toBe("success");
++        expect(state.runCliAgentMock).not.toHaveBeenCalled();
++      } finally {
++        restoreAdmission();
++      }
++    },
++  );
++
+   it.each([{ provider: "webchat", messageId: "rpc-run-id", currentMessageId: undefined }])(
+     "carries prepared route facts without leaking $provider identity into replies",
+     async ({ provider, messageId, currentMessageId }) => {
+diff --git a/src/auto-reply/reply/agent-runner-node-authority.test.ts b/src/auto-reply/reply/agent-runner-node-authority.test.ts
+index d0d970af5ff62a9af039ff9fc2bbcec0904bde66..5ecf6d79ab7d41142d2e0c002f899c6bb25ccde8 100644
+--- a/src/auto-reply/reply/agent-runner-node-authority.test.ts
++++ b/src/auto-reply/reply/agent-runner-node-authority.test.ts
+@@ -44,6 +44,7 @@ describe("webchat admission to plugin node duplex authority", () => {
+     ...(
+       [
+         "full",
++        "owner-default",
+         "shared",
+         "workspace",
+         "raw",
+@@ -58,6 +59,9 @@ describe("webchat admission to plugin node duplex authority", () => {
+     ...(
+       [
+         "session",
++        "session-permission-downgrade",
++        "owner-default-downgrade",
++        "owner-link-revoked",
+         "admission",
+         "gateway",
+         "node",
+@@ -108,7 +112,13 @@ describe("webchat admission to plugin node duplex authority", () => {
+         sessionTarget,
+         unusedEnvironments,
+       } = fixture;
+-      await upsertSessionEntryCore(sessionTarget, { permissionMode: "full" });
++      const usesOwnerDefault =
++        mode === "owner-default" ||
++        mode === "owner-default-downgrade" ||
++        mode === "owner-link-revoked";
++      await upsertSessionEntryCore(sessionTarget, {
++        permissionMode: usesOwnerDefault ? undefined : "full",
++      });
+       await seedActivePlacement("remote-exec");
+       const workspace = {
+         workspaceDir: "/worker/workspace",
+@@ -123,9 +133,16 @@ describe("webchat admission to plugin node duplex authority", () => {
+       const node = createNodeSession();
+       node.declaredCommands = ["demo.read", "demo.other"];
+       node.commands = [...node.declaredCommands];
++      const ownerId = "100000000000000101";
++      let ownerPermissionMode: "full" | "workspace" = "full";
++      let ownerAllowFrom = [`discord:${ownerId}`];
+       const { context, invoke } = createContext({
+         nodeSession: node,
+-        getRuntimeConfig: () => ({ gateway: { nodes: { commands: { allow: node.commands } } } }),
++        getRuntimeConfig: () => ({
++          gateway: { nodes: { commands: { allow: node.commands } } },
++          agents: { defaults: { ownerPermissionMode } },
++          commands: { ownerAllowFrom },
++        }),
+       });
+       let currentContext: GatewayRequestContext | undefined = context;
+       context.resolveGatewayContext = () => currentContext;
+@@ -267,6 +284,9 @@ describe("webchat admission to plugin node duplex authority", () => {
+                   sessionKey: params.sessionKey,
+                   sessionTarget,
+                   permissionMode: params.permissionMode,
++                  ...(usesOwnerDefault
++                    ? { senderIsOwner: true, messageProvider: "discord", senderId: ownerId }
++                    : {}),
+                   abortSignal: params.abortSignal,
+                   config: params.config,
+                   workspaceDir: params.workspaceDir,
+@@ -292,6 +312,15 @@ describe("webchat admission to plugin node duplex authority", () => {
+                       sessionId: "replacement-session",
+                     });
+                     break;
++                  case "session-permission-downgrade":
++                    await upsertSessionEntryCore(sessionTarget, { permissionMode: "workspace" });
++                    break;
++                  case "owner-default-downgrade":
++                    ownerPermissionMode = "workspace";
++                    break;
++                  case "owner-link-revoked":
++                    ownerAllowFrom = [];
++                    break;
+                   case "admission":
+                     admission.close();
+                     break;
+@@ -378,12 +407,31 @@ describe("webchat admission to plugin node duplex authority", () => {
+         },
+       );
+       const followupRun = createFollowupRun();
++      const ownerDefault = usesOwnerDefault
++        ? (
++            await import("../../gateway/server-methods/chat-send-session-settings.js")
++          ).captureAdmittedChatSendSessionSettings({
++            commit: true,
++            ownerDefault: {
++              cfg: { agents: { defaults: { ownerPermissionMode: "full" } } },
++              senderIsOwner: true,
++              inputProvenance: { kind: "external_user" },
++            },
++            entry: undefined,
++            expectedPermissionMode: null,
++            expectedToolOverrides: undefined,
++          })
++        : undefined;
+       Object.assign(followupRun.run, {
+         sessionId: SESSION_ID,
+         sessionKey: SESSION_KEY,
+         agentDir: root,
+         workspaceDir: root,
+-        permissionMode: mode === "workspace" ? "workspace" : "full",
++        permissionMode: usesOwnerDefault
++          ? ownerDefault?.permissionMode
++          : mode === "workspace"
++            ? "workspace"
++            : "full",
+       });
+ 
+       const reply = await runWithGatewayRequestEnvelope(
+@@ -410,7 +458,12 @@ describe("webchat admission to plugin node duplex authority", () => {
+         expect(reply).toMatchObject({ kind: "success" });
+       }
+       expect(state.runEmbeddedAgentMock).toHaveBeenCalledOnce();
+-      if (mode === "full" || mode === "shared" || mode === "gateway-republished") {
++      if (
++        mode === "full" ||
++        mode === "owner-default" ||
++        mode === "shared" ||
++        mode === "gateway-republished"
++      ) {
+         expect(launchErrors).toEqual([]);
+         expect(prompt).not.toHaveBeenCalled();
+         expect(invoke).toHaveBeenCalledOnce();
+diff --git a/src/auto-reply/reply/agent-runner-utils.ts b/src/auto-reply/reply/agent-runner-utils.ts
+index d6bcac58eeb0444f77a6e3f4dfa2860b2f64d53c..fa5055a57cc5636f6b8c4aa8b2e598a56cafb8d7 100644
+--- a/src/auto-reply/reply/agent-runner-utils.ts
++++ b/src/auto-reply/reply/agent-runner-utils.ts
+@@ -388,9 +388,15 @@ export function mintReplyMessageActionTurnCapability(
+       runId,
+       sessionKey,
+       sessionId: context.sessionId,
+-      assertDashboardReadCurrent: dashboard?.assertCurrent,
++      assertDashboardReadCurrent: dashboard?.personalReadOnly
++        ? undefined
++        : dashboard?.assertCurrent,
++      personalReadOnly: dashboard?.personalReadOnly,
++      canReadPersonalRequest: dashboard?.canReadPersonalRequest,
+       promptReactionSource:
+-        promptSource && recorder ? { source: promptSource, recorder } : undefined,
++        !dashboard?.personalReadOnly && promptSource && recorder
++          ? { source: promptSource, recorder }
++          : undefined,
+       expiresWithRun: true,
+     });
+   }
+@@ -398,7 +404,20 @@ export function mintReplyMessageActionTurnCapability(
+     return undefined;
+   }
+   const sender = buildTemplateSenderContext(turn.sessionCtx);
++  const participant = turn.followupRun.verifiedDiscordParticipant;
++  const canReadPersonalRequest =
++    turn.followupRun.personalBootstrapEligible &&
++    !turn.followupRun.run.spawnedBy &&
++    !turn.followupRun.run.suppressNextUserMessagePersistence &&
++    !turn.sessionCtx.ForwardedFrom &&
++    !turn.sessionCtx.ForwardedFromId &&
++    turn.sessionCtx.InboundEventKind !== "room_event" &&
++    context.currentChannelProvider === "discord" &&
++    (!context.currentSourceTurnId || context.currentSourceTurnId === turn.followupRun.sourceTurnId)
++      ? participant?.canRead.bind(participant)
++      : undefined;
+   return mintMessageActionTurnCapability({
++    canReadPersonalRequest,
+     agentId: context.agentId,
+     runId,
+     sessionKey,
+diff --git a/src/auto-reply/reply/get-reply-run-execute.ts b/src/auto-reply/reply/get-reply-run-execute.ts
+index ea508e65a9b6f9b58741d92d905e85f5ea5b44c2..99ffb63d338dc3edf345fd5b2f2b12e10ba8f5a4 100644
+--- a/src/auto-reply/reply/get-reply-run-execute.ts
++++ b/src/auto-reply/reply/get-reply-run-execute.ts
+@@ -14,6 +14,7 @@ import { resolveFastModeState } from "../../agents/fast-mode.js";
+ import { runAgentHarnessBeforeMessageWriteHook } from "../../agents/harness/hook-helpers.js";
+ import { bindReplyInputChannel } from "../../agents/harness/host-private-capabilities.js";
+ import { resolveOwnerPromptNumbers } from "../../agents/owner-display.js";
++import { resolveOwnerPermissionMode } from "../../agents/owner-permission-default.js";
+ import { captureRequesterOrigin } from "../../agents/requester-origin.js";
+ import { revokeRequesterCronAuthority } from "../../agents/subagents/requester-cron-authority.js";
+ import {
+@@ -412,6 +413,22 @@ export async function executePreparedReplyRun(
+   });
+   const channelOwnerAuthority = getCommandOwnerAuthority(ctx);
+   const { senderIsOwner } = command;
++  const permissionMode = opts?.admittedSessionSettings
++    ? admittedSessionSettings?.permissionMode
++    : resolveOwnerPermissionMode({
++        cfg,
++        permissionMode: admittedSessionSettings?.permissionMode,
++        senderIsOwner,
++        inputProvenance,
++        spawnedBy: preparedSessionState.sessionEntry?.spawnedBy,
++        internalTurn: Boolean(
++          isRoomEvent ||
++          ctx.InternalTurnSource !== undefined ||
++          opts?.internalEventExecution ||
++          opts?.operatorAuthority?.participationCeiling ||
++          ctx.SenderIsBot,
++        ),
++      });
+   const authorityRunId =
+     freshChannelCronAuthorityTurn && command.senderIsOwner
+       ? (opts?.runId ?? crypto.randomUUID())
+@@ -479,6 +496,7 @@ export async function executePreparedReplyRun(
+         resolveInboundReplyToolAuthorityOverlay({
+           ctx: sessionCtx,
+           sessionEntry: preparedSessionState.sessionEntry,
++          permissionMode,
+           senderIsOwner: command.senderIsOwner,
+           operatorAuthority: opts?.operatorAuthority,
+           toolsAllow: queuedToolsAllow,
+@@ -597,7 +615,7 @@ export async function executePreparedReplyRun(
+       cwd:
+         normalizeOptionalString(preparedSessionState.sessionEntry?.spawnedCwd) ??
+         resolveAgentRunCwd(cfg, agentId),
+-      permissionMode: admittedSessionSettings?.permissionMode,
++      permissionMode,
+       sessionRoot:
+         opts?.operatorAuthority?.participationCeiling?.source?.root ??
+         normalizeOptionalString(preparedSessionState.sessionEntry?.sessionRoot),
+diff --git a/src/auto-reply/reply/get-reply.dashboard.test.ts b/src/auto-reply/reply/get-reply.dashboard.test.ts
+index 536079d29f528b3e9d103bfad0bb1036bd0f9f8c..397d3e898f50c410f36cfc504d4639e6321df988 100644
+--- a/src/auto-reply/reply/get-reply.dashboard.test.ts
++++ b/src/auto-reply/reply/get-reply.dashboard.test.ts
+@@ -18,6 +18,9 @@ import { getAbortMemory, setAbortMemory } from "./abort-primitives.js";
+ import { withFullRuntimeReplyConfig } from "./get-reply-fast-path.js";
+ import { getReplyFromConfig } from "./get-reply.js";
+ import { finalizeInboundContext } from "./inbound-context.js";
++import { prepareSourceMessageRevision } from "./source-message-revision.js";
++
++vi.mock("./source-message-revision.js", { spy: true });
+ 
+ vi.mock("../../agents/embedded-agent.js", async (importOriginal) => ({
+   ...(await importOriginal<typeof import("../../agents/embedded-agent.js")>()),
+@@ -36,7 +39,7 @@ afterEach(async () => {
+   vi.clearAllMocks();
+ });
+ 
+-async function createCommandReplyFixture(label: string) {
++async function createCommandReplyFixture(label: string, ownerDefault = false) {
+   const fixture = await createOpenClawTestState({
+     label,
+     env: { OPENCLAW_TEST_FAST: "0" },
+@@ -49,16 +52,50 @@ async function createCommandReplyFixture(label: string) {
+         skipBootstrap: true,
+         model: { primary: "mock-openai/gpt-5.6-luna" },
+         models: { "mock-openai/gpt-5.6-luna": { agentRuntime: { id: "openclaw" } } },
++        ...(ownerDefault ? { ownerPermissionMode: "full" } : {}),
+       },
+     },
+     plugins: { enabled: false },
+-    commands: { text: true },
++    commands: {
++      text: true,
++      ...(ownerDefault ? { ownerAllowFrom: ["discord:100000000000000101"] } : {}),
++    },
+   });
+   await fixture.writeConfig(cfg);
+   setRuntimeConfigSnapshot(cfg);
+   return { fixture, cfg };
+ }
+ 
++it.each([
++  { sender: "100000000000000101", mode: "full" },
++  { sender: "100000000000000102", mode: undefined },
++] as const)(
++  "applies the configured fallback only to the admitted Discord owner $sender",
++  async ({ sender, mode }) => {
++    const { cfg } = await createCommandReplyFixture("owner-permission-discord", true);
++    const sessionKey = "agent:main:discord:channel:100000000000000200";
++    await getReplyFromConfig(
++      finalizeInboundContext({
++        Body: "Read the requested note",
++        RawBody: "Read the requested note",
++        Provider: "discord",
++        Surface: "discord",
++        ChatType: "group",
++        SessionKey: sessionKey,
++        SenderId: sender,
++        CommandAuthorized: true,
++      }),
++      undefined,
++      cfg,
++    );
++    expect(runEmbeddedAgent).toHaveBeenCalledOnce();
++    const [request] = vi.mocked(runEmbeddedAgent).mock.calls[0]!;
++    expect(request.permissionMode).toBe(mode);
++    const [, revision] = vi.mocked(prepareSourceMessageRevision).mock.calls[0]!;
++    expect(revision.resolveCaller().permissionMode).toBe(mode);
++  },
++);
++
+ it.each([
+   { source: "text", authorized: true },
+   { source: "native", authorized: true },
+diff --git a/src/auto-reply/reply/queue/delivery-context.ts b/src/auto-reply/reply/queue/delivery-context.ts
+index a2cbda5849347e3ed2b29ceb30fd4318b7d2319e..a997ad8b2094abd5d028902cfdcd67396c837fd5 100644
+--- a/src/auto-reply/reply/queue/delivery-context.ts
++++ b/src/auto-reply/reply/queue/delivery-context.ts
+@@ -374,6 +374,9 @@ export function collectRuntimeMetadata(items: FollowupRun[], abortSignal?: Abort
+   ];
+   return {
+     sourceTurnId: authoritySource?.sourceTurnId,
++    // A collected batch is a distinct source. A single queued turn can retain its own witness.
++    verifiedDiscordParticipant:
++      items.length === 1 ? authoritySource?.verifiedDiscordParticipant : undefined,
+     createChannelCronAuthority: authoritySource?.createChannelCronAuthority,
+     readAdmissionConfig: authoritySource?.readAdmissionConfig,
+     operatorAuthority: authoritySource?.operatorAuthority,
+diff --git a/src/auto-reply/reply/queue/followup-run-payload.types.ts b/src/auto-reply/reply/queue/followup-run-payload.types.ts
+index 10b2ad6611ab67d1ec0f7959d1f07f3b57020e38..c596dc956a020996768c364fc36879e7ea5773c7 100644
+--- a/src/auto-reply/reply/queue/followup-run-payload.types.ts
++++ b/src/auto-reply/reply/queue/followup-run-payload.types.ts
+@@ -11,6 +11,7 @@ import type {
+ } from "../../../agents/reply-completion.js";
+ import type { InboundEventKind } from "../../../channels/inbound-event/kind.js";
+ import type { ChannelAdmissionEvidence } from "../../../channels/message-access/admission-evidence.types.js";
++import type { VerifiedDiscordParticipant } from "../../../channels/message-access/verified-discord-participant.js";
+ import type { PrepareAssistantTranscriptMessage } from "../../../config/sessions/transcript-assistant-delivery.js";
+ import type { ReplyToMode } from "../../../config/types.base.js";
+ import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+@@ -58,6 +59,8 @@ export type FollowupRunPayload = ReplyCallbackCustodyBinding & {
+   readAdmissionConfig?: () => OpenClawConfig;
+   /** External-turn eligibility; queued execution refreshes the session-selected profile. */
+   personalBootstrapEligible?: boolean;
++  /** In-process source owner for the original verified Discord turn. */
++  verifiedDiscordParticipant?: VerifiedDiscordParticipant;
+   prompt: string;
+   /** Original admitted source; queued execution must not replace it with a backend run ID. */
+   sourceTurnId?: string;
+diff --git a/src/auto-reply/reply/reply-tool-authority-inbound.ts b/src/auto-reply/reply/reply-tool-authority-inbound.ts
+index f157c163dc9a4fcf5276fcb290307fac012beba7..9be1b70c33db01fd70ae173557f20be85a5a0ee4 100644
+--- a/src/auto-reply/reply/reply-tool-authority-inbound.ts
++++ b/src/auto-reply/reply/reply-tool-authority-inbound.ts
+@@ -347,6 +347,7 @@ function applyReplyToolAuthorityCaller(
+ export function resolveInboundReplyToolAuthorityOverlay(params: {
+   ctx: RuntimeMsgContext;
+   sessionEntry?: Pick<SessionEntry, "permissionMode" | "spawnedBy" | "toolOverrides">;
++  permissionMode?: SessionEntry["permissionMode"];
+   senderIsOwner: boolean;
+   operatorAuthority?: AdmittedRunOperatorAuthority;
+   toolsAllow?: string[];
+@@ -358,7 +359,7 @@ export function resolveInboundReplyToolAuthorityOverlay(params: {
+   const overlay: ReplyToolAuthorityOverlay = {
+     sessionKey: normalizeOptionalString(ctx.SessionKey),
+     operatorAuthority: params.operatorAuthority,
+-    permissionMode: params.sessionEntry?.permissionMode,
++    permissionMode: params.permissionMode ?? params.sessionEntry?.permissionMode,
+     toolOverrides: params.sessionEntry?.toolOverrides,
+     originatingChannel: ctx.OriginatingChannel,
+     messageProvider: resolveOriginMessageProvider({
+diff --git a/src/channels/message-access/discord-requester-read.test.ts b/src/channels/message-access/discord-requester-read.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e6cfcafd6ea058ba74aaeaba5a4d7c2ee207691
+--- /dev/null
++++ b/src/channels/message-access/discord-requester-read.test.ts
+@@ -0,0 +1,328 @@
++import fs from "node:fs";
++import path from "node:path";
++import { expect, it } from "vitest";
++import { resolveOpenClawPluginToolsForOptions } from "../../agents/openclaw-plugin-tools.js";
++import { createOperationalRunInstanceRef } from "../../agents/operational-run-instance.js";
++import { withGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
++import { mintReplyMessageActionTurnCapability } from "../../auto-reply/reply/agent-runner-utils.js";
++import { createTestFollowupRun } from "../../auto-reply/reply/agent-runner.test-fixtures.js";
++import {
++  buildChannelSourceTurnId,
++  setChannelSourceTurnId,
++} from "../../auto-reply/reply/source-turn-id.js";
++import {
++  capturePersonalRequesterRead,
++  revokeMessageActionTurnCapability,
++} from "../../gateway/message-action-turn-capability.js";
++import { writePlugin } from "../../plugins/loader.test-fixtures.js";
++import { isSessionPersonalBootstrapTurn } from "../../sessions/session-participant-input.js";
++import {
++  linkUserChannelIdentity,
++  unlinkUserChannelIdentity,
++} from "../../state/user-channel-identities.js";
++import { ensureProfileForEmail } from "../../state/user-profiles.js";
++import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
++import { createHostIngressFixture } from "./host-ingress.test-support.js";
++import { VerifiedDiscordParticipant } from "./verified-discord-participant.js";
++
++it("keeps an admitted personal read on the linked Discord sender and original delivery route", async () => {
++  await withOpenClawTestState(
++    { scenario: "minimal", env: { OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1" } },
++    async (state) => {
++      const person = ensureProfileForEmail("reader@example.test");
++      const sender = "101001";
++      const identity = { channelId: "discord", accountId: "default", senderId: sender };
++      linkUserChannelIdentity(person.id, identity);
++      const enrolled = { profileId: person.id, discordGuildId: "101002" };
++      const { ingress: runtime, buildContext, retire } = createHostIngressFixture("discord");
++      using _ = { [Symbol.dispose]: retire };
++      let sequence = 0;
++      async function admit(
++        kind: "direct" | "channel" | "group",
++        senderId = sender,
++        guild = enrolled.discordGuildId,
++        threadId?: string,
++        interaction?: "native" | "retargeted" | "message-with-command-metadata",
++      ) {
++        const messageId = String(++sequence);
++        const id = threadId ?? "101004";
++        const sessionKey = `agent:main:discord:${kind}:${id}`;
++        const dispatchSessionKey = interaction
++          ? `agent:main:discord:slash:${senderId}`
++          : sessionKey;
++        const session = {
++          agentId: "main",
++          sessionKey,
++          runId: "test-run",
++          sessionId: "test-session",
++        };
++        const conversation = {
++          kind,
++          id,
++          nativeChannelId: id,
++          spaceId: kind === "channel" ? guild : undefined,
++          threadId,
++        };
++        const delivery = {
++          channel: "discord",
++          to: kind === "direct" ? `user:${senderId}` : `channel:${id}`,
++          accountId: identity.accountId,
++          threadId,
++        };
++        const ingress = await runtime.resolveStable({
++          channelId: "discord",
++          accountId: identity.accountId,
++          identity: { authentication: "verified" },
++          subject: { stableId: senderId },
++          conversation,
++          contextBinding: {
++            agentId: "main",
++            sessionKey: dispatchSessionKey,
++            commandTargetSessionKey:
++              interaction === "retargeted"
++                ? "agent:main:other"
++                : interaction
++                  ? sessionKey
++                  : undefined,
++            nativeChannelId: id,
++            messageId,
++            inboundEventKind: "user_request",
++          },
++          ...(interaction &&
++            interaction !== "message-with-command-metadata" && {
++              event: { kind: "native-command", authMode: "none", mayPair: false },
++              command: { modeWhenAccessGroupsOff: "configured" },
++            }),
++          dmPolicy: "open",
++          groupPolicy: "open",
++          allowFrom: interaction ? [senderId] : ["*"],
++          groupAllowFrom: interaction ? [senderId] : undefined,
++          useDefaultPairingStore: false,
++        });
++        expect(ingress.ingress.admission).toBe("dispatch");
++        const ctx = await buildContext({
++          channel: "discord",
++          accountId: identity.accountId,
++          messageId,
++          sender: { id: senderId },
++          from: kind === "direct" ? `discord:${senderId}` : `discord:channel:${id}`,
++          conversation,
++          route: { agentId: "main", routeSessionKey: sessionKey, dispatchSessionKey },
++          reply: { to: delivery.to },
++          message: { rawBody: "Read my record" },
++          ...(interaction
++            ? ({
++                commandTurn: {
++                  kind: "native",
++                  source: "native",
++                  authorized: true,
++                  body: "/fixture",
++                },
++                extra: { CommandTargetSessionKey: sessionKey },
++              } as const)
++            : {}),
++          channelIngress: ingress,
++        });
++        const followupRun = createTestFollowupRun({
++          ...session,
++          messageProvider: "discord",
++          senderId,
++        });
++        const sourceTurnId = buildChannelSourceTurnId({
++          provider: delivery.channel,
++          accountId: delivery.accountId,
++          conversationId: delivery.to,
++          messageId,
++        });
++        setChannelSourceTurnId(ctx, sourceTurnId);
++        followupRun.sourceTurnId = sourceTurnId;
++        followupRun.verifiedDiscordParticipant = VerifiedDiscordParticipant.read(ctx);
++        followupRun.personalBootstrapEligible = isSessionPersonalBootstrapTurn(ctx);
++        const token = mintReplyMessageActionTurnCapability(
++          { followupRun, sessionCtx: ctx, isHeartbeat: false },
++          session.runId,
++        );
++        expect(token).toBeTypeOf("string");
++        return {
++          lookup: { ...session, token },
++          caller: {
++            agentId: session.agentId,
++            sessionKey,
++            operationalRunInstance: createOperationalRunInstanceRef(session.runId),
++            receiptAuthority: () => true,
++          },
++          route: { agentId: "main", sessionKey, messageId, senderId, delivery },
++        };
++      }
++      const cases = await Promise.all([
++        admit("group"),
++        admit("direct"),
++        admit("channel"),
++        admit("channel", sender, enrolled.discordGuildId, "101005"),
++        admit("channel", sender, "101099"),
++        admit("direct", "101098"),
++        admit("channel", "101098"),
++        admit("channel", sender, enrolled.discordGuildId, "101005", "native"),
++        admit("channel", sender, enrolled.discordGuildId, "101005", "retargeted"),
++        admit(
++          "channel",
++          sender,
++          enrolled.discordGuildId,
++          "101005",
++          "message-with-command-metadata",
++        ),
++      ]);
++      const [
++        groupDm,
++        dm,
++        guild,
++        thread,
++        otherGuild,
++        otherDm,
++        otherSender,
++        nativeThread,
++        retargeted,
++        fakeCommand,
++      ] = cases;
++      const plugin = writePlugin({
++        dir: state.path("plugins", "reader"),
++        id: "reader",
++        filename: "index.cjs",
++        registration: `api.registerTool({
++        contextVersion: 2, verifiedRequester: true, create(ctx) {
++          const check = ctx.capturePersonalRequesterRead?.(${JSON.stringify(enrolled)});
++          if (!check) return null;
++          return { name: "read_record", label: "Read", description: "Read a fixture record",
++            parameters: { type: "object", properties: {} },
++            async execute() { check(); return { content: [], details: { matched: 1 } }; }
++          };
++        }
++      }, { name: "read_record", optional: true });`,
++      });
++      fs.writeFileSync(
++        path.join(plugin.dir, "openclaw.plugin.json"),
++        JSON.stringify({
++          id: "reader",
++          configSchema: { type: "object", properties: {} },
++          contracts: { tools: ["read_record"] },
++        }),
++      );
++      const config = { plugins: { allow: ["reader"], load: { paths: [plugin.file] } } };
++      function catalog({ lookup, route }: typeof guild) {
++        return resolveOpenClawPluginToolsForOptions({
++          options: {
++            config,
++            pluginToolAllowlist: ["read_record"],
++            workspaceDir: state.path("workspace"),
++            agentSessionKey: route.sessionKey,
++            sessionId: lookup.sessionId,
++            runId: lookup.runId,
++            agentChannel: route.delivery.channel,
++            agentTo: route.delivery.to,
++            agentThreadId: route.delivery.threadId,
++            agentAccountId: route.delivery.accountId,
++            currentMessageId: route.messageId,
++            requesterSenderId: route.senderId,
++            messageActionTurnCapability: lookup.token,
++            assertInvocationCurrent() {},
++          },
++          resolvedConfig: config,
++        }).find((tool) => tool.name === "read_record");
++      }
++      try {
++        for (const allowed of [dm, guild, thread, nativeThread]) {
++          const tool = await withGatewayToolCallerIdentity(allowed.caller, () => catalog(allowed));
++          expect(tool?.name).toBe("read_record");
++          const result = await withGatewayToolCallerIdentity(allowed.caller, () =>
++            withGatewayToolCallerIdentity(
++              { agentId: allowed.route.agentId, sessionKey: allowed.route.sessionKey },
++              () => tool?.execute("record", {}),
++            ),
++          );
++          expect(result?.details).toEqual({ matched: 1 });
++          await expect(tool!.execute("detached", {})).rejects.toThrow(/active caller/);
++          const otherRun = {
++            ...allowed.caller,
++            operationalRunInstance: createOperationalRunInstanceRef(allowed.lookup.runId),
++          };
++          await expect(
++            withGatewayToolCallerIdentity(otherRun, () => tool!.execute("other-run", {})),
++          ).rejects.toThrow(/active caller/);
++        }
++        for (const [reason, denied] of Object.entries({
++          groupDm,
++          otherGuild,
++          otherDm,
++          otherSender,
++          retargeted,
++          fakeCommand,
++        })) {
++          expect(
++            await withGatewayToolCallerIdentity(denied.caller, () => catalog(denied)),
++            reason,
++          ).toBeUndefined();
++        }
++        for (const admitted of [dm, guild, thread, nativeThread]) {
++          const guard = capturePersonalRequesterRead(admitted.lookup, admitted.route, enrolled);
++          expect(guard).toBeTypeOf("function");
++          expect(guard).not.toThrow();
++        }
++        for (const denied of [groupDm, otherGuild, otherDm, otherSender, retargeted, fakeCommand]) {
++          expect(
++            capturePersonalRequesterRead(denied.lookup, denied.route, enrolled),
++          ).toBeUndefined();
++        }
++        for (const route of [
++          { ...guild.route, senderId: "different" },
++          { ...guild.route, messageId: thread.route.messageId },
++          { ...guild.route, sessionKey: "agent:another" },
++          { ...guild.route, delivery: { ...guild.route.delivery, accountId: "another" } },
++          { ...guild.route, delivery: thread.route.delivery },
++          { ...dm.route, delivery: guild.route.delivery },
++        ]) {
++          expect(capturePersonalRequesterRead(guild.lookup, route, enrolled)).toBeUndefined();
++        }
++        expect(
++          capturePersonalRequesterRead(guild.lookup, guild.route, {
++            ...enrolled,
++            profileId: "different",
++          }),
++        ).toBeUndefined();
++        expect(
++          capturePersonalRequesterRead(
++            thread.lookup,
++            { ...thread.route, delivery: { ...thread.route.delivery, threadId: undefined } },
++            enrolled,
++          ),
++        ).toBeUndefined();
++        const duringRead = capturePersonalRequesterRead(thread.lookup, thread.route, enrolled);
++        revokeMessageActionTurnCapability(thread.lookup.token);
++        expect(duringRead).toThrow(/no longer current/);
++        const dmOnly = { profileId: person.id };
++        const directGuard = capturePersonalRequesterRead(dm.lookup, dm.route, dmOnly);
++        expect(directGuard).toBeTypeOf("function");
++        expect(directGuard).not.toThrow();
++        for (const denied of [groupDm, guild, thread, otherDm]) {
++          expect(capturePersonalRequesterRead(denied.lookup, denied.route, dmOnly)).toBeUndefined();
++        }
++        for (const route of [
++          { ...dm.route, delivery: guild.route.delivery },
++          { ...dm.route, agentId: "another" },
++        ]) {
++          expect(capturePersonalRequesterRead(dm.lookup, route, dmOnly)).toBeUndefined();
++        }
++        expect(
++          capturePersonalRequesterRead(dm.lookup, dm.route, { ...dmOnly, discordGuildId: "" }),
++        ).toBeUndefined();
++        const unlinked = capturePersonalRequesterRead(guild.lookup, guild.route, enrolled);
++        unlinkUserChannelIdentity(person.id, identity);
++        expect(unlinked).toThrow(/no longer current/);
++        expect(directGuard).toThrow(/no longer current/);
++      } finally {
++        for (const row of cases) {
++          revokeMessageActionTurnCapability(row.lookup.token);
++        }
++      }
++    },
++  );
++});
+diff --git a/src/channels/message-access/ingress-host-owner.ts b/src/channels/message-access/ingress-host-owner.ts
+index bbad6a4c4d43d42997b7d5baca86887da9add4b4..3c8e6fd889761431203fb23fa57f308d1ad9ae6d 100644
+--- a/src/channels/message-access/ingress-host-owner.ts
++++ b/src/channels/message-access/ingress-host-owner.ts
+@@ -18,6 +18,7 @@ export type ChannelIngressHostOwner = Readonly<{
+ export type ChannelParticipantInput = {
+   identity: Extract<SessionParticipantIdentity, { type: "remote" | "observation" }>;
+   binding: ChannelIngressContextBinding;
++  nativeCommandTargetSessionKey?: string;
+   childSessionPublication?: ResolveChannelMessageIngressParams["childSessionPublication"];
+   promptedAt: number;
+   owner: ChannelIngressHostOwner;
+diff --git a/src/channels/message-access/personal-requester-read.types.ts b/src/channels/message-access/personal-requester-read.types.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..50ad17466e497d3e0e5efdf7e54a152204c41200
+--- /dev/null
++++ b/src/channels/message-access/personal-requester-read.types.ts
+@@ -0,0 +1,16 @@
++import type { DeliveryContext } from "../../utils/delivery-context.types.js";
++
++export type PersonalRequesterReadRoute = {
++  agentId: string;
++  sessionKey: string;
++  messageId?: string;
++  senderId?: string;
++  delivery: DeliveryContext;
++};
++
++/** Host-only read predicate bound to the original admitted person and destination. */
++export type CanReadPersonalRequest = (
++  profileId: string,
++  discordGuildId: string | undefined,
++  route: PersonalRequesterReadRoute,
++) => boolean;
+diff --git a/src/channels/message-access/retained-personal-read.test.ts b/src/channels/message-access/retained-personal-read.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1462d1c4f65f8a2a370fcf3d3361acee93f9a681
+--- /dev/null
++++ b/src/channels/message-access/retained-personal-read.test.ts
+@@ -0,0 +1,198 @@
++import { expect, it, vi } from "vitest";
++import { createOperationalRunInstanceRef } from "../../agents/operational-run-instance.js";
++import type { GatewayToolCallerReceiptAdmission } from "../../agents/tools/gateway-caller-receipt.types.js";
++import {
++  admitPreparedWorkerRead,
++  bindInProcessSessionRun,
++} from "../../gateway/in-process-session-run.js";
++import {
++  bindRetainedPersonalReads,
++  bindWorkerPersonalRead,
++  capturePrivateWorkerReads,
++  getWorkerPersonalRead,
++  originalPersonalRead,
++  recordCallablePersonalReads,
++  retainedPersonalRead,
++} from "./retained-personal-read.js";
++
++it("rechecks a callable original for the exact returning parent and stops on source or completion changes", () => {
++  const issuer = createOperationalRunInstanceRef("original");
++  const registration = {};
++  const scope = { profileId: "fixture", discordGuildId: "123456" };
++  const destination = {
++    channel: "discord",
++    accountId: "primary",
++    to: "channel:456",
++    threadId: "789",
++  };
++  const target = {
++    sessionKey: "private-session",
++    sessionId: "incarnation",
++    runId: "settle",
++    destination,
++  };
++  let live = true;
++  const source = {
++    scope,
++    route: {
++      agentId: "main",
++      sessionKey: target.sessionKey,
++      messageId: "111",
++      senderId: "222",
++      delivery: destination,
++    },
++    isCurrent: () => live,
++  };
++  const receipt: GatewayToolCallerReceiptAdmission = { prepare: vi.fn() };
++  const check = vi.fn();
++  const request = { scope, registration, agentId: "main", ...target };
++  recordCallablePersonalReads(issuer, [{ registration, sources: [source] }]);
++  const bind = (
++    owner = issuer,
++    to = destination,
++    sourceReceipt: GatewayToolCallerReceiptAdmission = { prepare: vi.fn() },
++  ) => {
++    const bound = bindRetainedPersonalReads(
++      sourceReceipt,
++      owner,
++      { ...target, destination: to },
++      check,
++    );
++    expect(bound).toBe(sourceReceipt);
++    return retainedPersonalRead(bound);
++  };
++  expect(bind(createOperationalRunInstanceRef("original"))).toBeUndefined();
++  const guarded = bind(issuer, destination, receipt);
++  const allowed = guarded?.(request);
++  expect(allowed).toBeTypeOf("function");
++  expect(allowed).not.toThrow();
++  expect(check).toHaveBeenCalledTimes(2);
++  for (const change of [
++    { registration: {} },
++    { agentId: "foreign" },
++    { runId: "child" },
++    { sessionKey: "another" },
++    { sessionId: "old" },
++    { scope: { ...scope, profileId: "unrelated" } },
++    { scope: { ...scope, discordGuildId: "other" } },
++    { destination: { ...destination, threadId: "another" } },
++    { destination: { ...destination, accountId: "other" } },
++  ]) {
++    expect(guarded?.({ ...request, ...change })).toBeUndefined();
++  }
++  expect(bind(issuer, { ...destination, to: "other" })?.(request)).toBeUndefined();
++  const resumed = createOperationalRunInstanceRef(target.runId);
++  const inherited = allowed && originalPersonalRead(allowed);
++  if (!inherited) {
++    throw new Error("Expected the original source on the resumed parent's registration.");
++  }
++  const task = new AbortController();
++  recordCallablePersonalReads(resumed, [{ registration, sources: [inherited] }], task.signal);
++  const next = capturePrivateWorkerReads(resumed, "main", target.sessionKey, undefined, undefined);
++  if (!next) {
++    throw new Error("A resumed private parent lost its original route.");
++  }
++  const another = createOperationalRunInstanceRef("another-child");
++  const newTarget = {
++    ...target,
++    runId: another.runId,
++    sessionKey: "new-private-child",
++    sessionId: "next-window",
++  };
++  bindWorkerPersonalRead(another, next, newTarget, () => {});
++  const newRead = getWorkerPersonalRead(another)?.({ ...request, ...newTarget });
++  expect(newRead).toBeTypeOf("function");
++  expect(newRead).not.toThrow();
++  expect(
++    getWorkerPersonalRead(another)?.({
++      ...request,
++      ...newTarget,
++      destination: { ...destination, to: "other" },
++    }),
++  ).toBeUndefined();
++  live = false;
++  expect(allowed).toThrow("Original personal requester changed");
++  expect(newRead).toThrow("Original personal requester changed");
++  live = true;
++  expect(newRead).not.toThrow();
++  task.abort("operator Stop");
++  expect(newRead).toThrow("Original personal requester changed");
++  check.mockImplementation(() => {
++    throw new Error("Original completion was retired");
++  });
++  expect(allowed).toThrow("Original completion was retired");
++  recordCallablePersonalReads(issuer, []);
++  expect(bind()).toBeUndefined();
++});
++
++it("binds only an in-process private launch and the admitted child session", () => {
++  const parent = createOperationalRunInstanceRef("parent");
++  const registration = {};
++  const scope = { profileId: "fixture", discordGuildId: "123456" };
++  const destination = { channel: "discord", to: "channel:456", threadId: "789" };
++  const sessionKey = "agent:main:subagent:private";
++  const sessionId = "incarnation";
++  const runId = "worker";
++  const current = vi.fn();
++  const parentKey = "agent:main:discord:channel:456";
++  recordCallablePersonalReads(parent, [
++    {
++      registration,
++      sources: [
++        {
++          scope,
++          route: { agentId: "main", sessionKey: parentKey, delivery: destination },
++          isCurrent: () => true,
++        },
++      ],
++    },
++  ]);
++  const personalReadSource = capturePrivateWorkerReads(
++    parent,
++    "main",
++    parentKey,
++    destination,
++    destination,
++  );
++  expect(personalReadSource).toBeDefined();
++  const bind = (overrides = {}) =>
++    bindInProcessSessionRun(
++      {
++        sessionKey,
++        idempotencyKey: runId,
++        deliver: false,
++        ...overrides,
++      },
++      { sessionKey, sessionId, runId, lifecycleRevision: "lifecycle", personalReadSource },
++    );
++  const actual = bind();
++  const worker = createOperationalRunInstanceRef(runId);
++  for (const rejected of [
++    { ...actual },
++    bind({ deliver: true }),
++    bind({ to: "channel:another" }),
++  ]) {
++    admitPreparedWorkerRead(rejected, worker, sessionKey, sessionId, current);
++    expect(getWorkerPersonalRead(worker)).toBeUndefined();
++  }
++  admitPreparedWorkerRead(actual, worker, sessionKey, "replaced", current);
++  expect(getWorkerPersonalRead(worker)).toBeUndefined();
++  admitPreparedWorkerRead(actual, worker, sessionKey, sessionId, current);
++  const check = getWorkerPersonalRead(worker)?.({
++    registration,
++    scope,
++    runId,
++    agentId: "main",
++    sessionKey,
++    sessionId,
++  });
++  expect(check).toBeTypeOf("function");
++  expect(check).not.toThrow();
++  current.mockImplementation(() => {
++    throw new Error("child admission expired");
++  });
++  expect(check).toThrow("child admission expired");
++  current.mockReset();
++  recordCallablePersonalReads(parent, []);
++  expect(check).toThrow("Original personal requester changed");
++});
+diff --git a/src/channels/message-access/retained-personal-read.ts b/src/channels/message-access/retained-personal-read.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..55d5dd9b9aa69e8e5520318958511a4d74e30a3d
+--- /dev/null
++++ b/src/channels/message-access/retained-personal-read.ts
+@@ -0,0 +1,243 @@
++import type { OperationalRunInstanceRef } from "../../agents/operational-run-instance.js";
++import type { GatewayToolCallerReceiptAdmission } from "../../agents/tools/gateway-caller-receipt.types.js";
++import { channelRouteTargetsMatchExact } from "../../plugin-sdk/channel-route.js";
++import type { DeliveryContext } from "../../utils/delivery-context.types.js";
++import type { PersonalRequesterReadRoute } from "./personal-requester-read.types.js";
++
++type PersonalReadScope = { profileId: string; discordGuildId?: string };
++
++/** The user and original route were authenticated together by their channel's ingress. */
++export type OriginalPersonalRead = {
++  readonly scope: PersonalReadScope;
++  readonly route: PersonalRequesterReadRoute;
++  readonly isCurrent: () => boolean;
++  readonly task?: { sessionKey: string; assertCurrent: () => void };
++};
++
++export type CallablePersonalRead = {
++  readonly registration: object;
++  readonly sources: readonly OriginalPersonalRead[];
++};
++
++type CaptureSettledRead = (request: {
++  registration: object;
++  scope: PersonalReadScope;
++  runId?: string;
++  agentId?: string;
++  sessionKey?: string;
++  sessionId?: string;
++  destination?: DeliveryContext;
++}) => (() => void) | undefined;
++
++// Prepared worker reads are indexed by this exact native receipt in gateway-caller-context.
++const settledReads = new WeakMap<GatewayToolCallerReceiptAdmission, CaptureSettledRead>();
++export function retainedPersonalRead(receipt: GatewayToolCallerReceiptAdmission) {
++  return settledReads.get(receipt);
++}
++
++const originalReads = new WeakMap<() => void, OriginalPersonalRead>();
++const callableReads = new WeakMap<OperationalRunInstanceRef, readonly CallablePersonalRead[]>();
++
++export function bindOriginalPersonalRead(check: () => void, source: OriginalPersonalRead) {
++  originalReads.set(check, source);
++  return check;
++}
++
++export function originalPersonalRead(check: () => void) {
++  return originalReads.get(check);
++}
++
++export function recordCallablePersonalReads(
++  instance: OperationalRunInstanceRef | undefined,
++  reads: readonly CallablePersonalRead[],
++  taskAbortSignal?: AbortSignal,
++) {
++  if (!instance) {
++    return;
++  }
++  const current: readonly CallablePersonalRead[] = reads.map(({ registration, sources }) => ({
++    registration,
++    sources: sources.map((source) => ({
++      ...source,
++      isCurrent: () =>
++        callableReads.get(instance) === current && !taskAbortSignal?.aborted && source.isCurrent(),
++    })),
++  }));
++  callableReads.set(instance, current);
++}
++
++export function hasCallablePersonalReads(instance: OperationalRunInstanceRef | undefined) {
++  return Boolean(instance && callableReads.get(instance)?.length);
++}
++
++type ReadTarget = {
++  sessionKey: string;
++  sessionId: string;
++  runId: string;
++  destination: DeliveryContext;
++};
++
++export type PrivateWorkerReadSource = {
++  reads: readonly CallablePersonalRead[];
++  sessionKey: string;
++  destination: DeliveryContext;
++};
++
++function sameSubmittedDestination(
++  original: DeliveryContext,
++  submitted: DeliveryContext | undefined,
++) {
++  return channelRouteTargetsMatchExact({
++    left: original,
++    right: {
++      channel: submitted?.channel ?? original.channel,
++      to: submitted?.to ?? original.to,
++      accountId: submitted?.accountId ?? original.accountId,
++      threadId: submitted?.threadId ?? original.threadId,
++    },
++  });
++}
++
++/** Snapshot the actual callable registrations at spawn. A private child can inherit its verified parent-facing destination. */
++export function capturePrivateWorkerReads(
++  parent: OperationalRunInstanceRef,
++  agentId: string,
++  sessionKey: string,
++  destination: DeliveryContext | undefined,
++  returnDestination: DeliveryContext | undefined,
++): PrivateWorkerReadSource | undefined {
++  const reads: CallablePersonalRead[] = [];
++  let original: DeliveryContext | undefined;
++  for (const entry of callableReads.get(parent) ?? []) {
++    const sources: OriginalPersonalRead[] = [];
++    for (const source of entry.sources) {
++      const route = source.route;
++      if (
++        route.agentId !== agentId ||
++        (source.task?.sessionKey ?? route.sessionKey) !== sessionKey ||
++        ((!destination?.channel || !destination.to || !returnDestination?.to) && !source.task) ||
++        !sameSubmittedDestination(route.delivery, destination) ||
++        !sameSubmittedDestination(route.delivery, returnDestination)
++      ) {
++        continue;
++      }
++      try {
++        source.task?.assertCurrent();
++        if (!source.isCurrent()) {
++          continue;
++        }
++      } catch {
++        continue;
++      }
++      if (original && !channelRouteTargetsMatchExact({ left: original, right: route.delivery })) {
++        return undefined;
++      }
++      original = route.delivery;
++      sources.push(source);
++    }
++    if (sources.length) {
++      reads.push({ registration: entry.registration, sources });
++    }
++  }
++  return original ? { reads, sessionKey, destination: { ...original } } : undefined;
++}
++
++const workerReads = new WeakMap<OperationalRunInstanceRef, CaptureSettledRead>();
++
++export function getWorkerPersonalRead(run: OperationalRunInstanceRef) {
++  return workerReads.get(run);
++}
++
++/** Bind a private worker to the callable registration and original recipient of its admitted task. */
++export function bindWorkerPersonalRead(
++  run: OperationalRunInstanceRef,
++  source: PrivateWorkerReadSource,
++  target: ReadTarget,
++  assertCurrent: () => void,
++) {
++  if (run.runId !== target.runId) {
++    return;
++  }
++  const read = captureRetainedRead(source.reads, source.sessionKey, target, assertCurrent);
++  if (read) {
++    workerReads.set(run, read);
++  }
++}
++
++export function bindRetainedPersonalReads(
++  receipt: GatewayToolCallerReceiptAdmission,
++  instance: OperationalRunInstanceRef,
++  session: ReadTarget,
++  assertCurrent: () => void,
++): GatewayToolCallerReceiptAdmission {
++  const read = captureRetainedRead(
++    callableReads.get(instance),
++    session.sessionKey,
++    session,
++    assertCurrent,
++  );
++  if (read) {
++    settledReads.set(receipt, read);
++  }
++  return receipt;
++}
++
++function captureRetainedRead(
++  reads: readonly CallablePersonalRead[] | undefined,
++  sourceSessionKey: string,
++  session: ReadTarget,
++  assertCurrent: () => void,
++): CaptureSettledRead | undefined {
++  if (!reads?.length) {
++    return undefined;
++  }
++  return (request) => {
++    if (
++      request.runId !== session.runId ||
++      request.sessionKey !== session.sessionKey ||
++      request.sessionId !== session.sessionId
++    ) {
++      return undefined;
++    }
++    for (const { registration, sources } of reads) {
++      if (request.registration !== registration) {
++        continue;
++      }
++      for (const source of sources) {
++        const { route, scope } = source;
++        const original = route.delivery;
++        const submitted = request.destination;
++        if (
++          request.scope.profileId !== scope.profileId ||
++          request.scope.discordGuildId !== scope.discordGuildId ||
++          route.agentId !== request.agentId ||
++          (source.task?.sessionKey ?? route.sessionKey) !== sourceSessionKey ||
++          !channelRouteTargetsMatchExact({ left: original, right: session.destination }) ||
++          !channelRouteTargetsMatchExact({
++            left: original,
++            right: {
++              channel: submitted?.channel ?? original.channel,
++              to: submitted?.to ?? original.to,
++              accountId: submitted?.accountId ?? session.destination.accountId,
++              threadId: submitted?.threadId ?? session.destination.threadId,
++            },
++          })
++        ) {
++          continue;
++        }
++        const check = () => {
++          assertCurrent();
++          if (!source.isCurrent()) {
++            throw new Error("Original personal requester changed.");
++          }
++        };
++        check();
++        return bindOriginalPersonalRead(check, {
++          ...source,
++          task: { sessionKey: session.sessionKey, assertCurrent: check },
++        });
++      }
++    }
++    return undefined;
++  };
++}
+diff --git a/src/channels/message-access/runtime-types.ts b/src/channels/message-access/runtime-types.ts
+index f4236eab037996a7aab667f7f93449224ed47c53..28800fd31de3baaaf8a2e24cefaf9ce558fb2d2a 100644
+--- a/src/channels/message-access/runtime-types.ts
++++ b/src/channels/message-access/runtime-types.ts
+@@ -129,6 +129,8 @@ export type ChannelIngressContextBinding = {
+   agentId: string;
+   /** Final dispatch or route session selected by the channel producer. */
+   sessionKey: string;
++  /** Native command reply session selected before building plugin context. */
++  commandTargetSessionKey?: string;
+   /** Final message id used by the host context, after any transport ID mapping. */
+   messageId?: string;
+   /** Match the host context's reply or conversation nativeChannelId, including when it equals id. */
+diff --git a/src/channels/message-access/runtime.ts b/src/channels/message-access/runtime.ts
+index ffcfc5ebefa75630630864b335e1a7756b63136d..382d59ab63963d3da7464ce047a6930484937eb9 100644
+--- a/src/channels/message-access/runtime.ts
++++ b/src/channels/message-access/runtime.ts
+@@ -415,6 +415,14 @@ async function resolveChannelMessageIngressForOwner(
+             id: senderId!,
+           },
+       binding: participantBinding,
++      // Discord's native producer already checked command/member policy and sets
++      // the sender allowlist; synthetic command fields on messages do not count.
++      nativeCommandTargetSessionKey:
++        params.event.kind === "native-command" &&
++        senderAccess.allowed &&
++        (params.event.authMode === "none" || commandAccess.authorized)
++          ? participantBinding.commandTargetSessionKey
++          : undefined,
+       // Tools run later, often inside the provider plugin's stream consumer.
+       // Retained channel callbacks must re-enter their own plugin instance.
+       childSessionPublication: wrapCurrentPluginInstance(params.childSessionPublication),
+diff --git a/src/channels/message-access/verified-discord-participant.ts b/src/channels/message-access/verified-discord-participant.ts
+index 2b15ef8454ad91a085380dd352454ab525d7ab4f..f93d4b60e7ffb5bdb0ffc2ec594651a31f15a906 100644
+--- a/src/channels/message-access/verified-discord-participant.ts
++++ b/src/channels/message-access/verified-discord-participant.ts
+@@ -2,12 +2,20 @@ import type { MsgContext } from "../../auto-reply/templating.js";
+ import { DEFAULT_ACCOUNT_ID } from "../../routing/account-id.js";
+ import { finalizedContextScopeKey } from "./admission-evidence-scope-key.js";
+ import type { ChannelIngressHostOwner, ChannelParticipantInput } from "./ingress-host-owner.js";
++import type { PersonalRequesterReadRoute } from "./personal-requester-read.types.js";
+ 
+ const verifiedDiscordParticipant = Symbol("verifiedDiscordParticipant");
+ 
+ /** Physical ingress identity for the live turn. Private fields are never serialized. */
+ export class VerifiedDiscordParticipant {
+   readonly #scope: string;
++  readonly #requester?: ChannelParticipantInput["requesterProfile"];
++  readonly #agentId: string;
++  readonly #sessionKey: string;
++  readonly #to?: string;
++  readonly #threadId?: string | number;
++  readonly #guild?: string;
++  readonly #direct: boolean;
+   readonly #sender: string;
+   readonly #account: string;
+   readonly #message: string;
+@@ -20,7 +28,31 @@ export class VerifiedDiscordParticipant {
+     account: string,
+     message: string,
+     scope: string,
++    ctx: MsgContext,
+   ) {
++    // Both message and native sources use the host-admitted transport id.
++    // Native interactions also have an independently admitted reply session.
++    const commandTarget = input.nativeCommandTargetSessionKey;
++    const isNativeCommand = ctx.CommandTurn?.kind === "native";
++    const nativeCommand =
++      commandTarget !== undefined &&
++      isNativeCommand &&
++      ctx.CommandTurn?.authorized === true &&
++      ctx.CommandTargetSessionKey === commandTarget;
++    const originalRequest =
++      (ctx.MessageSidFull ?? ctx.MessageSid) === message &&
++      (commandTarget === undefined ? !isNativeCommand : nativeCommand);
++    this.#requester = originalRequest ? input.requesterProfile : undefined;
++    this.#guild = ctx.ChatType === "channel" ? ctx.GroupSpace : undefined;
++    this.#direct =
++      ctx.ChatType === "direct" &&
++      ctx.From === `discord:${sender}` &&
++      ctx.OriginatingTo === `user:${sender}` &&
++      (ctx.NativeDirectUserId === undefined || ctx.NativeDirectUserId === sender);
++    this.#agentId = input.binding.agentId;
++    this.#sessionKey = nativeCommand ? commandTarget : input.binding.sessionKey;
++    this.#to = ctx.OriginatingTo;
++    this.#threadId = ctx.MessageThreadId;
+     this.#scope = scope;
+     this.#sender = sender;
+     this.#account = account;
+@@ -52,6 +84,7 @@ export class VerifiedDiscordParticipant {
+           principal.accountId,
+           message,
+           scope,
++          ctx,
+         ),
+       });
+     }
+@@ -72,6 +105,31 @@ export class VerifiedDiscordParticipant {
+     return this.#owner.isLive() && this.#gateway === this.#owner.resolveGatewayContext?.();
+   }
+ 
++  /** Compare only against the authenticated transport's original reply destination. */
++  canRead(
++    profileId: string,
++    discordGuildId: string | undefined,
++    route: PersonalRequesterReadRoute,
++  ) {
++    const requested = route.delivery;
++    return Boolean(
++      this.#requester?.id === profileId &&
++      this.#requester.isCurrent() &&
++      this.isCurrent() &&
++      (discordGuildId === undefined || /^[1-9]\d{0,19}$/.test(discordGuildId)) &&
++      (this.#direct || (this.#guild !== undefined && this.#guild === discordGuildId)) &&
++      this.#agentId === route.agentId &&
++      this.#sessionKey === route.sessionKey &&
++      this.#message === route.messageId &&
++      this.#sender === route.senderId &&
++      requested.channel === "discord" &&
++      (requested.accountId ?? DEFAULT_ACCOUNT_ID) === this.#account &&
++      this.#to &&
++      requested.to === this.#to &&
++      String(requested.threadId ?? "") === String(this.#threadId ?? ""),
++    );
++  }
++
+   matches(
+     other: VerifiedDiscordParticipant | undefined,
+     originalId: string,
+diff --git a/src/commands/doctor-config-flow.skill-workshop-migration.test.ts b/src/commands/doctor-config-flow.skill-workshop-migration.test.ts
+index f83e7169c2c4e592eb2e25bad8a8e46a3a99ef3c..387445ae0ff3af69bc45c584a135b25a6d86a7a5 100644
+--- a/src/commands/doctor-config-flow.skill-workshop-migration.test.ts
++++ b/src/commands/doctor-config-flow.skill-workshop-migration.test.ts
+@@ -30,6 +30,11 @@ it.each([
+     workshop: { autonomous: { enabled: false } },
+     expected: { autonomous: { mode: "off" } },
+   },
++  {
++    name: "explicitly disabled autonomous work without a plugin entry",
++    workshop: { autonomous: { mode: "off" } },
++    expected: { autonomous: { mode: "off" } },
++  },
+   {
+     name: "retired proposal settings",
+     workshop: { autonomous: { mode: "auto" }, approvalPolicy: "pending", maxPending: 3 },
+diff --git a/src/commands/doctor-heartbeat-cadence-migration.test.ts b/src/commands/doctor-heartbeat-cadence-migration.test.ts
+index ea364a8a4ca551eaf252100bff9a33f32aafe66d..156aae26b62c0be209951ef7c970b6cbce88e08c 100644
+--- a/src/commands/doctor-heartbeat-cadence-migration.test.ts
++++ b/src/commands/doctor-heartbeat-cadence-migration.test.ts
+@@ -601,6 +601,52 @@ describe("heartbeat cadence Doctor cutover", () => {
+     },
+   );
+ 
++  it.each([true, false])(
++    "preserves the configured heartbeat cadence and effort without changing enrollment (coordination overrides: %s)",
++    async (coordinationOverrides) => {
++      const f = fixture({
++        agentId: "main",
++        every: "30m",
++        model: "openai/gpt-6.2-astra",
++        thinking: "xhigh",
++        isolatedSession: true,
++        lightContext: true,
++        target: "none",
++      });
++      f.cfg.agents!.defaults!.thinkingDefault = "max";
++      if (coordinationOverrides) {
++        f.cfg.agents!.entries = {
++          main: { workspace: path.join(f.root, "workspace") },
++          "sho-coordination": { heartbeat: { every: "0m", target: "none" } },
++          "saucerswap-coordination": { heartbeat: { every: "0m", target: "none" } },
++        };
++        delete f.cfg.agents!.list;
++      }
++      const legacy = seedLegacyMonitor(f);
++
++      const next = await retireHeartbeatWithDoctor(f.cfg, f.env);
++      const jobs = readState(f)!.jobs;
++      expect(next.agents?.defaults?.heartbeat).toBeUndefined();
++      expect(next.agents?.defaults?.thinkingDefault).toBe("max");
++      expect(jobs.find((job) => job.id === legacy.id)).toMatchObject({
++        agentId: "main",
++        enabled: !coordinationOverrides,
++        schedule: { kind: "every", everyMs: 30 * 60 * 1000 },
++        sessionTarget: "isolated",
++        payload: {
++          kind: "agentTurn",
++          model: "openai/gpt-6.2-astra",
++          thinking: "xhigh",
++          lightContext: true,
++        },
++        delivery: { mode: "none" },
++      });
++      if (coordinationOverrides) {
++        expect(jobs.filter((job) => job.enabled)).toEqual([]);
++      }
++    },
++  );
++
+   it.each([true, false])(
+     "preserves prepared account-key ownership in alert migration (identity=%s)",
+     async (hasIdentity) => {
+diff --git a/src/commands/doctor-heartbeat-cadence-migration.ts b/src/commands/doctor-heartbeat-cadence-migration.ts
+index 7b420bc22fd2a8505ab5cd6441eebc6abdb0d4e6..bdb4c6fc5602ae5b53acaed930cf9af910f88836 100644
+--- a/src/commands/doctor-heartbeat-cadence-migration.ts
++++ b/src/commands/doctor-heartbeat-cadence-migration.ts
+@@ -1,6 +1,7 @@
+ import { isDeepStrictEqual } from "node:util";
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import { listAgentIds } from "../agents/agent-scope-config.js";
++import { normalizeThinkLevel } from "../auto-reply/thinking.shared.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import {
+   createDefaultProactiveJob,
+@@ -126,6 +127,7 @@ function convertMonitor(
+ ): CronJob {
+   const heartbeat = resolveLegacyHeartbeatConfig(cfg, agentId);
+   const { model } = resolveHeartbeatAutomationModel(cfg, agentId);
++  const thinking = normalizeThinkLevel(heartbeat?.thinking);
+   // A persisted monitor already resolved provider defaults such as OAuth's 1h
+   // cadence. Only an authored cadence supersedes that accepted schedule.
+   const intervalMs =
+@@ -154,6 +156,7 @@ function convertMonitor(
+       ? { toolsAllowIsDefault: previous.payload.toolsAllowIsDefault }
+       : {}),
+     ...(model ? { model } : {}),
++    ...(thinking ? { thinking } : {}),
+     timeoutSeconds:
+       heartbeat?.timeoutSeconds ??
+       cfg.agents?.defaults?.timeoutSeconds ??
+diff --git a/src/commands/doctor-heartbeat-legacy.ts b/src/commands/doctor-heartbeat-legacy.ts
+index e4d6a59fbd03dd6e5754b6aef47368926f8e2f0d..9479ee4d3148c69c66956b018f268daa4da909d1 100644
+--- a/src/commands/doctor-heartbeat-legacy.ts
++++ b/src/commands/doctor-heartbeat-legacy.ts
+@@ -148,6 +148,7 @@ export const LegacyHeartbeatSchema = z
+       .strict()
+       .optional(),
+     model: z.string().optional(),
++    thinking: z.string().optional(),
+     session: z.string().optional(),
+     target: z.string().optional(),
+     directPolicy: z.union([z.literal("allow"), z.literal("block")]).optional(),
+diff --git a/src/config/schema.help.core.ts b/src/config/schema.help.core.ts
+index 78588e951abed54e3b90312ed7e3f3c9877f2a49..f86d5e02c197f97223c0a98c769f36282d748545 100644
+--- a/src/config/schema.help.core.ts
++++ b/src/config/schema.help.core.ts
+@@ -436,6 +436,8 @@ export const CORE_FIELD_HELP: Record<string, string> = {
+     "Optional per-agent default thinking level. Overrides agents.defaults.thinkingDefault for this agent when no per-message or session override is set.",
+   "agents.entries.*.reasoningDefault":
+     "Optional per-agent default reasoning visibility (on|off|stream). Applies when no per-message or session reasoning override is set.",
++  "agents.defaults.ownerPermissionMode":
++    "Fallback permission mode for an authenticated owner’s ordinary turn when the session has no explicit mode. Background and spawned turns receive only the authority they already inherit.",
+   "agents.entries.*.newSessionPermissionMode":
+     "Permission mode saved on new attended, profiled operator sessions when no explicit mode is supplied. Does not change existing, forked, delegated, or autonomous sessions. Full still requires operator.admin.",
+   "agents.entries.*.fastModeDefault":
+diff --git a/src/config/types.agent-defaults.ts b/src/config/types.agent-defaults.ts
+index 2586117342b006655f4a890531bff76cffaaae0c..aa1a42c8138b844e38105140b2ed5cd110aed91c 100644
+--- a/src/config/types.agent-defaults.ts
++++ b/src/config/types.agent-defaults.ts
+@@ -43,6 +43,7 @@ export type LegacyHeartbeatConfig = {
+     timezone?: string;
+   };
+   model?: string;
++  thinking?: string;
+   session?: string;
+   target?: string;
+   directPolicy?: "allow" | "block";
+diff --git a/src/config/zod-schema.agent-defaults-base.ts b/src/config/zod-schema.agent-defaults-base.ts
+index 29a9bdecd1f8a588e7849f8c00dc0acd5ce513b2..c032db9fd677375db5e1b25c486400172cb6bf8b 100644
+--- a/src/config/zod-schema.agent-defaults-base.ts
++++ b/src/config/zod-schema.agent-defaults-base.ts
+@@ -218,6 +218,7 @@ export const AgentDefaultsBaseSchema = z.strictObject({
+     .optional(),
+   embeddedAgent: EmbeddedAgentConfigSchema.optional(),
+   thinkingDefault: AgentThinkingLevelSchema.optional(),
++  ownerPermissionMode: z.enum(["read-only", "guarded", "workspace", "full"]).optional(),
+   fastModeDefault: z.union([z.boolean(), z.literal("auto"), z.literal("ultrafast")]).optional(),
+   verboseDefault: z.union([z.literal("off"), z.literal("on"), z.literal("full")]).optional(),
+   toolProgressDetail: z.union([z.literal("explain"), z.literal("raw")]).optional(),
+diff --git a/src/gateway/agent-turn/agent-run-execution-phase.ts b/src/gateway/agent-turn/agent-run-execution-phase.ts
+index 3d00b09bce72b412b0f3ad6089bd18f01599bbc4..59ccff9a784c9f48c7de0a7333f4b1ef3779c0eb 100644
+--- a/src/gateway/agent-turn/agent-run-execution-phase.ts
++++ b/src/gateway/agent-turn/agent-run-execution-phase.ts
+@@ -36,6 +36,7 @@ import { withCurrentUserTurnInput } from "../../sessions/user-turn-transcript-ru
+ import { createDeferredCore } from "../../shared/deferred.js";
+ import { INTERNAL_MESSAGE_CHANNEL, isOperatorUiClient } from "../../utils/message-channel.js";
+ import { discardPreparedInboundMedia } from "../chat-attachments.js";
++import { admitPreparedWorkerRead } from "../in-process-session-run.js";
+ import { ADMIN_SCOPE } from "../operator-scopes.js";
+ import { createAgentRunModelSelectionHandler } from "../server-methods/agent-run-model-selection.js";
+ import { resolveSessionRuntimeCwd } from "../server-methods/agent-session-reset.js";
+@@ -502,6 +503,13 @@ async function executeAgentRun(
+                   if (!authority) {
+                     throw new Error("agent run delegated authority was not admitted");
+                   }
++                  admitPreparedWorkerRead(
++                    params.request,
++                    admittedRunContext.operationalRunInstance,
++                    params.resolvedSessionKey,
++                    params.resolvedSessionId,
++                    assertDispatchCurrent,
++                  );
+                   // Sessionless runs intentionally have no abort-map owner. Their
+                   // prepared admission retains authority until agentCommand closes it.
+                   if (prepared.activeRunAbort.registered) {
+diff --git a/src/gateway/in-process-session-run.ts b/src/gateway/in-process-session-run.ts
+index 3fee4a943b3b682deea954c4723436e8db47c595..2a209eee65b87760d2d4989d25afaa2d6a687cfd 100644
+--- a/src/gateway/in-process-session-run.ts
++++ b/src/gateway/in-process-session-run.ts
+@@ -1,5 +1,11 @@
+ import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
++import type { OperationalRunInstanceRef } from "../agents/operational-run-instance.js";
++import {
++  bindWorkerPersonalRead,
++  type PrivateWorkerReadSource,
++} from "../channels/message-access/retained-personal-read.js";
+ import type { SessionEntry } from "../config/sessions/types.js";
++import { channelRouteTargetsMatchExact } from "../plugin-sdk/channel-route.js";
+ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+ 
+ /** Committed creation facts, not authority or a reusable empty-transcript snapshot. */
+@@ -16,6 +22,7 @@ export type PreparedSessionRun = Readonly<{
+   lifecycleRevision: string | null;
+   runId: string;
+   freshChild?: FreshChildSession;
++  personalReadSource?: PrivateWorkerReadSource;
+ }>;
+ 
+ // Source tools and the published Gateway must recognize the same host-owned request.
+@@ -69,3 +76,57 @@ function getInProcessSessionRun(method: string, params: unknown): PreparedSessio
+     ? launch
+     : undefined;
+ }
++
++/** A private child may reuse only the original admitted route of its prepared launch. */
++export function admitPreparedWorkerRead(
++  request: {
++    deliver?: boolean;
++    channel?: string;
++    to?: string;
++    accountId?: string;
++    threadId?: string;
++  },
++  child: OperationalRunInstanceRef,
++  sessionKey: string | undefined,
++  sessionId: string | undefined,
++  assertCurrent: () => void,
++) {
++  const launch = getInProcessSessionRun("agent", request);
++  const source = launch?.personalReadSource;
++  if (
++    !source ||
++    request.deliver !== false ||
++    !sessionKey ||
++    !sessionId ||
++    sessionKey !== launch.sessionKey ||
++    sessionId !== launch.sessionId ||
++    child.runId !== launch.runId
++  ) {
++    return;
++  }
++  const destination = source.destination;
++  if (
++    !channelRouteTargetsMatchExact({
++      left: destination,
++      right: {
++        channel: request.channel ?? destination.channel,
++        to: request.to ?? destination.to,
++        accountId: request.accountId ?? destination.accountId,
++        threadId: request.threadId ?? destination.threadId,
++      },
++    })
++  ) {
++    return;
++  }
++  bindWorkerPersonalRead(
++    child,
++    source,
++    {
++      sessionKey,
++      sessionId,
++      runId: launch.runId,
++      destination,
++    },
++    assertCurrent,
++  );
++}
+diff --git a/src/gateway/message-action-turn-capability.ts b/src/gateway/message-action-turn-capability.ts
+index e80f1a7a1fbe52b51d4e8c46238d6da24c415085..a793c909fbc10fa9cabae696939d4e7a8b361533 100644
+--- a/src/gateway/message-action-turn-capability.ts
++++ b/src/gateway/message-action-turn-capability.ts
+@@ -2,6 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
+ import { randomBytes } from "node:crypto";
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+ import type { ScheduledToolPolicyContext } from "../agents/scheduled-tool-policy.js";
++import type {
++  CanReadPersonalRequest,
++  PersonalRequesterReadRoute,
++} from "../channels/message-access/personal-requester-read.types.js";
++import { bindOriginalPersonalRead } from "../channels/message-access/retained-personal-read.js";
+ import type { DiscordReadAccountFor } from "../channels/scheduled-discord-read.js";
+ import type { InternalChannelThreadingToolContext } from "../channels/threading-tool-context-internal.js";
+ import {
+@@ -59,6 +64,9 @@ export type DashboardMessageReadAdmission = Readonly<{
+   sessionId?: string;
+   prepare?: () => Promise<void>;
+   assertCurrent: () => void;
++  /** Bound to this named direct profile and reply route. */
++  canReadPersonalRequest?: CanReadPersonalRequest;
++  personalReadOnly?: boolean;
+ }>;
+ 
+ export type MessageActionAuthorization = {
+@@ -122,6 +130,8 @@ type MessageActionTurnCapability = AgentRuntimeMessageActionContext & {
+   scheduled?: ScheduledMessageActionAuthority;
+   deliveryAttempt?: MessageActionDeliveryAttempt;
+   assertDashboardReadCurrent?: () => void;
++  canReadPersonalRequest?: CanReadPersonalRequest;
++  personalReadOnly?: boolean;
+   currentPromptReaction?: CurrentPromptReaction;
+   promptReactionBinding?: PromptReactionBinding;
+ };
+@@ -220,6 +230,8 @@ export function mintMessageActionTurnCapability(params: {
+   scheduled?: ScheduledMessageActionAuthority;
+   deliveryAttempt?: MessageActionDeliveryAttempt;
+   assertDashboardReadCurrent?: () => void;
++  canReadPersonalRequest?: CanReadPersonalRequest;
++  personalReadOnly?: boolean;
+   promptReactionSource?: {
+     source: UserTurnPromptReactionSource;
+     recorder: UserTurnTranscriptRecorder;
+@@ -313,6 +325,8 @@ export function mintMessageActionTurnCapability(params: {
+       assertDashboardReadCurrent();
+     };
+   }
++  capability.canReadPersonalRequest = params.canReadPersonalRequest;
++  capability.personalReadOnly = params.personalReadOnly;
+   const promptSource = params.promptReactionSource;
+   if (
+     promptSource &&
+@@ -386,7 +400,7 @@ export function resolveMessageActionTurnCapability(
+   params: MessageActionTurnCapabilityLookup,
+ ): AgentRuntimeMessageActionContext | undefined {
+   const capability = resolveStoredMessageActionTurnCapability(params);
+-  if (!capability) {
++  if (!capability || capability.personalReadOnly) {
+     return undefined;
+   }
+   return copyMessageActionTurnContext(capability);
+@@ -417,6 +431,31 @@ export function isMessageActionTurnCurrent(identity: {
+   );
+ }
+ 
++/** The host hands a plugin a live check, never the source token or route authority itself. */
++export function capturePersonalRequesterRead(
++  lookup: MessageActionTurnCapabilityLookup,
++  route: PersonalRequesterReadRoute,
++  scope: { profileId: string; discordGuildId?: string },
++): (() => void) | undefined {
++  const source = resolveStoredMessageActionTurnCapability(lookup);
++  const canRead = source?.canReadPersonalRequest;
++  const requesterScope = { ...scope };
++  const originalRoute = { ...route, delivery: { ...route.delivery } };
++  const isCurrent = () =>
++    canRead?.(requesterScope.profileId, requesterScope.discordGuildId, originalRoute) === true;
++  if (!isCurrent()) {
++    return undefined;
++  }
++  return bindOriginalPersonalRead(
++    () => {
++      if (source !== resolveStoredMessageActionTurnCapability(lookup) || !isCurrent()) {
++        throw new Error("The original requester or destination is no longer current.");
++      }
++    },
++    { scope: requesterScope, route: originalRoute, isCurrent },
++  );
++}
++
+ function copyMessageActionTurnContext(
+   capability: MessageActionTurnCapability,
+ ): AgentRuntimeMessageActionContext {
+@@ -434,7 +473,7 @@ export function resolveMessageActionTurnAuthorization(
+   params: MessageActionTurnCapabilityLookup,
+ ): (AgentRuntimeMessageActionContext & MessageActionAuthorization) | undefined {
+   const capability = resolveStoredMessageActionTurnCapability(params);
+-  return capability
++  return capability && !capability.personalReadOnly
+     ? {
+         ...copyMessageActionTurnContext(capability),
+         scheduled: capability.scheduled,
+diff --git a/src/gateway/server-methods/chat-send-admission.ts b/src/gateway/server-methods/chat-send-admission.ts
+index e1f60646eccf7b3087418b7f00322c6d46556322..cd719d67a1e74e1cf511c60d6ad38f2c387ee9fc 100644
+--- a/src/gateway/server-methods/chat-send-admission.ts
++++ b/src/gateway/server-methods/chat-send-admission.ts
+@@ -332,6 +332,18 @@ export async function admitChatSend(
+         }
+         admittedSessionSettings = captureAdmittedChatSendSessionSettings({
+           commit: true,
++          ownerDefault: {
++            cfg: latestSession.cfg,
++            senderIsOwner: capturedOperator.authority?.grant.owner === true,
++            inputProvenance: request.systemInputProvenance,
++            internalTurn: Boolean(
++              capturedOperator.authority?.participationCeiling ||
++              client?.internal?.syntheticClient ||
++              client?.internal?.agentRuntimeIdentity ||
++              client?.internal?.agentToolCaller ||
++              request.systemProvenanceReceipt,
++            ),
++          },
+           entry: latestEntry,
+           expectedPermissionMode: p.expectedPermissionMode,
+           expectedToolOverrides: p.expectedToolOverrides,
+diff --git a/src/gateway/server-methods/chat-send-agent-dispatch.ts b/src/gateway/server-methods/chat-send-agent-dispatch.ts
+index 8b8302bab7fe1d3a1e41440094d059413b669a27..b1212f16c50a9617f33cfe09bb4f95bd34fe2a01 100644
+--- a/src/gateway/server-methods/chat-send-agent-dispatch.ts
++++ b/src/gateway/server-methods/chat-send-agent-dispatch.ts
+@@ -82,6 +82,7 @@ export function startChatDispatch(params: StartChatDispatchParams): Promise<void
+     skillLibrary,
+     cronCreatorAuthority,
+     assertDashboardReadCurrent,
++    assertPersonalDashboardReadCurrent,
+     injection,
+     request,
+     session,
+@@ -105,6 +106,7 @@ export function startChatDispatch(params: StartChatDispatchParams): Promise<void
+   const {
+     accountId,
+     ctx,
++    dashboardRequester,
+     isInternalTextSlashCommandTurn,
+     managedMediaApplyMode,
+     pluginBoundMediaPromise,
+@@ -248,7 +250,11 @@ export function startChatDispatch(params: StartChatDispatchParams): Promise<void
+   const dashboardReadAdmission = createChatSendDashboardReadAdmission({
+     admission,
+     session,
++    ctx,
++    context,
++    requester: dashboardRequester,
+     assertDashboardReadCurrent,
++    assertPersonalDashboardReadCurrent,
+   });
+   const phase = diagnostics.scope("dispatch");
+   // Naming needs only the accepted message, not a ready workspace or reply progress.
+diff --git a/src/gateway/server-methods/chat-send-agent-dispatch.types.ts b/src/gateway/server-methods/chat-send-agent-dispatch.types.ts
+index 3f0cd439158cfc1f20304cf57057e298dbe4fbb6..eac6f584a228eeacfea54504aa5cf37cff868221 100644
+--- a/src/gateway/server-methods/chat-send-agent-dispatch.types.ts
++++ b/src/gateway/server-methods/chat-send-agent-dispatch.types.ts
+@@ -28,6 +28,7 @@ export type StartChatDispatchParams = {
+   skillLibrary: Parameters<typeof prepareGatewaySkillLibraryTurn>[0];
+   cronCreatorAuthority: ReturnType<ChatSendExternalAuthorityAdmission["resolve"]>;
+   assertDashboardReadCurrent?: () => void;
++  assertPersonalDashboardReadCurrent?: () => void;
+   getSessionInitializationOptions: ReturnType<typeof createChatSendSessionInitialization>;
+   externalAuthorityAdmission: ChatSendExternalAuthorityAdmission | undefined;
+   injection: {
+diff --git a/src/gateway/server-methods/chat-send-dashboard-authority.ts b/src/gateway/server-methods/chat-send-dashboard-authority.ts
+index 18fee81b0a29aac1b9dda8d3725ea5a048ac92eb..7f5e9e63207ad60ccd54b67d28a94e296a3cd702 100644
+--- a/src/gateway/server-methods/chat-send-dashboard-authority.ts
++++ b/src/gateway/server-methods/chat-send-dashboard-authority.ts
+@@ -1,3 +1,5 @@
++import type { PreparedRequesterProfile } from "../../auto-reply/requester-profile.js";
++import type { MsgContext } from "../../auto-reply/templating.js";
+ import { getAgentEventLifecycleGeneration } from "../../infra/agent-events.js";
+ import {
+   getRpcSourceIdentity,
+@@ -11,6 +13,7 @@ import { resolveSessionMutationAuthorizationAsync } from "../session-sharing-aut
+ import { SessionMutationAuthorizationChangedError } from "../session-sharing.js";
+ import type { AdmittedChatSend } from "./chat-send-admission.js";
+ import type { ChatSendExternalAuthorityAdmission } from "./chat-send-external-authority-contract.js";
++import { captureDashboardPersonalRead } from "./chat-send-personal-read.js";
+ import type { PreparedChatSendSession } from "./chat-send-session.js";
+ import type { GatewayRequestHandlerOptions } from "./types.js";
+ 
+@@ -18,10 +21,39 @@ import type { GatewayRequestHandlerOptions } from "./types.js";
+ export function createChatSendDashboardReadAdmission(params: {
+   admission: Pick<AdmittedChatSend, "sourceRef">;
+   session: Pick<PreparedChatSendSession, "agentId" | "clientRunId" | "sessionKey">;
++  ctx: MsgContext;
++  context: GatewayRequestHandlerOptions["context"];
++  requester?: PreparedRequesterProfile;
+   assertDashboardReadCurrent: (() => void) | undefined;
++  assertPersonalDashboardReadCurrent: (() => void) | undefined;
+ }): DashboardMessageReadAdmission | undefined {
+-  const { admission, session, assertDashboardReadCurrent } = params;
+-  if (!assertDashboardReadCurrent) {
++  const {
++    admission,
++    session,
++    ctx,
++    context,
++    requester,
++    assertDashboardReadCurrent,
++    assertPersonalDashboardReadCurrent,
++  } = params;
++  const assertCurrent = assertDashboardReadCurrent ?? assertPersonalDashboardReadCurrent;
++  if (!assertCurrent) {
++    return undefined;
++  }
++  const readSessionId = () => getRpcSourceIdentity(admission.sourceRef).sessionId;
++  const personalRead = assertPersonalDashboardReadCurrent
++    ? captureDashboardPersonalRead({
++        ctx,
++        context,
++        requester,
++        agentId: session.agentId,
++        sessionKey: session.sessionKey,
++        runId: session.clientRunId,
++        readSessionId,
++        assertCurrent: assertPersonalDashboardReadCurrent,
++      })
++    : undefined;
++  if (!assertDashboardReadCurrent && !personalRead) {
+     return undefined;
+   }
+   return {
+@@ -30,9 +62,11 @@ export function createChatSendDashboardReadAdmission(params: {
+     sessionKey: session.sessionKey,
+     // Fresh-session initialization updates this original registration's SID.
+     get sessionId() {
+-      return getRpcSourceIdentity(admission.sourceRef).sessionId;
++      return readSessionId();
+     },
+-    assertCurrent: assertDashboardReadCurrent,
++    assertCurrent,
++    ...personalRead,
++    ...(!assertDashboardReadCurrent ? { personalReadOnly: true } : {}),
+   };
+ }
+ 
+@@ -60,7 +94,11 @@ export async function createChatSendDashboardAuthority(params: {
+     externalAdmissionParams,
+   } = params;
+   const { sessionKey } = externalAdmissionParams;
+-  const eligible = externalAuthorityAdmission?.allowsDashboardReads(externalAdmissionParams);
++  const dashboardEligible =
++    externalAuthorityAdmission?.allowsDashboardReads(externalAdmissionParams);
++  const eligible =
++    dashboardEligible ||
++    externalAuthorityAdmission?.allowsDashboardReads(externalAdmissionParams, "personal");
+   const resolved =
+     eligible && !params.sessionMutationAuthorization
+       ? await resolveSessionMutationAuthorizationAsync({
+@@ -103,16 +141,18 @@ export async function createChatSendDashboardAuthority(params: {
+           )?.();
+         }
+       : undefined;
++  const assertPersonalReadCurrent = assertSourceCurrent
++    ? () => {
++        admission.assertWorkAdmissionCurrent();
++        assertSourceCurrent();
++      }
++    : undefined;
+   return {
+     release: () => resolved?.authorization?.release?.(),
+-    assertReadCurrent: assertSourceCurrent
+-      ? () => {
+-          admission.assertWorkAdmissionCurrent();
+-          assertSourceCurrent();
+-        }
+-      : undefined,
++    assertReadCurrent: dashboardEligible ? assertPersonalReadCurrent : undefined,
++    assertPersonalReadCurrent,
+     bindPromptRecorder(recorder: UserTurnTranscriptRecorder) {
+-      if (!assertSourceCurrent) {
++      if (!dashboardEligible || !assertSourceCurrent) {
+         return;
+       }
+       bindUserTurnPromptReactionSource(recorder, {
+diff --git a/src/gateway/server-methods/chat-send-external-authority-contract.ts b/src/gateway/server-methods/chat-send-external-authority-contract.ts
+index 8228ab2a3ac18810e640462ee9c628cb34dac628..ef763a8ab29d75a43ce83c8b83c9a0f5891a8c98 100644
+--- a/src/gateway/server-methods/chat-send-external-authority-contract.ts
++++ b/src/gateway/server-methods/chat-send-external-authority-contract.ts
+@@ -20,6 +20,9 @@ type ChatSendExternalAdmissionParams = {
+ 
+ export type ChatSendExternalAuthorityAdmission = {
+   resolve(params: ChatSendExternalAdmissionParams): CronCreatorAuthorityCapability | undefined;
+-  allowsDashboardReads(params: ChatSendExternalAdmissionParams): boolean;
++  allowsDashboardReads(
++    params: ChatSendExternalAdmissionParams,
++    scope?: "dashboard" | "personal",
++  ): boolean;
+   run<T>(capability: CronCreatorAuthorityCapability, run: () => T, signal?: AbortSignal): T;
+ };
+diff --git a/src/gateway/server-methods/chat-send-external-entry.ts b/src/gateway/server-methods/chat-send-external-entry.ts
+index bb8bef24ed17da74fc74cafef82699c136a64c53..4489823852d402b3fef5fd54995d226c44228d79 100644
+--- a/src/gateway/server-methods/chat-send-external-entry.ts
++++ b/src/gateway/server-methods/chat-send-external-entry.ts
+@@ -1,3 +1,4 @@
++import { isNativeAppUiClient } from "../../../packages/gateway-protocol/src/client-info.js";
+ import {
+   createCronCreatorAuthorityCapability,
+   runWithCronCreatorAuthorityCapability,
+@@ -11,11 +12,16 @@ import {
+   isDirectGatewayChatUserTurn,
+   resolveGatewayChatCronCreatorAuthorityAdmission,
+ } from "./cron-creator-authority-admission.js";
++import { resolveAuthenticatedPersonalGatewayProfileId } from "./gateway-personal-caller.js";
+ import type { GatewayRequestHandlerOptions } from "./types.js";
+ 
+ const externalAuthorityAdmission: ChatSendExternalAuthorityAdmission = {
+-  allowsDashboardReads: (params) =>
+-    (params.client?.internal?.authenticatedControlUi === true || isGatewayUiAdmin(params.client)) &&
++  allowsDashboardReads: (params, scope) =>
++    (params.client?.internal?.authenticatedControlUi === true ||
++      isGatewayUiAdmin(params.client) ||
++      (scope === "personal" &&
++        Boolean(resolveAuthenticatedPersonalGatewayProfileId(params.client)) &&
++        isNativeAppUiClient(params.client?.connect.client))) &&
+     authorizeOperatorScopesForMethod("chat.send", params.client?.connect.scopes ?? []).allowed &&
+     isDirectGatewayChatUserTurn({
+       ...params,
+diff --git a/src/gateway/server-methods/chat-send-input-dispatch.ts b/src/gateway/server-methods/chat-send-input-dispatch.ts
+index 74f9ae33e679a32d77d4d00798ed18a9d4f43e58..103649d7ef9c36605097139690830b2155d1e957 100644
+--- a/src/gateway/server-methods/chat-send-input-dispatch.ts
++++ b/src/gateway/server-methods/chat-send-input-dispatch.ts
+@@ -658,6 +658,7 @@ export async function handleChatSendWithStorage(
+       },
+       cronCreatorAuthority,
+       assertDashboardReadCurrent,
++      assertPersonalDashboardReadCurrent: dashboardAuthority.assertPersonalReadCurrent,
+       getSessionInitializationOptions: createChatSendSessionInitialization({
+         sessionKey,
+         agentId: session.agentId,
+diff --git a/src/gateway/server-methods/chat-send-personal-read.test.ts b/src/gateway/server-methods/chat-send-personal-read.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8047afd91481578618f3722135398ecb595ffd1d
+--- /dev/null
++++ b/src/gateway/server-methods/chat-send-personal-read.test.ts
+@@ -0,0 +1,214 @@
++import { expect, it, vi } from "vitest";
++import {
++  GATEWAY_CLIENT_IDS,
++  GATEWAY_CLIENT_MODES,
++} from "../../../packages/gateway-protocol/src/client-info.js";
++import { createAdmittedRunOperatorAuthority } from "../../agents/admitted-run-context.js";
++import { getRequesterProfile } from "../../auto-reply/requester-profile.js";
++import type { SessionEntry } from "../../config/sessions/types.js";
++import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { createSubsystemLogger } from "../../logging/subsystem.js";
++import { prepareUserProfileCatalog } from "../../state/user-profile-list.js";
++import { ensureGatewayOwnerProfile, ensureProfileForEmail } from "../../state/user-profiles.js";
++import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
++import {
++  capturePersonalRequesterRead,
++  mintMessageActionTurnCapability,
++  resolveMessageActionTurnAuthorization,
++  revokeMessageActionTurnCapability,
++} from "../message-action-turn-capability.js";
++import { bindSessionRowProjection } from "../session-row-projection-access.js";
++import { createSessionRowProjectionFixture } from "../session-row-projection.test-support.js";
++import { resolveChatSendOriginatingRoute } from "./chat-origin-routing.js";
++import { captureDashboardPersonalRead } from "./chat-send-personal-read.js";
++import { prepareChatSendUserTurn } from "./chat-send-user-turn.js";
++import {
++  createAttachments,
++  createClientInfo,
++  createUserTurnInputController,
++} from "./chat-send-user-turn.test-support.js";
++import type { GatewayRequestHandlerOptions } from "./types.js";
++
++it.each([GATEWAY_CLIENT_IDS.CONTROL_UI, GATEWAY_CLIENT_IDS.MACOS_APP, GATEWAY_CLIENT_IDS.IOS_APP])(
++  "keeps a private %s input and its exact destination through the result",
++  async (clientId) => {
++    await withOpenClawTestState({ scenario: "minimal" }, async () => {
++      ensureGatewayOwnerProfile("Gateway Owner");
++      const profileId = ensureProfileForEmail("dashboard@example.invalid").id;
++      const catalog = await prepareUserProfileCatalog();
++      const scope = { profileId, discordGuildId: "101001" };
++      const agentId = "main";
++      const sessionKey = "agent:main:private-fixture";
++      const runId = "original-input";
++      const sessionId = "24b30071-1cea-40c2-bf8e-e2f08d7731bf";
++      const info = createClientInfo({ id: clientId, mode: GATEWAY_CLIENT_MODES.UI });
++      const connection = new AbortController();
++      const device = new AbortController();
++      const authority = createAdmittedRunOperatorAuthority({
++        profileId,
++        canonicalIdentity: { profileId },
++        scopes: ["operator.write"],
++        grant: {
++          owner: false,
++          automations: "none",
++          skillAuthoring: false,
++          questionReplace: false,
++          commands: "none",
++        },
++        signal: device.signal,
++      });
++      const client: NonNullable<GatewayRequestHandlerOptions["client"]> = {
++        connectionSignal: connection.signal,
++        authenticatedUserId: "dashboard@example.invalid",
++        authenticatedUserProfile: {
++          profileId,
++          displayName: "Fixture",
++          updatedAt: 1,
++          hasAvatar: false,
++        },
++        connect: {
++          minProtocol: 1,
++          maxProtocol: 1,
++          role: "operator",
++          client: info,
++          scopes: ["operator.write"],
++        },
++        internal: {
++          authenticatedControlUi: clientId === GATEWAY_CLIENT_IDS.CONTROL_UI || undefined,
++          authenticatedOperator: true,
++        },
++      };
++      const prepareInput = (withSource: boolean) =>
++        prepareChatSendUserTurn({
++          request: {
++            clientInfo: info,
++            inboundMessage: "Read the synthetic record",
++            suppressCommandInterpretation: false,
++          },
++          admission: {
++            operatorAuthority: withSource ? authority : undefined,
++            originatingRoute: resolveChatSendOriginatingRoute({ client: info, sessionKey }),
++          },
++          session: { agentId, sessionKey, clientRunId: runId },
++          attachments: createAttachments(),
++          client,
++          logGateway: createSubsystemLogger("test/reader"),
++          userTurn: createUserTurnInputController().controller,
++        });
++      const { ctx, dashboardRequester } = prepareInput(true);
++      const withoutSource = prepareInput(false).dashboardRequester;
++      const entry: SessionEntry = {
++        sessionId,
++        updatedAt: 1,
++        chatType: "direct",
++        createdActor: { type: "human", source: "profile", id: profileId },
++      };
++      let cfg: OpenClawConfig = {};
++      const projection = createSessionRowProjectionFixture({ cfg, store: { [sessionKey]: entry } });
++      const context = bindSessionRowProjection({ getRuntimeConfig: () => cfg }, () => projection);
++      const assertCurrent = vi.fn();
++      const native = { agentId, sessionKey, sessionId, runId };
++      const proof = captureDashboardPersonalRead({
++        ...native,
++        ctx,
++        context,
++        requester: dashboardRequester,
++        readSessionId: () => sessionId,
++        assertCurrent,
++      });
++      expect(proof).toBeDefined();
++      const personalReadOnly = clientId !== GATEWAY_CLIENT_IDS.CONTROL_UI;
++      const token = mintMessageActionTurnCapability({
++        ...native,
++        expiresWithRun: true,
++        assertDashboardReadCurrent: assertCurrent,
++        personalReadOnly,
++        canReadPersonalRequest: proof?.canReadPersonalRequest,
++      });
++      const lookup = { ...native, token };
++      const route = {
++        agentId,
++        sessionKey,
++        senderId: ctx.SenderId,
++        messageId: runId,
++        delivery: { channel: "webchat", to: sessionKey },
++      };
++      const capture = () => capturePersonalRequesterRead(lookup, route, scope);
++      try {
++        expect(resolveMessageActionTurnAuthorization(lookup) !== undefined).toBe(!personalReadOnly);
++        const check = capture();
++        expect(check).toBeTypeOf("function");
++        expect(check).not.toThrow();
++        expect(
++          capturePersonalRequesterRead(lookup, route, { ...scope, profileId: "someone-else" }),
++        ).toBeUndefined();
++        for (const changed of [
++          { ...route, messageId: "wrong-input" },
++          { ...route, senderId: "wrong-sender" },
++          { ...route, delivery: { ...route.delivery, channel: "discord" } },
++          { ...route, delivery: { ...route.delivery, to: "other-session" } },
++          { ...route, delivery: { ...route.delivery, threadId: "foreign-thread" } },
++          { ...route, delivery: { ...route.delivery, accountId: "foreign-account" } },
++        ]) {
++          expect(capturePersonalRequesterRead(lookup, changed, scope)).toBeUndefined();
++        }
++        for (const replacement of [
++          { ...entry, sessionId: "new-generation" },
++          { ...entry, chatType: "group" as const },
++          { ...entry, owner: { actor: { type: "human" as const, id: "other-owner" } } },
++          { ...entry, publicShare: { id: "a".repeat(48), sessionId, createdAt: 1 } },
++        ]) {
++          projection.setEntry(sessionKey, replacement);
++          expect(check).toThrow();
++        }
++        projection.setEntry(sessionKey, entry);
++        const pending = vi
++          .spyOn(projection, "sharingTargetState")
++          .mockReturnValue({ status: "pending" });
++        const prepare = vi.spyOn(projection, "withPreparedExactRows");
++        expect(check).toThrow();
++        await proof?.prepare?.();
++        expect(prepare).toHaveBeenCalledOnce();
++        expect(check).toThrow();
++        pending.mockRestore();
++        expect(check).not.toThrow();
++        const observer = ensureProfileForEmail("observer@example.invalid");
++        expect(check).toThrow();
++        cfg = {
++          gateway: {
++            roles: {
++              default: "observer",
++              definitions: {
++                observer: {
++                  sessions: { others: "invited" },
++                  scopes: ["operator.sessions.read"],
++                  agents: "*",
++                },
++              },
++            },
++          },
++        };
++        expect(check).not.toThrow();
++        const invite = vi
++          .spyOn(projection, "readMembership")
++          .mockReturnValue(new Set([observer.id]));
++        expect(check).toThrow();
++        invite.mockRestore();
++        ctx.OriginatingTo = "other-session";
++        expect(check).toThrow();
++        ctx.OriginatingTo = sessionKey;
++        connection.abort();
++        expect(getRequesterProfile(ctx)).toBeUndefined();
++        expect(withoutSource?.isCurrent()).toBe(false);
++        expect(prepareInput(true).dashboardRequester).toBeUndefined();
++        expect(check).not.toThrow();
++        device.abort();
++        expect(check).toThrow();
++      } finally {
++        revokeMessageActionTurnCapability(token);
++        projection.dispose();
++        catalog.release();
++      }
++    });
++  },
++);
+diff --git a/src/gateway/server-methods/chat-send-personal-read.ts b/src/gateway/server-methods/chat-send-personal-read.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0104221fbf0a95ada9bec6f830c951a9b436d959
+--- /dev/null
++++ b/src/gateway/server-methods/chat-send-personal-read.ts
+@@ -0,0 +1,152 @@
++import { GATEWAY_OWNER_PROFILE_ID } from "../../../packages/gateway-protocol/src/schema/users.js";
++import type { PreparedRequesterProfile } from "../../auto-reply/requester-profile.js";
++import type { MsgContext } from "../../auto-reply/templating.js";
++import type { CanReadPersonalRequest } from "../../channels/message-access/personal-requester-read.types.js";
++import { sessionPersonalProfileId } from "../../config/sessions/session-entry-provenance.js";
++import { resolveSessionPublicShare } from "../../config/sessions/session-public-share.js";
++import { isIncognitoSessionKey } from "../../routing/session-key.js";
++import { operatorScopeSatisfied } from "../../shared/operator-scope-compat.js";
++import {
++  listResidentUserProfileDisplayFacts,
++  readResidentUserProfileId,
++  readResidentUserProfileIdentity,
++} from "../../state/user-profile-list.js";
++import type { DashboardMessageReadAdmission } from "../message-action-turn-capability.js";
++import { ADMIN_SCOPE, SESSION_READ_SCOPE } from "../operator-scopes.js";
++import { withReadySessionRows } from "../session-row-prepared-read.js";
++import { getSessionRowProjection } from "../session-row-projection-access.js";
++import {
++  createProfileSessionEntryFilter,
++  resolveProjectedSessionViewerPolicy,
++} from "../session-sharing-read.js";
++import type { GatewayRequestHandlerOptions } from "./types.js";
++
++/** Personal reads follow the original named Dashboard input and its current direct conversation. */
++export function captureDashboardPersonalRead(params: {
++  ctx: MsgContext;
++  requester?: PreparedRequesterProfile;
++  agentId: string;
++  sessionKey: string;
++  runId: string;
++  context: Pick<
++    GatewayRequestHandlerOptions["context"],
++    "getRuntimeConfig" | "sessionRowProjectionOwner"
++  >;
++  readSessionId: () => string | undefined;
++  assertCurrent: () => void;
++}): Pick<DashboardMessageReadAdmission, "canReadPersonalRequest" | "prepare"> | undefined {
++  const { ctx, requester, agentId, sessionKey, runId, context, readSessionId } = params;
++  const isDirectOriginalRoute = () =>
++    ctx.Provider === "webchat" &&
++    ctx.Surface === "webchat" &&
++    ctx.OriginatingChannel === "webchat" &&
++    ctx.OriginatingTo === sessionKey &&
++    ctx.MessageSid === runId &&
++    !ctx.ExplicitDeliverRoute &&
++    ctx.ChatType === "direct";
++  if (
++    !requester ||
++    requester.id === GATEWAY_OWNER_PROFILE_ID ||
++    isIncognitoSessionKey(sessionKey) ||
++    !isDirectOriginalRoute()
++  ) {
++    return undefined;
++  }
++  const query = { agentId, key: sessionKey };
++  const originalSenderId = ctx.SenderId;
++  const canReadPersonalRequest: CanReadPersonalRequest = (
++    profileId,
++    _discordGuildId,
++    { agentId: agent, sessionKey: key, delivery, messageId, senderId },
++  ) => {
++    if (
++      profileId !== requester.id ||
++      !requester.isCurrent() ||
++      agent !== agentId ||
++      key !== sessionKey ||
++      delivery.channel !== "webchat" ||
++      delivery.to !== sessionKey ||
++      delivery.accountId !== undefined ||
++      delivery.threadId !== undefined ||
++      (senderId !== undefined && senderId !== originalSenderId) ||
++      (messageId !== undefined && messageId !== runId) ||
++      ctx.SenderId !== originalSenderId ||
++      !isDirectOriginalRoute()
++    ) {
++      return false;
++    }
++    params.assertCurrent();
++    const projection = getSessionRowProjection(context);
++    const state = projection?.sharingTargetState(query);
++    if (!projection || state?.status !== "ready") {
++      return false;
++    }
++    const { target } = state;
++    const { entry } = target;
++    if (
++      !entry.sessionId ||
++      entry.sessionId !== readSessionId() ||
++      target.canonicalKey !== sessionKey ||
++      target.agentId !== agentId ||
++      entry.spawnedBy ||
++      entry.incognito ||
++      resolveSessionPublicShare(entry) ||
++      entry.chatType !== "direct"
++    ) {
++      return false;
++    }
++    const owner = sessionPersonalProfileId(entry);
++    if (owner !== undefined && owner !== profileId) {
++      return false;
++    }
++    const membership = projection.readMembership({ ...query, storePath: target.storePath });
++    if (!membership || readResidentUserProfileId(profileId) !== profileId) {
++      return false;
++    }
++    const cfg = context.getRuntimeConfig();
++    return !listResidentUserProfileDisplayFacts().some(({ id }) => {
++      if (
++        id === profileId ||
++        id === GATEWAY_OWNER_PROFILE_ID ||
++        readResidentUserProfileId(id) !== id
++      ) {
++        return false;
++      }
++      const observer = readResidentUserProfileIdentity(id);
++      if (!observer) {
++        return true;
++      }
++      const policy = resolveProjectedSessionViewerPolicy(observer, cfg);
++      if (policy && !operatorScopeSatisfied(SESSION_READ_SCOPE, policy.scopes)) {
++        return false;
++      }
++      return (
++        policy?.scopes.includes(ADMIN_SCOPE) ||
++        createProfileSessionEntryFilter({
++          profileId: id,
++          sessionCap: policy?.sessions.others,
++        })(
++          sessionKey,
++          entry,
++          [...observer.aliases].some((alias) => membership.has(alias)),
++        )
++      );
++    });
++  };
++  return {
++    canReadPersonalRequest,
++    async prepare() {
++      const projection = getSessionRowProjection(context);
++      if (!projection || projection.sharingTargetState(query).status === "ready") {
++        return;
++      }
++      // A just-accepted input can invalidate the projection before tool discovery.
++      // The named read fails closed if exact facts cannot be prepared for this turn.
++      await withReadySessionRows(
++        projection,
++        () => [query],
++        () => undefined,
++      ).catch(() => {});
++    },
++  };
++}
+diff --git a/src/gateway/server-methods/chat-send-session-binding.test.ts b/src/gateway/server-methods/chat-send-session-binding.test.ts
+index 965200ceb760cfcb5ceaf8e93c75f58c63858448..49b2df868a5970fc9a7a846832b47b64b5720acf 100644
+--- a/src/gateway/server-methods/chat-send-session-binding.test.ts
++++ b/src/gateway/server-methods/chat-send-session-binding.test.ts
+@@ -92,29 +92,34 @@ function createBindingClient(options: {
+   signal: AbortSignal;
+   scopes: string[];
+   dashboard: boolean;
++  native?: boolean;
+   attested?: boolean;
+   admin?: boolean;
+ }): GatewayClient {
+   return {
+     connId: "authoring-binding",
+     connectionSignal: options.signal,
+-    ...(options.dashboard && options.attested !== false
+-      ? {
+-          internal: {
+-            authenticatedControlUi: true as const,
+-            ...(options.admin ? { controlUiAdmin: true as const } : {}),
+-          },
+-        }
+-      : {}),
++    ...(options.native
++      ? { internal: { authenticatedOperator: true } }
++      : options.dashboard && options.attested !== false
++        ? {
++            internal: {
++              authenticatedControlUi: true as const,
++              ...(options.admin ? { controlUiAdmin: true as const } : {}),
++            },
++          }
++        : {}),
+     authenticatedUserProfile: gatewayProfile(options.profileId),
+     connect: {
+       minProtocol: 1,
+       maxProtocol: 1,
+       role: "operator",
+       scopes: options.scopes,
+-      client: options.dashboard
+-        ? { id: "openclaw-control-ui", version: "test", platform: "web", mode: "webchat" }
+-        : { id: "cli", version: "test", platform: "test", mode: "cli" },
++      client: options.native
++        ? { id: "openclaw-macos", version: "test", platform: "darwin", mode: "ui" }
++        : options.dashboard
++          ? { id: "openclaw-control-ui", version: "test", platform: "web", mode: "webchat" }
++          : { id: "cli", version: "test", platform: "test", mode: "cli" },
+     },
+   };
+ }
+@@ -154,6 +159,7 @@ const admissionScenarios = [
+   "dashboard-writer",
+   "dashboard-handed-off",
+   "dashboard-credential-revoked",
++  "dashboard-native-personal",
+   "dashboard-unattested",
+   "dashboard-internal",
+ ] as const;
+@@ -164,8 +170,10 @@ it.each(admissionScenarios)(
+     const dashboard = scenario.startsWith("dashboard");
+     const directDashboard = dashboard && scenario !== "dashboard-internal";
+     const dashboardReadAllowed = directDashboard && scenario !== "dashboard-unattested";
++    const nativePersonal = scenario === "dashboard-native-personal";
++    const broadDashboardReadAllowed = dashboardReadAllowed && !nativePersonal;
+     const handedOff = scenario === "dashboard-handed-off";
+-    const writer = scenario === "dashboard-writer" || handedOff;
++    const writer = scenario === "dashboard-writer" || handedOff || nativePersonal;
+     const createsSession = (dashboardReadAllowed && !handedOff) || scenario === "queued";
+     const closure =
+       scenario === "narrow-first-send"
+@@ -218,6 +226,7 @@ it.each(admissionScenarios)(
+         profileId: profile.id,
+         signal: connection.signal,
+         dashboard,
++        native: nativePersonal,
+         attested: scenario !== "dashboard-unattested",
+         admin: !writer,
+         scopes:
+@@ -276,10 +285,14 @@ it.each(admissionScenarios)(
+         options = await entered.promise;
+         const dashboardRead = options.replyOptions?.dashboardReadAdmission;
+         expect(Boolean(dashboardRead)).toBe(dashboardReadAllowed);
+-        expect(repositoryScope).toHaveBeenCalledTimes(dashboardReadAllowed ? 1 : 0);
++        expect(Boolean(dashboardRead?.personalReadOnly)).toBe(nativePersonal);
++        if (nativePersonal) {
++          expect(dashboardRead?.canReadPersonalRequest).toBeTypeOf("function");
++        }
++        expect(repositoryScope).toHaveBeenCalledTimes(broadDashboardReadAllowed ? 1 : 0);
+         owned = observeDispatch.mock.calls.at(-1)?.[0];
+         expect(Boolean(readUserTurnPromptReactionSource(owned?.userTurn.recorder))).toBe(
+-          dashboardReadAllowed,
++          broadDashboardReadAllowed,
+         );
+         const prepared = options.replyOptions?.onSessionPrepared;
+         const runStarted = options.replyOptions?.onAgentRunStart;
+diff --git a/src/gateway/server-methods/chat-send-session-settings.ts b/src/gateway/server-methods/chat-send-session-settings.ts
+index 44293f9bd09356406da6d088d8576f25b2a5b350..9a8afcab28e11a48ce3d6013f1c01bb196293603 100644
+--- a/src/gateway/server-methods/chat-send-session-settings.ts
++++ b/src/gateway/server-methods/chat-send-session-settings.ts
+@@ -1,3 +1,4 @@
++import { resolveOwnerPermissionMode } from "../../agents/owner-permission-default.js";
+ import {
+   normalizeSessionToolOverrides,
+   sessionToolOverridesEqual,
+@@ -12,6 +13,10 @@ type AdmittedChatSendSessionSettings =
+ 
+ export function captureAdmittedChatSendSessionSettings(params: {
+   commit: boolean;
++  ownerDefault?: Omit<
++    Parameters<typeof resolveOwnerPermissionMode>[0],
++    "permissionMode" | "spawnedBy"
++  >;
+   entry: SessionEntry | undefined;
+   expectedPermissionMode: NormalizedChatSendRequest["p"]["expectedPermissionMode"];
+   expectedToolOverrides: NormalizedChatSendRequest["p"]["expectedToolOverrides"];
+@@ -29,7 +34,13 @@ export function captureAdmittedChatSendSessionSettings(params: {
+     return undefined;
+   }
+   return Object.freeze({
+-    permissionMode: entry?.permissionMode,
++    permissionMode: params.ownerDefault
++      ? resolveOwnerPermissionMode({
++          ...params.ownerDefault,
++          permissionMode: entry?.permissionMode,
++          spawnedBy: entry?.spawnedBy,
++        })
++      : entry?.permissionMode,
+     toolOverrides: normalizeSessionToolOverrides(entry?.toolOverrides),
+   });
+ }
+diff --git a/src/gateway/server-methods/chat-send-user-turn.ts b/src/gateway/server-methods/chat-send-user-turn.ts
+index 12364f786a8301a3704b4fa228e5a54aceae9d2c..375acf370224419305adb1f2c1a45793b7b393b2 100644
+--- a/src/gateway/server-methods/chat-send-user-turn.ts
++++ b/src/gateway/server-methods/chat-send-user-turn.ts
+@@ -3,8 +3,12 @@ import {
+   GATEWAY_CLIENT_IDS,
+   isNativeAppUiClient,
+ } from "../../../packages/gateway-protocol/src/client-info.js";
++import { assertAdmittedRunOperatorAuthority } from "../../agents/admitted-run-context.js";
+ import { resolveAgentDir, resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
+-import { bindRequesterProfile } from "../../auto-reply/requester-profile.js";
++import {
++  bindRequesterProfile,
++  type PreparedRequesterProfile,
++} from "../../auto-reply/requester-profile.js";
+ import type { RuntimeMsgContext as MsgContext } from "../../auto-reply/templating.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import {
+@@ -42,7 +46,10 @@ import type { PreparedChatSendAttachments } from "./chat-send-attachments.js";
+ import { isChatSendTextCommand, type NormalizedChatSendRequest } from "./chat-send-request.js";
+ import type { PreparedChatSendSession } from "./chat-send-session.js";
+ import { resolveChatSendCallerContext } from "./gateway-client-identity.js";
+-import { isSyntheticGatewayCaller } from "./gateway-personal-caller.js";
++import {
++  isSyntheticGatewayCaller,
++  isSyntheticGatewayConnection,
++} from "./gateway-personal-caller.js";
+ import type { GatewayRequestContext, GatewayRequestHandlerOptions } from "./types.js";
+ 
+ const audioPreflightLoader = createLazyImportLoader(
+@@ -296,6 +303,7 @@ export function prepareChatSendUserTurn(params: {
+   }
+   const recoveredRequester = readQueuedChatInputAdmission(session.clientRunId)?.requesterProfile;
+   const requester = client?.authenticatedUserProfile;
++  let dashboardRequester: PreparedRequesterProfile | undefined;
+   const externalInput =
+     !request.systemInputProvenance || request.systemInputProvenance.kind === "external_user";
+   if (recoveredRequester && externalInput) {
+@@ -320,25 +328,49 @@ export function prepareChatSendUserTurn(params: {
+   ) {
+     const authenticatedUserId = client.authenticatedUserId;
+     const { profileId, displayName } = requester;
+-    bindRequesterProfile(ctx, {
++    const isOriginalRequesterCurrent = () => {
++      try {
++        admission.assertWorkAdmissionCurrent?.();
++      } catch {
++        return false;
++      }
++      return (
++        !client.invalidated &&
++        !isSyntheticGatewayConnection(client) &&
++        Boolean(client.authenticatedUserId || client.internal?.authenticatedOperator) &&
++        client.authenticatedUserId === authenticatedUserId &&
++        client.authenticatedUserProfile?.profileId === profileId
++      );
++    };
++    const connectedRequester = {
+       id: profileId,
+       displayName,
+-      isCurrent: () => {
+-        try {
+-          admission.assertWorkAdmissionCurrent?.();
+-        } catch {
+-          return false;
+-        }
+-        return (
+-          !client.invalidated &&
+-          !client.connectionSignal?.aborted &&
+-          !isSyntheticGatewayCaller(client) &&
+-          Boolean(client.authenticatedUserId || client.internal?.authenticatedOperator) &&
+-          client.authenticatedUserId === authenticatedUserId &&
+-          client.authenticatedUserProfile?.profileId === profileId
+-        );
+-      },
++      isCurrent: () => !client.connectionSignal?.aborted && isOriginalRequesterCurrent(),
++    };
++    bindRequesterProfile(ctx, {
++      ...connectedRequester,
++      isCurrent: () => !isSyntheticGatewayCaller(client) && connectedRequester.isCurrent(),
+     });
++    if (connectedRequester.isCurrent()) {
++      const originalAuthority = admission.operatorAuthority;
++      // A disconnected transport retains only the named source already admitted for this turn.
++      dashboardRequester =
++        originalAuthority?.profileId === profileId
++          ? {
++              ...connectedRequester,
++              isCurrent: () => {
++                try {
++                  assertAdmittedRunOperatorAuthority(originalAuthority);
++                  originalAuthority.signal?.throwIfAborted();
++                  originalAuthority.ingress?.signal.throwIfAborted();
++                  return isOriginalRequesterCurrent();
++                } catch {
++                  return false;
++                }
++              },
++            }
++          : connectedRequester;
++    }
+   }
+   if (client) {
+     transferGatewayLocalUserIngress(client, ctx);
+@@ -480,6 +512,7 @@ export function prepareChatSendUserTurn(params: {
+     },
+     accountId,
+     ctx,
++    dashboardRequester,
+     isInternalTextSlashCommandTurn: commandSource === "text",
+     queuedFollowupOwnerKey,
+     pluginBoundMediaPromise,
+diff --git a/src/gateway/session-sharing-read.ts b/src/gateway/session-sharing-read.ts
+index c9698e3963a6b874f0b947d09228bbe0a9f884dd..2bb019b75d993414b5f1751d9a234a1bdf23066a 100644
+--- a/src/gateway/session-sharing-read.ts
++++ b/src/gateway/session-sharing-read.ts
+@@ -494,6 +494,20 @@ type ProjectedSharingSnapshot = {
+ const projectedSharingKeys = new WeakMap<object, ProjectedSharingSnapshot>();
+ const emptyProfileAliases: ReadonlySet<string> = new Set();
+ 
++/** Project a viewer's role from the sharing owner's committed profile facts. */
++export function resolveProjectedSessionViewerPolicy(
++  roleProfile: UserProfileIdentity | undefined,
++  cfg: OpenClawConfig,
++) {
++  return resolveOperatorRolePolicyForAssignment(
++    roleProfile?.profileId,
++    roleProfile?.role ?? null,
++    cfg,
++    roleProfile?.githubLogin ?? null,
++    operatorRoleSubject(roleProfile),
++  );
++}
++
+ export function prepareProjectedSessionSharing(params: {
+   cfg: OpenClawConfig;
+   client: GatewayClient | null;
+@@ -539,13 +553,7 @@ export function prepareProjectedSessionSharing(params: {
+             retainedSnapshot.facts[18] === roleProfile?.githubLogin &&
+             retainedSnapshot.facts[19] === roleProfile?.profileId
+               ? retainedSnapshot.sharing.policy
+-              : resolveOperatorRolePolicyForAssignment(
+-                  roleProfile?.profileId,
+-                  roleProfile?.role ?? null,
+-                  cfg,
+-                  roleProfile?.githubLogin ?? null,
+-                  operatorRoleSubject(roleProfile),
+-                ),
++              : resolveProjectedSessionViewerPolicy(roleProfile, cfg),
+           );
+   const ownerEquivalent =
+     !identity && rolesEnforced && isSessionSharingOwnerEquivalent(client, actor);
+diff --git a/src/plugins/registry-registrars.ts b/src/plugins/registry-registrars.ts
+index 4f06562d8a4647026f775f94a11f58c1334e7037..7fa9aa589cca04747bb2d947001a2046f04e0d25 100644
+--- a/src/plugins/registry-registrars.ts
++++ b/src/plugins/registry-registrars.ts
+@@ -441,6 +441,7 @@ export function createPluginRegistrars(state: PluginRegistryState) {
+       ...createRegistration(record, {
+         factory: inspectedFactory,
+         ...(versioned ? { contextVersion: 2 as const } : {}),
++        ...(versioned && tool.verifiedRequester === true ? { verifiedRequester: true } : {}),
+         names: normalized,
+         optional,
+         workspaceAccess:
+diff --git a/src/plugins/registry-types.ts b/src/plugins/registry-types.ts
+index 186dcc8e4b1f866d2c6140aad3e02712246ba111..ba4322303de6c0af47828ea7a3654aea4d15fb88 100644
+--- a/src/plugins/registry-types.ts
++++ b/src/plugins/registry-types.ts
+@@ -76,6 +76,7 @@ export type PluginToolRegistration = PluginRegistrationOwner & {
+   factory: import("./types.js").OpenClawPluginToolFactory;
+   /** Explicitly registered required-authority context, never inferred from plugin identity. */
+   contextVersion?: 2;
++  verifiedRequester?: boolean;
+   names: string[];
+   declaredNames?: ReadonlySet<string>;
+   optional: boolean;
+diff --git a/src/plugins/tool-factory-context.ts b/src/plugins/tool-factory-context.ts
+index 04ca2ca248ca71fab6c99e559d7c4967cd410e87..cb640f4224da6fc04ba2cd8115301ff5bbdf3a9e 100644
+--- a/src/plugins/tool-factory-context.ts
++++ b/src/plugins/tool-factory-context.ts
+@@ -1,4 +1,14 @@
+ import type { PluginToolExecutionCapabilities } from "../agents/plugin-tool-execution.js";
++import {
++  getGatewayToolCallerIdentity,
++  resolveGatewayPersonalToolParticipant,
++} from "../agents/tools/gateway-caller-context.js";
++import {
++  getWorkerPersonalRead,
++  originalPersonalRead,
++  retainedPersonalRead,
++  type OriginalPersonalRead,
++} from "../channels/message-access/retained-personal-read.js";
+ import { assertMemoryAudienceSession } from "./memory-audience.js";
+ import { resolveMemoryCapabilityRegistration } from "./memory-state.js";
+ import { getPluginInstance } from "./plugin-instance-scope.js";
+@@ -12,6 +22,8 @@ export function createPluginToolFactoryContext(params: {
+   registry: PluginRegistry;
+   context: OpenClawPluginToolContext;
+   assertInvocationCurrent?: () => void;
++  capturePersonalRequesterRead?: OpenClawPluginToolContext<2>["capturePersonalRequesterRead"];
++  originalReads?: OriginalPersonalRead[];
+   bindExecutionCapabilities?: (
+     assertCurrent: () => void,
+     signal?: AbortSignal,
+@@ -41,8 +53,85 @@ export function createPluginToolFactoryContext(params: {
+     params.assertInvocationCurrent?.();
+     assertMemoryAudienceCurrent?.();
+   };
++  const caller =
++    entry.contextVersion === 2 && entry.verifiedRequester
++      ? getGatewayToolCallerIdentity()
++      : undefined;
++  const run = caller?.operationalRunInstance;
++  const currentSettlement = () => {
++    const receipts = getGatewayToolCallerIdentity()?.receiptAdmissions?.filter((receipt) =>
++      retainedPersonalRead(receipt),
++    );
++    return receipts?.length === 1 ? receipts[0] : undefined;
++  };
++  const receipt = run && caller?.personalToolUser === undefined ? currentSettlement() : undefined;
++  const settledRead = receipt
++    ? retainedPersonalRead(receipt)
++    : run && caller?.personalToolUser === undefined
++      ? getWorkerPersonalRead(run)
++      : undefined;
++  const capturePersonalRequesterRead =
++    (params.capturePersonalRequesterRead || settledRead) &&
++    run &&
++    run.runId === context.runId &&
++    caller?.agentId === context.agentId &&
++    caller?.sessionKey === context.sessionKey
++      ? (scope: { profileId: string; discordGuildId?: string }) => {
++          if (getGatewayToolCallerIdentity()?.operationalRunInstance !== run) {
++            return undefined;
++          }
++          if (getGatewayToolCallerIdentity()?.personalToolUser !== undefined) {
++            return undefined;
++          }
++          const { profileId } = scope;
++          let direct;
++          let assertRead;
++          try {
++            direct = params.capturePersonalRequesterRead?.(scope);
++            assertRead =
++              direct ??
++              settledRead?.({
++                registration: entry,
++                scope,
++                agentId: context.agentId,
++                sessionKey: context.sessionKey,
++                runId: context.runId,
++                sessionId: context.sessionId,
++                destination: context.deliveryContext,
++              });
++          } catch {
++            return undefined;
++          }
++          if (!assertRead) {
++            return undefined;
++          }
++          const original = originalPersonalRead(assertRead);
++          if (original) {
++            params.originalReads?.push(original);
++          }
++          return () => {
++            const current = getGatewayToolCallerIdentity();
++            if (current?.operationalRunInstance !== run || current.personalToolUser !== undefined) {
++              throw new Error("The original requester is no longer the active caller.");
++            }
++            if (!direct && receipt && currentSettlement() !== receipt) {
++              throw new Error("The original requester settlement is no longer current.");
++            }
++            assertInvocationCurrent();
++            assertRead();
++            const participant = resolveGatewayPersonalToolParticipant(undefined, {
++              requireSingleParticipant: true,
++            });
++            if (participant && participant.profileId !== profileId) {
++              throw new Error("The original requester is no longer the active participant.");
++            }
++            participant?.assertCurrent();
++          };
++        }
++      : undefined;
+   return {
+     ...context,
++    capturePersonalRequesterRead,
+     ...(entry.contextVersion === 2
+       ? params.bindExecutionCapabilities?.(
+           assertInvocationCurrent,
+diff --git a/src/plugins/tool-metadata.ts b/src/plugins/tool-metadata.ts
+index 5d6e03d660bd2c417c26712775009ad072b027af..83742df7897dce0efef877ea87ba56bb9314842a 100644
+--- a/src/plugins/tool-metadata.ts
++++ b/src/plugins/tool-metadata.ts
+@@ -2,6 +2,7 @@
+ import type { McpCodexToolAnnotations } from "../agents/mcp-codex-tool-approval.js";
+ import { normalizeToolPolicyName } from "../agents/tool-policy-shared.js";
+ import type { AnyAgentTool } from "../agents/tools/common.js";
++import type { CallablePersonalRead } from "../channels/message-access/retained-personal-read.js";
+ import type { McpCodexToolApprovalMode } from "../config/types.mcp.js";
+ import type { PluginManifestRecord } from "./manifest-registry.js";
+ import type { PluginRegistry } from "./registry-types.js";
+@@ -34,6 +35,7 @@ type PluginToolMeta = {
+   kind?: PluginManifestRecord["kind"];
+   optional: boolean;
+   workspaceAccess?: boolean | "execute";
++  [personalReadSource]?: CallablePersonalRead;
+   replaySafe?: boolean;
+   sideEffecting?: boolean;
+   trustedLocalMedia?: boolean;
+@@ -42,11 +44,24 @@ type PluginToolMeta = {
+   mcp?: PluginToolMcpMeta;
+ };
+ 
++const personalReadSource = Symbol("personalReadSource");
+ const pluginToolMeta = new WeakMap<object, PluginToolMeta>();
+ 
+ /** Attaches plugin ownership metadata to a concrete agent tool instance. */
+-export function setPluginToolMeta(tool: AnyAgentTool, meta: PluginToolMeta): void {
+-  pluginToolMeta.set(tool, meta);
++export function setPluginToolMeta(
++  tool: AnyAgentTool,
++  meta: PluginToolMeta,
++  personalRead?: CallablePersonalRead,
++): void {
++  pluginToolMeta.set(tool, personalRead ? { ...meta, [personalReadSource]: personalRead } : meta);
++}
++
++/** Only callable registrations can supply a personal read to their original continuation. */
++export function callablePersonalReads(tools: readonly AnyAgentTool[]): CallablePersonalRead[] {
++  return tools.flatMap((tool) => {
++    const source = pluginToolMeta.get(tool)?.[personalReadSource];
++    return source ? [source] : [];
++  });
+ }
+ 
+ /** Reads plugin ownership metadata for a concrete agent tool instance. */
+diff --git a/src/plugins/tool-types.ts b/src/plugins/tool-types.ts
+index c443782f993d85daca35aaa12cb7210a747c7881..0a8987db5a654f2cf412096b35dfbe91f027a84b 100644
+--- a/src/plugins/tool-types.ts
++++ b/src/plugins/tool-types.ts
+@@ -146,6 +146,11 @@ type OpenClawPluginToolContextBase = {
+    * shared across calls must run it through `AsyncLocalStorage.snapshot()` taken at call start.
+    */
+   assertInvocationCurrent?: () => void;
++  /** V2 verified-requester tools may capture the original, currently verified reply route. */
++  capturePersonalRequesterRead?: (scope: {
++    profileId: string;
++    discordGuildId?: string;
++  }) => (() => void) | undefined;
+   /**
+    * Host-bound client-input policy. Pure synchronous guard for final storage admission;
+    * performs no database reads and grants no invocation or mutation authority.
+@@ -184,6 +189,7 @@ export type OpenClawPluginToolContext<Version extends 1 | 2 = 1> = Version exten
+ export type OpenClawPluginToolFactory<Version extends 1 | 2 = 1> = Version extends 2
+   ? {
+       contextVersion: 2;
++      verifiedRequester?: boolean;
+       create: (ctx: OpenClawPluginToolContext<2>) => ReturnType<OpenClawPluginToolFactory>;
+     }
+   : (ctx: OpenClawPluginToolContext) => AnyAgentTool | AnyAgentTool[] | null | undefined;
+diff --git a/src/plugins/tools.ts b/src/plugins/tools.ts
+index be0164e190e9ac57c2e9d4bc01bd5a4669ce7a2e..2c12cde30555bc92a9e2d17eb7facf9453d7751f 100644
+--- a/src/plugins/tools.ts
++++ b/src/plugins/tools.ts
+@@ -1,9 +1,10 @@
+-/** Builds agent tools registered by plugins, preserving plugin scope around callbacks and descriptors. */
+ import { isRecord, isStringArray } from "@openclaw/normalization-core/record-coerce";
+ import { compileGlobPatterns, matchesAnyGlobPattern } from "../agents/glob-pattern.js";
+ import { normalizeToolPolicyName } from "../agents/tool-policy.js";
+ import type { AnyAgentTool } from "../agents/tools/common.js";
+ import { captureAgentWorkspaceReadiness } from "../agents/workspace-readiness.js";
++/** Builds agent tools registered by plugins, preserving plugin scope around callbacks and descriptors. */
++import type { OriginalPersonalRead } from "../channels/message-access/retained-personal-read.js";
+ import { normalizeConversationReadInvocationOrigin } from "../channels/plugins/conversation-read-origin.js";
+ import { formatErrorMessage } from "../infra/errors.js";
+ import { resolveEnvironmentKey } from "../shared/environment-key.js";
+@@ -195,6 +196,7 @@ type PluginToolResolutionParams = {
+   context: OpenClawPluginToolContext;
+   /** Host-owned turn fence for factories and retained tool callbacks. */
+   assertInvocationCurrent?: () => void;
++  capturePersonalRequesterRead?: OpenClawPluginToolContext<2>["capturePersonalRequesterRead"];
+   bindExecutionCapabilities?: Parameters<
+     typeof createPluginToolFactoryContext
+   >[0]["bindExecutionCapabilities"];
+@@ -580,12 +582,15 @@ function* resolvePluginToolsFromRegistry(
+       ) {
+         continue;
+       }
++      const originalReads: OriginalPersonalRead[] = [];
+       const factoryContext = createPluginToolFactoryContext({
++        originalReads,
+         entry,
+         registry: owner.registry,
+         context: params.context,
+         assertInvocationCurrent: params.assertInvocationCurrent,
+         bindExecutionCapabilities: params.bindExecutionCapabilities,
++        capturePersonalRequesterRead: params.capturePersonalRequesterRead,
+       });
+       // Catalog discovery may construct tools without an admitted run; their V2 execution stays fenced.
+       params.assertInvocationCurrent?.();
+@@ -719,17 +724,21 @@ function* resolvePluginToolsFromRegistry(
+         existingNormalized.add(normalizedToolName);
+         pluginToolOwnersByName.set(normalizedToolName, entry.pluginId);
+         const metadata = manifestPlugin?.toolMetadata?.[name];
+-        setPluginToolMeta(tool, {
+-          pluginId: entry.pluginId,
+-          ...(manifestPlugin?.kind ? { kind: manifestPlugin.kind } : {}),
+-          optional: entry.optional || metadata?.optional === true,
+-          workspaceAccess: entry.workspaceAccess ?? true,
+-          replaySafe: metadata?.replaySafe === true,
+-          sideEffecting: metadata?.sideEffecting === true,
+-          trustedLocalMedia:
+-            manifestPlugin?.origin === "bundled" &&
+-            (trustedLocalMediaNames ??= new Set(manifestPlugin.contracts?.tools)).has(name),
+-        });
++        setPluginToolMeta(
++          tool,
++          {
++            pluginId: entry.pluginId,
++            ...(manifestPlugin?.kind ? { kind: manifestPlugin.kind } : {}),
++            optional: entry.optional || metadata?.optional === true,
++            workspaceAccess: entry.workspaceAccess ?? true,
++            replaySafe: metadata?.replaySafe === true,
++            sideEffecting: metadata?.sideEffecting === true,
++            trustedLocalMedia:
++              manifestPlugin?.origin === "bundled" &&
++              (trustedLocalMediaNames ??= new Set(manifestPlugin.contracts?.tools)).has(name),
++          },
++          originalReads.length ? { registration: entry, sources: [...originalReads] } : undefined,
++        );
+         tools.push(tool);
+       }
+     }
+diff --git a/test/scripts/desktop-runtime-plugins.test.ts b/test/scripts/desktop-runtime-plugins.test.ts
+index 4614edec875ac1a426b1668dfe8a09364de55242..824ad9cf8cd9169d166517bb67573420c0ae3ad8 100644
+--- a/test/scripts/desktop-runtime-plugins.test.ts
++++ b/test/scripts/desktop-runtime-plugins.test.ts
+@@ -1,4 +1,5 @@
+ import { execFileSync } from "node:child_process";
++import { createHash } from "node:crypto";
+ import {
+   mkdirSync,
+   readFileSync,
+@@ -14,6 +15,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import {
+   desktopRuntimeReleaseTag,
+   planDesktopRuntimePlugins,
++  stageDesktopCodexNative,
+   stampDesktopRuntimePlugins,
+ } from "../../scripts/lib/desktop-runtime-plugins.mjs";
+ import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
+@@ -250,3 +252,92 @@ it("rejects artifacts built at a different source commit", () => {
+   writeJson(root, "dist/build-info.json", { commit: "0".repeat(40) });
+   expect(() => planDesktopRuntimePlugins(root)).toThrow("current source commit");
+ });
++
++function nativeCodexFixture() {
++  const source = temps.make("desktop-codex-source-");
++  const installed = temps.make("desktop-codex-installed-");
++  const archiveContents = temps.make("desktop-codex-tar-input-");
++  const archive = "codex-native.tgz";
++  const alias = "@openai/codex-darwin-arm64";
++  const wrapperVersion = "0.175.0";
++  const selectedVersion = `${wrapperVersion}-test-build-darwin-arm64`;
++  const stockVersion = `${wrapperVersion}-darwin-arm64`;
++  const native = "vendor/aarch64-apple-darwin/bin/codex";
++  const launcher = "node_modules/@openai/codex/package.json";
++  const wrapper = {
++    name: "@openai/codex",
++    version: wrapperVersion,
++    optionalDependencies: { [alias]: `npm:@openai/codex@${stockVersion}` },
++  };
++  const packageJson = (version: string) => ({
++    name: "@openai/codex",
++    version,
++    os: ["darwin"],
++    cpu: ["arm64"],
++  });
++  writeJson(archiveContents, "package/package.json", packageJson(selectedVersion));
++  mkdirSync(path.dirname(path.join(archiveContents, "package", native)), { recursive: true });
++  writeFileSync(path.join(archiveContents, "package", native), "source-selected", { mode: 0o755 });
++  run("tar", ["-czf", path.join(source, archive), "-C", archiveContents, "package"]);
++  const archiveIdentity = `sha512-${createHash("sha512")
++    .update(readFileSync(path.join(source, archive)))
++    .digest("base64")}`;
++  writeFileSync(
++    path.join(source, "pnpm-lock.yaml"),
++    `importers:
++  extensions/codex:
++    dependencies:
++      '@openai/codex':
++        specifier: '${wrapperVersion}'
++        version: '${wrapperVersion}'
++packages:
++  '@openai/codex@file:${archive}':
++    resolution: {integrity: ${archiveIdentity}, tarball: file:${archive}}
++    version: ${selectedVersion}
++snapshots:
++  '@openai/codex@${wrapperVersion}':
++    optionalDependencies:
++      '${alias}': '@openai/codex@file:${archive}'
++      '@openai/codex-darwin-x64': '@openai/codex@${wrapperVersion}-darwin-x64'
++  '@openai/codex@file:${archive}': {}
++  '@openai/codex@${wrapperVersion}-darwin-x64': {}
++`,
++  );
++  writeJson(installed, "dist/extensions/codex/package.json", {
++    dependencies: { "@openai/codex": wrapperVersion },
++  });
++  writeJson(installed, launcher, wrapper);
++  writeJson(installed, `node_modules/${alias}/package.json`, packageJson(stockVersion));
++  const binary = path.join(installed, "node_modules", alias, native);
++  mkdirSync(path.dirname(binary), { recursive: true });
++  writeFileSync(binary, "npm-stock", { mode: 0o755 });
++  return { source, installed, archive, alias, binary, launcher, wrapper, selectedVersion };
++}
++
++it("restages only the exact local Codex alias chosen for the app architecture", async () => {
++  const fixture = nativeCodexFixture();
++  const plan = { pluginIds: ["codex"] };
++  const stage = (arch: string) =>
++    stageDesktopCodexNative(fixture.source, fixture.installed, plan, arch);
++  expect(await stage("x86_64")).toBeUndefined();
++  expect(readFileSync(fixture.binary, "utf8")).toBe("npm-stock");
++  expect(await stage("arm64")).toEqual({ alias: fixture.alias, version: fixture.selectedVersion });
++  expect(readFileSync(fixture.binary, "utf8")).toBe("source-selected");
++  expect(readJson(fixture.installed, fixture.launcher)).toEqual(fixture.wrapper);
++});
++
++it.each(["wrapper mismatch", "archive integrity"])(
++  "preserves the installed desktop alias when the %s check fails",
++  async (fault) => {
++    const fixture = nativeCodexFixture();
++    if (fault === "wrapper mismatch") {
++      writeJson(fixture.installed, fixture.launcher, { ...fixture.wrapper, version: "0.176.0" });
++    } else {
++      writeFileSync(path.join(fixture.source, fixture.archive), "wrong archive bytes");
++    }
++    await expect(
++      stageDesktopCodexNative(fixture.source, fixture.installed, { pluginIds: ["codex"] }, "arm64"),
++    ).rejects.toThrow(fault === "wrapper mismatch" ? "wrapper differs" : "failed lock integrity");
++    expect(readFileSync(fixture.binary, "utf8")).toBe("npm-stock");
++  },
++);
