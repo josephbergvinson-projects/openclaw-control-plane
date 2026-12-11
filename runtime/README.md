@@ -27,7 +27,7 @@ Earlier changes are summarized in the [history index](../docs/history/README.md)
 | OpenClaw 2026.11.13, managed provider shutdown and direct PDF downloads | Codex 0.172 | [Source f9fa4da1 and Darwin/companion dfa69885](releases/2026.11.13-public.15/README.md) |
 | OpenClaw 2026.11.13, edition 16 | Codex 0.172 | [Source eb20d349 and Darwin/companion f7d06988](releases/2026.11.13-public.16/README.md) |
 | OpenClaw 2026.11.13, edition 17 | Codex 0.172 | [Source 90b98ca7 and Darwin/companion 646cb4bb](releases/2026.11.13-public.17/README.md) |
-| OpenClaw 2026.12.7, public edition 1 | Codex 0.175 | [Source 2ad870b8 and Darwin/companion 545d3149](releases/2026.12.7-public.1/README.md) |
+| OpenClaw 2026.12.7, public edition 1 | Codex 0.175 | [Source 07285485 and Darwin/companion 03614f04](releases/2026.12.7-public.1/README.md) |
 | OpenClaw 2026.11.13, edition 18 | Codex 0.172 | [Source fd8b3278 and Darwin/companion 30215d30](releases/2026.11.13-public.18/README.md) |
 | OpenClaw 2026.10.4, R96 | Codex 0.160 | [R96 reference manifest](manifest.json) |
 
