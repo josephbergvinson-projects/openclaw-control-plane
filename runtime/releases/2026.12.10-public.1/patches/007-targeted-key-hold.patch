@@ -1,0 +1,299 @@
+diff --git a/apps/macos/Sources/OpenClaw/ComputerScreenActionExecutor.swift b/apps/macos/Sources/OpenClaw/ComputerScreenActionExecutor.swift
+index 4e670965124b880bd1ce564aa3fc5cbe7cc286a3..471c9fc3a4b3773d2441ff219307e86cfc383665 100644
+--- a/apps/macos/Sources/OpenClaw/ComputerScreenActionExecutor.swift
++++ b/apps/macos/Sources/OpenClaw/ComputerScreenActionExecutor.swift
+@@ -4,6 +4,13 @@ import OpenClawKit
+ import PeekabooAutomationKit
+ import PeekabooFoundation
+ 
++extension OpenClawComputerActParams {
++    /// Bound even direct computer.act calls on both screen and exact-window paths.
++    var keyHoldMilliseconds: Int {
++        self.action == .holdKey ? min(10000, max(0, self.durationMs ?? 1000)) : 0
++    }
++}
++
+ /// Fulfills `computer.act` on this Mac by driving the embedded Peekaboo
+ /// automation engine in-process. Peekaboo covers single/right/double click,
+ /// move, drag, scroll, and key/hold. A narrow CoreGraphics path handles
+@@ -57,9 +64,6 @@ final class ComputerScreenActionExecutor {
+     /// Cap wheel ticks at the node so a direct armed caller cannot overflow the
+     /// Int32 wheel delta (line count = ticks * 5) and crash the app.
+     private static let maxScrollTicks = 100
+-    /// Cap hold_key at the node: computer.act is directly invocable once armed,
+-    /// so an unbounded durationMs must not pin a key down for minutes.
+-    private static let maxHoldMs = 10000
+     /// Allow slightly-past-edge coordinates so clicks on the last row/column of
+     /// the reported frame still land instead of erroring on rounding.
+     private static let coordinateBoundsEpsilon: Double = 2
+@@ -188,8 +192,7 @@ final class ComputerScreenActionExecutor {
+             try await self.typeText(text, checkExecutionAllowed: checkExecutionAllowed)
+         case .key, .holdKey:
+             let keys = try requireKeys(params.keys)
+-            let holdMs = params.action == .key ? 0 : min(Self.maxHoldMs, max(0, params.durationMs ?? 1000))
+-            try await self.automation.hotkey(keys: keys, holdDuration: holdMs)
++            try await self.automation.hotkey(keys: keys, holdDuration: params.keyHoldMilliseconds)
+         default:
+             throw ComputerActionError.unsupportedAction(params.action)
+         }
+diff --git a/apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift b/apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift
+index 7add86b9871d805d38e09a266185bccfece47f8e..dde9cff330dfa98ed6e184a258758f49d7a5511b 100644
+--- a/apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift
++++ b/apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift
+@@ -73,7 +73,7 @@ final class ComputerWindowActionExecutor {
+         let bounds: CGRect
+         var observedFocus: FocusedElementIdentity?
+ 
+-        func validatePasteFocus(_ current: FocusedElementIdentity) throws {
++        func validateInputFocus(_ current: FocusedElementIdentity) throws {
+             guard let observedFocus else { throw ComputerActionService.ComputerActionError.staleObservation }
+             do {
+                 try FocusedElementReceiptResolver.validate(current, matches: observedFocus)
+@@ -196,9 +196,19 @@ final class ComputerWindowActionExecutor {
+                 return try await self.click(params)
+             case .type, .key:
+                 return try await self.keyboardInput(params)
++            case .holdKey:
++                let keys = try Self.require(params.keys, field: "keys")
++                guard let receiver = try await self.focusedWindow(params).keyboardTarget else {
++                    throw ComputerActionService.ComputerActionError.staleObservation
++                }
++                let outcome = try await self.withExecutionAuthority {
++                    try await self.automation.hotkeyWithOutcome(
++                        keys: keys, holdDuration: params.keyHoldMilliseconds, target: receiver).outcome
++                }
++                return Self.result(from: outcome, background: true)
+             case .scroll:
+                 return try await self.scroll(params)
+-            case .mouseMove, .leftClickDrag, .leftMouseDown, .leftMouseUp, .holdKey:
++            case .mouseMove, .leftClickDrag, .leftMouseDown, .leftMouseUp:
+                 throw ComputerActionService.ComputerActionError.unsupportedAction(params.action)
+             case .typeSecret, .screenshot, .wait, .zoom, .getBrowserState, .browserPrepare, .browserNavigate,
+                  .browserClick, .browserType, .browserDialog, .browserSetInputFiles, .browserDownload,
+@@ -567,21 +577,15 @@ final class ComputerWindowActionExecutor {
+         }
+     }
+ 
+-    private func paste(_ params: OpenClawComputerActParams) async throws -> OpenClawComputerActResult {
+-        let text = try Self.require(params.text, field: "text")
++    private func focusedWindow(_ params: OpenClawComputerActParams) async throws -> UIAutomationTarget.ExactWindow {
+         let ref = try Self.require(params.windowRef, field: "windowRef")
+         let target = try self.resolveWindow(ref)
+         let element = try params.elementRef.map { _ in try self.requiredElement(params, windowRef: ref) }
+         if params.observationId != nil {
+             _ = try self.resolveObservation(params.observationId, windowRef: ref)
+         }
+-        // Bind the focused control before waiting for the pasteboard. Never
+-        // deliver a global Cmd+V if focus or the exact target subsequently changes.
++        // Pin the focused control before dispatch. Never fall back to global events.
+         let window = try UIAutomationTarget.exactWindow(.init(window: target.window))
+-        let clipboard = ClipboardService()
+-        let format = params.pasteFormat ?? .text
+-        let literal = ComputerClipboardPaste.literalFallback(
+-            text, format: format, access: clipboard.readAccessStatus())
+         if params.deliveryMode == .foreground { try await self.focus(target) }
+         let pinned = try await self.withExecutionAuthority {
+             try await window.pinningCurrentFocusedElement(using: self.automation)
+@@ -589,7 +593,17 @@ final class ComputerWindowActionExecutor {
+         guard let destination = pinned.exactWindow, let focus = destination.focusedElement else {
+             throw ComputerActionService.ComputerActionError.staleObservation
+         }
+-        try element?.validatePasteFocus(focus)
++        try element?.validateInputFocus(focus)
++        return destination
++    }
++
++    private func paste(_ params: OpenClawComputerActParams) async throws -> OpenClawComputerActResult {
++        let text = try Self.require(params.text, field: "text")
++        let destination = try await self.focusedWindow(params)
++        let clipboard = ClipboardService()
++        let format = params.pasteFormat ?? .text
++        let literal = ComputerClipboardPaste.literalFallback(
++            text, format: format, access: clipboard.readAccessStatus())
+         if let literal {
+             guard let receiver = destination.keyboardTarget else {
+                 throw ComputerActionService.ComputerActionError.staleObservation
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
+index 12b80dd7c622fe06db5af3f963d5e91adb6bce36..1fce6b9d3bcca54d9bbee5185f2dc15dd5fa7390 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
+@@ -1299,7 +1299,7 @@ extension MacNodeModeCoordinator {
+               actions.contains("list_windows"), actions.contains("get_window_state"),
+               var features = fields["features"] as? [String: Any]
+         else { return signed }
+-        let additions: [OpenClawComputerAction] = [.paste, .selectText, .performSecondaryAction]
++        let additions: [OpenClawComputerAction] = [.paste, .selectText, .performSecondaryAction, .holdKey]
+         fields["actions"] = Self.mergingUnique(actions, additions.map(\.rawValue))
+         features["nativeAccessibility"] = true
+         fields["features"] = features
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
+index b81b9d3d7d87a8353344e6da843586dbea6bc7fd..275e6631cb9ac5b2ec1d9003ddf690c81d6bf421 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
+@@ -153,7 +153,7 @@ actor MacNodeRuntime {
+         var nativeWindowAction: Bool {
+             switch self.action.flatMap(OpenClawComputerAction.init(rawValue:)) {
+             case .listWindows: self.nativeAccessibility == true
+-            case .getWindowState, .key: self.windowRef?.hasPrefix("peekaboo:v2:window:") == true
++            case .getWindowState, .key, .holdKey: self.windowRef?.hasPrefix("peekaboo:v2:window:") == true
+             case .paste, .selectText, .performSecondaryAction: true
+             default: false
+             }
+@@ -173,6 +173,9 @@ actor MacNodeRuntime {
+             }
+             let isComputerAct = req.command == OpenClawComputerCommand.act.rawValue
+             let nativeWindow = isComputerAct && envelope.nativeWindowAction
++            if isComputerAct, envelope.action == "hold_key", self.computerControlProvider() == .cua, !nativeWindow {
++                return Self.invalidDesktopParamsResponse(req)
++            }
+             if nativeWindow, envelope.executionId == nil {
+                 // Keep pre-execution-ID input on legacy Peekaboo. The signed
+                 // extension to a CUA node always uses a desktop permit.
+diff --git a/apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift b/apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift
+index a36c52fcddd78e334944237fa78a0f00ad7412a8..c693c4d2b8946681e66558a539e0c836197857e6 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift
+@@ -33,20 +33,27 @@ struct ComputerWindowObservationTests {
+         }
+     }
+ 
+-    @Test func pasteRejectsAnotherControlAtTheSameCoordinates() throws {
++    @Test func keyHoldsShareTheScreenDurationLimit() {
++        #expect(OpenClawComputerActParams(action: .key, durationMs: 100).keyHoldMilliseconds == 0)
++        #expect(OpenClawComputerActParams(action: .holdKey).keyHoldMilliseconds == 1000)
++        #expect(OpenClawComputerActParams(action: .holdKey, durationMs: 250).keyHoldMilliseconds == 250)
++        #expect(OpenClawComputerActParams(action: .holdKey, durationMs: .max).keyHoldMilliseconds == 10000)
++    }
++
++    @Test func pinnedInputRejectsAnotherControlAtTheSameCoordinates() throws {
+         let frame = CGRect(x: 100, y: 100, width: 200, height: 50)
+         func focus(_ id: String) -> FocusedElementIdentity {
+             FocusedElementIdentity(
+                 processIdentifier: 4321, windowID: 77, role: "AXTextField", identifier: id, frame: frame)
+         }
+         let field = ComputerWindowActionExecutor.ElementTarget(id: "field", bounds: frame, observedFocus: focus("a"))
+-        try field.validatePasteFocus(focus("a"))
++        try field.validateInputFocus(focus("a"))
+         #expect(throws: ComputerActionService.ComputerActionError.self) {
+-            try field.validatePasteFocus(focus("b"))
++            try field.validateInputFocus(focus("b"))
+         }
+         let unfocused = ComputerWindowActionExecutor.ElementTarget(id: "field", bounds: frame)
+         #expect(throws: ComputerActionService.ComputerActionError.self) {
+-            try unfocused.validatePasteFocus(focus("a"))
++            try unfocused.validateInputFocus(focus("a"))
+         }
+     }
+ 
+@@ -58,9 +65,9 @@ struct ComputerWindowObservationTests {
+         let prior = executor.issueObservation(
+             windowRef: ref, snapshotId: "old", elements: [.init(id: "field", bounds: .zero)])
+         _ = executor.issueObservation(windowRef: ref, snapshotId: "current", elements: [])
+-        for action in [OpenClawComputerAction.selectText, .performSecondaryAction, .paste] {
++        for action in [OpenClawComputerAction.selectText, .performSecondaryAction, .paste, .holdKey] {
+             var params = OpenClawComputerActParams(
+-                action: action, text: "sample", actionName: "AXShowMenu", windowRef: ref,
++                action: action, text: "sample", actionName: "AXShowMenu", keys: "shift+a", windowRef: ref,
+                 elementRef: prior.elementRefs[0], observationId: prior.id)
+             for target in [ref, "cua:foreign"] {
+                 params.windowRef = target
+diff --git a/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift b/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
+index 34bd2c6b4d9d374f2ca779b4620b68fdc984b780..b8262b94289d230de1fe333a060f5845648e042a 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
+@@ -904,9 +904,21 @@ struct MacNodeRuntimeTests {
+         chord["action"] = "key"
+         chord["keys"] = "cmd+1"
+         #expect(try await self.invoke(runtime, "native-key", command, params: chord).ok)
++        let held = #"""
++        {"action":"hold_key","keys":"cmd+1","durationMs":250,
++         "executionId":"\#(id)","windowRef":"peekaboo:v2:window:fixture"}
++        """#
++        #expect(await self.invoke(runtime, "native-hold", command, held).ok)
++        let unscoped = ["action": "hold_key", "keys": "cmd+1", "windowRef": "peekaboo:v2:window:fixture"]
++        let invalidHold = try await self.invoke(runtime, "unscoped-hold", command, params: unscoped)
++        #expect(invalidHold.error?.code == .invalidRequest)
++        let foreign = ["action": "hold_key", "keys": "cmd+1", "windowRef": "cua:window:fixture", "executionId": id]
++        let foreignHold = try await self.invoke(runtime, "foreign-hold", command, params: foreign)
++        #expect(foreignHold.error?.code == .invalidRequest)
+         #expect(await worker.invokedCommands.isEmpty)
+         #expect(await MainActor.run {
+-            services.receivedParams?.keys == "cmd+1" && services.receivedExecutionScopes.count == 6 &&
++            services.receivedParams?.action == .holdKey && services.receivedParams?.keys == "cmd+1" &&
++                services.receivedParams?.durationMs == 250 && services.receivedExecutionScopes.count == 7 &&
+                 Set(services.receivedExecutionScopes).count == 1
+         })
+         let invalid = #"{"action":"list_windows","nativeAccessibility":true}"#
+diff --git a/src/agents/tools/computer-tool-request.ts b/src/agents/tools/computer-tool-request.ts
+index 2ed7ff7e9ef27a46a8baa15d728be1f3f2b8bc96..f1f476acb702e609c7dc1d0699b24b9a7eec9c01 100644
+--- a/src/agents/tools/computer-tool-request.ts
++++ b/src/agents/tools/computer-tool-request.ts
+@@ -521,6 +521,16 @@ export function validateCapabilityBoundInput(params: {
+       `${COMPUTER_CONTRACT_MISMATCH}: selected computer does not advertise ${deliveryMode} delivery`,
+     );
+   }
++  if (
++    params.action === "hold_key" &&
++    capabilities?.provider.id === "cua-computer" &&
++    capabilities.features.nativeAccessibility &&
++    !windowRef
++  ) {
++    throw new Error(
++      "COMPUTER_INVALID_REQUEST: hold_key requires a windowRef from list_windows with nativeAccessibility true",
++    );
++  }
+   if (elementRef && !observationId) {
+     throw new Error(`${COMPUTER_STALE_OBSERVATION}: elementRef requires observationId`);
+   }
+diff --git a/src/agents/tools/computer-tool.schema.test.ts b/src/agents/tools/computer-tool.schema.test.ts
+index b3a5c0f2297e92b9dbeb042b9d11b24a3fd89d20..7e006060fc356d3e9c84d403ba03d770449670e4 100644
+--- a/src/agents/tools/computer-tool.schema.test.ts
++++ b/src/agents/tools/computer-tool.schema.test.ts
+@@ -504,7 +504,14 @@ describe("createComputerTool v2 execution", () => {
+ 
+   it("keeps native Mac discovery and precise inputs on the same paired host", async () => {
+     const capabilities = v2Descriptor(
+-      ["list_windows", "get_window_state", "paste", "select_text", "perform_secondary_action"],
++      [
++        "list_windows",
++        "get_window_state",
++        "paste",
++        "select_text",
++        "perform_secondary_action",
++        "hold_key",
++      ],
+       {
+         provider: { id: "cua-computer", label: "Mac", generation: "signed" },
+         features: {
+@@ -538,6 +545,16 @@ describe("createComputerTool v2 execution", () => {
+     });
+     const list = { action: "list_windows", nativeAccessibility: true };
+     await expectForwarded(tool, "windows", list);
++    expect(tool.description).toContain("windowRef and a duration");
++    const hold = { action: "hold_key", text: "cmd+1", duration: 0.3 };
++    const windowRef = "peekaboo:v2:window:example";
++    await tool.execute("hold", { ...hold, windowRef });
++    expect(readLastComputerActParams("hold_key")).toMatchObject({
++      windowRef,
++      keys: "cmd+1",
++      durationMs: 300,
++    });
++    await expect(tool.execute("untargeted", hold)).rejects.toThrow("requires a windowRef");
+     const refs = { windowRef: "w", elementRef: "e", observationId: "o" };
+     const observe = () =>
+       tool.execute("observe", { action: "get_window_state", windowRef: refs.windowRef });
+diff --git a/src/agents/tools/computer-tool.ts b/src/agents/tools/computer-tool.ts
+index 00b144fc743baf0ffd06b7eee53d741d2e5d41e0..3fbbc9c0558a9f3f4186eeb2aa0a3b3e9aa550a7 100644
+--- a/src/agents/tools/computer-tool.ts
++++ b/src/agents/tools/computer-tool.ts
+@@ -174,7 +174,9 @@ function buildComputerToolDescription(
+         ? 'For window input, use the advertised `deliveryMode:"background"` path.'
+         : "",
+     hasAction("hold_key")
+-      ? "Use `hold_key` for a bounded keyboard hold when sustained input is needed."
++      ? capabilities.features.nativeAccessibility && capabilities.provider.id === "cua-computer"
++        ? "For `hold_key`, first use `list_windows` with nativeAccessibility true. Pass its windowRef and a duration in seconds."
++        : "Use `hold_key` for a bounded keyboard hold when sustained input is needed."
+       : hasAction("key")
+         ? "This computer supports key taps only; sustained keyboard input is unavailable."
+         : "",

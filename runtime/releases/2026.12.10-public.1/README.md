@@ -1,0 +1,11 @@
+# OpenClaw 2026.12.10, public edition 1
+
+The [upstream tag](https://github.com/openclaw/openclaw/releases/tag/v2026.12.10) and the [manifest](manifest.json) identify the source and the Git tree after each patch. The series includes scheduled continuation, paired desktop actions and Discord effort selection. Choosing Persistent in a Discord thread leaves other threads on their own settings. A new Discord fork uses the profile default when its parent opted into Persistent.
+
+Run the reconstruction command from this repository against a clean checkout of the upstream tag.
+
+```sh
+python3 -B scripts/reconstruct_runtime.py /path/to/openclaw --package-dir runtime/releases/2026.12.10-public.1 --apply
+```
+
+Add `--native-distribution --native-companion` for the Apple Silicon companion source and the matching Codex 0.177.3 package. See the [native build instructions](native177/REBUILD.md).

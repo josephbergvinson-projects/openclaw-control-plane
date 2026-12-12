@@ -1,0 +1,168 @@
+diff --git a/src/gateway/server-methods/sessions-mutations.catalog-queue.test.ts b/src/gateway/server-methods/sessions-mutations.catalog-queue.test.ts
+index 2de6c3f80e2941115b357c0aea7bf49d2b414f20..d6401bc6b3412e6640c16572ecf85950487f08a4 100644
+--- a/src/gateway/server-methods/sessions-mutations.catalog-queue.test.ts
++++ b/src/gateway/server-methods/sessions-mutations.catalog-queue.test.ts
+@@ -169,6 +169,87 @@ function seedEntry(sessionKey: string, agentId = "main", entry: Partial<SessionE
+   );
+ }
+ 
++test(
++  "effort patches release only the runtime selected by Persistent on the current row",
++  inState(async (state) => {
++    const cfg: OpenClawConfig = {
++      plugins: { entries: { codex: { enabled: true } } },
++      agents: {
++        defaults: {
++          model: "openai/gpt-6.3-astra",
++          models: { "openai/gpt-6.3-astra": { agentRuntime: { id: "openclaw" } } },
++          thinkingDefault: "max",
++        },
++      },
++    };
++    await state.writeConfig(cfg);
++    setRuntimeConfigSnapshot(cfg);
++    const context = patchContext(
++      async () => [
++        {
++          provider: "openai",
++          id: "gpt-6.3-astra",
++          name: "Astra",
++          api: "openai-chatgpt-responses",
++          reasoning: true,
++          compat: { thinkingLevels: ["low", "max"] },
++        },
++      ],
++      cfg,
++    );
++    const account = {
++      authProfileOverride: "openai:chosen",
++      authProfileOverrideSource: "user",
++    } as const;
++    const selected = {
++      ...account,
++      thinkingLevel: "persistent",
++      agentRuntimeOverride: "codex",
++      agentRuntimeOverrideSource: "thinking",
++      contextTokens: 100,
++    } as const;
++    const key = "agent:main:discord:channel:100000000000000001";
++    const sibling = "agent:main:discord:channel:100000000000000002";
++    const locked = "agent:main:discord:channel:100000000000000003";
++    const pinned = { ...selected, agentRuntimeOverrideSource: "user" } as const;
++    await seedEntry(key, "main", selected);
++    await seedEntry(sibling, "main", pinned);
++    await seedEntry(locked, "main", { ...selected, modelSelectionLocked: true });
++    const before = readEntry(sibling);
++    const changed = vi.fn();
++    await patchRequest(context)({ key, thinkingLevel: "max" }, changed);
++    expectSuccess(changed);
++    const cleared = [
++      "agentRuntimeOverride",
++      "agentRuntimeOverrideSource",
++      "contextTokens",
++    ] as const;
++    expectEntry(key, { ...account, thinkingLevel: "max", liveModelSwitchPending: true }, [
++      ...cleared,
++    ]);
++    expect(readEntry(sibling)).toEqual(before);
++
++    await seedEntry(key, "main", selected);
++    const batch = vi.fn();
++    await patchRequest(context, "sessions.patchMany")(
++      { targets: [{ key }, { key: sibling }], patch: { thinkingLevel: null } },
++      batch,
++    );
++    expectSuccess(batch);
++    expectEntry(key, { ...account, liveModelSwitchPending: true }, [...cleared, "thinkingLevel"]);
++    expectEntry(
++      sibling,
++      { ...account, agentRuntimeOverride: "codex", agentRuntimeOverrideSource: "user" },
++      ["thinkingLevel"],
++    );
++
++    const denied = vi.fn();
++    await patchRequest(context)({ key: locked, thinkingLevel: "max" }, denied);
++    expectFailure(denied, expect.objectContaining({ message: expect.stringMatching(/locked/i) }));
++    expectEntry(locked, selected);
++  }),
++);
++
+ test.each(["sessions.patch", "sessions.patchMany"] as const)(
+   "%s bounds a stalled catalog without committing and permits retry",
+   (method) =>
+diff --git a/src/gateway/server-methods/sessions-mutations.ts b/src/gateway/server-methods/sessions-mutations.ts
+index 1505b91f8f4179f0d36ba3c77d549ecc61748797..7757c9eea2cf4e4dd5a54a2794e8b2f5c3f22892 100644
+--- a/src/gateway/server-methods/sessions-mutations.ts
++++ b/src/gateway/server-methods/sessions-mutations.ts
+@@ -147,6 +147,8 @@ function createSessionPatchHandler(
+       if (
+         patch.model !== undefined ||
+         patch.agentRuntime !== undefined ||
++        // Leaving Persistent can release a thinking-owned runtime on the writer snapshot.
++        patch.thinkingLevel !== undefined ||
+         patch.cyberAccessProgram !== undefined
+       ) {
+         preparingOperator = prepareGatewayOperatorRunAuthority({
+diff --git a/src/gateway/server-methods/sessions-patch-engine.ts b/src/gateway/server-methods/sessions-patch-engine.ts
+index 3e28f2477d554fdd60b1e73bd22ae7699ae37eee..6e954b4ea86f4a52d8326f84c227ad6786ceab35 100644
+--- a/src/gateway/server-methods/sessions-patch-engine.ts
++++ b/src/gateway/server-methods/sessions-patch-engine.ts
+@@ -4,6 +4,7 @@ import type {
+   SessionsPatchParams,
+ } from "../../../packages/gateway-protocol/src/index.js";
+ import { resolveSessionSubmittedModelRef } from "../../agents/session-model-ref.js";
++import { normalizeThinkLevel } from "../../auto-reply/thinking.shared.js";
+ import type { SessionEntry } from "../../config/sessions.js";
+ import { isInternalSessionEffectsKey } from "../../config/sessions/internal-session-key.js";
+ import type { SqliteLifecycleTargetSnapshot } from "../../config/sessions/session-accessor.sqlite-entry-equality.js";
+@@ -71,6 +72,21 @@ const { resolveSessionUnreadAck, validateSessionUnreadAck } = sessionUnreadAck;
+ 
+ type ArchiveTransition = Awaited<ReturnType<typeof prepareSessionPatchArchiveTransition>>;
+ 
++// Re-evaluate ownership per row on each writer retry. The input remains an effort-only
++// edit for queued work and hooks, while the route change gets normal runtime admission.
++function resolveEffortRuntimePatch(
++  patch: SessionsPatchParams,
++  entry: SessionEntry | undefined,
++): SessionsPatchParams {
++  return entry?.agentRuntimeOverrideSource === "thinking" &&
++    entry.agentRuntimeOverride === "codex" &&
++    patch.agentRuntime === undefined &&
++    patch.thinkingLevel !== undefined &&
++    normalizeThinkLevel(patch.thinkingLevel) !== "persistent"
++    ? { ...patch, agentRuntime: null }
++    : patch;
++}
++
+ export async function executeSessionPatchMutations(params: ExecuteSessionPatchMutationsParams) {
+   const { client } = params;
+   const timing = params.diagnostics?.scope("preflight");
+@@ -421,6 +437,10 @@ export async function executeSessionPatchMutations(params: ExecuteSessionPatchMu
+                         });
+                         continue;
+                       }
++                      const effectivePatch = resolveEffortRuntimePatch(
++                        target.fullPatch,
++                        existingEntry,
++                      );
+                       const projection = await catalogs.project({
+                         agentId: target.targetAgentId,
+                         // Detached preparation must not replay earlier restoration or
+@@ -435,7 +455,7 @@ export async function executeSessionPatchMutations(params: ExecuteSessionPatchMu
+                           isLabelInUse: (label) => labelOwners.isLabelInUse(label, candidateKeys),
+                           storeKey: primaryKey,
+                           agentId: target.requestedAgentId,
+-                          patch: target.fullPatch,
++                          patch: effectivePatch,
+                           archivedBy: archiveActor,
+                           deferredSelfSnooze: params.deferredSelfSnooze,
+                           personalModelSelection,
+@@ -457,7 +477,7 @@ export async function executeSessionPatchMutations(params: ExecuteSessionPatchMu
+                         await modelSelection.prepareSessionPatchRuntimeSelection({
+                           cfg,
+                           agentId: target.targetAgentId,
+-                          patch: target.fullPatch,
++                          patch: effectivePatch,
+                           entry: projected.entry,
+                           expectedEntry: existingEntry,
+                           callerCanConsent: callerIsAdmin,
