@@ -1,0 +1,1959 @@
+diff --git a/apps/macos/Sources/OpenClaw/ComputerActionService.swift b/apps/macos/Sources/OpenClaw/ComputerActionService.swift
+index 00abcd5eddb11bc5bc8def73c429324b796ec055..f4362ab8f6a62d2b561309000ce09b4e991d0a21 100644
+--- a/apps/macos/Sources/OpenClaw/ComputerActionService.swift
++++ b/apps/macos/Sources/OpenClaw/ComputerActionService.swift
+@@ -478,7 +478,8 @@ final class ComputerActionService {
+ 
+     private let screen: ComputerScreenActionExecutor
+     private let defaultInputScopeId = UUID()
+-    private lazy var window = ComputerWindowActionExecutor()
++    // Window and snapshot references are valid only for the issuing desktop permit.
++    private var windows: [UUID: ComputerWindowActionExecutor] = [:]
+     private lazy var credentials = NativeCredentialEntryService()
+     private lazy var executionQueue = ComputerActionExecutionQueue { [weak self] scope in
+         self?.screen.releaseCurrentHeldButton(inputScopeId: scope) ?? true
+@@ -535,7 +536,9 @@ final class ComputerActionService {
+                     checkAllowed: checkExecutionAllowed)
+             }
+             if params.isWindowScopedRequest {
+-                return try await self.window.perform(
++                let window = self.windows[scope] ?? ComputerWindowActionExecutor()
++                self.windows[scope] = window
++                return try await window.perform(
+                     params,
+                     lifecycleGeneration: lifecycleGeneration,
+                     checkExecutionAllowed: checkExecutionAllowed)
+@@ -589,11 +592,14 @@ final class ComputerActionService {
+     /// disabled) so a stranded left_mouse_down is not held until the idle
+     /// watchdog fires. Idempotent when nothing is held.
+     func releaseHeldInput(lifecycleGeneration: UInt64) async {
++        self.windows.removeAll()
+         await self.executionQueue.releaseHeldInput(lifecycleGeneration: lifecycleGeneration)
+     }
+ 
+     func releaseHeldInput(inputScopeId: UUID?) async {
+-        await self.executionQueue.releaseHeldInput(inputScopeId: inputScopeId ?? self.defaultInputScopeId)
++        let scope = inputScopeId ?? self.defaultInputScopeId
++        self.windows.removeValue(forKey: scope)
++        await self.executionQueue.releaseHeldInput(inputScopeId: scope)
+     }
+ 
+     #if DEBUG
+diff --git a/apps/macos/Sources/OpenClaw/ComputerClipboardPaste.swift b/apps/macos/Sources/OpenClaw/ComputerClipboardPaste.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..deaeb14ed6535619e8fe483dc6d16dbba1770af6
+--- /dev/null
++++ b/apps/macos/Sources/OpenClaw/ComputerClipboardPaste.swift
+@@ -0,0 +1,63 @@
++import Foundation
++import OpenClawKit
++import PeekabooAutomationKit
++import PeekabooFoundation
++
++@MainActor
++enum ComputerClipboardPaste {
++    // Match Peekaboo's targeted text route. Never parse text as keyboard
++    // instructions, downgrade rich content or retry after a paste attempt.
++    static func literalFallback(
++        _ text: String,
++        format: OpenClawComputerPasteFormat,
++        access: ClipboardReadAccessStatus) -> TypeAction?
++    {
++        guard format == .text, !access.readAdmitted else { return nil }
++        return .text(text)
++    }
++
++    /// The caller holds Peekaboo's transaction gate and has pinned the receiver.
++    /// After dispatch, clipboard cleanup and key delivery cannot establish that
++    /// the receiving control actually consumed the text.
++    static func deliver(
++        _ text: String,
++        format: OpenClawComputerPasteFormat = .text,
++        transaction: any ClipboardTemporaryWriteTransaction,
++        send: (GeneralPasteboardWriteClaim) async throws -> DesktopActionOutcome?) async throws
++        -> OpenClawComputerActResult
++    {
++        guard let writer = transaction as? any ClipboardTemporaryWriteClaimProviding else {
++            throw ComputerActionService.ComputerActionError.refused("Clipboard ownership unavailable")
++        }
++        let data = Data(text.utf8)
++        var representations = ClipboardWriteRequest.textRepresentations(from: data)
++        if format != .text {
++            let type = format == .html ? "public.html" : "net.daringfireball.markdown"
++            representations.insert(ClipboardRepresentation(utiIdentifier: type, data: data), at: 0)
++        }
++        let request = ClipboardWriteRequest(representations: representations)
++        let claim: GeneralPasteboardWriteClaim
++        do {
++            try Task.checkCancellation()
++            claim = try writer.writeWithClaim(request).claim
++        } catch {
++            _ = try transaction.cleanup()
++            throw error
++        }
++        let outcome: DesktopActionOutcome?
++        do {
++            outcome = try await send(claim)
++        } catch {
++            await ClipboardPasteTransactionGate.waitForPasteConsumption(milliseconds: 150)
++            _ = try transaction.cleanup()
++            throw error
++        }
++        await ClipboardPasteTransactionGate.waitForPasteConsumption(milliseconds: 150)
++        let cleanup = try transaction.cleanup()
++        let ineffective = outcome?.effect == .refused || outcome?.effect == .suspectedNoop
++        return OpenClawComputerActResult(
++            ok: !ineffective,
++            effect: ineffective ? .suspectedNoop : .unverifiable,
++            details: ["clipboardCleanup": AnyCodable(cleanup.status.rawValue)])
++    }
++}
+diff --git a/apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift b/apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift
+index 34d32fdc4c1929503efd7bc51c912cc80182577e..7add86b9871d805d38e09a266185bccfece47f8e 100644
+--- a/apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift
++++ b/apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift
+@@ -71,6 +71,16 @@ final class ComputerWindowActionExecutor {
+     struct ElementTarget {
+         let id: String
+         let bounds: CGRect
++        var observedFocus: FocusedElementIdentity?
++
++        func validatePasteFocus(_ current: FocusedElementIdentity) throws {
++            guard let observedFocus else { throw ComputerActionService.ComputerActionError.staleObservation }
++            do {
++                try FocusedElementReceiptResolver.validate(current, matches: observedFocus)
++            } catch {
++                throw ComputerActionService.ComputerActionError.staleObservation
++            }
++        }
+     }
+ 
+     struct ObservationState {
+@@ -140,6 +150,12 @@ final class ComputerWindowActionExecutor {
+         self.observationService = observationService
+     }
+ 
++    deinit {
++        if self.artifactDirectory.deletingLastPathComponent() == WindowObservationArtifacts.processDirectory {
++            WindowObservationArtifacts.removeAll(in: self.artifactDirectory)
++        }
++    }
++
+     func perform(
+         _ params: OpenClawComputerActParams,
+         lifecycleGeneration: UInt64,
+@@ -170,8 +186,10 @@ final class ComputerWindowActionExecutor {
+                 return try await self.killApp(params)
+             case .bringToFront:
+                 return try await self.bringToFront(params)
+-            case .setValue:
+-                return try await self.setValue(params)
++            case .paste:
++                return try await self.paste(params)
++            case .selectText, .performSecondaryAction, .setValue:
++                return try await self.elementAction(params)
+             case .invokeMenu:
+                 return try await self.invokeMenu(params)
+             case .leftClick, .rightClick, .middleClick, .doubleClick, .tripleClick:
+@@ -364,10 +382,16 @@ final class ComputerWindowActionExecutor {
+             throw ComputerActionService.ComputerActionError.refused(
+                 "Peekaboo observation returned no snapshot receipt")
+         }
++        let focus = result.elements?.metadata.windowContext?.focusedElement
+         let issued = self.issueObservation(
+             windowRef: windowRef,
+             snapshotId: snapshotID,
+-            elements: bounded.map { ElementTarget(id: $0.id, bounds: $0.bounds) })
++            elements: bounded.map { element in
++                ElementTarget(
++                    id: element.id,
++                    bounds: element.bounds,
++                    observedFocus: element.isFocused == true && element.bounds == focus?.frame ? focus : nil)
++            })
+         let elements = zip(bounded, issued.elementRefs).map { element, ref in
+             OpenClawComputerObservationElement(
+                 elementRef: ref,
+@@ -543,20 +567,91 @@ final class ComputerWindowActionExecutor {
+         }
+     }
+ 
+-    private func setValue(_ params: OpenClawComputerActParams) async throws -> OpenClawComputerActResult {
++    private func paste(_ params: OpenClawComputerActParams) async throws -> OpenClawComputerActResult {
++        let text = try Self.require(params.text, field: "text")
++        let ref = try Self.require(params.windowRef, field: "windowRef")
++        let target = try self.resolveWindow(ref)
++        let element = try params.elementRef.map { _ in try self.requiredElement(params, windowRef: ref) }
++        if params.observationId != nil {
++            _ = try self.resolveObservation(params.observationId, windowRef: ref)
++        }
++        // Bind the focused control before waiting for the pasteboard. Never
++        // deliver a global Cmd+V if focus or the exact target subsequently changes.
++        let window = try UIAutomationTarget.exactWindow(.init(window: target.window))
++        let clipboard = ClipboardService()
++        let format = params.pasteFormat ?? .text
++        let literal = ComputerClipboardPaste.literalFallback(
++            text, format: format, access: clipboard.readAccessStatus())
++        if params.deliveryMode == .foreground { try await self.focus(target) }
++        let pinned = try await self.withExecutionAuthority {
++            try await window.pinningCurrentFocusedElement(using: self.automation)
++        }
++        guard let destination = pinned.exactWindow, let focus = destination.focusedElement else {
++            throw ComputerActionService.ComputerActionError.staleObservation
++        }
++        try element?.validatePasteFocus(focus)
++        if let literal {
++            guard let receiver = destination.keyboardTarget else {
++                throw ComputerActionService.ComputerActionError.staleObservation
++            }
++            let outcome = try await self.withExecutionAuthority {
++                try await self.automation.typeActionsWithOutcome(
++                    [literal], cadence: .fixed(milliseconds: 0), snapshotId: nil, target: receiver).outcome
++            }
++            var result = Self.result(from: outcome, background: true)
++            var details = result.details ?? [:]
++            details["pasteDelivery"] = AnyCodable("literal_text")
++            result.details = details
++            return result
++        }
++        return try await ClipboardPasteTransactionGate.withExclusiveTransaction {
++            try await self.withExecutionAuthority {
++                let transaction = try clipboard.prepareTemporaryWrite()
++                return try await ComputerClipboardPaste.deliver(
++                    text, format: format, transaction: transaction)
++                { claim in
++                    try await self.withExecutionAuthority {
++                        try await self.automation.hotkeyWithOutcome(
++                            keys: "cmd,v", holdDuration: 50, target: destination, clipboardClaim: claim).outcome
++                    }
++                }
++            }
++        }
++    }
++
++    private func elementAction(_ params: OpenClawComputerActParams) async throws -> OpenClawComputerActResult {
+         guard params.deliveryMode != .foreground else {
+             throw ComputerActionService.ComputerActionError.unsupportedAction(params.action)
+         }
+         let windowRef = try Self.require(params.windowRef, field: "windowRef")
+         _ = try self.resolveWindow(windowRef)
+         let element = try self.requiredElement(params, windowRef: windowRef)
+-        let value = try Self.require(params.value, field: "value", allowEmpty: true)
++        let snapshotID = try self.resolveObservation(params.observationId, windowRef: windowRef).snapshotId
+         do {
+-            let result = try await self.withExecutionAuthority {
+-                try await self.automation.setValueWithOutcome(
+-                    target: element.id,
+-                    value: .string(value),
+-                    snapshotId: self.observation?.snapshotId)
++            let result: UIAutomationActionResult<ElementActionResult> = try await self.withExecutionAuthority {
++                switch params.action {
++                case .selectText:
++                    let mode: TextSelectionType = switch params.selectionMode ?? .select {
++                    case .select: .text
++                    case .cursorBefore: .cursorBefore
++                    case .cursorAfter: .cursorAfter
++                    }
++                    let request = try TextSelectionRequest(
++                        text: Self.require(params.text, field: "text"),
++                        prefix: params.prefix, suffix: params.suffix, selectionType: mode)
++                    return try await self.automation.selectText(
++                        target: element.id, request: request, snapshotId: snapshotID)
++                case .performSecondaryAction:
++                    let name = try Self.require(params.actionName, field: "actionName")
++                    return try await self.automation.performActionWithOutcome(
++                        target: element.id, actionName: name, snapshotId: snapshotID)
++                case .setValue:
++                    let value = try Self.require(params.value, field: "value", allowEmpty: true)
++                    return try await self.automation.setValueWithOutcome(
++                        target: element.id, value: .string(value), snapshotId: snapshotID)
++                default:
++                    throw ComputerActionService.ComputerActionError.unsupportedAction(params.action)
++                }
+             }
+             return Self.result(from: result.outcome, background: true)
+         } catch let failure as DesktopActionFailure {
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
+index c4c29c8e6b8f4e8f6e5f8b799b15c9d3ea47dcfa..12b80dd7c622fe06db5af3f963d5e91adb6bce36 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeModeCoordinator.swift
+@@ -1291,7 +1291,19 @@ extension MacNodeModeCoordinator {
+         case .peekaboo: ComputerControlProvider.peekabooComputerUseDescriptor
+         case .cua: workerManifest?.computerUse
+         }
+-        return NativeCredentialPromptObservation.addingCapability(to: descriptor)
++        let signed = NativeCredentialPromptObservation.addingCapability(to: descriptor)
++        guard let signed,
++              let data = try? JSONEncoder().encode(signed),
++              var fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
++              let actions = fields["actions"] as? [String],
++              actions.contains("list_windows"), actions.contains("get_window_state"),
++              var features = fields["features"] as? [String: Any]
++        else { return signed }
++        let additions: [OpenClawComputerAction] = [.paste, .selectText, .performSecondaryAction]
++        fields["actions"] = Self.mergingUnique(actions, additions.map(\.rawValue))
++        features["nativeAccessibility"] = true
++        fields["features"] = features
++        return OpenClawProtocol.AnyCodable(fields)
+     }
+ 
+     nonisolated static func mergingUnique(_ primary: [String], _ additional: [String]) -> [String] {
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
+index 44563887f0d5f4e63eda8790b41cc4c5610f38c3..b81b9d3d7d87a8353344e6da843586dbea6bc7fd 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
+@@ -145,6 +145,19 @@ actor MacNodeRuntime {
+     private struct DesktopExecutionEnvelope: Decodable {
+         var executionId: String?
+         var action: String?
++        var nativeAccessibility: Bool?
++        var windowRef: String?
++
++        // CUA references never identify a Peekaboo window. The native list issues
++        // fresh references, resolved inside this execution by the same executor.
++        var nativeWindowAction: Bool {
++            switch self.action.flatMap(OpenClawComputerAction.init(rawValue:)) {
++            case .listWindows: self.nativeAccessibility == true
++            case .getWindowState, .key: self.windowRef?.hasPrefix("peekaboo:v2:window:") == true
++            case .paste, .selectText, .performSecondaryAction: true
++            default: false
++            }
++        }
+     }
+ 
+     private func handleDesktopInvoke(_ req: BridgeInvokeRequest) async -> BridgeInvokeResponse {
+@@ -159,6 +172,17 @@ actor MacNodeRuntime {
+                 return Self.errorResponse(req, code: .invalidRequest, message: "INVALID_REQUEST: invalid executionId")
+             }
+             let isComputerAct = req.command == OpenClawComputerCommand.act.rawValue
++            let nativeWindow = isComputerAct && envelope.nativeWindowAction
++            if nativeWindow, envelope.executionId == nil {
++                // Keep pre-execution-ID input on legacy Peekaboo. The signed
++                // extension to a CUA node always uses a desktop permit.
++                guard self.computerControlProvider() == .peekaboo,
++                      envelope.action == "get_window_state" || envelope.action == "key"
++                else { return Self.invalidDesktopParamsResponse(req) }
++            }
++            if envelope.nativeAccessibility == true, !isComputerAct || envelope.action != "list_windows" {
++                return Self.invalidDesktopParamsResponse(req)
++            }
+             let observesCredentials = isComputerAct && envelope.action == NativeCredentialPromptObservation.action
+             let entersCredential = isComputerAct && envelope.action == OpenClawComputerAction.typeSecret.rawValue
+             if observesCredentials {
+@@ -232,7 +256,7 @@ actor MacNodeRuntime {
+                     throw MacDesktopAvailabilityCoordinator.AvailabilityError.executionClosed
+                 }
+                 try Task.checkCancellation()
+-                if self.computerControlProvider() == .cua, !observesCredentials, !entersCredential {
++                if self.computerControlProvider() == .cua, !observesCredentials, !entersCredential, !nativeWindow {
+                     guard let nodeHostWorker, await nodeHostWorker.supports(req.command) else {
+                         await desktop.finishInvocation(permit)
+                         return Self.errorResponse(
+diff --git a/apps/macos/Tests/OpenClawIPCTests/ComputerClipboardPasteTests.swift b/apps/macos/Tests/OpenClawIPCTests/ComputerClipboardPasteTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebfcf1f57327ff8915777bb88e8125ddda6d05e0
+--- /dev/null
++++ b/apps/macos/Tests/OpenClawIPCTests/ComputerClipboardPasteTests.swift
+@@ -0,0 +1,82 @@
++import Foundation
++import OpenClawKit
++import PeekabooAutomationKit
++import PeekabooFoundation
++import Testing
++@testable import OpenClaw
++
++@MainActor
++struct ComputerClipboardPasteTests {
++    private final class Clipboard: ClipboardTemporaryWriteClaimProviding {
++        let priorClipboardPresent = true
++        var didMutate = false
++        var cleanupCount = 0
++        var payload: Data?
++        var primaryType: String?
++
++        func write(_ request: ClipboardWriteRequest) throws -> ClipboardReadResult {
++            Issue.record("Unguarded clipboard write")
++            throw CancellationError()
++        }
++
++        func writeWithClaim(_ request: ClipboardWriteRequest) throws -> ClaimedClipboardWrite {
++            let representation = try #require(request.representations.first)
++            self.payload = representation.data
++            self.primaryType = representation.utiIdentifier
++            self.didMutate = true
++            return try ClaimedClipboardWrite(
++                result: ClipboardReadResult(
++                    utiIdentifier: representation.utiIdentifier, data: representation.data, textPreview: nil),
++                claim: #require(GeneralPasteboardWriteClaim(changeCount: 41)))
++        }
++
++        func cleanup() throws -> ClipboardTemporaryCleanupResult {
++            self.cleanupCount += 1
++            return .preservedNewerContents
++        }
++    }
++
++    @Test func plainFallbackKeepsLiteralTextAndOnlyRunsBeforeClipboardAccess() {
++        let text = "🙂\n{enter}\tcmd+v\\n"
++        let blocked = ClipboardReadAccessStatus(policy: .systemDefault)
++        let allowed = ClipboardReadAccessStatus(policy: .alwaysAllow)
++        let action = ComputerClipboardPaste.literalFallback(text, format: .text, access: blocked)
++        guard case let .text(value)? = action else {
++            Issue.record("Expected one literal text action")
++            return
++        }
++        #expect(value.utf8.elementsEqual(text.utf8))
++        #expect(ComputerClipboardPaste.literalFallback(text, format: .text, access: allowed) == nil)
++        #expect(ComputerClipboardPaste.literalFallback(text, format: .html, access: blocked) == nil)
++        #expect(ComputerClipboardPaste.literalFallback(text, format: .md, access: blocked) == nil)
++    }
++
++    @Test(arguments: [OpenClawComputerPasteFormat.text, .md, .html])
++    func pasteDoesNotClaimReceiverSuccessOrOverwriteNewerClipboard(format: OpenClawComputerPasteFormat) async throws {
++        let clipboard = Clipboard()
++        let result = try await ComputerClipboardPaste.deliver(
++            "📝\n", format: format, transaction: clipboard)
++        { claim in
++            #expect(claim.changeCount == 41)
++            if format == .html { #expect(clipboard.primaryType == "public.html") }
++            if format == .md { #expect(clipboard.primaryType == "net.daringfireball.markdown") }
++            #expect(clipboard.payload == Data("📝\n".utf8))
++            #expect(clipboard.cleanupCount == 0)
++            return nil
++        }
++        #expect(clipboard.cleanupCount == 1)
++        #expect(result.effect == .unverifiable)
++        #expect(result.details?["clipboardCleanup"]?.value as? String == "preserved_newer_contents")
++    }
++
++    @Test func pasteRestoresAfterCancellation() async throws {
++        let clipboard = Clipboard()
++        do {
++            _ = try await ComputerClipboardPaste.deliver("sample", transaction: clipboard) { _ in
++                throw CancellationError()
++            }
++            Issue.record("Expected cancellation")
++        } catch is CancellationError {}
++        #expect(clipboard.cleanupCount == 1)
++    }
++}
+diff --git a/apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift b/apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift
+index 87758a643509895e9e0217e538c500e8fd32fdbd..a36c52fcddd78e334944237fa78a0f00ad7412a8 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift
+@@ -33,6 +33,45 @@ struct ComputerWindowObservationTests {
+         }
+     }
+ 
++    @Test func pasteRejectsAnotherControlAtTheSameCoordinates() throws {
++        let frame = CGRect(x: 100, y: 100, width: 200, height: 50)
++        func focus(_ id: String) -> FocusedElementIdentity {
++            FocusedElementIdentity(
++                processIdentifier: 4321, windowID: 77, role: "AXTextField", identifier: id, frame: frame)
++        }
++        let field = ComputerWindowActionExecutor.ElementTarget(id: "field", bounds: frame, observedFocus: focus("a"))
++        try field.validatePasteFocus(focus("a"))
++        #expect(throws: ComputerActionService.ComputerActionError.self) {
++            try field.validatePasteFocus(focus("b"))
++        }
++        let unfocused = ComputerWindowActionExecutor.ElementTarget(id: "field", bounds: frame)
++        #expect(throws: ComputerActionService.ComputerActionError.self) {
++            try unfocused.validatePasteFocus(focus("a"))
++        }
++    }
++
++    @Test func nativeActionsRejectForeignWindowAndExpiredElementRefsBeforeDispatch() async throws {
++        let fixture = ObservedWindowFixture()
++        let executor = ComputerWindowActionExecutor()
++        executor.adoptLifecycleGeneration(1)
++        let ref = executor.issueWindowRef(app: fixture.app, window: fixture.window)
++        let prior = executor.issueObservation(
++            windowRef: ref, snapshotId: "old", elements: [.init(id: "field", bounds: .zero)])
++        _ = executor.issueObservation(windowRef: ref, snapshotId: "current", elements: [])
++        for action in [OpenClawComputerAction.selectText, .performSecondaryAction, .paste] {
++            var params = OpenClawComputerActParams(
++                action: action, text: "sample", actionName: "AXShowMenu", windowRef: ref,
++                elementRef: prior.elementRefs[0], observationId: prior.id)
++            for target in [ref, "cua:foreign"] {
++                params.windowRef = target
++                do {
++                    _ = try await executor.perform(params, lifecycleGeneration: 1, checkExecutionAllowed: {})
++                    Issue.record("Expected stale observation")
++                } catch ComputerActionService.ComputerActionError.staleObservation {}
++            }
++        }
++    }
++
+     @Test func `window executor rejects screenshot omission before capture`() async {
+         let service = ComputerWindowActionExecutor()
+         do {
+diff --git a/apps/macos/Tests/OpenClawIPCTests/MacNodeHostWorkerTests.swift b/apps/macos/Tests/OpenClawIPCTests/MacNodeHostWorkerTests.swift
+index a2d180f3670d2e62eb5c68a21c40b26e89af6e4d..f8d23220713b5f956fc9ad699f3604b54440c0da 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/MacNodeHostWorkerTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/MacNodeHostWorkerTests.swift
+@@ -593,6 +593,9 @@ struct MacNodeHostWorkerTests {
+         let actions = try #require(peekabooObject["actions"] as? [String])
+         #expect(actions.contains("get_window_state"))
+         #expect(actions.contains("invoke_menu"))
++        #expect(actions.contains("paste"))
++        #expect(actions.contains("select_text"))
++        #expect(actions.contains("perform_secondary_action"))
+         #expect(!actions.contains("zoom"))
+         #expect(!actions.contains("get_browser_state"))
+         #expect(!actions.contains("start_recording"))
+@@ -600,6 +603,7 @@ struct MacNodeHostWorkerTests {
+         #expect(features["recording"] as? Bool == false)
+         #expect(features["agentCursor"] as? Bool == false)
+         #expect(features["multiDisplay"] as? Bool == true)
++        #expect(features["nativeAccessibility"] as? Bool == true)
+ 
+         let cua = try #require(MacNodeModeCoordinator.workerManifest(manifest, for: .cua))
+         #expect(cua.commands == manifest.commands)
+diff --git a/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift b/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
+index e739abe85cab632035333d722ce500502ae5ee73..34bd2c6b4d9d374f2ca779b4620b68fdc984b780 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
+@@ -881,6 +881,43 @@ struct MacNodeRuntimeTests {
+         })
+     }
+ 
++    @Test func nativeWindowActionsStayInOneExecutionOnCUA() async throws {
++        let command = OpenClawComputerCommand.act.rawValue
++        let worker = ComputerProviderWorkerProbe(commands: [command])
++        let services = await MainActor.run { MainActorServicesProbe() }
++        let runtime = await MacNodeRuntime(
++            nodeHostWorker: worker,
++            desktopAvailability: services.desktopAvailability,
++            makeMainActorServices: { services },
++            computerControlEnabled: { true },
++            computerControlProvider: { .cua })
++        let id = UUID().uuidString
++        let list = #"{"action":"list_windows","executionId":"\#(id)","nativeAccessibility":true}"#
++        #expect(await self.invoke(runtime, "native-list", command, list).ok)
++        let target = ["windowRef": "peekaboo:v2:window:fixture", "executionId": id]
++        for action in ["get_window_state", "paste", "select_text", "perform_secondary_action"] {
++            var params = target
++            params["action"] = action
++            #expect(try await self.invoke(runtime, action, command, params: params).ok)
++        }
++        var chord = target
++        chord["action"] = "key"
++        chord["keys"] = "cmd+1"
++        #expect(try await self.invoke(runtime, "native-key", command, params: chord).ok)
++        #expect(await worker.invokedCommands.isEmpty)
++        #expect(await MainActor.run {
++            services.receivedParams?.keys == "cmd+1" && services.receivedExecutionScopes.count == 6 &&
++                Set(services.receivedExecutionScopes).count == 1
++        })
++        let invalid = #"{"action":"list_windows","nativeAccessibility":true}"#
++        #expect(await self.invoke(runtime, "unscoped", command, invalid).error?.code == .invalidRequest)
++        let ordinary = ["action": "list_windows", "executionId": id]
++        #expect(try await self.invoke(runtime, "ordinary-list", command, params: ordinary).ok)
++        chord["windowRef"] = "cua:window:fixture"
++        #expect(try await self.invoke(runtime, "ordinary-key", command, params: chord).ok)
++        #expect(await worker.invokedCommands == [command, command])
++    }
++
+     @Test func `provider selection owns both snapshot and action without cross-provider fallback`() async throws {
+         let commands: Set<String> = [OpenClawScreenCommand.snapshot.rawValue, OpenClawComputerCommand.act.rawValue]
+         let cuaWorker = ComputerProviderWorkerProbe(commands: commands)
+diff --git a/apps/shared/OpenClawKit/Sources/OpenClawKit/ComputerCommands.swift b/apps/shared/OpenClawKit/Sources/OpenClawKit/ComputerCommands.swift
+index 09cca71d541935094131894de0969b695b9dd87a..c7451b0647e8c67756551e40606311c78d7e77eb 100644
+--- a/apps/shared/OpenClawKit/Sources/OpenClawKit/ComputerCommands.swift
++++ b/apps/shared/OpenClawKit/Sources/OpenClawKit/ComputerCommands.swift
+@@ -54,6 +54,9 @@ public enum OpenClawComputerAction: String, Codable, CaseIterable, Sendable {
+     case stopRecording = "stop_recording"
+     case replayTrajectory = "replay_trajectory"
+     case invokeMenu = "invoke_menu"
++    case paste
++    case selectText = "select_text"
++    case performSecondaryAction = "perform_secondary_action"
+ 
+     private var isNativeWireAction: Bool {
+         switch self {
+@@ -79,6 +82,18 @@ public enum OpenClawComputerAction: String, Codable, CaseIterable, Sendable {
+     }
+ }
+ 
++public enum OpenClawComputerPasteFormat: String, Codable, Sendable {
++    case text
++    case md
++    case html
++}
++
++public enum OpenClawComputerSelectionMode: String, Codable, Sendable {
++    case select
++    case cursorBefore = "cursor_before"
++    case cursorAfter = "cursor_after"
++}
++
+ public enum OpenClawComputerScrollDirection: String, Codable, Sendable {
+     case up
+     case down
+@@ -113,6 +128,12 @@ public struct OpenClawComputerActParams: Codable, Sendable, Equatable {
+     public var fromX: Double?
+     public var fromY: Double?
+     public var text: String?
++    public var nativeAccessibility: Bool?
++    public var pasteFormat: OpenClawComputerPasteFormat?
++    public var selectionMode: OpenClawComputerSelectionMode?
++    public var prefix: String?
++    public var suffix: String?
++    public var actionName: String?
+     public var keys: String?
+     public var modifiers: String?
+     public var scrollDirection: OpenClawComputerScrollDirection?
+@@ -147,6 +168,12 @@ public struct OpenClawComputerActParams: Codable, Sendable, Equatable {
+         fromX: Double? = nil,
+         fromY: Double? = nil,
+         text: String? = nil,
++        nativeAccessibility: Bool? = nil,
++        pasteFormat: OpenClawComputerPasteFormat? = nil,
++        selectionMode: OpenClawComputerSelectionMode? = nil,
++        prefix: String? = nil,
++        suffix: String? = nil,
++        actionName: String? = nil,
+         keys: String? = nil,
+         modifiers: String? = nil,
+         scrollDirection: OpenClawComputerScrollDirection? = nil,
+@@ -180,6 +207,12 @@ public struct OpenClawComputerActParams: Codable, Sendable, Equatable {
+         self.fromX = fromX
+         self.fromY = fromY
+         self.text = text
++        self.nativeAccessibility = nativeAccessibility
++        self.pasteFormat = pasteFormat
++        self.selectionMode = selectionMode
++        self.prefix = prefix
++        self.suffix = suffix
++        self.actionName = actionName
+         self.keys = keys
+         self.modifiers = modifiers
+         self.scrollDirection = scrollDirection
+diff --git a/apps/shared/OpenClawKit/Tests/OpenClawKitTests/ComputerCommandsWireDecodeTests.swift b/apps/shared/OpenClawKit/Tests/OpenClawKitTests/ComputerCommandsWireDecodeTests.swift
+index ac134792d0043a06ee76335b816072c57f1593d1..02be60d2fa914f39af92c01d9d93e4ed71a97e1f 100644
+--- a/apps/shared/OpenClawKit/Tests/OpenClawKitTests/ComputerCommandsWireDecodeTests.swift
++++ b/apps/shared/OpenClawKit/Tests/OpenClawKitTests/ComputerCommandsWireDecodeTests.swift
+@@ -125,6 +125,27 @@ struct ComputerCommandsWireDecodeTests {
+         }
+     }
+ 
++    @Test func nativeWindowActionsRoundTrip() throws {
++        let values = [
++            OpenClawComputerActParams(action: .listWindows, nativeAccessibility: true),
++            OpenClawComputerActParams(action: .paste, text: "α\nβ", pasteFormat: .html, windowRef: "window"),
++            OpenClawComputerActParams(
++                action: .selectText, text: "🙂", selectionMode: .cursorAfter, prefix: "a", suffix: "b",
++                windowRef: "window", elementRef: "element", observationId: "observation"),
++            OpenClawComputerActParams(
++                action: .performSecondaryAction, actionName: "AXShowMenu",
++                windowRef: "window", elementRef: "element", observationId: "observation"),
++        ]
++        for value in values {
++            let data = try JSONEncoder().encode(value)
++            #expect(try JSONDecoder().decode(OpenClawComputerActParams.self, from: data) == value)
++        }
++        let invalid = Data(#"{"action":"select_text","selectionMode":"replace"}"#.utf8)
++        #expect(throws: DecodingError.self) {
++            _ = try JSONDecoder().decode(OpenClawComputerActParams.self, from: invalid)
++        }
++    }
++
+     @Test func `rejects unknown and native-unimplemented action names`() throws {
+         for action in ["totally_unknown", "browser_click", "start_recording"] {
+             let data = Data(#"{"action":"\#(action)"}"#.utf8)
+@@ -144,7 +165,7 @@ struct ComputerCommandsWireDecodeTests {
+             "browser_prepare", "browser_navigate", "browser_click", "browser_type",
+             "browser_dialog", "browser_set_input_files", "browser_download", "browser_pointer",
+             "escalate_scope", "get_recording_state", "start_recording", "stop_recording",
+-            "replay_trajectory", "invoke_menu",
++            "replay_trajectory", "invoke_menu", "paste", "select_text", "perform_secondary_action",
+         ]
+ 
+         #expect(OpenClawComputerAction.allCases.map(\.rawValue) == frozenActionNames)
+diff --git a/extensions/cua-computer/src/commands.test.ts b/extensions/cua-computer/src/commands.test.ts
+index cc93f3d10b857825fa8d3177ea6ffdc4b62801fc..b8c8844e9fd1165f70828c913595a608f102de1d 100644
+--- a/extensions/cua-computer/src/commands.test.ts
++++ b/extensions/cua-computer/src/commands.test.ts
+@@ -149,6 +149,11 @@ describe("cua-computer provider", () => {
+       );
+       expect(actions).not.toContain("hold_key");
+       expect(actions).not.toContain("wait");
++      expect(actions).not.toContain("credential_prompts");
++      expect(actions).not.toContain("type_secret");
++      expect(actions).not.toContain("paste");
++      expect(actions).not.toContain("select_text");
++      expect(actions).not.toContain("perform_secondary_action");
+       expect(actions.includes("left_mouse_down")).toBe(platform === "linux");
+       expect(actions.includes("left_mouse_up")).toBe(platform === "linux");
+     }
+@@ -413,6 +418,19 @@ describe("cua-computer provider", () => {
+     },
+   );
+ 
++  it("never translates native window discovery to ordinary driver references", async () => {
++    const { session, callTool } = driver();
++    const computer = await execution(session, "darwin");
++    const executionId = "123e4567-e89b-42d3-a456-426614174000";
++    await expect(
++      computer.send("list_windows", { executionId, nativeAccessibility: true }),
++    ).rejects.toThrow("COMPUTER_UNSUPPORTED_ACTION");
++    await expect(
++      computer.send("paste", { executionId, windowRef: "native", text: "sample" }),
++    ).rejects.toThrow("COMPUTER_UNSUPPORTED_ACTION");
++    expect(callTool).not.toHaveBeenCalled();
++  });
++
+   it("rejects model-supplied app paths and commands before driver dispatch", async () => {
+     const { session, callTool } = driver();
+     const computer = await execution(session, "darwin");
+diff --git a/extensions/cua-computer/src/commands.ts b/extensions/cua-computer/src/commands.ts
+index f424a10085b864f615ea5a450581a08aa2b5873b..a54b13407837a118ee70a13fe23180dbb96c06db 100644
+--- a/extensions/cua-computer/src/commands.ts
++++ b/extensions/cua-computer/src/commands.ts
+@@ -24,6 +24,7 @@ import {
+ import {
+   actionEnvelope,
+   CUA_WIRE_ACTION_NAMES,
++  NATIVE_WINDOW_INPUTS,
+   platformActions,
+   projectedToolDetails,
+ } from "./driver-result.js";
+@@ -537,6 +538,11 @@ export function createCuaComputerProvider(): ComputerUseProvider {
+           await queue.enqueue("execution", async () => {
+             assertOpen();
+             const params = parseComputerActParamsJSON(paramsJSON);
++            if ("nativeAccessibility" in params || NATIVE_WINDOW_INPUTS.has(params.action)) {
++              throw new Error(
++                "COMPUTER_UNSUPPORTED_ACTION: native window actions require a paired Mac",
++              );
++            }
+             await prepareExecution(signal);
+             return await handleWindowAct(
+               platform,
+diff --git a/extensions/cua-computer/src/driver-result.ts b/extensions/cua-computer/src/driver-result.ts
+index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..eeee7e766f5e1fcdb98ba72d8fbece3ec83b895d 100644
+--- a/extensions/cua-computer/src/driver-result.ts
++++ b/extensions/cua-computer/src/driver-result.ts
+@@ -88,11 +88,21 @@ const MAX_BROWSER_ELEMENTS = 2_000;
+ const PARTIAL_EFFECT = 1 as import("@trycua/cua-driver").ActionEffect;
+ const VALUE_READBACK_EVIDENCE = 0 as import("@trycua/cua-driver").ActionEvidenceKind;
+ 
++export const NATIVE_WINDOW_INPUTS = new Set<ComputerUseV2ActionName>([
++  "paste",
++  "select_text",
++  "perform_secondary_action",
++]);
++
+ export function platformActions(platform: NodeJS.Platform): ComputerUseV2ActionName[] {
+   return COMPUTER_USE_V2_ACTION_NAMES.filter(
+     (action) =>
+       action !== "hold_key" &&
+       action !== "wait" &&
++      // Only the signed Mac companion adds native sign-in and accessibility actions.
++      action !== "credential_prompts" &&
++      action !== "type_secret" &&
++      !NATIVE_WINDOW_INPUTS.has(action) &&
+       (platform === "linux" || (action !== "left_mouse_down" && action !== "left_mouse_up")),
+   );
+ }
+diff --git a/src/agents/agent-tools.async.ts b/src/agents/agent-tools.async.ts
+index 299faa87d680fe579b7fd937b8e4b950f7127547..f64257c447a3b5d41d25b3bd512c6c7483168ffd 100644
+--- a/src/agents/agent-tools.async.ts
++++ b/src/agents/agent-tools.async.ts
+@@ -1,3 +1,4 @@
++import { isEmbeddedMode } from "../infra/embedded-mode.js";
+ import type { SkillReadResources } from "../skills/runtime/skill-read-index.js";
+ import { assembleOpenClawCodingTools } from "./agent-tools.assembly.js";
+ import { captureLocalBrowserLoopbackConfig } from "./agent-tools.execution-policy.js";
+@@ -8,8 +9,10 @@ import type {
+ import { prepareCodingToolAssemblyAsync } from "./agent-tools.preparation.js";
+ import type { AnyAgentTool } from "./agent-tools.types.js";
+ import { prepareConversationCapabilityProfile } from "./conversation-capability-profile.js";
++import { isConversationToolAllowed } from "./conversation-tool-policy-pipeline.js";
+ import { prepareSessionToolListingClientCaps } from "./openclaw-tools.client-caps.js";
+ import type { prepareCoreToolPolicy } from "./prepared-tool-surface.js";
++import { resolveSessionPlacementComputer } from "./session-placement-computer.js";
+ import {
+   withPreparedToolConstruction,
+   type ToolConstructionPreparationOptions,
+@@ -48,8 +51,36 @@ export async function createOpenClawCodingToolsInternalAsync(
+         ...options,
+         config: shared.config,
+       });
++      // Plugin harnesses serialize tool definitions before the first observation.
++      // Reuse an existing placement or discovery result, including an unavailable desktop.
++      let desktop;
++      if (
++        options?.computerContextEpoch &&
++        !("pairedNodeComputerUse" in options) &&
++        options.computerTransport === undefined &&
++        options.modelHasVision !== false &&
++        !isEmbeddedMode() &&
++        isConversationToolAllowed(conversationCapabilityProfile, "computer")
++      ) {
++        const computerTransport = resolveSessionPlacementComputer(options.operationalRunInstance);
++        const { loadPairedComputerUseAvailabilityForSurface } =
++          await import("./computer-use-node-capabilities.js");
++        const availability = await loadPairedComputerUseAvailabilityForSurface({
++          computerAllowed: true,
++          computerTransport,
++          signal: options.abortSignal,
++        });
++        shared.assertCurrent();
++        desktop = { computerTransport, pairedNodeComputerUse: availability?.prepared };
++      }
+       const assembly = assembleOpenClawCodingTools(
+-        { ...options, config: shared.config, conversationCapabilityProfile, listingClientCaps },
++        {
++          ...options,
++          ...desktop,
++          config: shared.config,
++          conversationCapabilityProfile,
++          listingClientCaps,
++        },
+         skillReadResources,
+         onPolicyFilter,
+         preparedSurface,
+diff --git a/src/agents/computer-use-node-capabilities.test.ts b/src/agents/computer-use-node-capabilities.test.ts
+index 10d3778e36038ee1765c69fceb0cef2d3aea795f..45db27fbb3e1f6613a62417e7a03acc700b26c1b 100644
+--- a/src/agents/computer-use-node-capabilities.test.ts
++++ b/src/agents/computer-use-node-capabilities.test.ts
+@@ -269,3 +269,47 @@ it("retains transport discovery for CLI and embedded callers", async () => {
+   embedded.localEmbedded = true;
+   await expectPrepared({ actions: ["screenshot", "scroll"] }, embedded);
+ });
++
++it("prepares paired Mac actions before a plugin harness serializes the first turn", async () => {
++  const { createOpenClawCodingToolsAsync } = await import("./agent-tools.async.js");
++  const context = createContext();
++  connect(context, "paired-node", ["screenshot", "list_windows", "get_accessibility_tree"]);
++  const build = (
++    trigger: "user" | "cron",
++    overrides: Parameters<typeof createOpenClawCodingToolsAsync>[0] = {},
++  ) =>
++    withContext(context, () =>
++      createOpenClawCodingToolsAsync({
++        agentId: "main",
++        sessionKey: "agent:main:computer-discovery",
++        messageProvider: "discord",
++        trigger,
++        modelHasVision: true,
++        modelProvider: "openai",
++        modelId: "gpt-6.3-astra",
++        computerContextEpoch: { value: 0 },
++        registerRunCleanup: vi.fn(),
++        config: {
++          agents: { entries: { main: {} } },
++          tools: { allow: ["computer"], codeMode: false },
++        },
++        ...overrides,
++      }),
++    );
++  for (const trigger of ["user", "cron"] as const) {
++    const computer = (await build(trigger)).find((tool) => tool.name === "computer");
++    expect(computer?.parameters).toMatchObject({
++      properties: {
++        action: { enum: expect.arrayContaining(["list_windows", "get_accessibility_tree"]) },
++      },
++    });
++    expect(JSON.stringify(computer?.parameters)).not.toContain('"replay_trajectory"');
++  }
++  for (const overrides of [
++    { modelHasVision: false },
++    { computerTransport: null },
++    { config: { tools: { deny: ["computer"] } } },
++  ]) {
++    expect((await build("user", overrides)).map((tool) => tool.name)).not.toContain("computer");
++  }
++});
+diff --git a/src/agents/computer-use-node-capabilities.ts b/src/agents/computer-use-node-capabilities.ts
+index 738bfdb0f7f2ce5d3810427ce0010e6f634dc34e..91d24c7f8c285527f3bc14d6ab6dfc35b35382e1 100644
+--- a/src/agents/computer-use-node-capabilities.ts
++++ b/src/agents/computer-use-node-capabilities.ts
+@@ -7,6 +7,8 @@ import type {
+ import {
+   COMPUTER_USE_V1_ACTION_NAMES,
+   COMPUTER_USE_V2_ACTION_NAMES,
++  isNativeWindowInput,
++  supportsNativeWindowAction,
+ } from "../plugins/computer-use-contract.js";
+ import {
+   loadGatewayComputerStatus,
+@@ -112,7 +114,14 @@ export async function loadPairedComputerUseAvailabilityForSurface(params: {
+     ...(gateway.configured && gateway.computerUse ? [gateway.computerUse] : []),
+   ];
+   const advertised = new Set(
+-    capabilities.flatMap((capability) => capability?.actions ?? COMPUTER_USE_V1_ACTION_NAMES),
++    capabilities.flatMap(
++      (capability, index) =>
++        capability?.actions.filter(
++          (action) =>
++            !isNativeWindowInput(action) ||
++            (index < eligible.length && supportsNativeWindowAction(action, capability)),
++        ) ?? COMPUTER_USE_V1_ACTION_NAMES,
++    ),
+   );
+   return {
+     cacheKey,
+diff --git a/src/agents/tools/computer-tool-bindings.ts b/src/agents/tools/computer-tool-bindings.ts
+index 47bb6b04eef40284f67cb1f2bf04d75676966260..524e93aa90a9822f16a8f8833aed258a07f95589 100644
+--- a/src/agents/tools/computer-tool-bindings.ts
++++ b/src/agents/tools/computer-tool-bindings.ts
+@@ -6,6 +6,8 @@ import {
+ import {
+   type ComputerUseCapabilityDescriptor,
+   type NativeCredentialAction,
++  type NativeWindowAction,
++  supportsNativeWindowAction,
+   resolveNativeCredentialAction,
+   supportsNativeCredentialAction,
+ } from "../../plugins/computer-use-contract.js";
+@@ -56,6 +58,7 @@ export async function resolveComputerBinding(params: {
+   node?: string;
+   environmentId?: string;
+   nativeCredentialAction?: NativeCredentialAction;
++  nativeWindowAction?: NativeWindowAction;
+   gatewayOpts: GatewayCallOptions;
+   signal?: AbortSignal;
+ }): Promise<ComputerBinding> {
+@@ -151,6 +154,7 @@ export async function resolveComputerBinding(params: {
+   // directly, which also keeps published Gateways without computer.status working.
+   if (
+     !params.nativeCredentialAction &&
++    !params.nativeWindowAction &&
+     params.target !== "node" &&
+     params.node === undefined &&
+     (params.target === "gateway" || hasInProcessGatewayToolCaller())
+@@ -222,6 +226,8 @@ export async function resolveComputerBinding(params: {
+     params.node,
+     (candidate) =>
+       isEligibleComputerNode(candidate) &&
++      (!params.nativeWindowAction ||
++        supportsNativeWindowAction(params.nativeWindowAction, candidate.computerUse)) &&
+       (!params.nativeCredentialAction ||
+         supportsNativeCredentialAction(params.nativeCredentialAction, candidate.computerUse)),
+     COMPUTER_NODE_MESSAGES,
+diff --git a/src/agents/tools/computer-tool-node.ts b/src/agents/tools/computer-tool-node.ts
+index 74370c1ba10c45b4e04c669dab45a629c87617c5..8b95ffbc843c7d0d60ea501ec75b456598d4487e 100644
+--- a/src/agents/tools/computer-tool-node.ts
++++ b/src/agents/tools/computer-tool-node.ts
+@@ -14,6 +14,8 @@ import {
+   parseComputerActResult,
+   parseScreenSnapshotResult,
+   resolveNativeCredentialAction,
++  resolveNativeWindowAction,
++  supportsNativeWindowAction,
+   supportsNativeCredentialAction,
+ } from "../../plugins/computer-use-contract.js";
+ import { readToolStringParam } from "./common.js";
+@@ -298,6 +300,16 @@ export class ComputerToolSession {
+     ) {
+       throw new Error("screenIndex must be a non-negative integer");
+     }
++    const windowAction = resolveNativeWindowAction(COMPUTER_ACT_COMMAND, {
++      action: params.action,
++      nativeAccessibility: params.input.nativeAccessibility,
++    });
++    if (
++      windowAction &&
++      (this.options.transport || environmentId !== undefined || explicitHost === "gateway")
++    ) {
++      throw new Error("Native window actions require a paired Mac");
++    }
+     const credentialAction = resolveNativeCredentialAction(COMPUTER_ACT_COMMAND, params);
+     if (
+       credentialAction &&
+@@ -334,6 +346,11 @@ export class ComputerToolSession {
+       (environmentId === undefined ||
+         (implicitTarget.host === "node" && implicitTarget.environmentId === environmentId)) &&
+       (explicitHost === undefined || explicitHost === implicitTarget.host) &&
++      // Discovery may select a supporting Mac. Never move an existing input to another host.
++      (windowAction !== "list_windows" ||
++        (implicitBinding?.host.host === "node" &&
++          implicitBinding.host.environmentId === undefined &&
++          supportsNativeWindowAction(windowAction, implicitBinding.capabilities))) &&
+       (!credentialAction ||
+         (implicitBinding?.host.host === "node" &&
+           implicitBinding.host.environmentId === undefined &&
+@@ -355,6 +372,7 @@ export class ComputerToolSession {
+           node: explicitNode,
+           environmentId,
+           nativeCredentialAction: credentialAction,
++          nativeWindowAction: windowAction,
+           gatewayOpts: selectionGatewayOpts,
+           signal: params.signal,
+         });
+@@ -371,7 +389,8 @@ export class ComputerToolSession {
+     const refreshNode =
+       !this.options.transport &&
+       resolvedBinding.host.host === "node" &&
+-      (explicitNode !== undefined || (credentialAction !== undefined && !reuseTarget));
++      (explicitNode !== undefined ||
++        ((credentialAction !== undefined || windowAction !== undefined) && !reuseTarget));
+     const binding = refreshNode ? resolvedBinding : (existingBinding ?? resolvedBinding);
+     // Cleanup drains the action queue before these bindings. Take custody before
+     // the closed-session fence can reject a newly resolved binding.
+@@ -393,6 +412,10 @@ export class ComputerToolSession {
+     const providerAction = params.action === "take_control" ? "screenshot" : params.action;
+     if (
+       !advertisedActions.includes(providerAction) ||
++      (windowAction &&
++        (binding.host.host !== "node" ||
++          binding.host.environmentId !== undefined ||
++          !supportsNativeWindowAction(windowAction, capabilities))) ||
+       (credentialAction &&
+         (this.options.transport !== undefined ||
+           binding.host.host !== "node" ||
+diff --git a/src/agents/tools/computer-tool-request.ts b/src/agents/tools/computer-tool-request.ts
+index ed94c4b2945daab43acd0abc7b64735c2bcafb69..2ed7ff7e9ef27a46a8baa15d728be1f3f2b8bc96 100644
+--- a/src/agents/tools/computer-tool-request.ts
++++ b/src/agents/tools/computer-tool-request.ts
+@@ -9,6 +9,8 @@ import {
+   COMPUTER_CONTRACT_MISMATCH,
+   COMPUTER_ESCALATION_REASONS,
+   COMPUTER_SCROLL_DIRECTIONS,
++  COMPUTER_SELECTION_MODES,
++  COMPUTER_PASTE_FORMATS,
+   COMPUTER_STALE_OBSERVATION,
+   COMPUTER_USE_V2_ACTION_NAMES,
+ } from "../../plugins/computer-use-contract.js";
+@@ -147,6 +149,9 @@ const REQUIRED_STRING_PARAMS: Partial<Record<ComputerToolAction, readonly string
+   kill_app: ["app"],
+   bring_to_front: ["windowRef"],
+   set_value: ["windowRef", "elementRef", "observationId"],
++  paste: ["windowRef"],
++  select_text: ["windowRef", "elementRef", "observationId"],
++  perform_secondary_action: ["windowRef", "elementRef", "observationId", "actionName"],
+   invoke_menu: ["windowRef"],
+   zoom: ["windowRef", "observationId"],
+   browser_prepare: ["windowRef"],
+@@ -168,6 +173,12 @@ export function buildComputerActParams(params: {
+   refWidth: number;
+ }): ComputerActParams {
+   const { action, input } = params;
++  if (
++    input.nativeAccessibility !== undefined &&
++    (action !== "list_windows" || input.nativeAccessibility !== true)
++  ) {
++    throw new Error("nativeAccessibility is supported only as true on list_windows");
++  }
+   if (action === "credential_prompts") {
+     return { action, executionId: params.executionId };
+   }
+@@ -229,6 +240,50 @@ export function buildComputerActParams(params: {
+       wire.scrollAmount = Math.min(100, amount);
+       break;
+     }
++    case "list_windows": {
++      if (input.nativeAccessibility === true) {
++        wire.nativeAccessibility = true;
++      }
++      break;
++    }
++    case "paste": {
++      if (input.pasteFormat !== undefined) {
++        if (!isStringOption(input.pasteFormat, COMPUTER_PASTE_FORMATS)) {
++          throw new Error("Invalid pasteFormat");
++        }
++        wire.pasteFormat = input.pasteFormat;
++      }
++      wire.text = readToolStringParam(input, "text", { required: true, trim: false });
++      copyOptionalStringParams(wire, input, "elementRef", "observationId");
++      copyDeliveryMode(wire, input);
++      break;
++    }
++    case "select_text":
++    case "perform_secondary_action": {
++      copyDeliveryMode(wire, input);
++      if (wire.deliveryMode === "foreground") {
++        throw new Error(`${action} requires background delivery`);
++      }
++      if (action === "select_text") {
++        wire.text = readToolStringParam(input, "text", { required: true, trim: false });
++        for (const key of ["prefix", "suffix"] as const) {
++          if (input[key] !== undefined) {
++            wire[key] = readToolStringParam(input, key, {
++              required: true,
++              trim: false,
++              allowEmpty: true,
++            });
++          }
++        }
++        if (input.selectionMode !== undefined) {
++          if (!isStringOption(input.selectionMode, COMPUTER_SELECTION_MODES)) {
++            throw new Error("Invalid selectionMode");
++          }
++          wire.selectionMode = input.selectionMode;
++        }
++      }
++      break;
++    }
+     case "type": {
+       const text = typeof input.text === "string" ? input.text : "";
+       if (!text) {
+diff --git a/src/agents/tools/computer-tool-schema.ts b/src/agents/tools/computer-tool-schema.ts
+index 11768747bd0601ec689ea72fd2b4f433bbcbfa6e..79d7d51fb1d329b28be566547db24ef2b3d22c82 100644
+--- a/src/agents/tools/computer-tool-schema.ts
++++ b/src/agents/tools/computer-tool-schema.ts
+@@ -2,6 +2,9 @@ import { Type } from "typebox";
+ import {
+   COMPUTER_ESCALATION_REASONS,
+   COMPUTER_SCROLL_DIRECTIONS,
++  COMPUTER_SELECTION_MODES,
++  COMPUTER_PASTE_FORMATS,
++  isNativeWindowInput,
+   COMPUTER_USE_V1_ACTION_NAMES,
+   type ComputerUseV2ActionName,
+ } from "../../plugins/computer-use-contract.js";
+@@ -84,6 +87,40 @@ function buildComputerToolSchema(
+   return Type.Object({
+     // Attached desktops arbitrate control on the Gateway, independently of provider actions.
+     action: stringEnum(actions.includes("screenshot") ? [...actions, "take_control"] : actions),
++    ...(actions.some(isNativeWindowInput)
++      ? {
++          nativeAccessibility: Type.Optional(
++            Type.Literal(true, {
++              description:
++                "On a supporting paired Mac use list_windows(nativeAccessibility:true), then get_window_state with a screenshot. Keep that Mac and windowRef. For native key chords use key on this window, background first (for example, cmd+1 or cmd+period). For selection and secondary actions include the latest elementRef and observationId. Use ordinary list_windows again for browser and other driver controls.",
++            }),
++          ),
++        }
++      : {}),
++    ...(actions.includes("paste")
++      ? {
++          pasteFormat: optionalStringEnum(COMPUTER_PASTE_FORMATS, {
++            description: "paste: plain text (default), Markdown or HTML.",
++          }),
++        }
++      : {}),
++    ...(actions.includes("select_text")
++      ? {
++          prefix: describedString("select_text: exact preceding text, including whitespace."),
++          suffix: describedString("select_text: exact following text, including whitespace."),
++          selectionMode: optionalStringEnum(COMPUTER_SELECTION_MODES, {
++            description:
++              "select_text: select the match (default) or position the cursor before or after it.",
++          }),
++        }
++      : {}),
++    ...(actions.includes("perform_secondary_action")
++      ? {
++          actionName: describedString(
++            "perform_secondary_action: exact accessibility action name for the observed element, such as AXShowMenu. Use background delivery and verify the result.",
++          ),
++        }
++      : {}),
+     ...(actions.includes("type_secret")
+       ? {
+           alias: describedString("Credential alias returned by credential_prompts."),
+@@ -119,7 +156,13 @@ function buildComputerToolSchema(
+       false,
+     ),
+     text: describedString(
+-      `type: text to type; ${supportsHold ? "key/hold_key" : "key"}: key combo such as "cmd+shift+t" or "Return"; ` +
++      (actions.includes("paste")
++        ? "paste: exact text at the focused control. Prefer windowRef alone. If supplied, elementRef must match the current focus. "
++        : "") +
++        (actions.includes("select_text")
++          ? "select_text: exact match in the observed native element, background only. "
++          : "") +
++        `type: text to type; ${supportsHold ? "key/hold_key" : "key"}: key combo such as "cmd+shift+t" or "Return"; ` +
+         'click/scroll actions: modifier keys to hold ("shift", "ctrl", "alt", "cmd").',
+     ),
+     scrollDirection: optionalStringEnum(COMPUTER_SCROLL_DIRECTIONS),
+diff --git a/src/agents/tools/computer-tool.schema.test.ts b/src/agents/tools/computer-tool.schema.test.ts
+index 38d853ca6fcfbbfb2cd1d6843423e5c6dd9ecabd..b3a5c0f2297e92b9dbeb042b9d11b24a3fd89d20 100644
+--- a/src/agents/tools/computer-tool.schema.test.ts
++++ b/src/agents/tools/computer-tool.schema.test.ts
+@@ -158,6 +158,14 @@ describe("createComputerTool v2 execution", () => {
+     ).toBe(false);
+   });
+ 
++  it("retains the basic controls while waiting for a paired desktop", () => {
++    const tool = createComputerTool({ pairedNodeComputerUse: { actions: [] } });
++    expect(readActionEnum(tool)).toEqual(
++      expect.arrayContaining(["screenshot", "left_click", "key", "wait"]),
++    );
++    expect(readActionEnum(tool)).not.toContain("launch_app");
++  });
++
+   it("keeps its definition and refuses removed capabilities after explicit node refresh", async () => {
+     const initial = v2Descriptor(["screenshot", "list_windows"]);
+     const upgraded = v2Descriptor(["screenshot", "launch_app"], {
+@@ -171,8 +179,10 @@ describe("createComputerTool v2 execution", () => {
+     });
+     const prefix = definition(tool);
+     expect(readActionEnum(tool)).toEqual(
+-      expect.arrayContaining(["screenshot", "left_click", "list_windows", "wait"]),
++      expect.arrayContaining(["screenshot", "list_windows", "wait"]),
+     );
++    expect(readActionEnum(tool)).not.toContain("left_click");
++    expect(readActionEnum(tool)).not.toContain("hold_key");
+     expect(readActionEnum(tool)).not.toContain("launch_app");
+     const phases = [
+       { unavailable: "launch_app", actions: ["screenshot", "list_windows", "wait"] },
+@@ -492,6 +502,81 @@ describe("createComputerTool v2 execution", () => {
+     });
+   });
+ 
++  it("keeps native Mac discovery and precise inputs on the same paired host", async () => {
++    const capabilities = v2Descriptor(
++      ["list_windows", "get_window_state", "paste", "select_text", "perform_secondary_action"],
++      {
++        provider: { id: "cua-computer", label: "Mac", generation: "signed" },
++        features: {
++          recording: false,
++          multiDisplay: false,
++          agentCursor: false,
++          nativeAccessibility: true,
++        },
++      },
++    );
++    const portable = macComputerNode({
++      nodeId: "portable",
++      computerUse: v2Descriptor(["list_windows", "get_window_state"]),
++    });
++    listNodesMock.mockResolvedValue([portable, macComputerNode({ computerUse: capabilities })]);
++    mockComputerAct((params) => ({
++      payload:
++        params?.action === "get_window_state"
++          ? { ok: true, observation: { kind: "window", observationId: "o" } }
++          : { ok: true, effect: "confirmed" },
++    }));
++    const tool = createVisionComputerTool({
++      pairedNodeComputerUse: { actions: capabilities.actions, guidanceCapabilities: capabilities },
++    });
++    expect(tool.parameters).toMatchObject({
++      properties: {
++        nativeAccessibility: expect.anything(),
++        actionName: expect.anything(),
++        selectionMode: expect.anything(),
++      },
++    });
++    const list = { action: "list_windows", nativeAccessibility: true };
++    await expectForwarded(tool, "windows", list);
++    const refs = { windowRef: "w", elementRef: "e", observationId: "o" };
++    const observe = () =>
++      tool.execute("observe", { action: "get_window_state", windowRef: refs.windowRef });
++    await observe();
++    for (const params of [
++      { action: "paste", windowRef: "w", text: "  A\t ", pasteFormat: "html" },
++      {
++        action: "select_text",
++        ...refs,
++        text: "  A",
++        prefix: " ",
++        suffix: "B ",
++        selectionMode: "cursor_before",
++      },
++      { action: "perform_secondary_action", ...refs, actionName: "AXShowMenu" },
++    ] as const) {
++      await tool.execute("input", params);
++      expect(readLastComputerActParams(params.action)).toEqual(params);
++    }
++    for (const call of callGatewayToolMock.mock.calls) {
++      expect((call[2] as ComputerActBody).nodeId).toBe("mac-1");
++    }
++    callGatewayToolMock.mockClear();
++    await expect(
++      tool.execute("stale", { action: "select_text", ...refs, observationId: "old", text: "x" }),
++    ).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    await expect(
++      tool.execute("mode", { action: "select_text", ...refs, selectionMode: "replace", text: "x" }),
++    ).rejects.toThrow("selectionMode");
++    await expect(tool.execute("local", { ...list, target: "gateway" })).rejects.toThrow(
++      "paired Mac",
++    );
++    await expect(tool.execute("portable", { ...list, node: "portable" })).rejects.toThrow();
++    expect(callGatewayToolMock).not.toHaveBeenCalled();
++    expect(JSON.stringify(createVisionComputerTool().parameters)).not.toMatch(
++      /nativeAccessibility|selectionMode|perform_secondary_action/u,
++    );
++  });
++
+   it("routes current element refs without coordinates and rejects stale semantic refs before dispatch", async () => {
+     useActions(["get_window_state", "left_click", "set_value"]);
+     mockComputerAct((params) => ({
+diff --git a/src/agents/tools/computer-tool.ts b/src/agents/tools/computer-tool.ts
+index f43e533ec6c40fced012315d091729544beb7152..00b144fc743baf0ffd06b7eee53d741d2e5d41e0 100644
+--- a/src/agents/tools/computer-tool.ts
++++ b/src/agents/tools/computer-tool.ts
+@@ -12,7 +12,7 @@ import type {
+   ComputerUseCapabilityDescriptor,
+   ComputerUseV2ActionName,
+ } from "../../plugins/computer-use-contract.js";
+-import { COMPUTER_USE_V2_ACTION_NAMES } from "../../plugins/computer-use-contract.js";
++import { isNativeWindowInput } from "../../plugins/computer-use-contract.js";
+ import { sleep } from "../../utils/sleep.js";
+ import type { PreparedPairedComputerUse } from "../computer-use-node-capabilities.js";
+ import {
+@@ -72,6 +72,9 @@ const ELEMENT_ACTIONS = [
+   "key",
+   "hold_key",
+   "set_value",
++  "paste",
++  "select_text",
++  "perform_secondary_action",
+ ] as const satisfies readonly ComputerUseV2ActionName[];
+ const VERIFY_INPUT_RESULT =
+   "Verify the intended state before claiming success or retrying. If the same failure recurs, change approach.";
+@@ -312,17 +315,16 @@ export function createComputerTool(options?: {
+   // advertise its full action surface before the first observation.
+   const initialCapabilities =
+     options?.transport?.computerUse ?? options?.pairedNodeComputerUse?.guidanceCapabilities;
+-  const preparedPairedActions = options?.transport ? undefined : options?.pairedNodeComputerUse;
+-  const initialPairedActions = preparedPairedActions
+-    ? COMPUTER_USE_V2_ACTION_NAMES.filter(
+-        (action) =>
+-          COMPUTER_TOOL_ACTIONS.includes(action) || preparedPairedActions.actions.includes(action),
++  // Discovery already contributes the V1 set for legacy nodes. Adding it to a
++  // known V2 surface would advertise unsupported inputs such as held keys.
++  const pairedActions = options?.pairedNodeComputerUse?.actions;
++  const initialPairedActions = pairedActions?.length ? pairedActions : COMPUTER_TOOL_ACTIONS;
++  const initialActions = options?.transport
++    ? (options.transport.computerUse?.actions ?? COMPUTER_TOOL_ACTIONS).filter(
++        (action) => !isNativeWindowInput(action),
+       )
+-    : COMPUTER_TOOL_ACTIONS;
+-  const parameterSchema = createComputerToolSchema(
+-    availableActions(options?.transport?.computerUse?.actions ?? initialPairedActions),
+-    targetScope,
+-  );
++    : initialPairedActions;
++  const parameterSchema = createComputerToolSchema(availableActions(initialActions), targetScope);
+   let capabilityNotice: string | undefined;
+   // Serialize execute() per tool instance. This runtime can dispatch parallel
+   // tool calls (some providers enable it by default), but desktop input and the
+diff --git a/src/gateway/server-methods/computer.ts b/src/gateway/server-methods/computer.ts
+index 8169ebe69267af5da91142dff84f4207028d3883..5ae1b989fde2c23c28e48a166329d586e2f7bd8f 100644
+--- a/src/gateway/server-methods/computer.ts
++++ b/src/gateway/server-methods/computer.ts
+@@ -4,6 +4,7 @@ import {
+   validateComputerInvokeParams,
+   validateComputerStatusParams,
+ } from "../../../packages/gateway-protocol/src/index.js";
++import { resolveNativeWindowAction } from "../../plugins/computer-use-contract.js";
+ import { computerRunOwner } from "../desktop/computer-owner.js";
+ import { hasCurrentPersonalGatewaySource } from "./gateway-personal-caller.js";
+ import { respondUnavailableOnThrow } from "./response.js";
+@@ -85,6 +86,14 @@ export const computerHandlers: GatewayRequestHandlers = {
+     if (!assertValidParams(params, validateComputerInvokeParams, "computer.invoke", respond)) {
+       return;
+     }
++    if (resolveNativeWindowAction(params.command, params.params)) {
++      respond(
++        false,
++        undefined,
++        errorShape(ErrorCodes.INVALID_REQUEST, "Native window actions require a paired Mac"),
++      );
++      return;
++    }
+     const service = context.gatewayComputerService;
+     if (!service) {
+       respond(
+diff --git a/src/gateway/server-methods/nodes.invoke-abort.test.ts b/src/gateway/server-methods/nodes.invoke-abort.test.ts
+index bffea4d7e05e66d770977cdcc135ccb3fbd061ee..fa540f7c66981571db833aaa853c194d0fa9cd5e 100644
+--- a/src/gateway/server-methods/nodes.invoke-abort.test.ts
++++ b/src/gateway/server-methods/nodes.invoke-abort.test.ts
+@@ -7,6 +7,7 @@ import {
+   releaseAgentRunDelegatedAuthority,
+ } from "../../infra/agent-run-registry.js";
+ import { NODE_WORKER_SUPERVISOR_STATUS_COMMAND } from "../../infra/node-commands.js";
++import type { ComputerUseCapabilityDescriptor } from "../../plugins/computer-use-contract.js";
+ import type { AgentRuntimeIdentity } from "../agent-runtime-identity-token.js";
+ import type { isNodeCommandAllowed } from "../node-command-policy.js";
+ import type { sanitizeNodeInvokeParamsForForwarding } from "../node-invoke-sanitize.js";
+@@ -112,12 +113,17 @@ function startNodeInvoke(options: {
+   command?: string;
+   config?: Record<string, unknown>;
+   commands?: string[];
++  computerUse?: ComputerUseCapabilityDescriptor;
+   client?: GatewayRequestHandlerOptions["client"];
+   requestParams?: Record<string, unknown>;
+   validateAgentRuntimeApprovalAuthority?: () => boolean;
+ }) {
+   const respond = vi.fn();
+-  const getSession = () => ({ ...session, commands: options.commands ?? session.commands });
++  const getSession = () => ({
++    ...session,
++    computerUse: options.computerUse,
++    commands: options.commands ?? session.commands,
++  });
+   const invokeNode = createNodeInvokeTestHarness({
+     nodeHandlers: nodeInvokeHandlers,
+     getRuntimeConfig: () => options.config ?? {},
+@@ -160,6 +166,48 @@ function createNodeInvokeStreamClient(
+ }
+ 
+ describe("node.invoke caller cancellation", () => {
++  it("dispatches native window inputs only on a supporting Mac descriptor", async () => {
++    const invoke = vi.fn<NodeRegistry["invoke"]>(async () => ({ ok: true, payload: { ok: true } }));
++    const params = {
++      action: "paste",
++      windowRef: "w",
++      executionId: "123e4567-e89b-42d3-a456-426614174000",
++      text: "x",
++    };
++    const computerUse: ComputerUseCapabilityDescriptor = {
++      provider: { id: "cua-computer", label: "Mac", generation: "g" },
++      actions: ["list_windows", "get_window_state", "paste"],
++      targets: ["window"],
++      observations: ["image", "accessibility"],
++      contractVersion: 2,
++      deliveryModes: ["background"],
++      features: {
++        agentCursor: false,
++        multiDisplay: false,
++        recording: false,
++        nativeAccessibility: true,
++      },
++    };
++    const run = async (input: Record<string, unknown>, supported: boolean) => {
++      const { invocation, respond } = startNodeInvoke({
++        invoke,
++        command: "computer.act",
++        commands: ["computer.act", "screen.snapshot"],
++        requestParams: { params: input },
++        computerUse: supported ? computerUse : undefined,
++      });
++      await invocation;
++      return respond;
++    };
++    expectFailure(await run(params, false), { code: "INVALID_REQUEST" });
++    expectFailure(await run({ ...params, windowRef: "" }, true), { code: "INVALID_REQUEST" });
++    expect(invoke).not.toHaveBeenCalled();
++    await run(params, true);
++    expect(invoke).toHaveBeenCalledWith(
++      expect.objectContaining({ command: "computer.act", params }),
++    );
++  });
++
+   it.each([true, false])(
+     "projects native permissions only into the authenticated session (bound=%s)",
+     async (bound) => {
+diff --git a/src/gateway/server-methods/nodes.invoke.ts b/src/gateway/server-methods/nodes.invoke.ts
+index ddf4d72dc4d87f48c54eb0ff78e1e960ab2354b3..1f8e9b17726155950be6e70309563028fb142c8f 100644
+--- a/src/gateway/server-methods/nodes.invoke.ts
++++ b/src/gateway/server-methods/nodes.invoke.ts
+@@ -16,6 +16,8 @@ import {
+   parseComputerActParamsJSON,
+   parseComputerActResult,
+   resolveNativeCredentialAction,
++  resolveNativeWindowAction,
++  supportsNativeWindowAction,
+   supportsNativeCredentialAction,
+ } from "../../plugins/computer-use-contract.js";
+ import { awaitWithinDeadline, ABSOLUTE_DEADLINE_EXPIRED } from "../../utils/absolute-deadline.js";
+@@ -162,14 +164,17 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+       return;
+     }
+     const credentialAction = resolveNativeCredentialAction(command, p.params);
+-    if (credentialAction) {
++    const windowAction = resolveNativeWindowAction(command, p.params);
++    if (credentialAction || windowAction) {
+       try {
+         parseComputerActParamsJSON(JSON.stringify(p.params));
+       } catch {
+         respondError(
+           respond,
+           ErrorCodes.INVALID_REQUEST,
+-          "Invalid native credential action parameters",
++          windowAction
++            ? "Invalid native window action parameters"
++            : "Invalid native credential action parameters",
+         );
+         return;
+       }
+@@ -360,6 +365,14 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+           session: NonNullable<typeof nodeSession>,
+           authorizationCfg: typeof cfg,
+         ): boolean => {
++          if (windowAction && !supportsNativeWindowAction(windowAction, session.computerUse)) {
++            respondError(
++              respond,
++              ErrorCodes.INVALID_REQUEST,
++              "Native window action is unavailable on this node",
++            );
++            return false;
++          }
+           if (
+             credentialAction &&
+             !supportsNativeCredentialAction(credentialAction, session.computerUse)
+@@ -438,6 +451,11 @@ export const nodeInvokeHandlers: GatewayRequestHandlers = {
+         }
+         const dispatchAllowed = () =>
+           isUploadAllowed() &&
++          (!windowAction ||
++            supportsNativeWindowAction(
++              windowAction,
++              context.nodeRegistry.getForPairingGeneration(nodeId, generation.key)?.computerUse,
++            )) &&
+           (!credentialAction ||
+             supportsNativeCredentialAction(
+               credentialAction,
+diff --git a/src/plugins/computer-use-contract.test.ts b/src/plugins/computer-use-contract.test.ts
+index d7c2c251ced9316240b687f75282d59bd9cdc7bb..38fcee4a55ebe9c6a9975ff4d3a9d5c9b3b08c2a 100644
+--- a/src/plugins/computer-use-contract.test.ts
++++ b/src/plugins/computer-use-contract.test.ts
+@@ -79,6 +79,70 @@ const openMock = (close: Awaited<ReturnType<ComputerUseProvider["openExecution"]
+   }));
+ 
+ describe("Computer Use wire contract", () => {
++  it("limits native accessibility to opted-in Mac providers and validates exact targets", () => {
++    const ref = { executionId: firstId, windowRef: "w" };
++    const element = { ...ref, elementRef: "e", observationId: "o" };
++    for (const params of [
++      { action: "list_windows", executionId: firstId, nativeAccessibility: true },
++      { action: "paste", ...ref, text: " a ", pasteFormat: "md" },
++      { action: "paste", ...element, text: " b ", deliveryMode: "foreground" },
++      {
++        action: "select_text",
++        ...element,
++        text: "a",
++        prefix: " ",
++        suffix: " b",
++        selectionMode: "cursor_after",
++      },
++      { action: "perform_secondary_action", ...element, actionName: "AXShowMenu" },
++    ]) {
++      expect(parseComputerActParamsJSON(JSON.stringify(params))).toEqual(params);
++      expect(
++        isNodeWorkerComputerInput({ operation: "act", providerGeneration: "test", params }),
++      ).toBe(false);
++    }
++    for (const params of [
++      { action: "list_windows", executionId: firstId, nativeAccessibility: false },
++      { action: "list_windows", nativeAccessibility: true },
++      { action: "paste", ...ref, elementRef: "e", text: "x" },
++      { action: "paste", ...ref, text: "" },
++      { action: "paste", ...ref, text: "x", pasteFormat: "other" },
++      { action: "select_text", ...ref, text: "x" },
++      { action: "select_text", ...element, text: "x", selectionMode: "replace" },
++      { action: "select_text", ...element, text: "x", deliveryMode: "foreground" },
++      { action: "perform_secondary_action", ...element, actionName: "  " },
++      { action: "perform_secondary_action", ...ref, actionName: "AXShowMenu" },
++      { action: "perform_secondary_action", ...element, actionName: "AXShowMenu", text: "extra" },
++    ]) {
++      expect(() => parseComputerActParamsJSON(JSON.stringify(params))).toThrow(
++        "COMPUTER_INVALID_REQUEST",
++      );
++    }
++    const descriptor = capabilityDescriptor([
++      "list_windows",
++      "get_window_state",
++      "paste",
++      "select_text",
++      "perform_secondary_action",
++    ]);
++    const signed = {
++      ...descriptor,
++      targets: ["window", "element"],
++      provider: { ...descriptor.provider, id: "peekaboo" },
++      features: { ...descriptor.features, nativeAccessibility: true },
++    };
++    expect(parseComputerUseCapabilityDescriptor(signed).actions).toEqual(descriptor.actions);
++    for (const unsupported of [
++      { ...signed, features: descriptor.features },
++      { ...signed, provider: descriptor.provider },
++    ]) {
++      expect(parseComputerUseCapabilityDescriptor(unsupported).actions).toEqual([
++        "list_windows",
++        "get_window_state",
++      ]);
++    }
++  });
++
+   it("keeps opaque credential actions on the paired native provider", () => {
+     const choice = { alias: "fixture.mac-login", promptRef: `native-credential:v1:${nextId}` };
+     const observe = { action: "credential_prompts", executionId: firstId };
+diff --git a/src/plugins/computer-use-contract.ts b/src/plugins/computer-use-contract.ts
+index 2b705745e884114e508c31ca603498dacbdb60b0..35804f12c4fa3d1abc1e9e588f2fa617b1223338 100644
+--- a/src/plugins/computer-use-contract.ts
++++ b/src/plugins/computer-use-contract.ts
+@@ -24,6 +24,8 @@ export {
+   COMPUTER_ESCALATION_REASONS,
+   COMPUTER_EXECUTION_ID_PATTERN,
+   COMPUTER_SCROLL_DIRECTIONS,
++  COMPUTER_SELECTION_MODES,
++  COMPUTER_PASTE_FORMATS,
+   COMPUTER_STALE_OBSERVATION,
+   COMPUTER_USE_V1_ACTION_NAMES,
+   COMPUTER_USE_V2_ACTION_NAMES,
+@@ -101,6 +103,43 @@ export function parseComputerActResult(
+   return value;
+ }
+ 
++export type NativeWindowInput = "paste" | "select_text" | "perform_secondary_action";
++export type NativeWindowAction = NativeWindowInput | "list_windows";
++
++export function isNativeWindowInput(action: unknown): action is NativeWindowInput {
++  return action === "paste" || action === "select_text" || action === "perform_secondary_action";
++}
++
++export function resolveNativeWindowAction(
++  command: string,
++  params: unknown,
++): NativeWindowAction | undefined {
++  if (command !== "computer.act" || !isRecord(params)) {
++    return undefined;
++  }
++  if (isNativeWindowInput(params.action)) {
++    return params.action;
++  }
++  return params.action === "list_windows" && params.nativeAccessibility !== undefined
++    ? "list_windows"
++    : undefined;
++}
++
++export function supportsNativeWindowAction(
++  action: NativeWindowAction,
++  descriptor?: ComputerUseCapabilityDescriptor,
++): boolean {
++  return (
++    descriptor?.features.nativeAccessibility === true &&
++    (descriptor.provider.id === "peekaboo" || descriptor.provider.id === "cua-computer") &&
++    descriptor.actions.includes(action) &&
++    descriptor.actions.includes("list_windows") &&
++    descriptor.actions.includes("get_window_state") &&
++    descriptor.targets.includes("window") &&
++    (action === "paste" || action === "list_windows" || descriptor.targets.includes("element"))
++  );
++}
++
+ export type NativeCredentialAction = "credential_prompts" | "type_secret";
+ 
+ export function resolveNativeCredentialAction(
+@@ -154,6 +193,9 @@ export function parseComputerUseCapabilityDescriptor(
+   }
+   // Older companions can declare prompt actions without supporting the bounded wire protocol.
+   const actions = value.actions.filter((action) => {
++    if (isNativeWindowInput(action)) {
++      return supportsNativeWindowAction(action, value);
++    }
+     if (action === "credential_prompts" || action === "type_secret") {
+       return supportsNativeCredentialAction(action, value);
+     }
+diff --git a/src/plugins/computer-use-schemas.ts b/src/plugins/computer-use-schemas.ts
+index e5d684ec6365be3d31ff77d83cc47dd8ab6b89e0..145727fc2627e42c31fccff50166a190f0d03c29 100644
+--- a/src/plugins/computer-use-schemas.ts
++++ b/src/plugins/computer-use-schemas.ts
+@@ -47,8 +47,14 @@ export const COMPUTER_USE_V2_ACTION_NAMES = [
+   "invoke_menu",
+   "credential_prompts",
+   "type_secret",
++  "paste",
++  "select_text",
++  "perform_secondary_action",
+ ] as const;
+ 
++export const COMPUTER_PASTE_FORMATS = ["text", "md", "html"] as const;
++export const COMPUTER_SELECTION_MODES = ["select", "cursor_before", "cursor_after"] as const;
++
+ export type ComputerUseV2ActionName = (typeof COMPUTER_USE_V2_ACTION_NAMES)[number];
+ 
+ export const COMPUTER_USE_V1_ACTION_NAMES = COMPUTER_USE_V2_ACTION_NAMES.slice(0, 15);
+@@ -311,9 +317,54 @@ const NativeCredentialChoiceSchema = closedObject({
+   }),
+ });
+ 
++const nativeWindow = {
++  executionId: Type.String({ pattern: COMPUTER_EXECUTION_ID_PATTERN }),
++  windowRef: Type.String({ minLength: 1 }),
++};
++const nativeElement = {
++  ...nativeWindow,
++  elementRef: Type.String({ minLength: 1 }),
++  observationId: Type.String({ minLength: 1 }),
++};
++
+ /** The signed Mac provider accepts these actions through the paired route. */
+ export const ComputerActParamsSchema = Type.Union([
+   ...ProviderComputerActParamsSchema.anyOf,
++  closedObject({
++    action: Type.Literal("list_windows"),
++    executionId: nativeWindow.executionId,
++    nativeAccessibility: Type.Literal(true),
++  }),
++  closedObject({
++    action: Type.Literal("paste"),
++    ...nativeWindow,
++    observationId: Type.Optional(nativeElement.observationId),
++    text: Type.String({ minLength: 1 }),
++    pasteFormat: Type.Optional(Type.Enum(COMPUTER_PASTE_FORMATS, { type: "string" })),
++    deliveryMode: optionalReferenceFields.deliveryMode,
++  }),
++  closedObject({
++    action: Type.Literal("paste"),
++    ...nativeElement,
++    text: Type.String({ minLength: 1 }),
++    pasteFormat: Type.Optional(Type.Enum(COMPUTER_PASTE_FORMATS, { type: "string" })),
++    deliveryMode: optionalReferenceFields.deliveryMode,
++  }),
++  closedObject({
++    action: Type.Literal("select_text"),
++    ...nativeElement,
++    text: Type.String({ minLength: 1 }),
++    prefix: Type.Optional(Type.String()),
++    suffix: Type.Optional(Type.String()),
++    selectionMode: Type.Optional(Type.Enum(COMPUTER_SELECTION_MODES, { type: "string" })),
++    deliveryMode: Type.Optional(Type.Literal("background")),
++  }),
++  closedObject({
++    action: Type.Literal("perform_secondary_action"),
++    ...nativeElement,
++    actionName: Type.String({ minLength: 1, pattern: "\\S" }),
++    deliveryMode: Type.Optional(Type.Literal("background")),
++  }),
+   closedObject({
+     action: Type.Literal("credential_prompts"),
+     executionId: Type.String({ pattern: COMPUTER_EXECUTION_ID_PATTERN }),
+@@ -446,6 +497,7 @@ export const ComputerUseCapabilityDescriptorSchema = closedObject({
+     multiDisplay: Type.Boolean(),
+     credentialPromptDiagnostics: Type.Optional(Type.Literal(true)),
+     nativeCredentialEntry: Type.Optional(Type.Literal(true)),
++    nativeAccessibility: Type.Optional(Type.Literal(true)),
+   }),
+ });
+ 
+diff --git a/src/plugins/computer-use-validators.generated.js b/src/plugins/computer-use-validators.generated.js
+index 654b88fc0da9a99cfed6d1f3f46e3723bd7510d1..3ac1389b1170e41984aede8dcde0ed33565b4cc0 100644
+--- a/src/plugins/computer-use-validators.generated.js
++++ b/src/plugins/computer-use-validators.generated.js
+@@ -621,6 +621,16 @@ var validateComputerActParams = (() => {
+         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+         /^openclaw:computer-resource:v1:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
++        /(^action$|^executionId$|^windowRef$|^observationId$|^text$|^pasteFormat$|^deliveryMode$)/u,
++        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
++        /(^action$|^executionId$|^windowRef$|^elementRef$|^observationId$|^text$|^pasteFormat$|^deliveryMode$)/u,
++        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
++        /(^action$|^executionId$|^windowRef$|^elementRef$|^observationId$|^text$|^prefix$|^suffix$|^selectionMode$|^deliveryMode$)/u,
++        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
++        /(^action$|^executionId$|^windowRef$|^elementRef$|^observationId$|^actionName$|^deliveryMode$)/u,
++        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
++        /\S/u,
++        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+         /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u,
+         /^native-credential:v1:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+@@ -1634,6 +1644,160 @@ var validateComputerActParams = (() => {
+           (value.stopOnError === void 0 ||
+             !("stopOnError" in value) ||
+             typeof value.stopOnError == "boolean")) ||
++        (typeof value == "object" &&
++          value !== null &&
++          !Array.isArray(value) &&
++          "action" in value &&
++          "executionId" in value &&
++          "nativeAccessibility" in value &&
++          Object.getOwnPropertyNames(value).length === 3 &&
++          typeof value.action == "string" &&
++          value.action === "list_windows" &&
++          typeof value.executionId == "string" &&
++          External[65].test(value.executionId) &&
++          typeof value.nativeAccessibility == "boolean" &&
++          value.nativeAccessibility === !0) ||
++        (typeof value == "object" &&
++          value !== null &&
++          !Array.isArray(value) &&
++          "action" in value &&
++          "executionId" in value &&
++          "windowRef" in value &&
++          "text" in value &&
++          Object.getOwnPropertyNames(value).every(
++            (unique_64, unique_65) => External[66].test(unique_64) || !1,
++          ) &&
++          typeof value.action == "string" &&
++          value.action === "paste" &&
++          typeof value.executionId == "string" &&
++          External[67].test(value.executionId) &&
++          typeof value.windowRef == "string" &&
++          (value.windowRef.length >= 2 ||
++            (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
++          (value.observationId === void 0 ||
++            !("observationId" in value) ||
++            (typeof value.observationId == "string" &&
++              (value.observationId.length >= 2 ||
++                (value.observationId.length >= 1 && CodePointCount(value.observationId) >= 1)))) &&
++          typeof value.text == "string" &&
++          (value.text.length >= 2 || (value.text.length >= 1 && CodePointCount(value.text) >= 1)) &&
++          (value.pasteFormat === void 0 ||
++            !("pasteFormat" in value) ||
++            (typeof value.pasteFormat == "string" &&
++              (value.pasteFormat === "text" ||
++                value.pasteFormat === "md" ||
++                value.pasteFormat === "html"))) &&
++          (value.deliveryMode === void 0 ||
++            !("deliveryMode" in value) ||
++            (typeof value.deliveryMode == "string" &&
++              (value.deliveryMode === "background" || value.deliveryMode === "foreground")))) ||
++        (typeof value == "object" &&
++          value !== null &&
++          !Array.isArray(value) &&
++          "action" in value &&
++          "executionId" in value &&
++          "windowRef" in value &&
++          "elementRef" in value &&
++          "observationId" in value &&
++          "text" in value &&
++          Object.getOwnPropertyNames(value).every(
++            (unique_66, unique_67) => External[68].test(unique_66) || !1,
++          ) &&
++          typeof value.action == "string" &&
++          value.action === "paste" &&
++          typeof value.executionId == "string" &&
++          External[69].test(value.executionId) &&
++          typeof value.windowRef == "string" &&
++          (value.windowRef.length >= 2 ||
++            (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
++          typeof value.elementRef == "string" &&
++          (value.elementRef.length >= 2 ||
++            (value.elementRef.length >= 1 && CodePointCount(value.elementRef) >= 1)) &&
++          typeof value.observationId == "string" &&
++          (value.observationId.length >= 2 ||
++            (value.observationId.length >= 1 && CodePointCount(value.observationId) >= 1)) &&
++          typeof value.text == "string" &&
++          (value.text.length >= 2 || (value.text.length >= 1 && CodePointCount(value.text) >= 1)) &&
++          (value.pasteFormat === void 0 ||
++            !("pasteFormat" in value) ||
++            (typeof value.pasteFormat == "string" &&
++              (value.pasteFormat === "text" ||
++                value.pasteFormat === "md" ||
++                value.pasteFormat === "html"))) &&
++          (value.deliveryMode === void 0 ||
++            !("deliveryMode" in value) ||
++            (typeof value.deliveryMode == "string" &&
++              (value.deliveryMode === "background" || value.deliveryMode === "foreground")))) ||
++        (typeof value == "object" &&
++          value !== null &&
++          !Array.isArray(value) &&
++          "action" in value &&
++          "executionId" in value &&
++          "windowRef" in value &&
++          "elementRef" in value &&
++          "observationId" in value &&
++          "text" in value &&
++          Object.getOwnPropertyNames(value).every(
++            (unique_68, unique_69) => External[70].test(unique_68) || !1,
++          ) &&
++          typeof value.action == "string" &&
++          value.action === "select_text" &&
++          typeof value.executionId == "string" &&
++          External[71].test(value.executionId) &&
++          typeof value.windowRef == "string" &&
++          (value.windowRef.length >= 2 ||
++            (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
++          typeof value.elementRef == "string" &&
++          (value.elementRef.length >= 2 ||
++            (value.elementRef.length >= 1 && CodePointCount(value.elementRef) >= 1)) &&
++          typeof value.observationId == "string" &&
++          (value.observationId.length >= 2 ||
++            (value.observationId.length >= 1 && CodePointCount(value.observationId) >= 1)) &&
++          typeof value.text == "string" &&
++          (value.text.length >= 2 || (value.text.length >= 1 && CodePointCount(value.text) >= 1)) &&
++          (value.prefix === void 0 || !("prefix" in value) || typeof value.prefix == "string") &&
++          (value.suffix === void 0 || !("suffix" in value) || typeof value.suffix == "string") &&
++          (value.selectionMode === void 0 ||
++            !("selectionMode" in value) ||
++            (typeof value.selectionMode == "string" &&
++              (value.selectionMode === "select" ||
++                value.selectionMode === "cursor_before" ||
++                value.selectionMode === "cursor_after"))) &&
++          (value.deliveryMode === void 0 ||
++            !("deliveryMode" in value) ||
++            (typeof value.deliveryMode == "string" && value.deliveryMode === "background"))) ||
++        (typeof value == "object" &&
++          value !== null &&
++          !Array.isArray(value) &&
++          "action" in value &&
++          "executionId" in value &&
++          "windowRef" in value &&
++          "elementRef" in value &&
++          "observationId" in value &&
++          "actionName" in value &&
++          Object.getOwnPropertyNames(value).every(
++            (unique_70, unique_71) => External[72].test(unique_70) || !1,
++          ) &&
++          typeof value.action == "string" &&
++          value.action === "perform_secondary_action" &&
++          typeof value.executionId == "string" &&
++          External[73].test(value.executionId) &&
++          typeof value.windowRef == "string" &&
++          (value.windowRef.length >= 2 ||
++            (value.windowRef.length >= 1 && CodePointCount(value.windowRef) >= 1)) &&
++          typeof value.elementRef == "string" &&
++          (value.elementRef.length >= 2 ||
++            (value.elementRef.length >= 1 && CodePointCount(value.elementRef) >= 1)) &&
++          typeof value.observationId == "string" &&
++          (value.observationId.length >= 2 ||
++            (value.observationId.length >= 1 && CodePointCount(value.observationId) >= 1)) &&
++          typeof value.actionName == "string" &&
++          (value.actionName.length >= 2 ||
++            (value.actionName.length >= 1 && CodePointCount(value.actionName) >= 1)) &&
++          External[74].test(value.actionName) &&
++          (value.deliveryMode === void 0 ||
++            !("deliveryMode" in value) ||
++            (typeof value.deliveryMode == "string" && value.deliveryMode === "background"))) ||
+         (typeof value == "object" &&
+           value !== null &&
+           !Array.isArray(value) &&
+@@ -1643,7 +1807,7 @@ var validateComputerActParams = (() => {
+           typeof value.action == "string" &&
+           value.action === "credential_prompts" &&
+           typeof value.executionId == "string" &&
+-          External[65].test(value.executionId)) ||
++          External[75].test(value.executionId)) ||
+         (typeof value == "object" &&
+           value !== null &&
+           !Array.isArray(value) &&
+@@ -1655,11 +1819,11 @@ var validateComputerActParams = (() => {
+           typeof value.action == "string" &&
+           value.action === "type_secret" &&
+           typeof value.executionId == "string" &&
+-          External[66].test(value.executionId) &&
++          External[76].test(value.executionId) &&
+           typeof value.alias == "string" &&
+-          External[67].test(value.alias) &&
++          External[77].test(value.alias) &&
+           typeof value.promptRef == "string" &&
+-          External[68].test(value.promptRef));
++          External[78].test(value.promptRef));
+     return (value) => check_0(value);
+   })(),
+   validateComputerActResult = (() => {
+@@ -1889,7 +2053,7 @@ var validateComputerActParams = (() => {
+   })(),
+   validateComputerUseCapabilityDescriptor = (() => {
+     let External = [
+-        /(^recording$|^agentCursor$|^multiDisplay$|^credentialPromptDiagnostics$|^nativeCredentialEntry$)/u,
++        /(^recording$|^agentCursor$|^multiDisplay$|^credentialPromptDiagnostics$|^nativeCredentialEntry$|^nativeAccessibility$)/u,
+       ],
+       check_0 = (value) =>
+         typeof value == "object" &&
+@@ -1974,9 +2138,12 @@ var validateComputerActParams = (() => {
+               unique_0 === "replay_trajectory" ||
+               unique_0 === "invoke_menu" ||
+               unique_0 === "credential_prompts" ||
+-              unique_0 === "type_secret"),
++              unique_0 === "type_secret" ||
++              unique_0 === "paste" ||
++              unique_0 === "select_text" ||
++              unique_0 === "perform_secondary_action"),
+         ) &&
+-        value.actions.length <= 42 &&
++        value.actions.length <= 45 &&
+         new Set(value.actions.map(Hash)).size === value.actions.length &&
+         Array.isArray(value.targets) &&
+         value.targets.every(
+@@ -2022,7 +2189,11 @@ var validateComputerActParams = (() => {
+         (value.features.nativeCredentialEntry === void 0 ||
+           !("nativeCredentialEntry" in value.features) ||
+           (typeof value.features.nativeCredentialEntry == "boolean" &&
+-            value.features.nativeCredentialEntry === !0));
++            value.features.nativeCredentialEntry === !0)) &&
++        (value.features.nativeAccessibility === void 0 ||
++          !("nativeAccessibility" in value.features) ||
++          (typeof value.features.nativeAccessibility == "boolean" &&
++            value.features.nativeAccessibility === !0));
+     return (value) => check_0(value);
+   })(),
+   validateScreenSnapshotParams = (() => {
