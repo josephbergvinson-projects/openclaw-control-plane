@@ -48,11 +48,13 @@ flowchart TD
     Stop --> Snapshot[Capture and verify predecessor snapshot]
     Snapshot --> Preflight[Check state, approvals, links and service definitions]
     Preflight --> Fence[Persist one-start fence]
-    Fence --> Upgrade{Version upgrade?}
-    Upgrade -->|Yes| Migration[Install reviewed config and migrate state once]
+    Fence --> Upgrade{Package or schema upgrade?}
+    Upgrade -->|Yes| Prepare[Install reviewed config and confirm both services stopped]
+    Prepare --> Bind[Select and verify candidate]
+    Bind --> Migration[Migrate state once and recheck selector]
     Upgrade -->|No| Select[Select candidate]
-    Migration --> Select
     Select --> Gateway[Bootstrap and verify gateway]
+    Migration --> Gateway
     Gateway --> Node[Bootstrap and verify node]
     Node --> Verify[Verify protected invariants and write terminal receipt]
     Verify --> Acceptance[Exercise affected user paths]
@@ -88,8 +90,10 @@ valid accounts or falsely imply account equivalence. Secret token values do not 
 in an activation receipt or public configuration.
 
 A change that keeps the package version and database schemas preserves the protected
-configuration and state root. A package or schema upgrade binds a reviewed configuration
-and invokes the candidate's native Doctor migration once. The helper uses the
+configuration and state root. A package or schema upgrade binds a reviewed
+configuration, selects the sealed candidate while both services are stopped
+and invokes its native Doctor migration once. The helper checks the selector,
+package link and release identity before migration and before first boot. It uses the
 declared worker/SDK entrypoints and the native protected result-file contract;
 successful process exit alone is insufficient. Advisory results and native
 maintenance/config-write refusals remain failures. After migration it rechecks the
@@ -103,9 +107,11 @@ migration interval and only when the remaining bytes match the reviewed output.
 ## One start and an inspectable outcome
 
 The helper takes an exclusive operation lock. Before applying the change it writes an
-immutable start-consumption record bound to the candidate seal and snapshot. It then
-moves the current selector, bootstraps the gateway once, verifies it, bootstraps the
-node once and verifies it. It checks the protected invariants again before recording
+immutable start-consumption record bound to the candidate seal and snapshot.
+It selects the candidate before migration on an upgrade or immediately before
+boot when the package and schemas are unchanged. It starts and verifies the
+gateway, then starts and verifies the node. Each service starts once. The
+helper checks the protected invariants again before recording
 `activated`.
 
 These are meaningful failure distinctions:

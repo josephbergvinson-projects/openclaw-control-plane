@@ -620,6 +620,11 @@ def sealed_candidate(fixture: Fixture) -> dict[str, object]:
     )
 
 
+def quarantine_suffix(fixture: Fixture) -> str:
+    digest = hashlib.sha256(fixture.snapshot.read_bytes()).hexdigest()[:16]
+    return f"{CANDIDATE_COMMIT[:12]}-{digest}"
+
+
 def restore_result_path(fixture: Fixture) -> Path:
     digest = hashlib.sha256(fixture.snapshot.read_bytes()).hexdigest()[:16]
     return fixture.paths.result.parent / f"activation-restore-result-{digest}.json"
@@ -2326,7 +2331,7 @@ def test_failed_activation_restore_preserves_partial_extract_and_restores_origin
     assert receipt["restoreApplied"] is False
     assert backend.gateway_boots == backend.node_boots == 0
     assert [os.lstat(path).st_ino for path in live_paths] == original_inodes
-    suffix = CANDIDATE_COMMIT[:12]
+    suffix = quarantine_suffix(fixture)
     partials = [path.with_name(f"{path.name}.partial-{suffix}") for path in live_paths]
     assert all(path.exists() or path.is_symlink() for path in partials)
 
@@ -2339,7 +2344,7 @@ def test_failed_activation_restore_post_rename_fsync_failure_restores_moved_inod
     )
     state = fixture.paths.predecessor_state_dir
     original_inode = os.lstat(state).st_ino
-    quarantine = state.with_name(f"{state.name}.failed-{CANDIDATE_COMMIT[:12]}")
+    quarantine = state.with_name(f"{state.name}.failed-{quarantine_suffix(fixture)}")
     original_fsync = activate_module.fsync_directory
     injected = False
 
@@ -2356,7 +2361,7 @@ def test_failed_activation_restore_post_rename_fsync_failure_restores_moved_inod
 
     assert receipt["outcome"] == "restore_failed_preimage_restored"
     assert os.lstat(state).st_ino == original_inode
-    assert not state.with_name(f"{state.name}.failed-{CANDIDATE_COMMIT[:12]}").exists()
+    assert not state.with_name(f"{state.name}.failed-{quarantine_suffix(fixture)}").exists()
 
 
 def test_failed_activation_restore_quarantine_collision_precedes_lifecycle(
@@ -2366,7 +2371,7 @@ def test_failed_activation_restore_quarantine_collision_precedes_lifecycle(
         "snapshot_restore_required"
     )
     collision = fixture.paths.predecessor_state_dir.with_name(
-        f"{fixture.paths.predecessor_state_dir.name}.failed-{CANDIDATE_COMMIT[:12]}"
+        f"{fixture.paths.predecessor_state_dir.name}.failed-{quarantine_suffix(fixture)}"
     )
     collision.mkdir()
     calls: list[tuple[str, ...]] = []
@@ -2633,7 +2638,8 @@ class UpgradeBackend(FakeBackend):
     def migrate_state_once(self, release):
         assert release == self.fixture.candidate
         assert activate_module._start_fence_path(self.fixture.paths).exists()
-        assert self.fixture.paths.current_link.resolve() == self.fixture.predecessor
+        assert self.fixture.paths.current_link.resolve(strict=True) == release
+        assert self.fixture.paths.package_link.resolve(strict=True) == release
         self.migrations += 1
         self.events.append("migrate")
         state = self.fixture.paths.candidate_state_dir
@@ -2952,6 +2958,7 @@ def test_upgrade_migration_failure_is_fenced_before_boot_and_restorable(upgrade_
     assert result["firstBootAttempted"] is False
     assert backend.migrations == 1
     assert backend.gateway_boots == backend.node_boots == 0
+    assert os.readlink(fixture.paths.current_link) == str(fixture.candidate)
     repeated = UpgradeBackend(fixture)
     assert run_upgrade(fixture, target, repeated) == result
     assert repeated.migrations == repeated.gateway_boots == 0
@@ -2960,9 +2967,73 @@ def test_upgrade_migration_failure_is_fenced_before_boot_and_restorable(upgrade_
     assert receipt["outcome"] == "restored"
     assert restored_backend.inspected_releases == [fixture.predecessor]
     assert restored_backend.gateway_boots == restored_backend.node_boots == 1
+    assert os.readlink(fixture.paths.current_link) == str(fixture.predecessor)
     assert (fixture.paths.candidate_state_dir / "schema.version").read_text() == "17"
     assert (fixture.paths.candidate_state_dir / "openclaw.json").read_bytes() == fixture.config_bytes
     assert "private migration diagnostic" not in json.dumps(result)
+
+
+def test_upgrade_selector_drift_after_doctor_never_boots(upgrade_fixture):
+    fixture, target = upgrade_fixture
+
+    class Moved(UpgradeBackend):
+        def migrate_state_once(self, release):
+            result = super().migrate_state_once(release)
+            activate_module.atomic_symlink(self.fixture.paths.current_link, self.fixture.predecessor)
+            return result
+
+    backend = Moved(fixture)
+    result = run_upgrade(fixture, target, backend)
+    assert result["outcome"] == "snapshot_restore_required"
+    assert result["firstBootAttempted"] is False and backend.migrations == 1
+    assert backend.gateway_boots == backend.node_boots == 0
+    assert restore(fixture, UpgradeBackend(fixture))["outcome"] == "restored"
+
+
+def test_upgrade_recovery_preserves_previous_attempt_quarantine(upgrade_fixture):
+    fixture, target = upgrade_fixture
+    state = fixture.paths.predecessor_state_dir
+    previous = state.with_name(f"{state.name}.failed-{CANDIDATE_COMMIT[:12]}")
+    previous.mkdir()
+    (previous / "marker").write_bytes(b"previous")
+    backend = UpgradeBackend(fixture, migration_failure="partial")
+    result = run_upgrade(fixture, target, backend)
+    assert result["outcome"] == "snapshot_restore_required" and backend.migrations == 1
+    assert fixture.paths.current_link.resolve(strict=True) == fixture.candidate
+    receipt = restore(fixture, UpgradeBackend(fixture))
+    assert receipt["outcome"] == "restored"
+    assert Path(receipt["quarantinedFailedSurfaces"][0]) == state.with_name(
+        f"{state.name}.failed-{quarantine_suffix(fixture)}"
+    )
+    assert (previous / "marker").read_bytes() == b"previous"
+    assert fixture.paths.current_link.resolve(strict=True) == fixture.predecessor
+
+
+def test_restore_streams_large_external_file_preimage(tmp_path: Path):
+    root = tmp_path.resolve()
+    gateway, node = root / "gateway.plist", root / "node.plist"
+    gateway.write_bytes(b"gateway")
+    node.write_bytes(b"node")
+    selector, model = root / "current", root / "model.bin"
+    selector.symlink_to("candidate")
+    # A sparse recovery locator exceeds the control-file limit without a large fixture.
+    with model.open("wb") as stream:
+        stream.seek(32 * 1024 * 1024)
+        stream.write(b"tail")
+    expected = hashlib.sha256()
+    block = bytes(1024 * 1024)
+    for _ in range(32):
+        expected.update(block)
+    expected.update(b"tail")
+
+    live = (root, gateway, node, selector, model)
+    observed = activate_module._observe_restore_surfaces(
+        SimpleNamespace(node_toolchain_transition=None), live, live,
+        {}, {str(model): "file"}, {"candidate"},
+    )
+    assert observed[-1]["sha256"] == expected.hexdigest()
+    assert observed[-1]["bytes"] == model.stat().st_size
+    assert observed[-1]["inode"] == model.stat().st_ino
 
 
 def test_upgrade_config_write_occurs_after_fence_and_failure_is_restorable(monkeypatch, upgrade_fixture):

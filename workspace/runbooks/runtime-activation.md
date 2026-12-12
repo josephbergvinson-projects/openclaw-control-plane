@@ -163,11 +163,17 @@ the running gateway's auth view. Do not put an `openai` order override or copied
 OpenAI profile records back into `openclaw.json`. API-key-only deployments do
 not meet this reference's OAuth-account continuity contract.
 
-For a version upgrade the activator invokes the candidate's existing native owner
-once: `doctor --repair --non-interactive --no-workspace-suggestions`. It supplies
-the native protected result-path environment, requires physical command exit zero
-and a native `status: "ok"` result without maintenance/config-write refusal, then
-protects and hashes that receipt. Native Doctor owns schema/plugin migration and
+For a package or schema upgrade the activator checks that the gateway and node
+are still stopped and the selector still names the snapshot predecessor. It
+atomically selects the sealed candidate so Doctor resolves the installed gateway
+through the candidate's package link. It checks the selector, the package link
+and the physical release identity before Doctor and again before first boot.
+A changed selector alone gives no evidence that either service started.
+
+The activator runs `doctor --repair --non-interactive --no-workspace-suggestions`
+once. It supplies the path for the protected result and checks for a zero exit
+code and native `status: "ok"` without a maintenance or configuration write
+refusal. It protects and hashes the receipt. Native Doctor owns migration and
 its readiness admission. Do not add `--json`: on this CLI it selects read-only lint
 and cannot be combined with repair. Do not replace this with a parallel migration
 engine, call the competing updater or retry a consumed migration attempt to obtain
@@ -305,6 +311,13 @@ the live switch. Restoration must recover the matching code/application, config,
 state, rollout history and every inventoried database family. Selecting old code
 against migrated databases is not rollback. The restore procedure quarantines
 post-upgrade surfaces before extraction and retains failed-state evidence.
+It streams hashes of external files and checks that their physical identity and
+metadata remain stable. Use `quarantinedFailedSurfaces` in the restore receipt
+to locate the failed state. Quarantine and partial paths end in
+`.failed-<commit12>-<manifest16>` and `.partial-<commit12>-<manifest16>`.
+These identifiers use the first 12 hex digits of the candidate commit and the
+first 16 of the stopped manifest SHA-256. Keep previous attempts intact,
+including older commit-only paths. A new attempt needs a fresh stopped snapshot.
 
 A successful candidate consumes a single start fence and writes an immutable
 receipt. Repeating the command reads and verifies that receipt; it does not

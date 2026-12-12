@@ -13,7 +13,7 @@ import pytest
 
 from test_openclaw_runtime_activate import (
     CANDIDATE_COMMIT, FakeBackend, StoppedRestoreBackend, activate_module,
-    fixture, restore, run,
+    fixture, quarantine_suffix, restore, run,
 )
 
 
@@ -72,7 +72,7 @@ def test_archive_and_restore_cover_external_agents_native_seven_stores_and_compa
     assert not (sqlite_home / "newly-created-after-migration.sqlite").exists()
     assert "accepted history" in (native_home / "sessions" / "rollout.jsonl").read_text()
     assert json.loads(include.read_text())["account"] == "fixture@example.invalid"
-    quarantine = sqlite_home.with_name(f"{sqlite_home.name}.failed-{CANDIDATE_COMMIT[:12]}")
+    quarantine = sqlite_home.with_name(f"{sqlite_home.name}.failed-{quarantine_suffix(fixture)}")
     assert (quarantine / "newly-created-after-migration.sqlite").is_file()
 
 
@@ -302,7 +302,7 @@ def test_foreign_current_registration_refuses_before_any_restore_rename(fixture)
     assert target.read_bytes() == b"foreign current request\n"
     assert fixture.paths.predecessor_state_dir.stat().st_ino == state_identity
     assert not fixture.paths.predecessor_state_dir.with_name(
-        fixture.paths.predecessor_state_dir.name + ".failed-" + CANDIDATE_COMMIT[:12]).exists()
+        fixture.paths.predecessor_state_dir.name + ".failed-" + quarantine_suffix(fixture)).exists()
 
 
 @pytest.mark.parametrize("member_suffix", ["", "/injected", "/._injected"])
@@ -368,7 +368,7 @@ def test_successful_quarantine_rename_is_compensated_when_its_fsync_fails(fixtur
     )}
     target = (fixture.paths.predecessor_state_dir if failed_surface == "state"
               else targets["browser-native-launchers"])
-    quarantine = target.with_name(target.name + ".failed-" + CANDIDATE_COMMIT[:12])
+    quarantine = target.with_name(target.name + ".failed-" + quarantine_suffix(fixture))
     original_fsync = activate_module.fsync_directory
     failures = []
     def fail_only_after_successful_rename(directory):
