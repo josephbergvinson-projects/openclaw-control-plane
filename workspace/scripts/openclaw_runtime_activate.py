@@ -4854,17 +4854,26 @@ def _observe_restore_surfaces(paths: ActivationPaths, surface_paths: tuple[Path,
                 raise ActivationError("activation restore state root drift")
             item["kind"] = "directory"
         elif expected_kind == "file":
-            payload, physical_info = read_physical(
+            # Recovery roots also include installed tools and local model files.
+            # Hash them with bounded memory and retain the same file identity.
+            if not stat.S_ISREG(info.st_mode):
+                raise ActivationError("activation restore file surface drift")
+            file_sha, physical_info = sha256_physical_file(
                 path, "activation restore file surface"
             )
+            final = path.lstat()
+            fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+            if any(getattr(final, key) != getattr(info, key) or
+                   getattr(physical_info, key) != getattr(info, key) for key in fields):
+                raise ActivationError("activation restore file surface drift")
             if (not stat.S_ISREG(info.st_mode)
                     or (physical_info.st_dev, physical_info.st_ino)
                     != (info.st_dev, info.st_ino)):
                 raise ActivationError("activation restore file surface drift")
             item.update({
                 "kind": "file",
-                "sha256": sha256_bytes(payload),
-                "bytes": len(payload),
+                "sha256": file_sha,
+                "bytes": physical_info.st_size,
             })
         elif expected_kind == "symlink":
             if not path.is_symlink():
@@ -5131,7 +5140,9 @@ def restore_failed_activation(
                       *normalized_recovery_roots(paths))
         browser_specs = browser_recovery_specs(paths)
         external_kinds = {row["path"]: row["kind"] for row in snapshot.get("recoveryRoots", [])}
-        suffix = expected_commit[:12]
+        # A later attempt of the same build has its own stopped snapshot.
+        # Never reuse a prior attempt's quarantine or compensation paths.
+        suffix = f"{expected_commit[:12]}-{snapshot['manifestSha256'][:16]}"
         lawful_selector_targets = {
             str(candidate_record["path"]),
             str(predecessor["path"]),
@@ -5810,6 +5821,17 @@ def _finish(paths: ActivationPaths, result: dict[str, Any], backend: ActivationB
     return terminal
 
 
+def _verify_upgrade_selector(paths: ActivationPaths, candidate: Path, record: dict[str, Any]) -> None:
+    # Doctor resolves the installed gateway through the package link, even while stopped.
+    info = candidate.lstat()
+    if (not stat.S_ISDIR(info.st_mode)
+            or (info.st_dev, info.st_ino) != (record["device"], record["inode"])
+            or not paths.current_link.is_symlink() or os.readlink(paths.current_link) != str(candidate)
+            or not paths.package_link.is_symlink() or os.readlink(paths.package_link) != str(paths.current_link)
+            or paths.package_link.resolve(strict=True) != candidate):
+        raise ActivationError("installed gateway selector drift during upgrade")
+
+
 def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
              candidate_seal: Path, snapshot_manifest: Path,
              backend: ActivationBackend, *, upgrade_config: Path | None = None,
@@ -6021,6 +6043,11 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
                 result["nodeToolchainApplied"] = True
             if upgrade is not None:
                 install_upgrade_config(paths, upgrade)
+                backend.assert_gateway_and_node_stopped()
+                if not paths.current_link.is_symlink() or os.readlink(paths.current_link) != predecessor["path"]:
+                    raise ActivationError("stopped snapshot selector drift")
+                atomic_symlink(paths.current_link, candidate)
+                _verify_upgrade_selector(paths, candidate, candidate_record)
                 result["migrationAttempted"] = True
                 started_ms = time.time_ns() // 1_000_000
                 result["migration"] = backend.migrate_state_once(candidate)
@@ -6047,7 +6074,10 @@ def activate(paths: ActivationPaths, candidate: Path, expected_commit: str,
                 # The consumed fence authorizes exactly this pinned executable pair.
                 _validate_node_toolchain_snapshot(paths, snapshot["nodeToolchain"])
                 backend.assert_gateway_and_node_stopped()
-            atomic_symlink(paths.current_link, candidate)
+            if upgrade is None:
+                atomic_symlink(paths.current_link, candidate)
+            else:
+                _verify_upgrade_selector(paths, candidate, candidate_record)
             result["firstBootAttempted"] = True
             backend.bootstrap_gateway_once()
             result["statesVisited"].append("verify")
