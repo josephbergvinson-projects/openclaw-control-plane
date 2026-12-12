@@ -1,0 +1,152 @@
+diff --git a/src/commands/doctor-auth.profile-health.test.ts b/src/commands/doctor-auth.profile-health.test.ts
+index 7d2b5cee89b945c6fc784805a26b8a6cc2f97f0a..703285153d43859ee69ef8f4205c9cac2e639c8e 100644
+--- a/src/commands/doctor-auth.profile-health.test.ts
++++ b/src/commands/doctor-auth.profile-health.test.ts
+@@ -278,7 +278,7 @@ describe("inspectAuthProfileHealth", () => {
+     const findings = await inspectAuthProfileHealth({
+       cfg: configForAgents("main", "coder"),
+       prompter: {
+-        confirmAutoFix: vi.fn(async () => false),
++        confirmRuntimeRepair: vi.fn(async () => false),
+       } as unknown as DoctorPrompter,
+       allowKeychainPrompt: false,
+     });
+@@ -312,15 +312,15 @@ describe("inspectAuthProfileHealth", () => {
+       ...expiredStore("openai-codex:expired", now - 60_000),
+       usageStats: { "openai-codex:expired": { cooldownUntil: now + 5 * 60_000 } },
+     });
+-    const confirmAutoFix = vi.fn(async () => false);
++    const confirmRuntimeRepair = vi.fn(async () => false);
+ 
+     const findings = await inspectAuthProfileHealth({
+       cfg: configForAgents("main"),
+-      prompter: { confirmAutoFix } as unknown as DoctorPrompter,
++      prompter: { confirmRuntimeRepair } as unknown as DoctorPrompter,
+       allowKeychainPrompt: false,
+     });
+ 
+-    expect(confirmAutoFix).toHaveBeenCalledOnce();
++    expect(confirmRuntimeRepair).toHaveBeenCalledOnce();
+     expect(findings).toEqual(
+       expect.arrayContaining([
+         expect.objectContaining({
+@@ -362,7 +362,7 @@ describe("inspectAuthProfileHealth", () => {
+         },
+       } as OpenClawConfig,
+       prompter: {
+-        confirmAutoFix: vi.fn(async () => false),
++        confirmRuntimeRepair: vi.fn(async () => false),
+       } as unknown as DoctorPrompter,
+       allowKeychainPrompt: false,
+     });
+@@ -483,7 +483,7 @@ describe("inspectAuthProfileHealth", () => {
+         cfg: {
+           agents: { entries: { main: { agentDir } } },
+         } as OpenClawConfig,
+-        prompter: { confirmAutoFix: vi.fn(async () => true) } as unknown as DoctorPrompter,
++        prompter: { confirmRuntimeRepair: vi.fn(async () => true) } as unknown as DoctorPrompter,
+         allowKeychainPrompt: false,
+       });
+ 
+diff --git a/src/commands/doctor-auth.shared-health.test.ts b/src/commands/doctor-auth.shared-health.test.ts
+index 8e787f3f2502e602505e8eaa05394d0b2caaffe6..de5565c9453993b8c3e473547692125be9e4ff40 100644
+--- a/src/commands/doctor-auth.shared-health.test.ts
++++ b/src/commands/doctor-auth.shared-health.test.ts
+@@ -3,6 +3,7 @@ import { createOAuthRefreshCredential as oauth } from "../agents/auth-profiles/c
+ import { resolveSharedAuthStorePath } from "../agents/auth-profiles/path-resolve.js";
+ import { resolveSharedMainAuthAgentDir } from "../agents/auth-profiles/shared-main-dir.js";
+ import {
++  readPersistedAuthProfileStoreRaw,
+   resolveAuthProfileDatabasePath,
+   writePersistedAuthProfileStateRaw,
+   writePersistedAuthProfileStoreRaw,
+@@ -78,6 +79,53 @@ const inspect = (cfg: OpenClawConfig, repair = false) =>
+   });
+ 
+ describe("Doctor shared auth health", () => {
++  it.each([
++    { mode: "update", remainingMs: 11 * 3_600_000, status: "expiring" },
++    { mode: "update", remainingMs: -60_000, status: "expired" },
++    { mode: "standalone", remainingMs: 11 * 3_600_000, status: "expiring" },
++  ])("keeps OAuth refresh owned by the right process for $mode $status", async (scenario) => {
++    const update = scenario.mode === "update";
++    vi.stubEnv("OPENCLAW_UPDATE_IN_PROGRESS", update ? "1" : undefined);
++    try {
++      await withFleet(async (_state, cfg) => {
++        const now = Date.now();
++        const original = oauth({
++          provider: "diagnostic-provider",
++          expires: now + scenario.remainingMs,
++        });
++        const renewed = { ...original, expires: now + 7 * 86_400_000 };
++        profiles({ [profileId]: original });
++        const before = readPersistedAuthProfileStoreRaw();
++        refreshProfile.mockImplementationOnce(async () => {
++          profiles({ [profileId]: renewed });
++        });
++
++        const findings = await inspect(cfg, true);
++
++        if (update) {
++          expect(findings).toContainEqual(
++            expect.objectContaining({
++              target: profileId,
++              message: expect.stringContaining(scenario.status),
++            }),
++          );
++          expect(refreshProfile).not.toHaveBeenCalled();
++          expect(readPersistedAuthProfileStoreRaw()).toEqual(before);
++        } else {
++          expect(findings).toEqual([]);
++          expect(refreshProfile).toHaveBeenCalledExactlyOnceWith(
++            expect.objectContaining({ profileId, forceRefresh: true }),
++          );
++          expect(readPersistedAuthProfileStoreRaw()).toMatchObject({
++            profiles: { [profileId]: renewed },
++          });
++        }
++      });
++    } finally {
++      vi.unstubAllEnvs();
++    }
++  });
++
+   it("keeps inherited-profile recovery guidance local without duplicating shared expiry", async () => {
+     await withFleet(async (state, cfg) => {
+       profiles({
+diff --git a/src/commands/doctor-auth.ts b/src/commands/doctor-auth.ts
+index 47514bb3bb79c799f3e008fe3f521f0fd19b3907..551e7803a04e93614345df033135d600e3ae0904 100644
+--- a/src/commands/doctor-auth.ts
++++ b/src/commands/doctor-auth.ts
+@@ -581,7 +581,8 @@ export async function inspectAuthProfileHealth(params: {
+     const refreshErrors = new Map<string, string>();
+     const shouldRefresh =
+       refreshTargets.length > 0 &&
+-      (await prompter.confirmAutoFix({
++      // A refresh can retire the grant captured for rollback while the gateway is stopped.
++      (await prompter.confirmRuntimeRepair({
+         message: "Refresh expiring OAuth tokens now? (static tokens need re-auth)",
+         initialValue: true,
+       }));
+diff --git a/src/flows/doctor-health-contributions-initial.ts b/src/flows/doctor-health-contributions-initial.ts
+index 8c63fae0d68bce7c7f75b0630ca68eb75b3ac5b9..a707ae0af3640fbda10e89ef0ef0370b3eb9913d 100644
+--- a/src/flows/doctor-health-contributions-initial.ts
++++ b/src/flows/doctor-health-contributions-initial.ts
+@@ -1,5 +1,6 @@
+ import { note } from "../../packages/terminal-core/src/note.js";
+ import { noteBackupDoctorHint } from "../commands/backup-health.js";
++import { isDoctorUpdateRepairMode } from "../commands/doctor-repair-mode.js";
+ import { resolveUpdateRehearsalRoot } from "../infra/update-rehearsal-paths.js";
+ import { getOpenClawDatabaseMaintenanceScope } from "../state/openclaw-state-db-async-lifecycle.js";
+ import {
+@@ -155,7 +156,9 @@ export function resolveInitialDoctorHealthContributions(params: {
+         return checkAuthProfileRefreshPending({
+           cfg: ctx.cfg,
+           env: ctx.env,
+-          inspectProfiles: ctx.authProfileHealthReady !== false,
++          inspectProfiles:
++            ctx.authProfileHealthReady !== false &&
++            !isDoctorUpdateRepairMode(ctx.prompter.repairMode),
+         });
+       },
+       run: params.runAuthProfileHealth,
