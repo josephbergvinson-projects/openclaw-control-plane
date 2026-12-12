@@ -1,6 +1,6 @@
 # OpenClaw 2026.12.10, public edition 1
 
-The [upstream tag](https://github.com/openclaw/openclaw/releases/tag/v2026.12.10) and the [manifest](manifest.json) identify the source and the Git tree after each patch. The series includes scheduled continuation, paired desktop actions and Discord effort selection. Choosing Persistent in a Discord thread leaves other threads on their own settings. A new Discord fork uses the profile default when its parent opted into Persistent.
+The [upstream tag](https://github.com/openclaw/openclaw/releases/tag/v2026.12.10) and the [manifest](manifest.json) identify the source and the Git tree after each patch. The series includes scheduled continuation, paired desktop actions and Discord effort selection. Choosing Persistent in a Discord thread leaves other threads on their own settings. A new Discord fork uses the profile default when its parent opted into Persistent. A change to thinking effort also applies to subsequent turns of an active goal. On supported desktops, a drag can specify its duration.
 
 Run the reconstruction command from this repository against a clean checkout of the upstream tag.
 
