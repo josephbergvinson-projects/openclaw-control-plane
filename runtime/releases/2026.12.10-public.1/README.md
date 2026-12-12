@@ -4,6 +4,8 @@ The [upstream tag](https://github.com/openclaw/openclaw/releases/tag/v2026.12.10
 
 Scheduled work targeting the current conversation follows its latest thinking setting. An isolated run drops the temporary runtime that Persistent selected on a previous run. Explicit account and runtime choices stay in place.
 
+Discord voice sessions support per-server wake names and action handoff. Recording follows the configured participant and can deliver a summary to the selected channel. Speaker-specific context stays scoped to the authenticated speaker.
+
 Run the reconstruction command from this repository against a clean checkout of the upstream tag.
 
 ```sh
