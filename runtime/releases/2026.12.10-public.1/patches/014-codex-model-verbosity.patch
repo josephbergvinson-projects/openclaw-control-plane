@@ -1,0 +1,291 @@
+diff --git a/extensions/codex/src/app-server/thread-profile-generation.test.ts b/extensions/codex/src/app-server/thread-profile-generation.test.ts
+index b92c32eff8a455e45ecf78d1ee1b10947ff48e99..1fa68fc28ed0a6a8aae53f5e7f3022001cf73396 100644
+--- a/extensions/codex/src/app-server/thread-profile-generation.test.ts
++++ b/extensions/codex/src/app-server/thread-profile-generation.test.ts
+@@ -119,6 +119,62 @@ describe("Codex prepared profile generation", () => {
+     expect(configuration({ config, nativeConfig }).config.model_verbosity).toBe("medium");
+   });
+ 
++  it("carries model reply length through the selected Codex thread without overwriting native choices", async () => {
++    const ref = "openai/" + modelId;
++    const config = {
++      agents: {
++        defaults: { models: { [ref]: { params: { textVerbosity: "high" } } } },
++        entries: {
++          personal: { models: { [ref]: { params: { text_verbosity: "medium" } } } },
++        },
++      },
++    };
++    const agentId = "personal";
++    const runtimePlan = buildAgentRuntimePlan({
++      config,
++      agentId,
++      provider: "openai",
++      modelId,
++      harnessRuntime: "codex",
++    });
++    const params = {
++      ...createParams("/synthetic/session.jsonl", "/synthetic/workspace", {}),
++      config,
++      agentId,
++      runtimePlan,
++      provider: "openai",
++      modelId,
++    };
++    const common = {
++      ...options(),
++      cwd: params.workspaceDir,
++      dynamicTools: [],
++      modelProvider: "openai",
++    };
++    for (const request of [
++      await buildThreadStartParams(params, common),
++      await buildThreadResumeParams(params, { ...common, threadId: "same-thread" }),
++    ]) {
++      expect(request.config?.model_verbosity).toBe("medium");
++    }
++    const alias = prepareCodexThreadPrompt(params, { provider: "openclaw_token_sharing", modelId });
++    expect(
++      buildCodexThreadConfiguration(params, options({ preparedRuntimePrompt: alias })).config,
++    ).not.toHaveProperty("model_verbosity");
++    expect(
++      buildCodexThreadConfiguration(params, options({ config: { model_verbosity: "high" } })).config
++        .model_verbosity,
++    ).toBe("high");
++    expect(
++      buildCodexThreadConfiguration(
++        params,
++        options({
++          nativeConfig: { ...nativeUnset, origins: { model_verbosity: origin } },
++        }),
++      ).config,
++    ).not.toHaveProperty("model_verbosity");
++  });
++
+   it("does not borrow the outer OpenAI defaults for a native provider alias", () => {
+     const native = prepareCodexThreadPrompt(
+       { config: {}, modelId, runtimePlan: outer },
+diff --git a/extensions/codex/src/app-server/thread-requests.ts b/extensions/codex/src/app-server/thread-requests.ts
+index 6ea69a84dfdb5aa5d3e141a22ac2742f8d238d3f..5100352ef05ca38814fd060c98d0c78a82d85cec 100644
+--- a/extensions/codex/src/app-server/thread-requests.ts
++++ b/extensions/codex/src/app-server/thread-requests.ts
+@@ -167,9 +167,17 @@ export function buildCodexThreadConfiguration(
+   params: CodexThreadConfigurationContext,
+   options: CodexThreadConfigurationOptions,
+ ) {
++  const profile = options.preparedRuntimePrompt?.modelProfile?.resolved;
++  // The selected provider owns the default. Never borrow an outer model's settings for
++  // an unrelated native model, or change a caller's own Codex configuration.
++  const selected =
++    profile?.context.providerId === "openai" && profile.context.canonicalModelId === params.modelId
++      ? params.runtimePlan?.transport.extraParams.text_verbosity
++      : undefined;
+   const verbosity =
+-    options.preparedRuntimePrompt?.modelProfile?.resolved.common?.behavior?.chat?.defaults
+-      ?.generation?.verbosity;
++    selected === "low" || selected === "medium" || selected === "high"
++      ? selected
++      : profile?.common?.behavior?.chat?.defaults?.generation?.verbosity;
+   // config/read materializes an unset verbosity as null. Authored native settings
+   // and own request values still win; Codex owns model support and its fallback.
+   const defaultVerbosity =
+diff --git a/src/agents/harness/selection.test.ts b/src/agents/harness/selection.test.ts
+index 23adb46d0615383178feae296d309d17bec5e9a9..990eeee0c7c029dee74bf5c2841dce3ccb8333d9 100644
+--- a/src/agents/harness/selection.test.ts
++++ b/src/agents/harness/selection.test.ts
+@@ -2280,6 +2280,33 @@ describe("selectAgentHarness", () => {
+     },
+   );
+ 
++  it("keeps a model's supported reply length separate from custom request transport", () => {
++    const request = (
++      params: Record<string, unknown>,
++      requestedRuntime = "codex",
++      provider = "openai",
++    ) =>
++      buildAgentHarnessSupportContext({
++        provider,
++        modelId: "gpt-5.5",
++        agentId: "personal",
++        requestedRuntime,
++        config: {
++          agents: {
++            defaults: { models: { [provider + "/gpt-5.5"]: { params: { thinking: "max" } } } },
++            entries: { personal: { models: { [provider + "/gpt-5.5"]: { params } } } },
++          },
++        },
++      }).modelProvider?.requestTransportOverrides;
++    expect(request({ text_verbosity: "medium" })).toBe("none");
++    expect(request({ textVerbosity: "high" })).toBe("none");
++    expect(request({ text_verbosity: "medium" }, "other")).toBe("present");
++    expect(request({ text_verbosity: "medium" }, "codex", "external")).toBe("present");
++    expect(request({ text_verbosity: "invalid" })).toBe("present");
++    expect(request({ text_verbosity: "medium", transport: "websocket" })).toBe("present");
++    expect(request({ textVerbosity: "low", temperature: 0 })).toBe("present");
++  });
++
+   it("falls back only for implicitly selected Codex transport rejection", () => {
+     const supports = vi.fn((ctx: Parameters<AgentHarness["supports"]>[0]) =>
+       ctx.modelProvider?.requestTransportOverrides === "present"
+diff --git a/src/agents/harness/support.ts b/src/agents/harness/support.ts
+index 7c51272efee9e227c59ce4dbddf5ad83c9330653..c4ad220ac0c8301aeaa2c4289707964677c208a9 100644
+--- a/src/agents/harness/support.ts
++++ b/src/agents/harness/support.ts
+@@ -20,6 +20,7 @@ import {
+   type AgentRuntimePolicyScope,
+ } from "../model-runtime-policy.js";
+ import { resolveDefaultModelForAgent } from "../model-selection-config.js";
++import { isOpenAIProvider } from "../openai-routing.js";
+ import { canonicalizeProviderModelId } from "../provider-model-route.js";
+ import type {
+   PreparedAgentRuntimeAuthAttempt,
+@@ -146,12 +147,15 @@ export function buildAgentHarnessSupportContext(
+       ? "present"
+       : "none");
+   const agentId = resolveAgentRuntimePolicyAgentId(params);
+-  const hasConfiguredProviderRequestParams = hasAuthoredProviderRequestParams({
+-    config: params.config,
+-    provider: params.provider,
+-    modelId: params.modelId,
+-    agentId,
+-  });
++  const hasConfiguredProviderRequestParams = hasAuthoredProviderRequestParams(
++    {
++      config: params.config,
++      provider: params.provider,
++      modelId: params.modelId,
++      agentId,
++    },
++    isOpenAIProvider(params.provider) ? params.requestedRuntime : undefined,
++  );
+   const configuredModelProvider = providerConfig
+     ? {
+         api: modelConfig?.api ?? providerConfig.api ?? "openai-responses",
+diff --git a/src/agents/model-extra-params.ts b/src/agents/model-extra-params.ts
+index 403d12731e5ab285d0927752738ad30b07960ae0..ca81f52ac425de2091415e7236acd3e4df33fe40 100644
+--- a/src/agents/model-extra-params.ts
++++ b/src/agents/model-extra-params.ts
+@@ -16,7 +16,11 @@ const FAST_MODE_CUTOFF_MODEL_PARAM_KEYS = new Set([
+ 
+ // Native harnesses receive recognized values as typed run controls. Other value
+ // shapes with the same keys remain authored provider request parameters.
+-export function isAgentRuntimeModelParam(key: string, value: unknown): boolean {
++export function isAgentRuntimeModelParam(key: string, value: unknown, runtimeId?: string): boolean {
++  // Only the Codex thread adapter translates this model preference into model_verbosity.
++  if (runtimeId === "codex" && (key === "text_verbosity" || key === "textVerbosity")) {
++    return value === "low" || value === "medium" || value === "high";
++  }
+   if (key === "thinking") {
+     return (
+       value === false ||
+@@ -67,6 +71,7 @@ export function resolveModelExtraParamSources(params: {
+ /** Returns whether embedded OpenClaw would apply authored provider request parameters. */
+ export function hasAuthoredProviderRequestParams(
+   params: Parameters<typeof resolveModelExtraParamSources>[0],
++  runtimeId?: string,
+ ): boolean {
+   const sources = resolveModelExtraParamSources(params);
+   if (
+@@ -77,7 +82,9 @@ export function hasAuthoredProviderRequestParams(
+     return true;
+   }
+   return [sources.modelParams, sources.agentModelParams].some((modelParams) =>
+-    Object.entries(modelParams ?? {}).some(([key, value]) => !isAgentRuntimeModelParam(key, value)),
++    Object.entries(modelParams ?? {}).some(
++      ([key, value]) => !isAgentRuntimeModelParam(key, value, runtimeId),
++    ),
+   );
+ }
+ 
+diff --git a/src/commands/doctor/shared/codex-route-warnings.test.ts b/src/commands/doctor/shared/codex-route-warnings.test.ts
+index b403ab638d50f86f39ac98f41cdfe8e7f24c1609..7ac62725f848f23282f35f94bd98edbd86153f20 100644
+--- a/src/commands/doctor/shared/codex-route-warnings.test.ts
++++ b/src/commands/doctor/shared/codex-route-warnings.test.ts
+@@ -150,6 +150,35 @@ describe("collectCodexRouteWarnings", () => {
+     );
+   });
+ 
++  it("honors model verbosity and identifies incompatible agent settings at their own path", () => {
++    const result = repairFixture({
++      defaults: {
++        model: { primary: GPT },
++        models: {
++          [GPT]: nativeParams({ textVerbosity: "low", fastMode: true, serviceTier: "priority" }),
++        },
++      },
++      entries: {
++        personal: {
++          model: { primary: GPT },
++          models: {
++            [GPT]: nativeParams({
++              text_verbosity: "medium",
++              transport: "websocket",
++              serviceTier: "custom",
++            }),
++          },
++        },
++      },
++    });
++    const notes = [...result.warnings, ...result.advisories].join("\n");
++    const prefix = `agents.entries.personal.models.${GPT}.params`;
++    expect(notes).toContain(prefix + ".transport");
++    expect(notes).toContain(prefix + ".serviceTier");
++    expect(notes).not.toMatch(/textVerbosity|text_verbosity/);
++    expect(result.cfg.agents?.entries?.personal?.models?.[GPT]?.params?.serviceTier).toBe("custom");
++  });
++
+   it("repairs only redundant native Codex service tiers and is idempotent", () => {
+     const command = "node -e process.exit(99)";
+     const original = fixture({
+diff --git a/src/commands/doctor/shared/codex-route-warnings.ts b/src/commands/doctor/shared/codex-route-warnings.ts
+index 0895f42d19132cfdb88a63f9076df7d3358a8094..11bb21f80c7247f34c9128114481ba8e945ff149 100644
+--- a/src/commands/doctor/shared/codex-route-warnings.ts
++++ b/src/commands/doctor/shared/codex-route-warnings.ts
+@@ -165,26 +165,31 @@ function collectCodexModelParamHits(
+       serviceTiers.length > 0 &&
+       serviceTiers.every((configured) => normalizeString(configured) === "priority") &&
+       modelUsesCodexForEveryAgent(cfg, route.canonicalModel);
++    const agentPath = route.agentId
++      ? (agentPaths.get(route.agentId) ?? `agents.entries.${route.agentId}`)
++      : undefined;
+     const paramSources = [
+       { params: sources.defaultParams, path: "agents.defaults.params", modelScoped: false },
+       {
+         params: modelParams,
+         path: `agents.defaults.models.${route.canonicalModel}.params`,
+         modelScoped: true,
++        canRemoveServiceTier,
+       },
+-      ...(route.agentId
++      ...(agentPath
+         ? [
+             {
+-              params: sources.agentParams,
+-              path: `${agentPaths.get(route.agentId) ?? `agents.entries.${route.agentId}`}.params`,
+-              modelScoped: false,
++              params: sources.agentModelParams,
++              path: `${agentPath}.models.${route.canonicalModel}.params`,
++              modelScoped: true,
+             },
++            { params: sources.agentParams, path: `${agentPath}.params`, modelScoped: false },
+           ]
+         : []),
+     ];
+     for (const source of paramSources) {
+       for (const [key, paramValue] of Object.entries(source.params ?? {})) {
+-        if (source.modelScoped && isAgentRuntimeModelParam(key, paramValue)) {
++        if (source.modelScoped && isAgentRuntimeModelParam(key, paramValue, "codex")) {
+           continue;
+         }
+         const path = `${source.path}.${key}`;
+@@ -197,8 +202,8 @@ function collectCodexModelParamHits(
+           path,
+           modelRef: route.canonicalModel,
+           removable:
+-            source.modelScoped &&
+-            canRemoveServiceTier &&
++            "canRemoveServiceTier" in source &&
++            source.canRemoveServiceTier === true &&
+             SERVICE_TIER_PARAM_KEYS.some((alias) => alias === key),
+         });
+       }
