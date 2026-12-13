@@ -4,6 +4,8 @@ The [upstream tag](https://github.com/openclaw/openclaw/releases/tag/v2026.12.10
 
 Scheduled work targeting the current conversation follows its latest thinking setting. An isolated run drops the temporary runtime that Persistent selected on a previous run. Explicit account and runtime choices stay in place.
 
+For OpenAI models, the Codex runtime accepts a model-specific reply length of low, medium, or high. New and resumed threads honor the setting unless a native choice takes precedence. Custom transport settings still affect compatibility.
+
 Discord voice sessions support per-server wake names and action handoff. Recording follows the configured participant and can deliver a summary to the selected channel. Speaker-specific context stays scoped to the authenticated speaker.
 
 During a compatible index rebuild, memory search can still find matching text. Two SQLite indexes speed up cache eviction and duplicate checks. On the first cached search after an upgrade, the worker checks for both indexes even if an older release recorded a successful startup. Fresh replacements also create both indexes. A scheduled task can refer to its declared plan and position together.
