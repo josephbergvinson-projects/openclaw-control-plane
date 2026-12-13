@@ -85,6 +85,8 @@ def expected_auth_order_sha256() -> str:
 
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_COMMAND_BYTES = 1024 * 1024
+# The registry includes both plugin inventories and their differences across releases.
+MAX_PLUGIN_REGISTRY_BYTES = 4 * MAX_COMMAND_BYTES
 DEFAULT_HEALTH_TIMEOUT_SECONDS = 900.0
 SNAPSHOT_TIMEOUT_SECONDS = 3600.0
 # Set only for one create_stopped_snapshot call; no timer, cache, or actor.
@@ -3045,7 +3047,8 @@ def _load_stopped_snapshot(
 
 
 def run_bounded(argv: tuple[str, ...], timeout_seconds: float, *, cwd: Path | None = None,
-                env: dict[str, str] | None = None) -> CommandResult:
+                env: dict[str, str] | None = None,
+                stdout_limit: int = MAX_COMMAND_BYTES) -> CommandResult:
     started = time.monotonic()
     _check_stopped_capture_deadline()
     capture_deadline = _STOPPED_CAPTURE_DEADLINE.get()
@@ -3075,7 +3078,7 @@ def run_bounded(argv: tuple[str, ...], timeout_seconds: float, *, cwd: Path | No
             stdout, stderr = process.communicate()
     if capture_deadline is not None and time.monotonic() >= capture_deadline:
         timed_out = True
-    if len(stdout) > MAX_COMMAND_BYTES or len(stderr) > MAX_COMMAND_BYTES:
+    if len(stdout) > stdout_limit or len(stderr) > MAX_COMMAND_BYTES:
         raise ActivationError("lifecycle command output exceeded its bound")
     return CommandResult(argv, process.returncode, stdout, stderr,
                          max(0, int((time.monotonic() - started) * 1000)), timed_out)
@@ -3616,10 +3619,10 @@ try {
         environment["OPENCLAW_STATE_DIR"] = str(self.paths.candidate_state_dir)
         environment["OPENCLAW_CONFIG_PATH"] = str(config_path)
 
-        def observe(purpose: str, *arguments: str) -> dict[str, Any]:
+        def observe(purpose: str, *arguments: str, stdout_limit: int = MAX_COMMAND_BYTES) -> dict[str, Any]:
             result = run_bounded(
                 (str(self.paths.node), str(release / "openclaw.mjs"), *arguments),
-                self.paths.command_timeout_seconds, cwd=release, env=environment,
+                self.paths.command_timeout_seconds, cwd=release, env=environment, stdout_limit=stdout_limit,
             )
             self.command_evidence.append(result.evidence(purpose))
             if result.returncode != 0 or result.timed_out:
@@ -3632,7 +3635,9 @@ try {
                 raise ActivationError("candidate Discord receipt malformed")
             return report
 
-        registry = observe("candidate_discord_registry", "plugins", "registry", "--json")
+        registry = observe(
+            "candidate_discord_registry", "plugins", "registry", "--json", stdout_limit=MAX_PLUGIN_REGISTRY_BYTES
+        )
         current, persisted = registry.get("current"), registry.get("persisted")
         if (not isinstance(registry.get("state"), str)
                 or registry["state"] not in {"fresh", "stale", "missing"}

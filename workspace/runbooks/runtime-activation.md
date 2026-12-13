@@ -267,6 +267,13 @@ it is not a change to the pinned OpenClaw runtime patch.
 
 ## Promotion and recovery
 
+Check the selected package with `SystemBackend.verify_candidate_discord`
+against the current configuration before stopping the gateway. The registry
+includes both inventories and their differences. Only its JSON output may
+use up to 4 MiB. Other commands and standard error retain the 1 MiB limit.
+Keep the installation records and the loaded plugin source in the check.
+Activation repeats it against stopped state.
+
 Prepare a self-contained candidate with no symlinks escaping its release root,
 make all physical release contents non-writable, and retain the build's exact
 commit in `dist/build-info.json`. The activator checks these properties itself.
