@@ -10,7 +10,7 @@ Private forks keep their navigation history. Changing a goal or writing to a for
 
 A single-catalog CLI query now waits up to the existing provider deadline for its first page. This gives paired Macs time to return a session list before the command disconnects. Dashboard clients retain the one-second preview.
 
-A paired Mac advertising `nativeClickOptions` can hold a click for the requested duration or perform repeated presses in a single foreground action. Use a fresh native window observation. Existing click and drag requests keep their original meaning.
+A paired Mac advertising `nativeClickOptions` can hold a click for the requested duration or perform repeated presses in a single foreground action. Use a fresh native window observation. The same provider handles clicks, scrolling and menu actions on that window. A native foreground click holds the button for 50 milliseconds by default.
 
 Discord voice sessions support per-server wake names and action handoff. Recording follows the configured participant and can deliver a summary to the selected channel. Speaker-specific context stays scoped to the authenticated speaker.
 
