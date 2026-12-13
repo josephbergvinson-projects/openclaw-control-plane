@@ -1,0 +1,888 @@
+diff --git a/extensions/cua-computer/src/commands.test.ts b/extensions/cua-computer/src/commands.test.ts
+index 0f52a3ff11d5392ab111a2670e7dd99eee35a40a..67a895fc80a4cdf4982fac8f8eb28b036c1592e4 100644
+--- a/extensions/cua-computer/src/commands.test.ts
++++ b/extensions/cua-computer/src/commands.test.ts
+@@ -745,6 +745,39 @@ async function windowExecution(platform: NodeJS.Platform) {
+   return { native, computer };
+ }
+ 
++describe("CUA accessibility press acknowledgements", () => {
++  it.each([
++    { label: "an unacknowledged press", code: "tool_invocation_failed", denied: false },
++    { label: "a direct refusal", code: "permission_denied", denied: true },
++    {
++      label: "an explicit refusal packed inside a generic MCP error",
++      code: "tool_invocation_failed",
++      status: "refused",
++      refusal: { code: "permission_denied" },
++      denied: true,
++    },
++  ])("preserves the delivery semantics for $label", async ({ code, status, refusal, denied }) => {
++    const { native, computer } = await windowExecution("darwin");
++    const target = await windowTarget(computer);
++    native.callTool.mockResolvedValueOnce({
++      text: "AX action failed: AXUIElementPerformAction(AXPress) returned -25204",
++      images: [],
++      isError: true,
++      errorCode: code,
++      structuredContent: { code, status, refusal },
++      degraded: false,
++      rawJson: "{}",
++    });
++    const press = computer.read("left_click", { ...target, deliveryMode: "background" });
++    if (denied) {
++      await expect(press).rejects.toThrow("COMPUTER_REFUSED_permission_denied");
++    } else {
++      await expect(press).resolves.toMatchObject({ ok: false, effect: "unverifiable" });
++    }
++    expect(native.callTool.mock.calls.filter(([tool]) => tool === "click")).toHaveLength(1);
++  });
++});
++
+ describe("cua-computer platform modifiers", () => {
+   it.each([
+     {
+diff --git a/extensions/cua-computer/src/driver-result.ts b/extensions/cua-computer/src/driver-result.ts
+index 87e84a19f1869a3d7ab8e09a43a864a26dc6c412..24def588b57f92dece4fb9b07362ac0fbb193502 100644
+--- a/extensions/cua-computer/src/driver-result.ts
++++ b/extensions/cua-computer/src/driver-result.ts
+@@ -189,10 +189,23 @@ function driverActionDetails(result: CuaToolResult): Record<string, unknown> | u
+   return Object.values(details).some((value) => value !== undefined) ? details : undefined;
+ }
+ 
++type WindowToolResult = CuaToolResult & { unacknowledgedPress?: true };
++
+ export function actionEnvelope(
+-  result: CuaToolResult,
++  result: WindowToolResult,
+   details?: Record<string, unknown>,
+ ): ComputerActResult {
++  if (result.unacknowledgedPress) {
++    return {
++      ok: false,
++      effect: "unverifiable",
++      details: {
++        route: "accessibility",
++        reason:
++          "The app did not acknowledge the press. Inspect the resulting state before further input.",
++      },
++    };
++  }
+   const effect = driverEffect(result);
+   const escalation = driverEscalation(result);
+   const driverDetails = driverActionDetails(result);
+@@ -210,7 +223,7 @@ export async function callWindowTool(
+   name: string,
+   args: Record<string, unknown>,
+   signal?: AbortSignal,
+-): Promise<CuaToolResult> {
++): Promise<WindowToolResult> {
+   const callGeneration = driver.generation;
+   const stateWasCurrent = state.generation === callGeneration;
+   const result = await driver.callTool(name, args, signal);
+@@ -224,9 +237,25 @@ export async function callWindowTool(
+     throw new Error("COMPUTER_STALE_OBSERVATION: computer driver generation changed during action");
+   }
+   // The SDK also puts successful diagnostic codes in errorCode.
+-  const refusalCode =
++  let refusalCode =
+     (result.isError ? result.errorCode : undefined) ?? structuredRefusalCode(result);
+   if (result.isError || refusalCode) {
++    // A button can dismiss its window before AXPress acknowledges delivery.
++    // Return the uncertainty to the normal post-action observer without retrying.
++    if (
++      name === "click" &&
++      (args.element_token !== undefined || args.element_index !== undefined) &&
++      result.isError &&
++      refusalCode === "tool_invocation_failed" &&
++      result.text.trim() === "AX action failed: AXUIElementPerformAction(AXPress) returned -25204"
++    ) {
++      // A packed MCP error can carry a generic code alongside a precise refusal.
++      const explicitRefusal = structuredRefusalCode(result);
++      if (!explicitRefusal) {
++        return { ...result, unacknowledgedPress: true };
++      }
++      refusalCode = explicitRefusal;
++    }
+     if (
+       refusalCode &&
+       [
+diff --git a/extensions/memory-core/src/memory/manager.ts b/extensions/memory-core/src/memory/manager.ts
+index 7e9a0160c2748c5b56671cc3d9b4ab3d639a3bdf..fb641dedc429a2144234e752686de8c395473f4d 100644
+--- a/extensions/memory-core/src/memory/manager.ts
++++ b/extensions/memory-core/src/memory/manager.ts
+@@ -601,17 +601,18 @@ export class MemoryIndexManager extends MemorySearchOrchestration implements Mem
+     // A shadow reindex can retire the provider without changing the published store's probe.
+     const activeSemanticProbe = this.provider ? this.vector.semanticAvailable : undefined;
+     const semanticAvailable = providerInfo.searchMode === "fts-only" ? false : activeSemanticProbe;
++    const pendingIndexWork = {
++      memory: this.dirty,
++      sessions: this.sessionsDirty || this.sessionBackgroundIndexing,
++      maintenance: this.activeBackgroundCleanup.size > 0,
++      index: this.indexIdentityDirty || this.syncing !== null,
++    };
+     return {
+       backend: "builtin",
+       files: aggregateState?.files,
+       chunks: aggregateState?.chunks,
+-      dirty:
+-        this.dirty ||
+-        this.sessionsDirty ||
+-        this.indexIdentityDirty ||
+-        this.sessionBackgroundIndexing ||
+-        this.syncing !== null ||
+-        this.activeBackgroundCleanup.size > 0,
++      dirty: Object.values(pendingIndexWork).some(Boolean),
++      pendingIndexWork,
+       lastSyncError: this.syncOutcomes.lastError,
+       workspaceDir: this.workspaceDir,
+       dbPath: this.settings.store.databasePath,
+diff --git a/extensions/memory-core/src/tools.real-manager.test.ts b/extensions/memory-core/src/tools.real-manager.test.ts
+index ce248d53dd638620a8048263440e94bc3f9779e4..d7f1c8c4e51b01ebce33c09bd361611ef9896ae0 100644
+--- a/extensions/memory-core/src/tools.real-manager.test.ts
++++ b/extensions/memory-core/src/tools.real-manager.test.ts
+@@ -355,13 +355,59 @@ describe("memory_search real manager", () => {
+     expect(result.details).toMatchObject({
+       results: [expect.objectContaining({ snippet: expect.stringContaining("Zebra") })],
+       stale: true,
+-      warning: expect.stringContaining("pending updates"),
+-      action: expect.stringContaining("--agent main"),
++      warning: expect.stringContaining("Session history indexing is pending"),
++      action: expect.stringContaining("source transcript"),
++    });
++    expect(result.content[0]).toMatchObject({
++      type: "text",
++      text: expect.stringContaining("Session history indexing is pending"),
+     });
+     expect(getSpy.mock.calls.some(([params]) => params.purpose === "maintenance")).toBe(false);
+     expect(Reflect.get(manager, "sessionsDirty")).toBe(true);
+   });
+ 
++  it("keeps a pending workspace edit visible until its new contents are indexed", async () => {
++    const cfg = keywordConfig();
++    const manager = await indexedManager(cfg);
++    const tool = searchTool(cfg);
++    const file = path.join(fixture.paths.workspace, memoryPath);
++    await fs.writeFile(file, "A fresh coralmarker replaces the old entry.");
++    // Deliver the watcher's pending signal before background indexing runs.
++    Reflect.set(manager, "dirty", true);
++
++    const prior = await tool.execute("pending-edit", zebraQuery);
++    expect(prior.details).toMatchObject({
++      results: [expect.objectContaining({ snippet: expect.stringContaining("Zebra") })],
++      stale: true,
++      warning: expect.stringContaining("Memory file indexing is pending"),
++      action: expect.stringContaining("source file"),
++    });
++    expect(prior.content[0]).toMatchObject({
++      type: "text",
++      text: expect.stringContaining("Memory file indexing is pending"),
++    });
++    const direct = createMemoryGetTool({
++      config: cfg,
++      agentId: "main",
++      runInBackgroundContext: runInMemoryTestBackgroundContext,
++    })!;
++    const source = await direct.execute("pending-edit-source", { path: memoryPath });
++    expect(source.details).toMatchObject({
++      status: "ok",
++      text: expect.stringContaining("coralmarker"),
++    });
++
++    await manager.sync({ reason: "test" });
++    const published = await tool.execute("published-edit", {
++      query: "coralmarker",
++      corpus: "memory",
++    });
++    expect(published.details).toMatchObject({
++      results: [expect.objectContaining({ snippet: expect.stringContaining("coralmarker") })],
++    });
++    expect(published.details).not.toHaveProperty("stale");
++  });
++
+   it("reads published memory changes without database diagnostic queries", async () => {
+     const cfg = keywordConfig();
+     const manager = await indexedManager(cfg);
+diff --git a/packages/memory-host-sdk/src/host/types.test.ts b/packages/memory-host-sdk/src/host/types.test.ts
+index 8eaad8f17d7bc9740b69542ff8d4cf87126ed133..153ac6e15b841b133247a4c8884a61d434fd1afa 100644
+--- a/packages/memory-host-sdk/src/host/types.test.ts
++++ b/packages/memory-host-sdk/src/host/types.test.ts
+@@ -36,6 +36,37 @@ describe("memory search staleness", () => {
+     });
+   });
+ 
++  it.each([
++    ["unscoped sync", { memory: false, sessions: false, maintenance: false, index: true }],
++    ["workspace and sessions", { memory: true, sessions: true, maintenance: false, index: false }],
++    [
++      "session update during an unscoped sync",
++      { memory: false, sessions: true, maintenance: false, index: true },
++    ],
++  ] as const)("retains generic caution for %s", (_label, work) => {
++    const diagnostic = staleness({ dirty: true, pendingIndexWork: work });
++    expect(diagnostic).toMatchObject({
++      stale: true,
++      warning: "Memory index has pending updates. Results use the last published index.",
++      action: expect.stringContaining("memory status --index"),
++    });
++  });
++
++  it("retains the maintenance warning and lets a sync failure take precedence", () => {
++    const status: Partial<MemoryProviderStatus> = {
++      dirty: true,
++      pendingIndexWork: { memory: false, sessions: false, maintenance: true, index: false },
++    };
++    expect(staleness(status)).toMatchObject({
++      stale: true,
++      warning: expect.stringContaining("Index maintenance is running"),
++    });
++    expect(staleness({ ...status, lastSyncError: "read failed" })).toMatchObject({
++      warning: expect.stringContaining("read failed"),
++    });
++    expect(staleness({ dirty: false })).toBeNull();
++  });
++
+   it("reports the latest automatic sync failure", () => {
+     expect(staleness({ lastSyncError: "embedding request timed out" }, "main")).toEqual({
+       stale: true,
+diff --git a/packages/memory-host-sdk/src/host/types.ts b/packages/memory-host-sdk/src/host/types.ts
+index 42daa39f92b97af4ec6c6d1d6894d023bc37ab48..a96a2f7052647b7a17521c8994c664e2f8121fef 100644
+--- a/packages/memory-host-sdk/src/host/types.ts
++++ b/packages/memory-host-sdk/src/host/types.ts
+@@ -163,6 +163,8 @@ export type MemoryProviderStatus = {
+   files?: number;
+   chunks?: number;
+   dirty?: boolean;
++  /** Causes reported by the index owner. An active unscoped sync or identity change affects the index as a whole. */
++  pendingIndexWork?: Record<MemorySource | "maintenance" | "index", boolean>;
+   /** Process-local failure from the newest admitted sync without a newer successful sync. */
+   lastSyncError?: string;
+   workspaceDir?: string;
+@@ -384,7 +386,9 @@ export function resolveMemoryIndexSearchDiagnostic(
+ 
+ export function resolveMemorySearchStaleness(
+   status: Pick<MemoryProviderStatus, "custom" | "lastSyncError"> &
+-    Partial<Pick<MemoryProviderStatus, "provider" | "requestedProvider" | "dirty">>,
++    Partial<
++      Pick<MemoryProviderStatus, "provider" | "requestedProvider" | "dirty" | "pendingIndexWork">
++    >,
+   agentId?: string,
+ ): { stale: true; warning: string; action: string } | null {
+   const diagnostic = resolveMemoryIndexIdentityDiagnostic(status);
+@@ -392,20 +396,46 @@ export function resolveMemorySearchStaleness(
+     return resolveMemoryIndexSearchDiagnostic(diagnostic, status, agentId).staleness;
+   }
+   const reason = status.lastSyncError?.trim();
+-  if (!reason) {
+-    return status.dirty
+-      ? {
+-          stale: true,
+-          warning: "Memory index has pending updates. Results use the last published index.",
+-          action: `Retry after background indexing, or run: ${formatMemoryIndexRebuildGuidance(status, agentId)}`,
+-        }
+-      : null;
++  if (reason) {
++    return {
++      stale: true,
++      warning: `Memory index is stale: ${reason}. Search results may be incomplete.`,
++      action: `Run: ${formatMemoryIndexRebuildGuidance(status, agentId)}`,
++    };
++  }
++  if (!status.dirty) {
++    return null;
++  }
++  // Narrow the warning only when the owner identified a single cause.
++  const pending = Object.entries(status.pendingIndexWork ?? {}).filter(([, active]) => active);
++  switch (pending.length === 1 ? pending[0]?.[0] : undefined) {
++    case "memory":
++      return {
++        stale: true,
++        warning: "Memory file indexing is pending. Results use the last published index.",
++        action:
++          "Read the source file for its current contents, or retry after background indexing.",
++      };
++    case "sessions":
++      return {
++        stale: true,
++        warning: "Session history indexing is pending. Recent conversation updates may be missing.",
++        action:
++          "For a recent conversation, check its source transcript or retry after background indexing.",
++      };
++    case "maintenance":
++      return {
++        stale: true,
++        warning: "Index maintenance is running. Results use the last published index.",
++        action: "Retry after maintenance if you need a newer result.",
++      };
++    default:
++      return {
++        stale: true,
++        warning: "Memory index has pending updates. Results use the last published index.",
++        action: `Retry after background indexing, or run: ${formatMemoryIndexRebuildGuidance(status, agentId)}`,
++      };
+   }
+-  return {
+-    stale: true,
+-    warning: `Memory index is stale: ${reason}. Search results may be incomplete.`,
+-    action: `Run: ${formatMemoryIndexRebuildGuidance(status, agentId)}`,
+-  };
+ }
+ 
+ /** Preserve synchronous third-party managers while built-in status reads run in their worker. */
+diff --git a/src/agents/tools/computer-tool.observation.test.ts b/src/agents/tools/computer-tool.observation.test.ts
+index 713dd0580dcd135cdbda1e32ae5719649d04a065..308545292569e26bc13167c6499862837e1db092 100644
+--- a/src/agents/tools/computer-tool.observation.test.ts
++++ b/src/agents/tools/computer-tool.observation.test.ts
+@@ -46,6 +46,7 @@ function observationResult(index: number): ComputerActResult {
+ function createObservedTool(
+   options: {
+     inline?: boolean;
++    inputResult?: ComputerActResult;
+     followUp?: () => ComputerActResult;
+   } = {},
+ ) {
+@@ -79,7 +80,7 @@ function createObservedTool(
+       mutations += 1;
+       result = options.inline
+         ? { ...observationResult(++observations), ...actionResult }
+-        : actionResult;
++        : (options.inputResult ?? actionResult);
+     }
+     cache.set(key, result);
+     return result;
+@@ -112,6 +113,34 @@ function createObservedTool(
+ describe("computer targeted action observations", () => {
+   beforeEach(resetComputerToolMocks);
+ 
++  it.each([true, false])(
++    "observes an unacknowledged press once (window visible: %s)",
++    async (visible) => {
++      const inputResult: ComputerActResult = { ok: false, effect: "unverifiable" };
++      const fixture = createObservedTool({
++        inputResult,
++        followUp: () => {
++          if (!visible) {
++            throw new Error("window closed");
++          }
++          return observationResult(2);
++        },
++      });
++      await fixture.observe();
++      const result = await fixture.click(1);
++      expect(result.details).toMatchObject({ action: "left_click", result: inputResult });
++      if (visible) {
++        expect(result.details).toMatchObject({
++          followUpObservation: { observation: { observationId: "observation-2" } },
++        });
++      } else {
++        expect(result.content[0]).toMatchObject({ text: expect.stringContaining("window closed") });
++      }
++      await expect(fixture.click(1, "stale")).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++      expect(fixture.counts()).toEqual({ observations: 2, mutations: 1 });
++    },
++  );
++
+   it("invalidates old frames and targeted refs before taking control", async () => {
+     const computerUse = v2Descriptor(["screenshot", "get_window_state", "left_click"]);
+     const invoke = vi.fn<ComputerToolTransport["invoke"]>(async (request) => {
+diff --git a/src/cli/nodes-cli/register.status.test.ts b/src/cli/nodes-cli/register.status.test.ts
+index e6d596ecdf5ca5435eeb3471b48c73d2813ace65..6442f8ed7144f1c7aa480dbb5ba7fa31cc4f5047 100644
+--- a/src/cli/nodes-cli/register.status.test.ts
++++ b/src/cli/nodes-cli/register.status.test.ts
+@@ -3,11 +3,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { NodeHostStats } from "../../shared/node-host-stats.js";
+ import { registerNodesStatusCommands } from "./register.status.js";
+ 
+-const mocks = vi.hoisted(() => ({ call: vi.fn(), log: vi.fn(), writeJson: vi.fn() }));
++const mocks = vi.hoisted(() => ({
++  call: vi.fn(),
++  pairCall: vi.fn(),
++  log: vi.fn(),
++  writeJson: vi.fn(),
++}));
+ 
+ vi.mock("./rpc.js", async (importOriginal) => ({
+   ...(await importOriginal<typeof import("./rpc.js")>()),
+   callNodeDiagnosticsGatewayCli: mocks.call,
++  callNodesGatewayCli: mocks.pairCall,
+   resolveNodeDiagnosticsId: async () => "node-1",
+ }));
+ vi.mock("../../runtime.js", () => ({
+@@ -19,6 +25,24 @@ vi.mock("../../../packages/terminal-core/src/table.js", async (importOriginal) =
+ }));
+ 
+ const now = 1_800_000_000_000;
++
++it("lists the latest mobile version without restoring stale components from the pairing snapshot", async () => {
++  mocks.pairCall.mockResolvedValue({
++    pending: [],
++    paired: [{ nodeId: "phone", coreVersion: "1", uiVersion: "1" }],
++  });
++  mocks.call.mockResolvedValue({
++    nodes: [{ nodeId: "phone", version: "2", paired: true, connected: false }],
++  });
++  const nodes = new Command("nodes");
++  registerNodesStatusCommands(nodes);
++  await nodes.parseAsync(["list", "--json"], { from: "user" });
++  const result = mocks.writeJson.mock.lastCall?.[0];
++  expect(result?.paired).toHaveLength(1);
++  expect(result.paired[0]).toMatchObject({ nodeId: "phone", version: "2" });
++  expect(result.paired[0].coreVersion).toBeUndefined();
++  expect(result.paired[0].uiVersion).toBeUndefined();
++});
+ const hostStats: NodeHostStats = {
+   cpuCount: 24,
+   loadAverage: [3.24, 2, 1],
+diff --git a/src/cli/nodes-cli/register.status.ts b/src/cli/nodes-cli/register.status.ts
+index 030c095aae533b674be0a6ee7809a3a6e91aed3c..957c1f1c9c95ecf428b5a57b08f0650e172e79ff 100644
+--- a/src/cli/nodes-cli/register.status.ts
++++ b/src/cli/nodes-cli/register.status.ts
+@@ -14,6 +14,7 @@ import { getAsyncWorkSignal } from "../../shared/async-work-scope.js";
+ import { isNodeHostStats } from "../../shared/node-host-stats.js";
+ import { parseNodeList, parsePairingList } from "../../shared/node-list-parse.js";
+ import type { NodeListNode, PairedNode } from "../../shared/node-list-types.js";
++import { readNodeSoftwareVersions } from "../../shared/node-software-versions.js";
+ import { shortenHomeInString } from "../../utils.js";
+ import { formatPairingApproveCommand } from "../pairing-command-format.js";
+ import { parseDurationMs } from "../parse-duration.js";
+@@ -482,6 +483,7 @@ export function registerNodesStatusCommands(nodes: Command) {
+                 continue;
+               }
+               seen.add(effective.nodeId);
++              const software = readNodeSoftwareVersions(effective, pairedNode);
+               effectivePairedRows.push({
+                 ...pairedNode,
+                 ...effective,
+@@ -493,9 +495,9 @@ export function registerNodesStatusCommands(nodes: Command) {
+                   effective.connectedAtMs,
+                 displayName: effective.displayName ?? pairedNode?.displayName,
+                 platform: effective.platform ?? pairedNode?.platform,
+-                version: effective.version ?? pairedNode?.version,
+-                coreVersion: effective.coreVersion ?? pairedNode?.coreVersion,
+-                uiVersion: effective.uiVersion ?? pairedNode?.uiVersion,
++                version: software?.version,
++                coreVersion: software?.coreVersion,
++                uiVersion: software?.uiVersion,
+                 remoteIp: effective.remoteIp ?? pairedNode?.remoteIp,
+                 permissions: effective.permissions ?? pairedNode?.permissions,
+                 approvedAtMs: effective.approvedAtMs ?? pairedNode?.approvedAtMs,
+diff --git a/src/gateway/node-catalog-read.ts b/src/gateway/node-catalog-read.ts
+index 34a58efa8de2e5f56d71e376936938792dbe43cd..ba0778380bd590c6e1d788c503e57e4dcea25f71 100644
+--- a/src/gateway/node-catalog-read.ts
++++ b/src/gateway/node-catalog-read.ts
+@@ -16,6 +16,7 @@ import {
+ } from "../infra/node-pairing-surface.js";
+ import { freezeJsonSnapshot } from "../shared/immutable-data.js";
+ import type { NodeListNode } from "../shared/node-list-types.js";
++import { readNodeSoftwareVersions } from "../shared/node-software-versions.js";
+ import {
+   collectNodeCatalogRuntimeState,
+   readNodeCatalogRevision,
+@@ -204,9 +205,9 @@ export async function readKnownNodeCatalog(
+       );
+       const lastDisconnectedAtMs = live ? undefined : nodePairing?.lastDisconnectedAtMs;
+       const hostStats = live ? live.hostStats : nodePairing?.lastHostStats;
+-      const nodeMetadata = (
+-        key: "version" | "coreVersion" | "uiVersion" | "deviceFamily" | "modelIdentifier",
+-      ) => firstNormalizedString(live?.[key], nodePairing?.[key], pendingNodePairing?.[key]);
++      const nodeMetadata = (key: "deviceFamily" | "modelIdentifier") =>
++        firstNormalizedString(live?.[key], nodePairing?.[key], pendingNodePairing?.[key]);
++      const software = readNodeSoftwareVersions(live, nodePairing, pendingNodePairing);
+       catalog.push({
+         nodeId,
+         displayName: firstNormalizedString(
+@@ -223,9 +224,9 @@ export async function readKnownNodeCatalog(
+           devicePairing?.platform,
+           pendingNodePairing?.platform,
+         ),
+-        version: nodeMetadata("version"),
+-        coreVersion: nodeMetadata("coreVersion"),
+-        uiVersion: nodeMetadata("uiVersion"),
++        version: software?.version,
++        coreVersion: software?.coreVersion,
++        uiVersion: software?.uiVersion,
+         clientId: firstNormalizedString(
+           live?.clientId,
+           devicePairing?.clientId,
+diff --git a/src/gateway/node-catalog.test.ts b/src/gateway/node-catalog.test.ts
+index 5ff88144f321e31af8694b12b96f9b87a2c480aa..0cf253ddc70b8d02f2fc0af5f4300ef3efcf705e 100644
+--- a/src/gateway/node-catalog.test.ts
++++ b/src/gateway/node-catalog.test.ts
+@@ -213,6 +213,21 @@ it("uses the newest durable last-seen source for offline nodes", async () => {
+   expect(node?.workerSlots).toBeUndefined();
+ });
+ 
++it("takes software versions from a single live, paired or pending installation", async () => {
++  const fixture = createCatalogFixture(
++    {
++      nodeSurface: nodeSurface({ version: "2", coreVersion: "2" }),
++      pendingNodeSurface: pendingSurface({ coreVersion: "1", uiVersion: "1" }),
++    },
++    [{ version: "3" }],
++  );
++  const live = (await fixture.read()).nodes[0];
++  expect(live).toMatchObject({ version: "3", coreVersion: undefined, uiVersion: undefined });
++  fixture.registry.unregister(expectDefined(fixture.sessions[0], "live node").connId);
++  const offline = (await fixture.read()).nodes[0];
++  expect(offline).toMatchObject({ version: "2", coreVersion: "2", uiVersion: undefined });
++});
++
+ it("uses pending request metadata as the final fallback for pending-only nodes", async () => {
+   const metadata = {
+     clientId: "openclaw-linux",
+diff --git a/src/gateway/node-connection-history.ts b/src/gateway/node-connection-history.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c484efd7c9ef5831acfd7aa2d7935ed3d72a4f14
+--- /dev/null
++++ b/src/gateway/node-connection-history.ts
+@@ -0,0 +1,23 @@
++import { recordPairedNodeConnection } from "../infra/device-pairing-node.js";
++import type { NodeRegistry } from "./node-registry.js";
++
++/** Persist only the authenticated connection which still owns this node's transport. */
++export async function recordCurrentNodeConnection(
++  registry: NodeRegistry,
++  nodeId: string,
++  connId: string,
++) {
++  const session = registry.get(nodeId);
++  const pairingGeneration = session?.pairingGeneration;
++  if (session?.connId !== connId || !pairingGeneration) {
++    return undefined;
++  }
++  const result = await recordPairedNodeConnection(
++    nodeId,
++    session.connectedAtMs,
++    undefined,
++    { nodeId, key: pairingGeneration },
++    session,
++  );
++  return { ...result, pairingGeneration };
++}
+diff --git a/src/gateway/server.node-pairing-authz.test.ts b/src/gateway/server.node-pairing-authz.test.ts
+index 35203ce125af43facad8ba60623206be826cfddc..4ee1df2fcfcd4b379470431d15fd2af549710518 100644
+--- a/src/gateway/server.node-pairing-authz.test.ts
++++ b/src/gateway/server.node-pairing-authz.test.ts
+@@ -410,12 +410,15 @@ describe("gateway node pairing authorization", () => {
+       }
+     });
+ 
+-    test("projects an operator rename immediately and after the node reconnects", async () => {
++    test("preserves the operator name and the connected software version when the node goes offline", async () => {
+       const pairedNode = await pairNode("node-rename-projection");
+       await approveSurface(
+         {
+           nodeId: pairedNode.identity.deviceId,
+           displayName: "Approval Name",
++          version: "0.9.0",
++          coreVersion: "0.9.1",
++          uiVersion: "0.9.2",
+           commands: [],
+         },
+         ["operator.pairing"],
+@@ -458,6 +461,14 @@ describe("gateway node pairing authorization", () => {
+ 
+         await nodeClient.stopAndWait();
+         nodeClient = undefined;
++        await expect.poll(readConnectedNode).toMatchObject({
++          displayName: "Operator Name",
++          version: "1.0.0",
++          connected: false,
++        });
++        const offline = await readConnectedNode();
++        expect(offline).not.toHaveProperty("coreVersion");
++        expect(offline).not.toHaveProperty("uiVersion");
+         nodeClient = await connectNodeClient(getStarted().port, pairedNode.identity, {
+           displayName: "Replacement Live Name",
+         });
+diff --git a/src/gateway/server/ws-connection/connect-hello.ts b/src/gateway/server/ws-connection/connect-hello.ts
+index 04f8621358828205b5de4422a5ef88b1e8cab450..35e9f021c2409eba44d6050232b2c0ff7981fde2 100644
+--- a/src/gateway/server/ws-connection/connect-hello.ts
++++ b/src/gateway/server/ws-connection/connect-hello.ts
+@@ -13,10 +13,7 @@ import {
+   redeemDeviceBootstrapTokenProfile,
+   restoreGenericDeviceBootstrapToken,
+ } from "../../../infra/device-bootstrap.js";
+-import {
+-  finalizeNodePairingCleanupClaim,
+-  recordPairedNodeConnection,
+-} from "../../../infra/device-pairing-node.js";
++import { finalizeNodePairingCleanupClaim } from "../../../infra/device-pairing-node.js";
+ import { recordPairedDeviceAccess } from "../../../infra/device-pairing.js";
+ import { formatErrorMessage as formatError } from "../../../infra/errors.js";
+ import { NODE_MCP_ELICITATION_CAPABILITY } from "../../../infra/node-commands.js";
+@@ -49,6 +46,7 @@ import { canReadDetailedUpdateMetadata } from "../../events.js";
+ import { projectHealthSummary } from "../../health/presentation.js";
+ import { getRemoteControlUiIngressContext } from "../../ingress-attribution.js";
+ import { ADMIN_SCOPE } from "../../method-scopes.js";
++import { recordCurrentNodeConnection } from "../../node-connection-history.js";
+ import { scheduleNodeConnectionNotification } from "../../node-connection-notifications.js";
+ import { resolveOpenClawIdClawOrigin } from "../../openclaw-id/claw-origin.js";
+ import {
+@@ -540,36 +538,29 @@ export async function sendGatewayHello(
+   if (role === "node") {
+     const requestContext = buildRequestContext();
+     const nodeId = connectParams.device?.id ?? connectParams.client.id;
+-    const nodeSession = requestContext.nodeRegistry.get(nodeId);
+-    const pairingGeneration = nodeSession?.pairingGeneration;
+-    if (nodeSession?.connId === connId && pairingGeneration) {
+-      try {
+-        const connection = await recordPairedNodeConnection(
+-          nodeSession.nodeId,
+-          nodeSession.connectedAtMs,
+-          undefined,
+-          { nodeId: nodeSession.nodeId, key: pairingGeneration },
++    try {
++      const connection = await recordCurrentNodeConnection(
++        requestContext.nodeRegistry,
++        nodeId,
++        connId,
++      );
++      if (connection?.recorded) {
++        const currentSession = requestContext.nodeRegistry.getForPairingGeneration(
++          nodeId,
++          connection.pairingGeneration,
+         );
+-        if (!connection.recorded) {
+-          logGateway.warn(`failed to record last connect for ${nodeSession.nodeId}: not paired`);
+-        } else {
+-          const currentSession = requestContext.nodeRegistry.getForPairingGeneration(
+-            nodeSession.nodeId,
+-            pairingGeneration,
+-          );
+-          // A rapid same-generation reconnect may take over the durable
+-          // first-connection claim; generation lookup excludes stale replacements.
+-          if (currentSession) {
+-            scheduleNodeConnectionNotification(requestContext.nodeRegistry, currentSession, {
+-              isFirstConnection: connection.firstConnection,
+-            });
+-          }
++        // A rapid same-generation reconnect may take over the durable
++        // first-connection claim; generation lookup excludes stale replacements.
++        if (currentSession) {
++          scheduleNodeConnectionNotification(requestContext.nodeRegistry, currentSession, {
++            isFirstConnection: connection.firstConnection,
++          });
+         }
+-      } catch (err) {
+-        logGateway.warn(
+-          `failed to record last connect for ${nodeSession.nodeId}: ${formatForLog(err)}`,
+-        );
++      } else if (connection) {
++        logGateway.warn(`failed to record last connect for ${nodeId}: not paired`);
+       }
++    } catch (err) {
++      logGateway.warn(`failed to record last connect for ${nodeId}: ${formatForLog(err)}`);
+     }
+   }
+   if (pendingNodePairingCleanup.value) {
+diff --git a/src/gateway/watch-node-http.test.ts b/src/gateway/watch-node-http.test.ts
+index b6e0c2693a568426adc098402e7fef7f7d9f2318..bf9fa91774247b7a1d409e0dc92894f167d96274 100644
+--- a/src/gateway/watch-node-http.test.ts
++++ b/src/gateway/watch-node-http.test.ts
+@@ -801,8 +801,12 @@ describe("watch node HTTP transport", () => {
+       baseUrl,
+       identity,
+       deviceToken: String(connected.deviceToken),
++      client: { version: "2.0.0" },
+     });
+     expect(reconnect.status).toBe(200);
++    await expect
++      .poll(async () => (await getPairedDevice(identity.deviceId, baseDir))?.nodeSurface?.version)
++      .toBe("2.0.0");
+     expect((await readJson(reconnect)).deviceTokens).toBeUndefined();
+     const replay = await connectWatchNode({ baseUrl, identity, bootstrapToken: issued.token });
+     expect(replay.status).toBe(401);
+diff --git a/src/gateway/watch-node-http.ts b/src/gateway/watch-node-http.ts
+index d69237b1a677686b8cc2c485a866d4d6b6565ada..c28ce17856a7eb5245951bc8494ef09a7ec185eb 100644
+--- a/src/gateway/watch-node-http.ts
++++ b/src/gateway/watch-node-http.ts
+@@ -32,7 +32,6 @@ import {
+   finalizeNodePairingCleanupClaim,
+   releaseNodePairingCleanupClaim,
+   requestNodePairing,
+-  recordPairedNodeConnection,
+   recordPairedNodeDisconnection,
+ } from "../infra/device-pairing-node.js";
+ import { verifyDeviceToken } from "../infra/device-pairing-tokens.js";
+@@ -77,6 +76,7 @@ import {
+ } from "./net.js";
+ import { resolveEffectiveComputerUseDescriptor } from "./node-computer-use-descriptor.js";
+ import { reconcileNodePairingOnConnect } from "./node-connect-reconcile.js";
++import { recordCurrentNodeConnection } from "./node-connection-history.js";
+ import type { NodeReapprovalCoordinator } from "./node-reapproval-coordinator.js";
+ import type {
+   NodeConnectivityResult,
+@@ -923,11 +923,10 @@ export function createWatchNodeHttpRuntime(options: WatchNodeHttpRuntimeOptions)
+             options.onError?.("watch node pending-pairing cleanup failed", error);
+           }
+         }
+-        void recordPairedNodeConnection(
++        void recordCurrentNodeConnection(
++          options.nodeRegistry,
+           session.nodeId,
+-          nodeSession.connectedAtMs,
+-          undefined,
+-          nodePairingGeneration,
++          session.connId,
+         ).catch((error: unknown) =>
+           options.onError?.("watch node last-connect metadata update failed", error),
+         );
+diff --git a/src/infra/device-pairing-node.lifecycle.test.ts b/src/infra/device-pairing-node.lifecycle.test.ts
+index 49b6adfab9e6ed25d04899db214a1c1fc6ecec4e..baedfe8d83ec489ea9df6bf001497f915f56e821 100644
+--- a/src/infra/device-pairing-node.lifecycle.test.ts
++++ b/src/infra/device-pairing-node.lifecycle.test.ts
+@@ -149,3 +149,44 @@ test("keeps an aged capability reapproval through a recorded disconnect", async
+   expect(await reopen()).toBe(true);
+   expect((await listNodePairing(baseDir)).pending).toEqual([request]);
+ });
++
++test("retains the latest authenticated software report through out-of-order connections and app rollbacks", async () => {
++  const generation = await setupPairedNode(baseDir, "Mobile");
++  await recordPairedNodeConnection("node-1", 1_000, baseDir, generation, {
++    version: "3.0",
++    coreVersion: "3.0",
++    uiVersion: "3.1",
++  });
++  await recordPairedNodeConnection("node-1", 2_000, baseDir, generation, {
++    version: "3.0",
++    coreVersion: "3.0",
++    uiVersion: "3.1",
++  });
++  await recordPairedNodeDisconnection({
++    nodeId: "node-1",
++    connectedAtMs: 2_000,
++    disconnectedAtMs: 2_000,
++    expectedPairingGeneration: generation,
++    baseDir,
++  });
++  await recordPairedNodeConnection("node-1", 2_000, baseDir, generation, { version: "2.9" });
++  await recordPairedNodeConnection("node-1", 1_500, baseDir, generation, { version: "3.0" });
++  await recordPairedNodeConnection(
++    "node-1",
++    3_000,
++    baseDir,
++    { ...generation, key: "obsolete" },
++    { version: "4.0" },
++  );
++  const { paired } = await listNodePairing(baseDir);
++  const node = paired.find((entry) => entry.nodeId === "node-1");
++  expect(node).toMatchObject({
++    displayName: "Mobile",
++    version: "2.9",
++    lastConnectedAtMs: 2_000,
++    commands: ["system.run"],
++  });
++  expect(node?.coreVersion).toBeUndefined();
++  expect(node?.uiVersion).toBeUndefined();
++  expect(node?.lastDisconnectedAtMs).toBeUndefined();
++});
+diff --git a/src/infra/device-pairing-node.ts b/src/infra/device-pairing-node.ts
+index 680e341b23cc7e2dd7d6d81f388127ef661ab161..ecace8134cc7b9ca749c550f66d1489079fa009e 100644
+--- a/src/infra/device-pairing-node.ts
++++ b/src/infra/device-pairing-node.ts
+@@ -2,6 +2,10 @@
+ import { expectDefined } from "@openclaw/normalization-core";
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import type { NodeHostStats } from "../shared/node-host-stats.js";
++import {
++  readNodeSoftwareVersions,
++  type NodeSoftwareVersions,
++} from "../shared/node-software-versions.js";
+ import type { NodePairingPendingSnapshot } from "./device-pairing-admission.types.js";
+ import type { NodePairingGeneration } from "./device-pairing-identity.js";
+ import {
+@@ -286,9 +290,18 @@ export function recordPairedNodeConnection(
+   connectedAtMs: number,
+   baseDir?: string,
+   expectedPairingGeneration?: NodePairingGeneration,
++  versions?: NodeSoftwareVersions,
+ ): Promise<RecordPairedNodeConnectionResult> {
+   return executeDevicePairingMutation(
+-    { type: "node.recordConnection", input: { nodeId, connectedAtMs, expectedPairingGeneration } },
++    {
++      type: "node.recordConnection",
++      input: {
++        nodeId,
++        connectedAtMs,
++        expectedPairingGeneration,
++        versions: readNodeSoftwareVersions(versions),
++      },
++    },
+     { baseDir },
+   );
+ }
+diff --git a/src/infra/device-pairing-node.worker.ts b/src/infra/device-pairing-node.worker.ts
+index c92c4dcb0610ba4ccb0fc546813ca8fbe2083bdd..9e41ffca723480673d89120ef63d182ef9e57f5f 100644
+--- a/src/infra/device-pairing-node.worker.ts
++++ b/src/infra/device-pairing-node.worker.ts
+@@ -1,4 +1,8 @@
+ import type { NodeHostStats } from "../shared/node-host-stats.js";
++import {
++  readNodeSoftwareVersions,
++  type NodeSoftwareVersions,
++} from "../shared/node-software-versions.js";
+ import { resolveMissingRequestedScope } from "../shared/operator-scope-compat.js";
+ import type { OpenClawStateDatabase } from "../state/openclaw-state-db.js";
+ import type { WorkerOperationHandlers } from "../state/worker-operation-registry.js";
+@@ -266,6 +270,7 @@ export const nodePairingOperations = {
+       nodeId: string;
+       connectedAtMs: number;
+       expectedPairingGeneration?: NodePairingGeneration;
++      versions?: NodeSoftwareVersions;
+     }) => {
+       const { nodeId, connectedAtMs, expectedPairingGeneration } = input;
+       return updatePairedDeviceInTransaction<RecordPairedNodeConnectionResult>(nodeId, (device) => {
+@@ -283,18 +288,26 @@ export const nodePairingOperations = {
+           pairingGeneration: resolveNodePairingGeneration(device)?.key,
+         });
+         const firstConnection = device.nodeSurface.lastConnectedAtMs === undefined;
++        // The gateway enqueues only its current connection. Equal clock ticks retain that FIFO order.
++        const versions =
++          expectedPairingGeneration && connectedAtMs >= (device.nodeSurface.lastConnectedAtMs ?? -1)
++            ? readNodeSoftwareVersions(input.versions)
++            : undefined;
+         const lastConnectedAtMs = Math.max(
+           device.nodeSurface.lastConnectedAtMs ?? connectedAtMs,
+           connectedAtMs,
+         );
+         const clearsDisconnect =
+           device.nodeSurface.lastDisconnectedAtMs !== undefined &&
+-          connectedAtMs > device.nodeSurface.lastDisconnectedAtMs;
++          (connectedAtMs > device.nodeSurface.lastDisconnectedAtMs ||
++            (expectedPairingGeneration &&
++              connectedAtMs === device.nodeSurface.lastDisconnectedAtMs));
+         return {
+           value: { recorded: true, firstConnection },
+           patch: {
+             nodeSurface: {
+               ...device.nodeSurface,
++              ...versions,
+               lastConnectedAtMs,
+               ...(clearsDisconnect ? { lastDisconnectedAtMs: undefined } : {}),
+             },
+diff --git a/src/shared/node-software-versions.ts b/src/shared/node-software-versions.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb8c445d0e5e8e7444e7cb2d8d480f8181c80c6e
+--- /dev/null
++++ b/src/shared/node-software-versions.ts
+@@ -0,0 +1,19 @@
++import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
++import type { NodeListNode } from "./node-list-types.js";
++
++export type NodeSoftwareVersions = Pick<NodeListNode, "version" | "coreVersion" | "uiVersion">;
++
++/** Split and legacy version labels describe a single installation. */
++export function readNodeSoftwareVersions(
++  ...reports: (NodeSoftwareVersions | undefined)[]
++): NodeSoftwareVersions | undefined {
++  for (const report of reports) {
++    const version = normalizeOptionalString(report?.version);
++    const coreVersion = normalizeOptionalString(report?.coreVersion);
++    const uiVersion = normalizeOptionalString(report?.uiVersion);
++    if (version || coreVersion || uiVersion) {
++      return { version, coreVersion, uiVersion };
++    }
++  }
++  return undefined;
++}
