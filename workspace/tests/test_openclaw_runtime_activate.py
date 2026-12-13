@@ -4578,7 +4578,8 @@ def test_system_candidate_discord_verifies_bundled_loader_without_mutation(
     registry, inspection = _candidate_discord_cli_reports(fixture)
     captured = []
 
-    def fake_run(argv, _timeout, *, cwd=None, env=None):
+    def fake_run(argv, _timeout, *, cwd=None, env=None, stdout_limit=None):
+        assert stdout_limit == (4194304 if argv[2:] == ("plugins", "registry", "--json") else 1048576)
         captured.append({"argv": argv, "cwd": cwd, "env": env})
         report = registry if argv[2:] == ("plugins", "registry", "--json") else inspection
         return command_result(argv, stdout=json.dumps(report).encode())
@@ -4643,7 +4644,8 @@ def test_system_candidate_discord_rejects_noncanonical_bundled_selection(
         registry["state"] = {}
 
     calls = []
-    def fake_run(argv, _timeout, *, cwd=None, env=None):
+    def fake_run(argv, _timeout, *, cwd=None, env=None, stdout_limit=None):
+        assert stdout_limit == (4194304 if argv[2:] == ("plugins", "registry", "--json") else 1048576)
         calls.append(argv)
         report = registry if argv[2:] == ("plugins", "registry", "--json") else inspection
         return command_result(argv, stdout=json.dumps(report).encode())
@@ -4658,7 +4660,11 @@ def test_system_candidate_discord_rejects_noncanonical_bundled_selection(
     assert (fixture.paths.candidate_state_dir / "openclaw.json").read_bytes() == fixture.config_bytes
 
 
-@pytest.mark.parametrize("cli_drift", [None, "unsupported", "malformed", "stale-record", "config-change"])
+@pytest.mark.parametrize(
+    "cli_drift",
+    [None, "unsupported", "malformed", "stale-record", "config-change", "large", "large-stale",
+     "oversized", "noisy", "large-inspection"],
+)
 def test_system_candidate_discord_executes_canonical_cli_with_real_node(
     fixture: Fixture, cli_drift: str | None
 ):
@@ -4686,11 +4692,17 @@ def test_system_candidate_discord_executes_canonical_cli_with_real_node(
         'if (drift === "unsupported") process.exit(7);\n'
         'if (drift === "malformed") { console.log("not JSON"); process.exit(0); }\n'
         'if (JSON.stringify(args) === JSON.stringify(["plugins", "registry", "--json"])) {\n'
-        '  const installRecords = drift === "stale-record" ? {...records, discord: {source: "npm"}} : records;\n'
+        '  const bad = drift === "stale-record" || drift === "large-stale";\n'
+        '  const installRecords = bad ? {...records, discord: {source: "npm"}} : records;\n'
+        '  const large = drift === "large" || drift === "large-stale";\n'
+        '  const length = drift === "oversized" ? 4194304 : large ? 1095309 : 0;\n'
+        '  if (drift === "noisy") process.stderr.write("x".repeat(1048577));\n'
         '  const index = {version: 1, installRecords, diagnostics: []};\n'
-        '  console.log(JSON.stringify({state: "fresh", current: index, persisted: index}));\n'
+        '  console.log(JSON.stringify({state: length ? "stale" : "fresh", differences: "x".repeat(length),\n'
+        '    current: index, persisted: index}));\n'
         '} else if (JSON.stringify(args) === JSON.stringify(["plugins", "inspect", "discord", "--runtime", "--json"])) {\n'
         '  if (drift === "config-change") fs.appendFileSync(configPath, " ");\n'
+        '  if (drift === "large-inspection") process.stdout.write(" ".repeat(1048577));\n'
         '  console.log(JSON.stringify({plugin: {id: "discord", origin: "bundled",\n'
         '    source: path.join(root, "dist/extensions/discord/index.js"), status: "loaded",\n'
         '    enabled: config.plugins?.entries?.discord?.enabled !== false, error: null, channelIds: ["discord"]}, diagnostics: []}));\n'
@@ -4707,9 +4719,13 @@ def test_system_candidate_discord_executes_canonical_cli_with_real_node(
     os.environ["OPENCLAW_CONFIG_PATH"] = str(decoy)
     try:
         backend = activate_module.SystemBackend(paths)
-        if cli_drift:
-            message = {"unsupported": "verification failed", "malformed": "receipt malformed",
-                       "stale-record": "stale Discord install record", "config-change": "source selection drift"}[cli_drift]
+        if cli_drift not in {None, "large"}:
+            message = {
+                "unsupported": "verification failed", "malformed": "receipt malformed",
+                "stale-record": "stale Discord install record", "large-stale": "stale Discord install record",
+                "config-change": "source selection drift", "oversized": "output exceeded",
+                "noisy": "output exceeded", "large-inspection": "output exceeded",
+            }[cli_drift]
             with pytest.raises(activate_module.ActivationError, match=message):
                 backend.verify_candidate_discord(fixture.candidate, paths.candidate_state_dir / "openclaw.json")
         else:
@@ -4724,7 +4740,7 @@ def test_system_candidate_discord_executes_canonical_cli_with_real_node(
 
     invocations = [json.loads(line) for line in (paths.candidate_state_dir / "cli-invocations.jsonl").read_text().splitlines()]
     assert invocations == ([['plugins', 'registry', '--json'], ['plugins', 'inspect', 'discord', '--runtime', '--json']]
-                           if cli_drift in {None, 'config-change'} else [['plugins', 'registry', '--json']])
+                           if cli_drift in {None, 'config-change', 'large', 'large-inspection'} else [['plugins', 'registry', '--json']])
     assert records_path.read_bytes() == records_bytes
     assert (paths.candidate_state_dir / "openclaw.json").read_bytes() == fixture.config_bytes + (b" " if cli_drift == "config-change" else b"")
 
