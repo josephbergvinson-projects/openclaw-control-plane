@@ -1,49 +1,35 @@
-# A worked example
+# Copy two invitations into one calendar
 
-This example uses fictitious companies, events and identifiers. It illustrates the actual operating decisions without requiring the original operator's private records.
+> Add tomorrow's Alpha and Beta calls to my work calendar.
 
-The operator sends an ordinary request in Discord:
+The example uses fictional accounts and a destination called **Work**. It illustrates the decisions around a calendar operation. The [Apple Calendar helpers](../workspace/scripts/apple_calendar_common.py) require a configured Mac and calendar access.
 
-> Add tomorrow's calls with the Company Alpha and Company Beta leads to my work calendar.
+## Resolve the sources
 
-## Establish the intended sources and destination
+Resolve “tomorrow” in the operator's time zone. Read the current invitation and its updates from each company account. Use the invitation identifier and recurrence instance when available. A calendar can contain several events with the same title.
 
-The assistant resolves the company identities through the project and integration registries. It verifies which Google Workspace accounts contain the invitations and which Apple Calendar is the intended destination.
+| Record | Current invitation | Destination before the request |
+| --- | --- | --- |
+| Alpha · A17 | 09:00–09:30, Europe/London, revised joining link | An existing entry still has the old link |
+| Beta · B42 | 13:00–14:00, Europe/London | A chat mentions 12:30. No matching event exists. |
 
-Company Alpha's invitation is a thirty-minute meeting. A chat message mentions the start time but says nothing reliable about the finish. Company Beta's latest invitation includes a joining link and telephone details. An older message contains a superseded time.
+The agent may read the two sources independently. The parent owns both updates and the final reply. A worker that sees an invitation must know whether its task ends at returning the details.
 
-The authoritative invitations determine the event details. Chat context helps locate them but does not replace them. A Google source is compatible with an Apple Calendar destination: account selection follows the operation, not a blanket restriction to one provider.
+## Reconcile the destination
 
-## Divide reads without creating competing writers
+1. Look up both records on **Work**. Check the date, recurrence, organizer and joining details before matching an entry by title alone.
+2. Update Alpha in place through a route that supports edits. Preserve the event identity and unrelated local notes.
+3. Create Beta with the time zone, joining URL and relevant notes from the current invitation. Copying a call into a private calendar does not require sending new invitations.
+4. Reopen both events by their destination IDs. Compare start, end, time zone, link and calendar. Search the same interval for duplicates.
 
-The parent can ask a worker to inspect Company Beta's invitation and updates while it checks Company Alpha. The worker receives the relevant read-only scope and returns source identities, exact times and joining details. The parent remains the only calendar writer.
+## Recover a timeout
 
-If the parent yields, the runtime retains the represented worker and its completion path. The operator receives useful progress when the work is substantial, without raw tool arguments or internal task identifiers.
+Suppose the create call returns no receipt. Query **Work** again. If Beta exists and its fields agree, retain that event and finish verification. If the result remains ambiguous, report the uncertainty and preserve the evidence needed to resume. Repeating the create blindly can produce duplicates.
 
-## Reconcile existing events
+## Report what changed
 
-The assistant reads the destination before creating anything. Company Alpha already has an event, but its duration is provisional and the joining link is absent. Company Beta has no corresponding event.
+> I updated Alpha's joining link and added Beta to Work. Both calls are confirmed for tomorrow at 09:00 and 13:00 London time.
 
-The assistant updates the existing Alpha event using its identity and creates one Beta event. It carries across the verified title, start and end, timezone, joining URL and useful invitation notes. It does not infer a one-hour duration merely because that is convenient.
+An identical second request should find both entries and make zero changes. If the Beta invitation was inaccessible, the answer should instead say what happened to Alpha and which Beta detail remains unresolved.
 
-If a tool returns an ambiguous result, the assistant checks the destination before retrying. A second create call is not the default response to an observation timeout.
-
-## Verify the actual outcome
-
-Read both destination events independently after the writes. Check that the Alpha identity was preserved, Beta exists once, the event times match the current invitations and joining details remain intact. Search for duplicates at the relevant destination.
-
-The final answer can then be short:
-
-> Both calls are in your Work calendar with the current times and joining details. I updated the existing Alpha entry and added Beta; there are no duplicates.
-
-This is example wording, not a claim that the repository itself performed these writes. An adopter must run the workflow against their own test data and verify the destination.
-
-## Repeat the request
-
-A second identical request should find both correct entries and report them without creating additional events. This is the idempotent path. It is worth testing separately from the first create/update path: success on one does not prove the other.
-
-## Carry the pattern to other work
-
-For a company QA request, replace invitations with the exact deployed site, repository and issue records. For a personal-data question, replace them with the relevant read-only data source and its freshness/completeness evidence. For a writing request, bind claims to current source material and verify the delivered attachment.
-
-The reusable sequence is: interpret the request, bind authoritative sources and destinations, divide independent work, make the authorized changes, verify their effects and deliver the requested result. [Integration routing](11-integrations-and-capability-routing.md), [execution](06-execution-and-durable-lanes.md) and [verification](15-evidence-audit-and-verification.md) supply the detailed rules.
+[Routing](11-integrations-and-capability-routing.md) · [Verification](15-evidence-audit-and-verification.md)

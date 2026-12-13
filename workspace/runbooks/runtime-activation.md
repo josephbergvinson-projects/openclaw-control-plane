@@ -235,18 +235,14 @@ to put in the contract.
 Set `runtime.expected_auth_order_count` and `runtime.expected_auth_order_sha256`
 to the reviewed values. Repeat enrollment when you deliberately change the
 account order. The activator independently reads the persisted policy, confirms
-every selected account is usable and checks the expected order. R96 supplies a
-combined inspection. Stable supplies an asynchronous policy snapshot, a native
-credential eligibility check and a separate local socket store. During a
+every selected account is usable and checks the expected order. The inspection interface depends on the installed release. The compatibility package uses a combined check. For the current versioned package, check the asynchronous policy snapshot, native credential eligibility and local socket store. During a
 stopped upgrade, the activator checks credential and socket continuity across
 the Doctor write before it starts the candidate. Each installation keeps its own
 policy, account material and socket.
 
-## Historical reservation state: required or explicitly absent
+## Declare the session reservation mode
 
-The original installation contains a historical session-quarantine reservation
-record. No native first-install command produces that record. The export adds an
-explicit adopter setting, `runtime.session_reservations_mode`:
+The activator can preserve an existing session-quarantine reservation record. A fresh installation has none. Set `runtime.session_reservations_mode` to match the installation.
 
 - `required`: the existing file must be a physical JSON file with mode `0600`,
   its `storePath` must equal `paths.session_store`, and its exact bytes must match

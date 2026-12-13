@@ -1,93 +1,56 @@
-# Configuration
+# Configure the workspace and runtime
 
-There are two different configuration owners:
+| File | What it controls |
+| --- | --- |
+| `operator.json` in the installed workspace | Private paths, account references, service identities and host expectations for the exported helpers |
+| `config/openclaw.json` in the workspace | Preferences rendered from [the example](openclaw.preferences.json) for review and merging |
+| `openclaw.json` in the selected native state directory | Effective OpenClaw model, session, plugin, tool, gateway and channel configuration |
 
-| File | Owner and purpose |
-|---|---|
-| `operator.json` in the installed workspace | Shared adopter bindings for the exported Python/Node helpers: filesystem paths, account references, service identities and operational expectations. |
-| `openclaw.json` in the selected native state/config location | Native OpenClaw models, sessions, plugins, tools, gateway and channels. |
-
-The installer creates the first with minimal workspace/home bindings and renders
-[openclaw.preferences.json](openclaw.preferences.json) into workspace
-`config/openclaw.json`. That rendered file is a profile to merge after onboarding.
-It is not a complete authenticated gateway configuration. Use the native
-`config patch --dry-run` and `config patch` commands from the
-[adoption guide](../docs/17-adoption-guide.md).
+Follow the [adoption guide](../docs/17-adoption-guide.md) to initialize native state. Review each merge with `config patch --file <path> --dry-run`. Arrays replace their previous contents. An omitted key keeps its existing value.
 
 ## Model and context preferences
 
-The checked-in profile gives exact example model identifiers and preferences.
-Choose identifiers available through your authenticated provider catalog. The
-running configuration and supported user, session and task overrides determine
-the effective selection.
+The installer example is a reproducible fixture. It selects `openai/gpt-6.2-astra` at `xhigh`. Choose a model supported by the provider account and review all fields that select it before applying the profile.
 
-| Setting | Value and purpose |
-|---|---|
-| Main model | `openai/gpt-6.2-astra`, OpenClaw runtime, no automatic fallback. |
-| Main reasoning | `xhigh` for ordinary turns; supported conversation/task choices can override the defaults. |
-| Fast mode | Global default `false`; inline, session and per-agent overrides take precedence. |
-| Subagents | Delegation guidance is `suggest`; the configured child default is GPT-6 Astra/`xhigh`. Supported task overrides and native precedence below still apply. Limits remain eight concurrent subagents and four main runs. |
-| Scheduled inference | This example selects GPT-6 Astra/`xhigh` in the separately owned heartbeat and dreaming fields. Saved agent-turn payloads retain their own selections; pure command jobs need no scheduler model. |
-| Interactive helpers | This example explicitly selects GPT-6 Astra/`xhigh` for active memory. Utility calls use GPT-6 Astra and inherit its configured effort unless overridden. |
-| Image understanding | GPT-6 Astra in `imageModel`, separate from image generation. |
-| Image generation | `openai/gpt-image-2.6-flare` in `mediaModels.image`. |
-| Bootstrap sizes | 180,000 characters per file and 400,000 total. These are loader limits, not a model's token window. |
-| Compaction | Safeguard mode, strict identifier preservation, 48,000 recent tokens, six recent turns, explicit `low` summary effort, quality guard with one retry. |
-| Compaction trigger | Native context pressure and overflow recovery; the optional active-transcript byte threshold is unset. |
-| Compaction maintenance | 300-second safety window per built-in compaction model request; serial stages refresh it. Memory flush uses the native 4,000-token soft margin and an 8 MiB force-flush threshold. |
-| Visibility | Routine automatic compaction notices are disabled with `notifyUser: false`. Explicit compact commands and actionable turn failures retain their normal responses. |
-| Memory search | Local EmbeddingGemma model, no provider fallback; requires managed llama.cpp setup below. Native citation display is off; policy still requires support for factual claims. |
-| Sessions | Per-channel peer scope; Discord, group and thread idle renewal after seven days. Thread bindings retain their separate 24-hour idle and 168-hour maximum-age limits. |
+For an installation using Astra 6.3 at Max, the following fragment illustrates the ordinary default and model parameters. Merge these choices into your private preferences. Inspect model-specific settings, agent entries, background tasks and any saved session overrides separately.
 
-Flare is the general-purpose Images 2.5 generation option in the
-[OpenAI release announcement](https://openai.com/index/introducing-chatgpt-images-2-5/).
-Model availability and authentication must be established on the adopter's account.
-The profile explicitly sets `agents.defaults.fastModeDefault` to `false`. Existing
-per-agent, stored session or inline `/fast` overrides take precedence; inspect
-`/fast status` on the actual channel path. Use `/fast default` to clear a stored
-session override when the intended behavior is to inherit configuration. Its plugin
-entries preserve the reference's enabled capability set; enabling a plugin does not
-enroll a service.
+```json
+{
+  "agents": {
+    "defaults": {
+      "model": { "primary": "openai/gpt-6.3-astra" },
+      "thinkingDefault": "max",
+      "models": {
+        "openai/gpt-6.3-astra": {
+          "agentRuntime": { "id": "openclaw" },
+          "params": { "thinking": "max" }
+        }
+      }
+    }
+  }
+}
+```
 
-Large bootstrap and retention settings affect context and latency. Measure the
-compiled prompt and compaction behavior on the selected model/channel path. See
-[evaluation and future work](../docs/22-evaluation-and-future-work.md) for measured
-results and proposed effort/context experiments.
+This fragment assumes a compatible provider catalog and authentication. It only sets the ordinary defaults. If each profile should use the same model and effort, check its own `model` and `thinkingDefault` as well. Select Persistent explicitly in the [conversation](../docs/13-delivery-and-control-surface.md) where it is needed.
+
+### What the sample configures
+
+| Area | Example behavior |
+| --- | --- |
+| Model | OpenClaw runtime with no automatic model fallback. Fast mode is off by default. |
+| Workers | Four concurrent main runs and eight subagents. The default worker timeout is zero. Tool timeouts and stalled-work recovery still apply. |
+| Media | `imageModel` selects image understanding. `mediaModels.image` selects generation. |
+| Bootstrap | The loader allows 180,000 characters per file and 400,000 total. Inspect the actual compiled prompt to measure context use. |
+| Compaction | Preserve identifiers, 48,000 recent tokens and six recent turns. Summary effort is set separately to `low`. Routine notifications are silent. |
+| Retrieval | Local embeddings with no remote fallback. [Configure the embedding service](#local-memory-setup) before testing recall. |
+| Sessions | Direct messages use per-channel peer scope. Group, thread and Discord idle renewal is seven days. Thread bindings have separate 24-hour idle and 168-hour age limits. |
 
 ## Background model and existing overrides
 
-The ordinary model needs an authenticated route with GPT-6 Astra available on the
-adopter's account. Preserve provider enrollment, model metadata and credentials
-when applying this preference profile. Verify the actual model and reasoning on
-both an interactive request and a scheduled request; a catalog row alone proves
-neither. This profile does not change the account or require a new API key. Its explicit
-`openai-chatgpt-responses` model row retains GPT-6.1 Sol compatibility metadata.
-The ordinary, image-understanding and utility selectors use Astra. The Sol
-row declares an 872,000-token ceiling and a 272,000-token default, with text/image
-input and 128,000 output tokens. Its declared efforts are low, medium, high, xhigh
-and max, with temperature disabled. Verify Astra's own catalog metadata and
-effective accepted selection separately. Use the authenticated route's metadata
-rather than substituting a Platform API model window. Account enrollment is still
-required.
-
-Heartbeat owns its `model` and `thinking` fields; dreaming owns its model and
-`phases.light/deep/rem.execution.thinking` fields. These settings require the
-matching reconstructed runtime and compatible companion workers. Active memory
-owns its model and effort separately. Utility calls inherit the GPT-6 Astra
-model's `params.thinking: "xhigh"` unless they supply an
-override. Preserve separately owned scheduler and helper settings when changing
-ordinary effort. Realtime voice has its own model configuration;
-specialized image generation, local embeddings and speech retain their own providers.
-Autonomous heartbeat settings do not override admitted user-task continuations.
-Configured failures follow their actual fallback and spending policy and report
-the owning workflow's outcome rather than silently changing model or effort.
-
-Autonomous heartbeats use `isolatedSession: true`: each run starts with a fresh
-transcript while retaining its originating conversation's delivery policy.
-Background checks do not reuse an interactive conversation's history or replace
-its latest run status. Recorded outcomes remain available for diagnosis and
-subsequent conversation context. This setting neither clears past failures nor
-changes the configured heartbeat destination.
+- Heartbeat has its own `model` and `thinking`. Dreaming selects a model and an effort for each execution phase. Active memory has separate settings.
+- A saved agent task may specify its own model or effort. Command jobs run without model inference. Inspect the saved definition and an actual invocation.
+- A profile merge leaves existing settings outside the patch intact. For fast mode, `/fast status` shows the resolved policy and `/fast default` clears the stored session choice.
+- Compare the selected and accepted model, effort and response length on the channel you care about. Include a resumed session and one background task. See [evaluation](../docs/22-evaluation-and-future-work.md).
 
 ### Child model and effort
 
@@ -226,8 +189,6 @@ by the settings. The operator contract contains identities and references, not s
 values. Configure only the integrations being adopted and leave other routes visibly
 unverified until their actual probes and effect checks pass.
 
-The worker profile sets `agents.defaults.subagents.runTimeoutSeconds: 0`, so an open-ended delegated task has no arbitrary worker deadline. A positive per-run limit is reserved for an explicit operator timebox. Individual I/O timeouts and stalled-work recovery remain separate controls.
-
 ## Idle connector cleanup
 
 The example sets `mcp.sessionIdleTtlMs` to `600000` (ten minutes), using the
@@ -238,9 +199,8 @@ This setting does not remove integrations or add another process supervisor.
 
 ## Permission and host choices
 
-The profile carries the operator's full-access execution choices: `tools.profile`
-and `tools.exec.mode` are `full`; `tools.fs.workspaceOnly` and
-`tools.exec.applyPatch.workspaceOnly` are `false`; `agents.defaults.sandbox.mode`
+The full-access example sets `tools.profile` and `tools.exec.mode` to `full`. `tools.fs.workspaceOnly` and
+`tools.exec.applyPatch.workspaceOnly` are `false`. `agents.defaults.sandbox.mode`
 is `off`. Ordinary file access and patch access are distinct controls.
 
 `agents.defaults.ownerPermissionMode: "full"` applies at native authenticated owner

@@ -27,6 +27,7 @@ class ApprovalARetentionTests(unittest.TestCase):
         root = base / "OpenClawApprovalA"
         if create_root:
             root.mkdir(mode=0o711)
+            root.chmod(0o711)  # Set the exact fixture mode even under a restrictive umask.
             lock = root / retention.LOCK_NAME
             lock.write_text(
                 json.dumps(
@@ -44,6 +45,7 @@ class ApprovalARetentionTests(unittest.TestCase):
             lock.chmod(0o600)
             run_root = root / "A-20260715-01"
             run_root.mkdir(mode=0o711)
+            run_root.chmod(0o711)
             (run_root / "candidate.bin").write_bytes(b"stale-candidate")
         return retention.RetentionConfig(
             execution_root=root,
@@ -327,6 +329,7 @@ class ApprovalARetentionTests(unittest.TestCase):
             )
             staged = retention.retiring_path(config, operation_id)
             staged.mkdir(mode=0o711)
+            staged.chmod(0o711)
             (staged / "partial.bin").write_bytes(b"partial")
 
             rc, marker, detail, report_path = retention.run(

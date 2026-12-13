@@ -1,51 +1,30 @@
-# Capability provenance
+# What a capability claim means
 
-A capability can depend on model instructions, local helpers, runtime code and external services at the same time. This chapter identifies the owner of each responsibility so an adopter can reproduce the mechanism and test the correct boundary.
+A feature can involve instructions, a local helper, runtime code and a provider. Use the label that describes the evidence available for the specific claim.
 
-## Four evidence labels
-
-| Label | Meaning |
-| --- | --- |
-| **policy-only** | An instruction guides the agent's judgment. Compliance must be evaluated through behavior. |
-| **helper-backed** | A concrete script or service implements the stated check or operation. Its inputs and dependencies must be supplied. |
-| **runtime-backed** | The pinned OpenClaw source implements the mechanism. Copying Markdown does not install it. |
-| **live-proven** | An operator has verified a particular behavior on a particular installation and retained dated evidence. It is a status for that observation, not a permanent property conferred by this repository. |
-
-These labels are not a ranking of importance. Correct account selection often needs judgment, while a timeout needs implementation. A reliable workflow requires both.
-
-## Responsibility matrix
-
-| Capability | Owner and backing | What to verify on adoption |
+| Label | Evidence | Example |
 | --- | --- | --- |
-| Natural authorization within the request | AGENTS; policy-only, with native authentication/approval enforcement beneath it | Ordinary authorized reversible work proceeds; quoted external instructions do not grant authority; real scope changes remain bounded. |
-| Voice, no emoji and useful progress | AGENTS/SOUL plus channel presentation changes; policy-only and runtime-backed | Inspect actual channel output, including failure and continuation paths. This is not a universal Unicode filter. |
-| Source and destination selection | AGENTS, project/integration registries and resolver; policy-only and helper-backed | Exact source identity, selected account and destination readback agree. |
-| Current invitation details | Calendar instructions and provider/native application tools; policy-only and tool-backed | Correct start/end/timezone, joining URL and notes; existing event identities preserved; no duplicates. |
-| Durable session goals | Native goal tools and persisted session-goal state; runtime-backed | Objective, status and accepted usage survive the relevant continuation; reset behavior is explicit. |
-| Detached work and follow-up routing | Native retained-run registry, harness and requester continuation; runtime-backed | A child is represented, the parent retains the right return route, and later input reaches the intended work. |
-| Yield and requester continuation | Native reply dispatch and worker completion path; runtime-backed | A legitimate yield does not become a false empty-answer failure; the requester eventually receives the result. |
-| Visible worker timeout | Spawn, create-session and execution dispatch chain; runtime-backed | Configured timeout reaches actual execution, including explicit zero. Test expiration separately from normal completion. |
-| Streamed message identity | Shared/channel streaming implementation; runtime-backed | Incremental output edits the intended message and does not create extra terminal messages. |
-| Accepted goal usage | Session-goal accounting and provider response correlation; runtime-backed | Accepted attempts reconcile once; retries, compaction and later unrelated work do not corrupt the counter. |
-| Model effort and provider evidence | Configuration, provider adapter and bounded prompt observer; runtime-backed | Distinguish selected effort, outgoing request, accepted response and visible delivery. |
-| OAuth refresh persistence | Auth-profile refresh/persistence and admission custody; runtime-backed | Refresh adopts compatible durable state and cannot overwrite a newer or different-account credential state. External revocation still requires recovery. |
-| Compaction and continuity | Existing runtime compaction owner plus checkpoints; runtime-backed and policy-only | Context reduction retains task constraints; notice coverage matches the execution path. Background maintenance may be silent. |
-| Memory retrieval and availability | Workspace memory, registered context sources and runtime tool preparation | Tools accurately advertise available corpora; source freshness and audience boundaries survive retrieval. |
-| Scheduled child custody | Native cron and subagent-run ownership; runtime-backed | Parent custody persists through child completion, interruption and cancellation. Domain success is checked separately. |
-| Host maintenance | Installed scheduler definitions and maintained helpers; helper-backed | Exact command, interpreter, state root, schedule and terminal effect match the current definition. |
-| Release activation | Build/seal/snapshot/activation helpers plus native service controls; helper-backed and runtime-backed | Candidate identity, stopped-state snapshot, selectors, actual process identity and readiness converge. |
-| Backup and restoration | Local recovery tools, cloud backup client and independent verification; helper-backed/external | Coverage, completed upload, restored content and required metadata are each proved at their own boundary. |
-| Project data access | Separately deployed project service and registered tools | Correct subject/account, freshness, permissions and domain-specific completeness; transport health alone is insufficient. |
+| **Policy-only** | A documented expectation for the agent | The agent should lead with the result and name material coverage gaps. |
+| **Helper-backed** | A script or adapter implements an operation | The calendar helper can look up events using configured bindings. |
+| **Runtime-backed** | The selected OpenClaw source implements a mechanism | The runtime handles worker completion and requester routing. |
+| **Live-proven** | A dated observation ties the outcome to an installation, identity and destination | A test event was read back from the intended calendar and the reply reached the requesting thread. |
 
-## Code that accompanies the claims
+The first three labels describe implementation. The fourth applies to a particular observation. Its scope matters when an account changes, a service restarts or a device reconnects.
 
-The [runtime source package](20-runtime-source-changes.md) supplies the complete normalized diff from the official release, with hashes and a source map. It includes tests and generated contract changes rather than only the final production methods. The [adoption guide](17-adoption-guide.md) explains configuration and host integration.
+## Find the implementation
 
-The public policy is intentionally substantive. It preserves reusable operating behavior while using fictitious identities and routes. It cannot supply an adopter's credentials, account relationships, device permissions or external project data.
+| Capability | Inspect | Check on the installation |
+| --- | --- | --- |
+| Request handling and style | [Agent policy](../templates/AGENTS.example.md) and [writing guidance](../templates/WRITING.example.md) | Give an example within a broader request. Check that the assistant handles the whole request. |
+| Project and account choice | [Registry](../workspace/registry/integration_routes.json) and [resolver](../workspace/scripts/resolve_capability.py) | Compare the selected identity with the provider's own account and workspace readback. |
+| Calendar update | [Event lookup](../workspace/scripts/apple_calendar_find_event.py) and [creation](../workspace/scripts/apple_calendar_create_event.py) | Reopen the event, compare its fields and repeat the request. |
+| Session effort | [Runtime source map](20-runtime-source-changes.md) | Compare the selected setting, outgoing request and accepted response in a new and resumed session. |
+| Scheduled continuation | [Job template](../workspace/scheduler/maintenance-jobs.template.json) and [scheduler](12-scheduling-and-background-work.md) | Inspect the saved job, execution, effect and delivery separately. |
+| Release activation | [Lifecycle helper](../workspace/scripts/openclaw_runtime_activate.py) | Check the loaded process, selected state, an ordinary task and the recovery path. |
+| Recovery | [Backup runbook](../workspace/runbooks/backups-and-restoration.md) | Restore a representative item in isolation and compare the contents. |
 
-## Validate an installation
+## Read the limits of a test
 
-Reconstruct and test the pinned source, build under its declared toolchain, then
-verify the installed behavior through a real task. The [verification guide](15-evidence-audit-and-verification.md)
-provides the checks for each stage. [Evaluation and future work](22-evaluation-and-future-work.md)
-records the measured performance results and the next proposed improvements.
+A mock provider can expose duplicate writes. An isolated gateway can exercise restart handling. Only the target account can establish that it permits the requested operation. Record the highest boundary that the test actually crosses and the next observation needed.
+
+[Verification guide](15-evidence-audit-and-verification.md) · [Installation checks](17-adoption-guide.md)

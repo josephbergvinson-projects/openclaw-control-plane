@@ -1128,6 +1128,7 @@ class ReadonlyTestScratchTests(unittest.TestCase):
             with prune.capture_scratch_directory(self.frozen, expected,
                                                   time.time() - 7 * 86400, None) as captured:
                 replacement.mkdir(mode=0o750)
+                replacement.chmod(0o750)  # Set the exact fixture mode even under a restrictive umask.
                 (replacement / 'keep').write_bytes(b'replacement')
                 # The exclusive rollback preserves both original and replacement.
                 with mock.patch.object(prune, 'rename_exclusive', side_effect=OSError('fixture interruption')):
