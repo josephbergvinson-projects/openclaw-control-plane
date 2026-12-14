@@ -1,259 +1,55 @@
-# Runtime releases and promotion
+# Promote and verify a release
 
-A release is a built, checked copy of runtime source. Activation makes that copy the
-selected runtime and verifies the processes that actually started. The source checkout,
-release, selected path, loaded service definition and running process are separate
-identities. The current design checks each one.
-
-The reference uses a single activation owner, `openclaw_runtime_activate.py`. It seals
-candidates, captures a stopped predecessor, activates once and preserves a matching
-recovery path. The earlier workspace phase-plan machinery has been retired. Native
-OpenClaw retained-run, harness and state mechanisms remain the execution authority.
-
-The managed Codex package is a reviewed dependency of the sealed runtime. Its
-native homes and stores, and the matching companion, belong in the affected
-installation's recovery inventory. Native store initialization remains with its
-existing owner. Updates use the same sealed-release activation procedure;
-a competing package updater must not replace components alongside it.
-
-## On this page
-
-- [From source to candidate](#from-source-to-candidate)
-- [What must agree before activation](#what-must-agree-before-activation)
-- [One start and an inspectable outcome](#one-start-and-an-inspectable-outcome)
-- [Running identity and state](#running-identity-and-state)
-- [Recovery and retention](#recovery-and-retention)
-- [What activation proves](#what-activation-proves)
-
-## From source to candidate
-
-Reconstruct the pinned source using [the runtime package](../runtime/README.md). Record
-the public tree under the adopter's own commit, install the pinned dependencies, run
-the applicable native checks and build. The build must contain the required runtime
-entrypoints, bundled plugins and a dependency closure that does not point back into a
-disposable worktree or shared mutable store.
-
-Build output is not automatically a release. Copy the complete validated closure into
-a new release directory, inspect its file modes and symlink targets, and seal that
-candidate. A seal binds the source commit, release identity and normalized inventory.
-Keep the previous selected release and its compatible state available until recovery
-and acceptance obligations are satisfied.
+This chapter covers upgrades on a configured macOS host. For an empty machine, use [first installation](17-adoption-guide.md) to establish a working predecessor. For a source review, stop after [reconstruction](../runtime/README.md).
 
 ```mermaid
-flowchart TD
-    Source[Pinned source and recorded local commit] --> Build[Dependency install, native checks and build]
-    Build --> Candidate[Complete candidate release]
-    Candidate --> Seal[Validate and seal candidate]
-    Seal --> Stop[Drain work and stop gateway and node]
-    Stop --> Snapshot[Capture and verify predecessor snapshot]
-    Snapshot --> Preflight[Check state, approvals, links and service definitions]
-    Preflight --> Fence[Persist one-start fence]
-    Fence --> Upgrade{Package or schema upgrade?}
-    Upgrade -->|Yes| Prepare[Install reviewed config and confirm both services stopped]
-    Prepare --> Bind[Select and verify candidate]
-    Bind --> Migration[Migrate state once and recheck selector]
-    Upgrade -->|No| Select[Select candidate]
-    Select --> Gateway[Bootstrap and verify gateway]
-    Migration --> Gateway
-    Gateway --> Node[Bootstrap and verify node]
-    Node --> Verify[Verify protected invariants and write terminal receipt]
-    Verify --> Acceptance[Exercise affected user paths]
-    Fence -.-> Recovery[If start is consumed and outcome is uncertain, restore matched snapshot]
+flowchart TB
+    S["Pinned source and dependencies"] --> C["Build and seal a candidate"]
+    C --> R["Rehearse migration and recovery on a copy"]
+    R --> P{"Ready and idle?"}
+    P -->|No| H["Keep the serving release"]
+    P -->|Yes| Q["Drain, stop and capture state"]
+    Q --> A["Activate the selected release"]
+    A --> V{"Loaded build and ordinary task agree?"}
+    V -->|Yes| D["Record acceptance and retain rollback"]
+    V -->|No| F["Reconcile effects and restore the verified predecessor"]
 ```
 
-The [standalone promotion diagram](../diagrams/runtime-promotion.mmd) uses the same sequence.
-The activation helper is designed for an already qualified predecessor installation.
-The [first-install sequence](17-adoption-guide.md#6-establish-the-first-installed-runtime)
-packages and seals the initial build, stages disabled service definitions, creates the
-exact selector/support links, installs the reviewed definitions and starts each
-service once. Actual process and user-path checks establish that predecessor. It
-does not invent historical state or an activation receipt for first installation.
+[Diagram source](../diagrams/runtime-promotion.mmd)
 
-## What must agree before activation
+## Prepare the candidate
 
-The helper checks the candidate seal, expected source commit and stopped snapshot. It
-requires the gateway and node to be stopped, the current selector still to name the
-captured predecessor, and the support links and service definitions to match their
-recorded bindings. Runtime state, configuration and native execution approval records
-have their own checks.
+1. Select a release package. Compare the upstream tag, commit and tree with its manifest. Reconstruct the source and any platform overlay you intend to ship.
+2. Build with the package's tool versions. Use [the staging helper](../workspace/scripts/stage_runtime_release.py) to create a separate candidate. Inspect the packaged dependencies and build identity.
+3. Seal the candidate with [the activation helper](../workspace/scripts/openclaw_runtime_activate.py). Record the seal, source commit, platform, toolchain and target installation together. Rebuild and reseal if any input changes.
+4. Rehearse the upgrade and restoration on a copy. Compare the configuration, service definitions, expected authentication order, account availability and persisted permissions. Read the [native state prerequisites](../workspace/runbooks/runtime-activation.md#native-state-prerequisites) before the first rehearsal.
 
-Doctor can move the local socket credential into its own client database. The
-activator checks that the approved policy still has the same meaning and the
-stopped account and socket credentials survive the move. The stable SDK reads a
-closed, checkpointed database from a temporary native snapshot so verification
-leaves the original database and its journal files intact.
+For a package or schema change, capture what the candidate's native Doctor actually migrates. Inspect the resulting schema and configuration, including any change in where the local socket credential is stored. A compatible migration can preserve effective permissions while moving the underlying record.
 
-Provider authentication is persisted native state. The activator checks the expected
-profile-order count and digest and the usability of that order; these are
-**adopter-derived inputs**. Copying another operator's values would reject the adopter's
-valid accounts or falsely imply account equivalence. Secret token values do not belong
-in an activation receipt or public configuration.
+## Switch under one owner
 
-A change that keeps the package version and database schemas preserves the protected
-configuration and state root. A package or schema upgrade binds a reviewed
-configuration, selects the sealed candidate while both services are stopped
-and invokes its native Doctor migration once. The helper checks the selector,
-package link and release identity before migration and before first boot. It uses the
-declared worker/SDK entrypoints and the native protected result-file contract;
-successful process exit alone is insufficient. Advisory results and native
-maintenance/config-write refusals remain failures. After migration it rechecks the
-protected state, service definitions and semantic approval/authentication bindings.
-When Doctor rewrites the configuration, the rehearsal supplies the reviewed output.
-The activator binds the actual file to Doctor’s receipt and uses its digest for
-post-start verification. A new wizard timestamp is accepted only within the observed
-migration interval and only when the remaining bytes match the reviewed output.
-[Upgrade inputs and rollback](../workspace/runbooks/runtime-activation.md#promotion-and-recovery)
+Use the [activation runbook](../workspace/runbooks/runtime-activation.md#promotion-and-recovery) for the exact sequence and required inputs.
 
-## One start and an inspectable outcome
+| Stage | Required observation |
+| --- | --- |
+| Drain | Active requests have settled. Scheduled work and competing supervisors cannot restart the services mid-switch. |
+| Snapshot | Gateway and node are stopped. The snapshot identifies the selected predecessor, configuration, state and service definitions. |
+| Activate | The helper binds a single start attempt to the seal and snapshot. It verifies the selected target before an applicable migration and before start. |
+| Verify | The gateway starts first, then the node. Check the activation result, actual process and loaded release. |
+| Accept | An ordinary request through the intended client completes with the correct account, tools and reply route. |
 
-The helper takes an exclusive operation lock. Before applying the change it writes an
-immutable start-consumption record bound to the candidate seal and snapshot.
-It selects the candidate before migration on an upgrade or immediately before
-boot when the package and schemas are unchanged. It starts and verifies the
-gateway, then starts and verifies the node. Each service starts once. The
-helper checks the protected invariants again before recording
-`activated`.
-
-These are meaningful failure distinctions:
-
-| Outcome | Meaning | Next step |
-|---|---|---|
-| `failed_before_apply` | Preflight rejected the operation before consuming the start fence. | Inspect and correct the actual precondition, then create a reviewed attempt. |
-| `activated` | The bound activation and its process/invariant checks succeeded. | Verify the affected channel, tool or device behavior. |
-| `snapshot_restore_required` | The one-start attempt was consumed, failed or has an ambiguous interrupted outcome. | Inspect the retained evidence and use the matched restoration procedure. |
-
-Repeating the exact successful operation verifies its persisted bindings before
-returning the existing result. Finding a consumed start fence does not permit another
-blind bootstrap. A failed attempt and its evidence remain available; a later passing
-check does not rewrite that history.
-
-## Running identity and state
-
-```mermaid
-flowchart LR
-    Source[Recorded source commit] --> Release[Sealed release inventory]
-    Release --> Selector[Current selector]
-    Selector --> CLI[Installed CLI and package links]
-    Selector --> Definitions[Stable service arguments]
-    Definitions --> Loaded[Loaded launchd definitions]
-    Loaded --> Processes[Gateway and node process identity]
-    Processes --> Ready[Listener, plugin and health verification]
-    State[Bound state root, config and approval state] --> Processes
-    Ready --> Receipt[Immutable activation receipt]
-```
-
-The [identity diagram](../diagrams/identity-convergence.mmd) separates persisted and
-running identities. A correct symlink alone does not prove which process owns the
-listener. A healthy gateway alone does not prove the node loaded the same release.
-
-## Recovery and retention
-
-Recovery couples a release with its matching state and service definitions. Selecting
-old code against migrated current state is not an established rollback. The stopped
-snapshot includes the protected runtime state, gateway and node definitions and
-selector, with checked archive members and metadata. Its explicit recovery-root
-inventory also covers actual external agent/plugin/config data, native rollout
-history, the real native home and any separate SQLite home, all seven database
-families and the matching companion. Derive this inventory from effective config
-and native environment rather than inventing default paths. Roots inside captured
-state and nested external roots are normalized under the existing snapshot owner.
-
-Settle the affected native writers and preserve their admission/lease fences before
-capture or restore. Open-file checks supplement that custody; they cannot prevent
-a running writer from opening a file after inspection. Copied-state migration and
-a matched whole-generation restore rehearsal qualify the transition separately
-from source tests. Do not run the native updater or a second snapshot/migration
-engine alongside the activator.
-
-Use the helper's `restore` procedure against the exact failed activation bindings.
-Restoring after a successful activation is a distinct explicit mode because effects
-may have occurred after startup. Never delete the result or start fence merely to
-make another attempt fit the same namespace.
-
-Completed activation history survives an APFS remount through stable volume UUID
-and inode bindings. The original device number remains a historical observation.
-For an older terminal record without a UUID, a changed device number is admitted
-only by this locked retirement owner after verifying the registered data volume,
-the same physical read-only release inode, its full sealed content inventory,
-candidate seal and snapshot provenance. Original result, fence, seal and snapshot
-bytes are preserved. New retirement receipts carry the stable bindings used by
-the existing ScreenCapture-history and release-retention readers. Unverifiable
-legacy archive history stays ineligible; it does not grant deletion authority.
-This does not requalify a capture process or make an old seal, stopped snapshot,
-bootstrap or process identity usable for a new lifecycle operation. Those checks
-still require their exact current-incarnation identities and fresh stopped state.
-
-
-Release and promotion retention preserve selected releases, rollback references,
-active operations and unknown layouts. Their dry-run reports must be read before
-applying a deletion. Unknown ownership means preserve until resolved.
-
-## What activation proves
-
-For the Journal capture route, the configured activation guard preserves the
-responsible executable identity and checks its exact TCC ScreenCapture grant,
-including the stored code requirement. A stable grant is only a prerequisite.
-Current capture readiness additionally requires fresh evidence from the actual
-scheduler, Python and Peekaboo route; a process or activation change invalidates
-the earlier behavioral evidence. The [manual acceptance procedure](../workspace/runbooks/runtime-activation.md#journal-capture-acceptance-and-permission-continuity)
-provides that refresh without exporting, ingesting or replaying Journal data.
-Scheduled synchronization remains a separate acceptance claim.
-
-After a checked rollback, fresh capture acceptance can use the existing successful
-`restored` receipt. The shared resolver binds it to the exact failed activation,
-start fence, selected predecessor and current gateway process; a stopped or
-incomplete restore cannot qualify. The failed activation remains intact. Native
-terminal-receipt retirement preserves an established binding only through the
-latest matching immutable receipt set, without extending it to a later process.
-
-A successful activation receipt proves the checks represented in that receipt. It
-does not establish every user workflow. After changes to delivery, run a real channel
-request and inspect the visible message. After account changes, check the intended
-identity and refresh path. After device changes, verify the actual device operation.
-After backup changes, retain an independent restoration receipt.
-
-These distinctions make upgrades slower than replacing a package directory. They also
-make a failure explainable and recovery specific. See [evidence and verification](15-evidence-audit-and-verification.md)
-and [host operations](19-host-operations-and-backups.md).
+If the candidate changes persisted state, check the native migration receipt and the observed post-migration bindings. A zero exit status alone cannot establish that the write happened.
 
 ### Explicit Node security transition
 
-The same activation owner can bind a reviewed Node executable transition to its
-ordinary release activation. A schema5 stopped snapshot then contains eight base
-controls: runtime state, both service plists, the release selector, the existing
-managed Node selector, the two known compatibility aliases and the shell CLI
-wrapper. Configured external recovery roots are added to that inventory without
-changing their ownership or purpose. Ordinary activation retains its four base
-controls. This is one activation and one start fence.
+A managed Node.js change also affects the executable that receives macOS permissions. Include the managed selector, two compatibility links and CLI wrapper alongside the base snapshot. Review the pinned executable hashes, previous targets and candidate permissions with the [managed Node procedure](../workspace/runbooks/runtime-activation.md#managed-node-transitions).
 
-The transition declaration pins both executable hashes, exact predecessor alias
-targets, the wrapper byte/mode identities and a separate candidate ScreenCapture
-precondition. Candidate paths derive from the existing managed selector. Only the
-wrapper's Node exec prefix changes; unrelated PATH entries retain their order and
-duplicates. The exact retired managed22.22 path is normalized to that selector.
-The matching snapshot restores original bytes and alias targets after a partial
-failure; a consumed or ambiguous start restores stopped state.
+After activation, perform a fresh capture and inspect a recognizable, harmless screen element through the intended provider. An installed permission record cannot establish the content of a captured image. Keep private screen material out of published build evidence.
 
-The precondition proves candidate code identity and its recorded permission only.
-It never proves effective capture. Fresh capture, visual acceptance and enrollment
-under the actually running candidate remain separate post-activation gates. Keep
-those receipts, grant details and operator paths private. Configure any non-default
-managed executable code hashes in `runtime.managed_node_executable_sha256` using
-version-directory names and lowercase SHA-256 values; missing or mismatched code
-never obtains activation authority. Official macOS binary pins are the defaults.
+## If activation fails
 
-For the current macOS reference, ordinary helper lookup also verifies the two
-compatibility aliases at `<host_home>/.local/bin/node` and
-`<host_home>/.local/opt/node-current`, plus the executable shell CLI wrapper at
-`<host_home>/.local/bin/openclaw`. Provision these known roles with owned physical
-parents before using the helper; the aliases may already point through the sole
-canonical Node selector. Their existence is a setup prerequisite, not permission
-to invent arbitrary paths or to create a second selector. Unchanged compatibility
-roles do not add snapshot members during an ordinary four-control activation.
+Read the terminal record and determine whether the start was consumed. Inspect the live selector, service processes and any externally visible effects before taking action. Use the same helper's `restore` path with the original bindings when recovery is required. A second blind start can obscure the original state.
 
+Verify the predecessor's process, state, authenticated channel and one real capability. Keep failed-attempt evidence separate from restoration evidence. Retire obsolete releases only after resolving the [active and rollback dependencies](19-host-operations-and-backups.md).
 
-### Candidate access and capture-binding refresh
-
-A new managed Node toolchain needs a schema-v2 precondition that verifies its recorded ScreenCapture and Full Disk Access grants against the exact executable and compiled code requirement. Run the existing `node-toolchain-preflight` before stopping the predecessor; activation checks the grant again before first boot. Recorded grants do not prove effective filesystem access or screen capture. Historical v1 receipts remain readable for recovery, and an ordinary release using the selected Node has no new candidate-grant requirement.
-
-After activation, use the existing private Journal capture and visual-acceptance route. Enrollment remains create-only unless `screen-capture-enroll` receives both `--replace-binding-sha256` and `--replaced-binding-archive` for the configured canonical binding. The explicit refresh takes the existing activation lock, preserves exact predecessor bytes in a new immutable private archive, rechecks current process, code, grant and activation evidence, and atomically publishes the successor. Capture receipts and permission data belong in the adopter's private evidence directory; keep them out of this repository.
+[Source layout](09-source-layout-and-artifacts.md) · [Health and recovery](14-guards-health-and-restoration.md)

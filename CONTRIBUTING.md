@@ -1,51 +1,31 @@
 # Contributing
 
-This repository includes runtime source changes, workspace helpers, policy templates,
-configuration and architecture documentation. Keep each layer grounded in the code
-that owns its behavior.
+Find the [owner of the behavior](docs/18-architecture-evolution.md). Include a focused regression case, the change, and any affected callers, examples and documentation. Keep tests isolated from live accounts and services. For security reports, follow [the security policy](SECURITY.md).
 
-## Principles
+## Repository checks
 
-- Preserve substantial procedures while using consistent example identities and
-  adopter-supplied paths and account references.
-- Distinguish policy, helper implementation, native runtime behavior and live proof.
-  Tests and source reconstruction do not establish another operator's account or host.
-- Change contracts and their callers, configuration, tests and documentation together.
-- Keep one owner for shared settings and lifecycle actions. Remove replaced mechanisms.
-- Use fixture directories and mocked host/provider boundaries for destructive helper
-  tests. A documentation or export test must not clean up or reconfigure its host.
-- Keep credentials, private narratives, runtime histories and operational receipts out
-  of this public tree. Review candidate contents before publication. Do not put private
-  scan terms or redaction maps in the repository.
+Use Python 3.12 or later, Git and Node.js. From the repository root, run the checks below. Install the test dependencies in [a disposable environment](#workspace-behavioral-fixtures) for the full suite.
 
-## Style and checks
-
-Write clear prose with one title per chapter. Explain concrete behavior and evidence.
-Relative links must resolve, and Mermaid diagrams must render.
-
-```bash
-python3 scripts/validate_repo.py
-python3 -m unittest discover -s tests -p 'test_*.py'
-node --test tests/native-reference-checks.test.mjs
+```sh
+python3 -B scripts/validate_repo.py
+python3 -B -m unittest discover -s tests -p 'test_*.py'
+node --test tests/native-reference-checks.test.mjs workspace/tests/openclaw_runtime_stable_approvals.test.mjs
 git diff --check
+git diff --cached --check
 ```
 
-Structural checks verify the documentation and examples. The reconstruction helper has
-its own isolated Git tests. Workspace tests exercise the exported helper contracts.
-Runtime verification follows the pinned source's native commands. Run the checks that
-cover the change and retain their actual outcomes.
+For documentation changes, follow the [quick start](README.md#try-it-locally) in a clean checkout. Run the [workspace installation](docs/17-adoption-guide.md#2-install-a-separate-workspace) in a disposable directory and open its `REFERENCE.md`. Verify links and anchors there as well as in the source tree. The installer rebases paths for the workspace layout.
+
+Keep the README focused on what the project does, how to try it and where to find the code. Update the guide that owns each behavior in place. Use commit history for the sequence of changes. Maintain one title per chapter. Keep an embedded Mermaid diagram and its `diagrams/*.mmd` source identical and review both light and dark renders.
 
 ## Workspace behavioral fixtures
 
-The root tests do not replace the exported helpers' behavioral suite. These host
-fixtures target macOS, including its extended attributes and filesystem metadata.
-From this reference repository on macOS, create a separate test environment and
-run its existing fixture runner:
+The host fixtures exercise macOS filesystem metadata and extended attributes. Use a separate environment from the repository root.
 
 ```bash
 python3 -m venv /path/to/openclaw-reference-test-env
 /path/to/openclaw-reference-test-env/bin/python -m pip install \
-  -r workspace/dependencies/requirements.txt pytest
+  -r workspace/dependencies/requirements.txt pytest jsonschema
 /path/to/openclaw-reference-test-env/bin/python workspace/tests/run_periphery_tests.py
 ```
 
@@ -57,110 +37,33 @@ helper contracts. They do not need operator credentials or permission to clean
 the host, install launchd services or access real accounts. Keep this runner's
 confinement when adding tests; do not run host maintenance as a test substitute.
 
-## Publish a reviewed runtime reference
+## Publish a runtime package
 
-Take the intended source identities from the independently reviewed source and
-distribution checkouts, rather than reading the expected values back from the
-manifest being checked:
+Select the intended source, distribution and companion commits independently of the proposed public files. Compare them with the versioned manifest. Reconstruct both variants from independent clean clones using [the build guide](runtime/README.md).
 
-```bash
-expected_source=$(git -C /path/to/reviewed-runtime-source rev-parse HEAD)
-expected_distribution=$(git -C /path/to/reviewed-runtime-distribution rev-parse HEAD)
-python3 scripts/validate_repo.py \
-  --expected-source-commit "$expected_source" \
-  --expected-distribution-commit "$expected_distribution"
-```
+1. Check `upstream`, `source.referenceCommit`, `nativeDistribution.referenceCommit` and `nativeCompanion.sourceCommit` against the reviewed inputs. Compare each reconstructed tree with the matching normalized tree.
+2. Verify the native archive, dependency notices and tool versions. Keep private runner configuration and operational evidence out of the published tree.
+3. Update the package overview, runtime guide, source map and onboarding instructions together. Keep older reproducible packages discoverable in the [package index](docs/history/README.md).
+4. Review the outgoing commits and verify the remote branch, merge result and downloadable assets. Report deployment separately from publication.
 
-This detects a self-consistent but stale publication. The ordinary newcomer
-checks above remain flag-free. For a manually dispatched reference workflow,
-supply the same independently selected expected source/distribution identities in
-its release-check inputs.
+The `--expected-source-commit`, `--expected-distribution-commit` and `--expected-companion-commit` options of `validate_repo.py` inspect the compatibility manifest at `runtime/manifest.json`. Use them when changing that manifest. They do not select a package under `runtime/releases/`.
 
-Review the patch, normalized trees, native archive binding and notices together.
-Keep the current reconstruction contract in the manifest, mechanisms in the
-documentation and concise historical context behind its index. Do not append an
-operator's deployment diary or private proof inventory to the README or manifest.
-When a source packet changes, review the newcomer path in the README, runtime
-guide and adoption guide together. Check available reconstruction modes against
-the helper, and keep exact build identities in the manifest rather than copying
-them into navigation prose. Label older native packets as historical. Source,
-archive, installed application and live acceptance claims need their own evidence;
-one does not establish the others.
-After merging, inspect all required hosted checks on the exact final head and read
-back the public source/asset bindings. Source publication does not itself change
-an installed runtime or qualify another host's accounts and user workflows.
+## Continuous integration
 
-[GitHub Actions](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/workflows/verify-reference.yml) runs the repository checks
-and reconstructs and builds the pinned runtime in a separate Ubuntu checkout.
-It accepts manual dispatch and runs on pull requests, main, and reference rebuild
-branches. Review the workflow's permissions, runner requirements and your account's
-Actions settings before enabling it on a fork. The workflow uses
-[Blacksmith runners](https://docs.blacksmith.sh/blacksmith-runners/overview);
-the Blacksmith GitHub App must have access to every repository using these labels.
-The macOS fixture job uses the smallest macOS 15 ARM64 runner (6 vCPU, 24 GB).
-The native checks and build retain Ubuntu 24.04 x64 with 4 vCPU and 16 GB, avoiding
-a memory reduction for the type/lint checkers, build and browser suites. The
-result-only aggregate gate uses 2 vCPU and 8 GB. Runner selection does not alter
-the check plan, credential permissions or Chromium sandbox policy. The browser
-setup loads its narrow AppArmor profile when the kernel exposes Ubuntu's user
-namespace restriction, then verifies the global value is unchanged. Kernels
-without that interface must prove AppArmor is absent or disabled through sysfs;
-an enabled or unknown AppArmor state fails closed. Sandboxed Chromium startup is
-required on either path before the build and browser suites. See also
-[GitHub's runner documentation](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
-The native plan adapter changes only full-lint shard selection and preserves every
-other command, including checks after lint. Its tests use fake command execution.
-The repository/Workspace fixture job runs on macOS; independent native-check and
-build jobs reconstruct on Ubuntu and feed the existing `reconstruct-and-build`
-check; each qualification job must succeed. Workflow artifacts retain command plans
-and actual results without environment values.
-No operator credentials or private preservation data belong in that workflow.
+[Verify reference](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/workflows/verify-reference.yml) runs on pull requests, qualifying pushes and manual dispatch. A macOS job checks repository and workspace behavior. Two Linux jobs run native checks and a build on the compatibility source. The `reconstruct-and-build` result combines the jobs. Review the workflow's runner labels and GitHub App access before enabling it on a fork.
 
-### Publication confidentiality
+Historical package workflows have separate triggers. A package-specific change can select individual editions. Shared reconstruction inputs, missing diff history or manual rebuilds can select a full matrix. Batch related changes and check the path filters before pushing.
 
-The existing validator also checks the exact logs and evidence directories before
-each artifact upload. An upload requires its check to succeed, including after a
-failed build or test. Only outputs that actually exist are checked; if none exist,
-the upload remains unqualified. Findings name a category and byte identity without
-printing suspect values or filenames into another public log.
+## Publication review
 
-Before pushing, check outgoing files and commit metadata through the same owner:
+Use synthetic names, resources and data. Inspect each outgoing file, generated artifact, commit author and message. Keep provider tokens, private paths, account data and raw traces out of the public repository.
 
-```bash
-python3 scripts/validate_repo.py \
+```sh
+python3 -B scripts/validate_repo.py \
   --publication-input /path/to/outgoing-file-or-directory \
   --publication-git-range origin/main..HEAD
 ```
 
-Supply additional operator-specific expressions with `--publication-patterns
-/private/path/patterns.json`. This is a JSON object of pattern names to regular
-expressions. Keep it and all raw findings outside the public checkout and hosted
-workflow; the checker emits numbered labels for those private patterns. Review
-the exact source/export delta before publication and sanitize sensitive values
-at their producer. Do not solve a finding by broadly allowing a term or skipping
-test files; any synthetic-fixture qualification must bind its exact bytes and
-location and reject changed inputs.
+Use `--publication-patterns /private/path/patterns.json` for additional local checks. This file maps names to regular expressions and stays outside the public checkout. Inspect findings at their source. Keep synthetic exceptions bound to exact content and location.
 
-The check covers known credential formats, private record filenames, raw binary
-bytes, source-map contents, UTF-16, explicit Base64 payloads and bounded ZIP,
-gzip and tar members. Unsafe, malformed, unsupported or over-limit archives are
-uninspected failures. This is a bounded check, not proof about unknown encodings,
-images or future output. Review relevant media manually and inspect newly emitted
-GitHub attempt logs after the run: those platform-generated logs do not exist at
-the pre-upload boundary. Keep historical unavailable payloads and provider-held
-copies explicitly unresolved until their actual evidence changes.
-
-### Historical November rebuilds
-
-The historical rebuild workflows still verify their release packets on changes
-to those packets or the shared reconstruction inputs. Ordinary draft pull
-requests defer historical rebuilds until ready for review. A newer update
-cancels only an initial automatic run of the same pull request; deliberate
-reruns, manual runs, and main-branch runs stay independent.
-
-For the multi-edition workflows, a packet-only diff rebuilds each changed
-listed edition with its existing check, build, and native-package lanes.
-A change to shared inputs, unavailable diff history, or a manual dispatch keeps
-the complete edition matrix. Use the full manual workflow when explicitly
-requalifying unmodified historical editions. The separate Verify reference
-workflow and its aggregate gate are unchanged.
+The scanner covers known credential formats, binary and encoded content, source maps and supported archives within its limits. Review media and unsupported inputs separately. Inspect the actual workflow logs and uploaded artifacts after the run. A clean source diff cannot cover an output that has yet to be generated.

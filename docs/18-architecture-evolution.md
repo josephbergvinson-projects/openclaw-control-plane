@@ -1,55 +1,28 @@
-# Design decisions and direction
+# Where a change belongs
 
-This reference is built around a practical objective: let one operator delegate useful work across their projects and personal administration without constantly specifying tools, repeating context or diagnosing the agent's internal state.
+Trace a failure to the first place the system loses something it needs. For a reply sent to the wrong channel, compare the destination at intake, delegation, resumption and delivery. If the scheduler dropped the thread ID, another reminder in the writing guide cannot repair it.
 
-The [evaluation and future-work chapter](22-evaluation-and-future-work.md) connects these design decisions to measured results and proposed improvements.
+## Choose an owner
 
-## Keep judgment flexible and effects verifiable
+| What needs to change | Edit here | Check for regressions |
+| --- | --- | --- |
+| The assistant's judgment about when to investigate further | [Workspace policy](05-policy-and-authority.md) | Try a similar task in a different domain. A short, clear question should still get a short answer. |
+| Which organization a service belongs to | [Registry and resolver](11-integrations-and-capability-routing.md) | Use similarly named resources in two accounts. Verify which provider answered. |
+| Which decisions survive a long session | [Memory sources](08-memory-and-context.md) for durable facts, [runtime](20-runtime-source-changes.md) for compaction and retrieval | Test both a fresh session and a continuation after compaction. |
+| Who hears about a worker's progress | [Session and delivery code](06-execution-and-durable-lanes.md) | Try a spawned worker, a private fork and an explicit watch. |
+| How the application performs a click | [Device provider](20-runtime-source-changes.md#browser-and-desktop) | Observe a window, act on it and verify the result on the same device. |
+| When a job runs | [Existing scheduler](12-scheduling-and-background-work.md) | Change the saved definition and inspect its next execution. |
+| Which executable is running | [Release and service bindings](10-runtime-releases-and-promotion.md) | Compare a normal launch and a restart with the release seal. |
 
-Ordinary requests are incomplete descriptions of a workflow. A capable assistant needs freedom to choose sources, divide work and resolve low-risk details. Rigid prompt templates and mandatory approval vocabulary make the operator do more of that reasoning.
+## Keep instructions short
 
-At the same time, effects such as changing an event, publishing a file or switching a runtime generation need explicit targets and verification. The design puts flexibility in investigation and judgment, while applying precise identity, idempotency and readback at the points where the world changes.
+A useful instruction generalizes beyond its example. Ask the assistant to check the source that can settle the question, keep the user's full scope and complete independent work before reporting a blocker. Put service-specific steps in the route's runbook. Put deterministic checks, such as comparing a workspace ID, where the value is available.
 
-This is why source-first instructions and effect checks coexist. The policy asks the agent to retrieve the correct invitation; the destination readback proves that the event contains the intended details.
+## Review an upstream change
 
-## Prefer one owner for each kind of state
+1. Identify the upstream component that owns the behavior. Reproduce the issue on the selected base using a small case.
+2. Apply the same check to the reconstructed release. Compare results, resource use and failure handling.
+3. If upstream covers the behavior, remove the redundant override and keep the regression case. If a difference remains, isolate it in the smallest component that can fix it.
+4. Update the [source map](20-runtime-source-changes.md) and the affected guide. Keep reconstruction inputs in the versioned package. Git records how the implementation evolved.
 
-Older arrangements accumulated parallel status files, wrapper processes and overlapping policy layers. Each extra owner introduced a reconciliation problem: two records could disagree about whether work was active, who should send the answer or which rule applied.
-
-The current direction favors the native runtime for sessions, goals, scheduler state, worker continuation and delivery coordination. The workspace retains the instructions, integrations and operational procedures that belong outside the model loop. A derived report stays a report; it does not become a second scheduler.
-
-When retiring a wrapper, transfer its responsibility to the surviving owner and update its callers together.
-
-## Treat instructions as maintained interfaces
-
-`AGENTS.md` provides the small, shared operating contract. Detailed provider mechanics and repeatable procedures are read when relevant. Style, preferences, remembered context and current facts have different owners.
-
-This reduces contradictory instructions and avoids paying for every operational detail in every model interaction. It also makes changes reviewable: a voice preference should not alter execution authority, and an old memory entry should not override a newly verified source.
-
-The public templates preserve these behavioral decisions. They substitute neutral identities and examples while retaining useful instructions. Their purpose is to help another operator build similar behavior, rather than merely admire the architecture.
-
-## Preserve objectives and completed work
-
-A large context window is useful, but it is temporary and finite. Durable objectives, source pointers and progress checkpoints allow work to continue after context reduction. Structured personal or company data can supply facts that conversation summaries omit.
-
-Compaction must preserve the objective, corrections, completed effects and pending work. Verify those facts after context reduction and resume from the retained state. The current compactor summarizes a split-turn prefix once; the evaluation chapter reports the measured savings.
-
-## Make operational cost visible
-
-Persistent runtimes accumulate release trees, dependencies, task artifacts, scheduler history and backups. A local-first installation also depends on host permissions, storage mounts, network routes and application sessions. These costs remain even when the model is excellent.
-
-Use independent maintenance for deterministic housekeeping, preserve rollback and restore evidence, and distinguish configured backup coverage from verified recoverability. Keep the active installation small enough to inspect. Avoid placing redundant copies and speculative helper layers into the live path.
-
-## Test the operator's experience
-
-A unit test can establish that a worker receives its timeout. It does not show that a user receives a clear result after a complex request. A good report can arrive after an unacceptable silent wait. A task that succeeds after repair demonstrates more than an unverified claim, but less than a consistently successful first attempt.
-
-Evaluation should therefore include natural requests, independent source checks, actual destination effects, visible progress and intervention history. The reference's verification instructions retain these distinctions. A new adopter must earn their own live acceptance on their accounts, devices and workloads.
-
-## The next standard of success
-
-The desired end state is repeated useful completion with little operator intervention: correct sources and destinations, clear progress, preserved authorization and context, predictable interruption recovery, and backups that have been restored successfully.
-
-Progress toward that standard should be measured through completed work and reduced recovery burden. Adding a provider, a plugin or another persistence layer is justified when it removes a demonstrated limitation. Feature count alone does not show that the assistant has become more dependable.
-
-The [capability matrix](03-capability-provenance.md) records implemented responsibilities, the [release guide](10-runtime-releases-and-promotion.md) records how a build is adopted, and the [verification chapter](15-evidence-audit-and-verification.md) explains what evidence a completion claim requires.
+[Evaluation](22-evaluation-and-future-work.md) · [Contributing](../CONTRIBUTING.md)

@@ -1,172 +1,59 @@
-# Adoption guide
+# Set up an installation
 
-This guide builds a similar installation from the pinned source and the exported
-workspace. It covers the runtime, policy, integrations and host operations. Adopting
-only the Markdown gives the model instructions; it does not install the runtime
-changes or operational helpers.
+For a workspace preview, go straight to [step 2](#2-install-a-separate-workspace). To operate a gateway, start with the source build and one account. Add other services once an ordinary request works. The service instructions below target macOS.
 
-Before configuring host services, run the root repository checks and the separate
-exported Workspace fixture suite described in
-[CONTRIBUTING](../CONTRIBUTING.md#workspace-behavioral-fixtures). Its existing
-`workspace/tests/run_periphery_tests.py` runner uses a disposable operator/state
-contract, pytest and the declared Python dependencies. It requires no private
-credentials or live service enrollment; fixture success remains separate from
-the installation acceptance at the end of this guide.
+| Path | Purpose |
+| --- | --- |
+| `reference_root` | Clone of this control plane repository |
+| `source_checkout` | Independent OpenClaw source clone for review and build |
+| `agent_workspace` | New private workspace for policy, account references and project notes |
+| `OPENCLAW_STATE_DIR` | Native configuration, authentication, sessions and schedules |
+| `initial_release` | A separate copy of the reviewed build for the installed services |
 
-Use a separate directory for the reference repository, runtime source and new
-workspace. A service must never point at the disposable clone used to test a patch.
-The examples below use explicit paths; replace them with the intended local paths.
-
-You need Git, Python 3, the manifest's exact Node.js/pnpm versions, access to the
-declared public repositories/package registries and sufficient build resources.
-The service/application procedures below target macOS and its native permission
-model. Linux CI verifies source reconstruction and build separately.
-
-Follow the numbered steps in order. First reconstruct source, then create a new
-workspace, initialize one native state directory, connect the intended accounts,
-install a sealed release and test the actual interface. Optional maintenance and
-backup services are staged after the first working installation.
-
-## Choose what to adopt
-
-| If you want to… | Start with | What happens |
-| --- | --- | --- |
-| Review or build the gateway | [Runtime release packets](../runtime/README.md) | The source reader checks the upstream tag and reconstructs the selected release in your clone. |
-| Try the agent workspace | [Install a separate workspace](#2-install-a-separate-workspace) | The installer copies the workspace, examples and operating references into a new directory. The detailed tools reference lives under `runbook/` for on-demand reading. |
-| Connect an integration | [Bind integrations and device capabilities](#5-bind-integrations-and-device-capabilities) | Bind the account, route and permitted operations you intend to use. Wallet, ticketing, backup and calendar helpers take part when their corresponding routes are configured. |
-
-The runtime build can be evaluated on its own. For a working agent, begin with one model and one delivery surface. Exercise that path before enabling optional services. The [architecture](04-system-architecture.md) shows the relationships between routing, the gateway and the host.
-
-## On this page
-
-- [1. Reconstruct and check the runtime](#1-reconstruct-and-check-the-runtime)
-- [2. Install a separate workspace](#2-install-a-separate-workspace)
-- [3. Initialize native state and connect a model](#3-initialize-native-state-and-connect-a-model)
-- [4. Enroll accounts and bind preservation state](#4-enroll-accounts-and-bind-preservation-state)
-- [5. Bind integrations and device capabilities](#5-bind-integrations-and-device-capabilities)
-- [6. Establish the first installed runtime](#6-establish-the-first-installed-runtime)
-- [7. Test the experience](#7-test-the-experience)
-- [Installation acceptance](#installation-acceptance)
+Use absolute paths. Keep the workspace and mutable state outside source and releases. For an existing installation, see [promotion and rollback](10-runtime-releases-and-promotion.md).
 
 ## 1. Reconstruct and check the runtime
 
-Choose a reference in the [runtime index](../runtime/README.md). The November reader checks each patch against its expected Git tree. Select the November 13 [selected release](../runtime/releases/2026.11.13-public.3/README.md), its [later release branch](../runtime/releases/2026.11.13-public.4/README.md), the [gallery extraction update](../runtime/releases/2026.11.13-public.5/README.md), the [compaction update](../runtime/releases/2026.11.13-public.6/README.md), the [memory, extraction and skill update](../runtime/releases/2026.11.13-public.7/README.md), the [requester follow-up and delivery update](../runtime/releases/2026.11.13-public.8/README.md), or the [November 12 release](../runtime/releases/2026.11.12-public.2/README.md). For R96, the reader
-applies the reference patch pinned in the [R96 manifest](../runtime/manifest.json).
-Record the reconstructed source in a local commit and compare its tree with
-`source.normalizedTree` in the selected manifest. The Darwin-specific clean-clone
-command produces `nativeDistribution.normalizedTree`.
+Run the [repository checks and workspace fixtures](../CONTRIBUTING.md#workspace-behavioral-fixtures). Follow [reconstruction and build](../runtime/README.md), including the explicit versioned package path. Choose the native variant if you need the paired Mac companion. Record `source_commit` before building. Confirm the built CLI runs with the pinned Node executable.
 
-Use the exact `toolchain.node` and `toolchain.pnpm` versions for the frozen
-dependency install, native changed-source checks and build. A new local commit
-hash is expected because the adopter supplies its author and timestamp; the
-declared tree is the reproducibility check.
-
-Inspect [hosted qualification](../runtime/README.md#hosted-qualification) on the
-exact public commit you adopt. Matching source, distribution/archive and patch
-identities matter; neither a prior green workflow nor another host's live result
-qualifies your installation.
-
-Read the reconstructed source's `AGENTS.md`, `docs/help/testing/suites.md` and command-specific
-CLI documentation before invoking platform checks. The online
-[getting-started guide](https://docs.openclaw.ai/start/getting-started) is useful
-background, but the pinned source defines the exact version being installed.
+```sh
+node_executable=$(command -v node)
+"$node_executable" "$source_checkout/openclaw.mjs" --version
+cd "$reference_root"
+```
 
 ## 2. Install a separate workspace
 
-Choose the smallest starting point that serves your use case.
+For a preview only, start in the control plane repository and set `reference_root="$PWD"`. Choose an unused destination. Run the second Python command only after reviewing the plan.
 
-| Task | What to install | What to verify |
-| --- | --- | --- |
-| Review or build the gateway | Reconstruct the runtime from its pinned upstream tag. | Compare the staged Git tree with the manifest. |
-| Try the workspace conventions | Install the reference workspace in a new directory. | Inspect the installed bootstrap files and the first session's prompt report. |
-| Enable an integration | Configure its account and host bindings in that workspace. | Exercise one ordinary request through that adapter and inspect its result. |
-
-The installer places the detailed tools guide at `runbook/tools-reference.md`. A session
-can read it when a procedure calls for it. Measure the prompt on the turn you are
-investigating. The session's prompt report identifies injected files and skills, and
-the provider observation records the instructions the model received. The full size
-of the exported workspace includes many files that do not enter that turn.
-
-The installer copies the full `workspace/` implementation, policy templates and the
-nested analytical-workbook template. It also installs the reference chapters, diagrams,
-runtime package and supporting documentation, rebasing their links to the installed
-layout. `REFERENCE.md` is the local entry point. It writes an installation manifest, a private
-`operator.json` and a rendered preferences file. It refuses an existing destination.
-It neither installs dependencies nor invokes providers or host services.
-The installed `.gitignore` excludes private operator bindings, generated preferences
-and installation receipts, private memory, operational artifacts and caches. Source
-policies, adapters, registries and the reference configuration remain trackable when
-the workspace is initialized as a local Git checkout. Review the staged files before
-committing; publishing an adopted workspace requires its own audience/privacy review.
-
-```bash
-python3 /path/to/openclaw-control-plane/scripts/install_workspace.py /absolute/new-workspace --dry-run
-python3 /path/to/openclaw-control-plane/scripts/install_workspace.py /absolute/new-workspace
+```sh
+agent_workspace="$HOME/OpenClawReference"
+python3 -B "$reference_root/scripts/install_workspace.py" "$agent_workspace" --dry-run
+python3 -B "$reference_root/scripts/install_workspace.py" "$agent_workspace"
 ```
 
-A minimal install derives only the workspace and current home. Add the relevant
-host and account settings to its private `operator.json` before using a helper.
-Alternatively prepare that file first and pass its absolute path with
-`--operator-config`. Its `paths.workspace` must match the destination.
+Open `REFERENCE.md` at the destination. Check `AGENTS.md`, `SOUL.md` and `USER.md`. Adapt the example companies, project paths, preferences and standing instructions. The detailed tools guide lives in `runbook/tools-reference.md` and can be read when needed.
 
-`operator.json` is the shared binding for paths, identities and service expectations.
-A helper reads only the settings it needs. Missing credentials or account bindings
-must block that route without preventing unrelated configured routes. Registry
-values such as `${operator:identifiers.accounts.personal_google}` resolve as whole
-JSON values; they are not shell expressions. See [configuration](../config/README.md).
+The installer copies source helpers, registries, templates and reference material. It writes a manifest and two local configuration inputs. It leaves services stopped and accounts unenrolled.
 
-Read the installed `AGENTS.md`, `SOUL.md` and `USER.md` as substantive working
-instructions. Detailed mechanics are installed once at
-`runbook/tools-reference.md` and read deliberately when AGENTS routes there. Adapt
-the example companies, source ownership and standing grants to the intended
-operator. Keep current personal facts in private memory and source systems. Do
-not convert examples into assertions that integrations are ready. Keep shared operating rules in the concise core and specialized procedures in their existing deliberate-read references. Preserve current facts and grants when replacing repeated prose; do not overwrite an existing private profile or company memory with this example. Verify main, native child, cron, company and fresh voice composition separately through their actual loaders.
+- `operator.json` contains workspace and home paths. Add the paths, identities and service expectations required by each helper. You can also pass `--operator-config` at install time if its workspace path matches the destination.
+- `config/openclaw.json` contains [rendered preferences](../config/README.md) to merge into native settings. Check the models and routes against the accounts you can use.
 
-The installer writes a fresh workspace. When carrying over a configured analytics or personal-data integration, map its private account, environment file and target attestation to the corresponding names in the new operator example. Validate the read-only route against the expected account before using it.
-
-The installer supplies the manual backup owner's required policy files and
-canonical runbook reference. Backup also requires a physical private `memory/`
-directory, the declared storage layout, native state, Git remotes and verified
-volume/headroom bindings. Initialize and verify those prerequisites through their
-existing owners before a manual capture; installing templates does not enable
-backup jobs or establish capture/restore acceptance.
+Keep private memory and provider state out of public commits. Inspect the generated ignore rules and staged files before initializing workspace history.
 
 ## 3. Initialize native state and connect a model
 
-Choose one state directory and keep it consistent for the CLI, gateway, node and
-scheduled helpers. Use `OPENCLAW_STATE_DIR` and, when needed,
-`OPENCLAW_CONFIG_PATH` to bind native commands to it. The workspace's
-`config/openclaw.json` is a **preferences profile**, not a complete authenticated
-installation: it intentionally has no gateway token, channel IDs or provider secrets.
+Use a new state root. Run the CLI, gateway, node and scheduled helpers against the same configuration. For a fresh default-profile setup, set `OPENCLAW_STATE_DIR` and use the `openclaw.json` inside it. Check inherited `OPENCLAW_CONFIG_PATH` and `OPENCLAW_PROFILE` before proceeding.
 
-For the commands below, set `source_checkout` to the absolute reconstructed and built
-checkout, `node_executable` to the pinned Node binary, and `agent_workspace` to the
-installed workspace. Set `OPENCLAW_STATE_DIR` to the chosen state root and
-`OPENCLAW_CONFIG_PATH` to its `openclaw.json`; the activation owner requires that
-same config location. Run native onboarding explicitly from the built source:
-
-```bash
-unset OPENCLAW_PROFILE
-export OPENCLAW_LAUNCHD_LABEL=ai.openclaw.gateway
+```sh
+export OPENCLAW_STATE_DIR="$HOME/.openclaw-reference"
+export OPENCLAW_CONFIG_PATH="$OPENCLAW_STATE_DIR/openclaw.json"
 "$node_executable" "$source_checkout/openclaw.mjs" onboard --classic --no-install-daemon
 ```
 
-Select the intended local gateway, workspace and provider accounts. The explicit
-option leaves gateway service installation for the reviewed sequence below. Targeted
-`configure` is also supported when continuing an already initialized installation.
-Do not use reset flags on an existing installation.
+Choose the local gateway, installed workspace and an authenticated provider. Bind the operator's stable, provider-prefixed identity under [`commands.ownerAllowFrom`](../config/README.md#permission-and-host-choices). Keep service installation for [step 6](#6-establish-the-first-installed-runtime).
 
-Bind the authenticated operator in native `commands.ownerAllowFrom` using stable
-provider-prefixed user IDs, such as the parameterized example in
-[permission and host choices](../config/README.md#permission-and-host-choices).
-The full-access profile preserves those bindings. Its owner permission default is
-resolved at authenticated admission and inherited by workers; it must not become a
-persisted grant to other shared-channel participants. Explicit session restrictions
-still require their own reviewed native update or clearing.
-
-After onboarding, apply the rendered preferences through the native merge operation.
-This preserves unrelated gateway and channel configuration rather than replacing the
-whole file:
+Review the preference patch before applying it. Arrays replace existing arrays, including model fallbacks and external plugin paths. Omitted fields keep their previous values. See [compaction settings](../config/README.md#existing-compaction-overrides) if adopting the profile on a previously configured state.
 
 ```bash
 "$node_executable" "$source_checkout/openclaw.mjs" config patch --file "$agent_workspace/config/openclaw.json" --dry-run
@@ -174,42 +61,17 @@ whole file:
 "$node_executable" "$source_checkout/openclaw.mjs" config validate --json
 ```
 
-These commands use the reconstructed installation explicitly and must keep the same
-state directory as onboarding. Inspect the dry-run diff: arrays in a config
-patch replace that setting's array. Model fallbacks and external plugin paths in the
-reference are deliberately empty. Keep any different adopter requirement as an
-explicit reviewed change. Omitted profile keys remain unchanged in an existing
-configuration. If adopting the reference's native compaction triggers, review the
-[two-key deletion patch](../config/README.md#existing-compaction-overrides) to remove
-any earlier byte-threshold and memory-flush-margin overrides explicitly.
-
-The checked-in profile contains example model, effort, image, memory, compaction
-and session settings described in [configuration](../config/README.md). Choose
-effective ordinary settings in native configuration; preserve separately owned
-scheduler/review overrides and supported per-task choices. New child model and
-effort follow [native precedence](../config/README.md#child-model-and-effort),
-rather than an assumed universal parent setting. Check account availability and
-the accepted selection on an actual request; a saved model ID is not execution
-proof. Source/configuration export and live acceptance remain separate stages.
+Check the model and effort on an ordinary request. Heartbeat, scheduled tasks, workers and saved sessions can have their own [settings](../config/README.md#child-model-and-effort).
 
 ### Configure and check local memory
 
-The profile enables local embeddings with no provider fallback. Complete the
-bundled llama.cpp setup using the same pinned CLI and native state directory:
+The sample uses local embeddings. For the bundled llama.cpp route, run the model configuration wizard on the same state directory.
 
-```bash
+```sh
 "$node_executable" "$source_checkout/openclaw.mjs" configure --section model
 ```
 
-Select **Local llama.cpp**, then **Managed local server**. Decline the chat-model
-proposal and accept the separate **embedding-only setup**. Native setup installs
-the managed server and embedding model and writes its command, arguments and
-loopback endpoint. The selected GPT-6 Astra chat model should remain unchanged. The
-reference supplies the canonical EmbeddingGemma URI; a bare cache filename from
-another installation would require that file to exist locally. See the
-[official llama.cpp setup guide](https://docs.openclaw.ai/plugins/llama-cpp).
-
-Verify the resulting configuration and exercise a known, nonsecret memory source:
+Select the managed local server and the embedding-only option. Keep your chosen chat model. Add a harmless, distinctive fact to a test memory file in the workspace. Replace the sample query below with a question that exercises that fact.
 
 ```bash
 "$node_executable" "$source_checkout/openclaw.mjs" config validate --json
@@ -220,89 +82,42 @@ Verify the resulting configuration and exercise a known, nonsecret memory source
 "$node_executable" "$source_checkout/openclaw.mjs" memory search "QUESTION ABOUT A KNOWN NONSECRET MEMORY FACT" --agent main --max-results 3 --json
 ```
 
-Confirm that GPT-6 Astra remains selected, deep status reports local embedding readiness,
-and retrieval returns the expected source with no stale or unavailable status. An
-empty corpus cannot prove retrieval. The [memory CLI guide](https://docs.openclaw.ai/cli/memory)
-describes indexing and status. These steps initialize the adopter's local service;
-they are separate from this repository's offline fixture validation.
-
-The profile also sets the global fast-mode default to off. Per-agent, stored session
-and inline overrides can supersede it. Check `/fast status` in the channel used for
-acceptance; `/fast default` clears a stored session override when configuration
-should apply. That status reports the resolved policy, while request evidence is
-needed to establish what an upstream provider actually received.
+Confirm the returned source and inspect the chat model after setup. The [memory guide](08-memory-and-context.md) covers stale or missing results.
 
 ## 4. Enroll accounts and bind preservation state
 
-Connect each provider using its supported credential store or OAuth flow. The
-reference patch preserves native refresh state and serializes compatible refresh
-attempts. Keep account selection and current token state in that native owner.
-Copying an old runtime credential file over a newer store can reintroduce stale state.
-The [OAuth documentation](https://docs.openclaw.ai/concepts/oauth) describes the
-upstream model; the [source chapter](20-runtime-source-changes.md) identifies the
-custom persistence changes.
+Use the provider's supported sign-in flow and native credential store. Check the identity and a permitted read for each account. After installation, verify persistence across restart and the next actual refresh. A successful login establishes access at that moment.
 
-Follow the [activation runbook](../workspace/runbooks/runtime-activation.md#native-state-prerequisites)
-to initialize native execution approvals, select the persisted OpenAI account order,
-and derive its count/digest from the read-only native inspector. Declare the historical
-session-reservation mode explicitly; a new installation ordinarily declares absence.
-Do not create an empty historical file to satisfy the old host's condition.
-
-For each connected account, verify identity and a permitted read now; after the first
-installation below, verify persistence across a service restart and the next actual refresh. When rotating model accounts, retain the
-other accounts' state and verify that a subsequent request uses the intended identity.
-A successful login screen or one completion is not refresh acceptance. Never print
-refresh tokens, copy them into policy files or store them in the public reference.
+Follow the [native state prerequisites](../workspace/runbooks/runtime-activation.md#native-state-prerequisites) to initialize execution approvals and bind the expected model account order. Declare the session-reservation mode that matches your installation. A fresh installation normally has no historical reservation file.
 
 ## 5. Bind integrations and device capabilities
 
-Use the exported capability resolver and registries. Supply the selected route's
-account, service and executable references in `operator.json`; keep secret values in
-the provider store or restricted secret file named by the route. Run a read-only probe
-for the actual operation and identity, then verify the result in the authoritative
-source. Do not borrow another account's readiness status.
+Configure the [route resolver](11-integrations-and-capability-routing.md) with the account, service and executable references for one real operation. Check the selected tenant and target in the provider. For paired devices, verify permissions on the executable and host that will perform the action. Test a harmless operation in the application.
 
-The workspace includes procedures for company collaboration tools, personal sources,
-Apple applications, browser work and wallet/network-specific tooling. Company Alpha's
-mainnet staging site remains mainnet: a staging label never grants testnet treatment.
-Wallet mutations require the intended account, network and operation to be established.
+Connect one chat channel with the intended requester and reply destination. After the gateway starts, verify a task in both the target service and the chat.
 
 ### Register projects for native delegated work
 
-The reference does not export the source installation's private native project IDs
-or absolute project paths. Once the Gateway is running, verify each intended
-canonical Git root, inspect `projects.list`, and register missing repositories:
+If using managed worktrees, run these commands **after** service startup. Inspect the current list and register only missing canonical roots. Substitute your path and project name.
 
 ```bash
 "$node_executable" "$source_checkout/openclaw.mjs" gateway call projects.list --json
 "$node_executable" "$source_checkout/openclaw.mjs" gateway call projects.register --json --params '{"path":"/absolute/canonical-repository","name":"Repository name"}'
 ```
 
-Save the actual returned ID as `native_openclaw_project_id` in the matching private
-`registry/project_topology.json` entry; verify it with a fresh `projects.list` read.
-For a visible source worker, pass that exact ID to `sessions_spawn` with
-`runtime:"subagent", visible:true, projectId:"<returned-native-project-id>", worktree:true`.
-Omit `cwd` and `execNode`: this route creates and binds the native managed worktree.
-Resume a correctly scoped existing worker when available. Registry completeness
-means the adopter's intended repositories are bound; another installation's count
-or folder-derived IDs are not an acceptance target.
-
-For native applications, grant the required macOS permissions to the actual executable
-or application used by the route. For phone/node access, pair the intended node and
-operator roles separately where the client requires them. Test the actual capability;
-a tunnel or visible mirrored screen establishes connectivity, not every device grant.
-
-Connect a chat channel through native configuration. Use the operator's own allowlists
-and destinations. In that channel, run an ordinary request, inspect its result in the
-target application and confirm that one coherent final response is visible.
+Store the returned ID in the corresponding `native_openclaw_project_id` field of the private `registry/project_topology.json`. Verify with `projects.list`. To spawn a visible worker in a managed worktree, use `sessions_spawn` with `runtime: "subagent"`, `visible: true`, `projectId` and `worktree: true`. Omit `cwd` and `execNode` on that route.
 
 ## 6. Establish the first installed runtime
 
-The activator promotes an already installed runtime. This section creates and verifies
-that real first installation; it does not fabricate a predecessor receipt. Perform
-these steps from a separate local terminal as the configured macOS operator. If a
-service already exists, inspect and preserve it and use the upgrade path instead of
-applying this first-install recipe over it.
+The activator needs a working predecessor. This section creates the initial installation on an empty host. Run the steps from a separate macOS terminal under the target operator. Carry over the paths and state variables from the earlier steps.
+
+1. Stage and seal the reviewed build.
+2. Render the gateway and node definitions into a new directory. Inspect their arguments, environment and startup settings.
+3. Install the selectors and definitions. Keep a single owner for app login.
+4. Start the gateway, then the node. Verify the loaded services, device connection and an ordinary task.
+
+<details>
+<summary>macOS first-install commands and expected results</summary>
 
 ### Package and seal the initial release
 
@@ -516,94 +331,27 @@ small authorized model/channel request and verify its result. That working insta
 release and state are now the predecessor for a subsequent promotion. No activation
 success receipt is claimed for this separate first-install operation.
 
-### Use the activator for later promotions
+</details>
 
-For a later candidate, retain this healthy predecessor, build and seal the new release,
-and drain active work. Stop gateway and node through their native `stop --json`
-commands from the separate terminal. The activator independently requires both
-services and the gateway listener to be absent. Then capture the real stopped state:
+### Later promotions and maintenance
 
-```bash
-"$node_executable" "$cli_link" node stop --json
-"$node_executable" "$cli_link" gateway stop --json
-python3 "$agent_workspace/scripts/openclaw_runtime_activate.py" snapshot \
-  --output-root "$snapshot_directory" --manifest "$snapshot_directory/stopped-snapshot.json" \
-  --candidate-release "$candidate_release" --expected-commit "$candidate_commit" \
-  --candidate-seal "$candidate_seal"
-python3 "$agent_workspace/scripts/openclaw_runtime_activate.py" activate \
-  --candidate-release "$candidate_release" --expected-commit "$candidate_commit" \
-  --candidate-seal "$candidate_seal" \
-  --stopped-snapshot-manifest "$snapshot_directory/stopped-snapshot.json"
-```
+Use the [activation runbook](../workspace/runbooks/runtime-activation.md) for a later release, including a stopped snapshot and any configuration migration. For the Journal integration, complete [capture acceptance](../workspace/runbooks/runtime-activation.md#journal-capture-acceptance-and-permission-continuity) with the installed executable.
 
-Use new absolute paths for the artifacts. When the package version or declared database schemas change, add
-`--upgrade-config` with the reviewed Doctor input. When the rehearsal produces a
-configuration write, supply the reviewed output with `--upgrade-config-after-doctor`.
-The example above uses the existing configuration because both the package version and schemas stay the same. Follow the [activation runbook](../workspace/runbooks/runtime-activation.md)
-for exact preservation, consumed-start recovery and receipt retirement. Do not
-bootstrap manually after a consumed activation failure.
-
-If adopting the Journal workflow, complete its [native capture acceptance and
-permission binding](../workspace/runbooks/runtime-activation.md#journal-capture-acceptance-and-permission-continuity)
-after the initial activation. Configure the resulting private binding for later
-activations. Subsequent process or activation changes require fresh capture
-evidence before capability readiness can be claimed; this does not require
-replaying the scheduled Journal synchronization job.
-
-### Stage maintenance separately
-
-For the configured host operations, run `materialize_host.py` without
-`--runtime-services` into another new review directory. Every staged LaunchAgent has
-`Disabled=true`, and it omits `RunAtLoad` or sets it false; retired definitions retain
-no launch triggers. Inspect each interpreter, working directory, environment and
-log path before separately enabling an intended service or schedule. Select one
-scheduler owner for each recurring purpose.
-
-Follow [scheduling](12-scheduling-and-background-work.md) and
-[host operations](19-host-operations-and-backups.md). Run a permitted manual fixture or
-bounded acceptance first, enable the intended schedule, and record a separately
-identified naturally scheduled result. Do not schedule an old local backup producer
-alongside Backblaze merely because both helpers are present.
-
-Backblaze requires native enrollment, selected volumes and an actual upload/restore
-qualification. Local archives require metadata-preserving extraction and application
-readability. Docker/OrbStack requires the correct engine context and a tested export
-and reconstruction path. Keep these recovery claims separate.
+Render [maintenance definitions](../workspace/runbooks/host-maintenance.md) into a separate review directory. Enable only the services you use. Verify the first scheduled run independently of the manual test.
 
 ## 7. Test the experience
 
-Use ordinary prompts with independently established ground truth. Useful examples:
-
-- “Add today's Company Alpha and Company Beta calls to Work Calendar.” Verify exact
-  invitations, timezone, duration, conference details and absence of duplicates.
-- “Check the latest staging changes and tell me what still needs fixing.” Establish
-  the site's actual network and source revision before any transaction.
-- “What did I eat three weeks ago?” Require dated source evidence or an honest gap.
-- “Write a considered essay about the tradeoffs in this design.” Review argument,
-  source support and prose; a completed file alone does not establish quality.
-- Start a real goal spanning tool calls and context pressure. Check continued work,
-  task state, cancellation when requested, and visible completion or a specific blocker.
-- If using voice, start a new permitted room session and check the authenticated
-  speaker's profile and preferences. Ask for a bounded records consultation or
-  delegated task, then verify the spoken acknowledgment and completed result.
-  Finish a short authorized capture and inspect both human and played assistant
-  speech in its transcript and the delivered minutes.
-
-Confirm reasoning and runtime selection from request evidence, not the preference
-file. Check progress during long tools, the configured compaction presentation and
-a terminal result on the actual channel path. With `notifyUser: false` in the
-reference, routine automatic compaction notices stay silent; explicit commands and
-actionable turn failures retain their responses. Repeating an already-correct
-operation tests idempotency; creating from an empty state is a separate test.
+| Test | Expected result |
+| --- | --- |
+| [Two calendar invitations](07-worked-example.md) | Correct calendar, local times, details and no duplicates on repeat. |
+| A prior decision in a fresh session | Correct project, primary source and updated decision. |
+| A background task with a follow-up | Work resumes in the intended conversation and reports the verified outcome once. |
+| A task interrupted after a write | The assistant reconciles the existing effect before trying again. |
+| A paired device action | The intended device performs the action and shows the expected change. |
+| An authorized voice task | Correct speaker context, spoken acknowledgement and delivery to the selected audience. |
 
 ## Installation acceptance
 
-Keep a dated local record of source and build identity, rendered configuration,
-account identity and refresh checks, service bindings, channel/device results,
-scheduler receipts and restore evidence. Record any failures alongside fixes and
-rerun the affected user path. The [evidence chapter](15-evidence-audit-and-verification.md)
-explains what each receipt can establish.
+Record the source commit, build and service identities, effective configuration, account checks, user-visible results and remaining gaps. Keep that record private. Verify recovery on an isolated copy before relying on it.
 
-The objective is a useful assistant whose work can be inspected and resumed. Add
-integration breadth as its real account and effect paths become verified, keeping
-one coherent source of policy and operational ownership.
+[Evaluation](22-evaluation-and-future-work.md) · [Verification](15-evidence-audit-and-verification.md) · [Host maintenance](19-host-operations-and-backups.md)
