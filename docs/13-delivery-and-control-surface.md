@@ -39,6 +39,8 @@ Include the qualification that would change the reader's conclusion. If a collec
 
 Record the last confirmed message and the gap caused by the interruption. Reconcile the source channel, thread, account and message IDs with accepted input. Check for an existing reply or a completed external effect before replaying anything. A typing indicator or a disconnected client cannot establish whether a send reached the provider.
 
+Discord checks the whole gap before accepting a request. When the same owner addresses the bot separately in each top-level message, it can recover the requests in order. A Stop cancels earlier work. If the first request is already in the queue, recovery resumes with the next unclaimed message. A reply that corrects the original stays with that request. If the relationship is unclear, check the channel before acting.
+
 Test two messages during a controlled outage. Verify both inputs are represented once, the final answer addresses the latest instruction and the thread contains no duplicate response. Repeat with a stop or correction arriving during a worker return.
 
 ## Voice and paired devices
