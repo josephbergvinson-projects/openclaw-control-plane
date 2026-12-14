@@ -1,6 +1,6 @@
 # Runtime source map
 
-These paths are relative to the **reconstructed OpenClaw checkout**. They point to the code behind the [architecture](04-system-architecture.md). The control plane repository contains the [package and patches](../runtime/releases/2026.12.10-public.1/README.md), workspace helpers and inspection tools.
+These paths are relative to the **reconstructed OpenClaw checkout**. They point to the code behind the [architecture](04-system-architecture.md). The control plane repository contains the [package and patches](../runtime/releases/2026.12.11-public.1/README.md), workspace helpers and inspection tools.
 
 After [reconstruction](../runtime/README.md), inspect the staged changes before making the local build commit.
 
@@ -29,6 +29,7 @@ To verify a change, run the tests for the behavior you touched.
 
 - **Receipt and recovery.** Use `extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts`, `extensions/discord/src/monitor/outage-history.test.ts` and `extensions/discord/src/monitor/outage-install-checkpoint.test.ts`. Check the source IDs against the queue before and after reconnecting.
 - **Progress and edits.** Use `src/auto-reply/reply/waiting-status.delivery.test.ts` for ordinary and queued turns. Then check the visible result with `extensions/discord/src/monitor/message-handler.process.draft-final.test.ts` and `extensions/discord/src/actions/message-bodies.test.ts`.
+- **Reply style.** Compare the model text with each Discord edit. Check `src/agents/system-prompt-policy-sections.ts` for repeated narration and `extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts` for labels or stale lines. Check the final answer separately. A successful delivery can hide a badly formatted preview. For long answers, check the paragraph, list, link and code samples in `extensions/discord/src/chunk.test.ts`.
 - **Effort and forks.** Use `extensions/discord/src/monitor/native-command.think-autocomplete.test.ts` and `src/gateway/session-create-inheritance.test.ts` for the command list and fork behavior.
 
 ## Delegation and scheduled work
@@ -68,5 +69,7 @@ Check observation ownership in `src/agents/tools/computer-tool.observation.test.
 ## Voice and delivery
 
 In `extensions/discord/src/voice/`, follow `participant-context.ts` for speaker context, `realtime-consults.ts` for handoff and `playback-recording.ts` for audio actually played. Check the final record in `src/transcripts/store.ts` and the summary path in `src/transcripts/summary.ts`. Compare the result with what the intended listener heard and received.
+
+For a missed room change, trace the member event through `extensions/discord/src/voice/follow-recording.ts`. The transport drains before the next visit. `extensions/discord/src/voice/transcripts-source.ts` keeps a drained session out of reconnects. `src/transcripts/capture.ts` retains the recorder that owns the visit through finalization. Verify close, retry and reconnect behavior with `src/transcripts/configured-capture.test.ts` and `extensions/discord/src/voice/transcripts-follow-retirement.test.ts`.
 
 [Runtime package](../runtime/README.md) · [Apple Silicon](21-native-runtime-reconstruction.md) · [Verification](15-evidence-audit-and-verification.md)
