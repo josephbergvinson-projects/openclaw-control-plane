@@ -1,0 +1,350 @@
+diff --git a/extensions/discord/src/monitor/message-handler.debounce-other-mentions.test.ts b/extensions/discord/src/monitor/message-handler.debounce-other-mentions.test.ts
+index e5246b7465ba3d3f1f80baf875224152fd9350e2..379c22ab8a0dd2218895df804facaa51fdaa2956 100644
+--- a/extensions/discord/src/monitor/message-handler.debounce-other-mentions.test.ts
++++ b/extensions/discord/src/monitor/message-handler.debounce-other-mentions.test.ts
+@@ -18,7 +18,8 @@ installDiscordIngressTestRuntime();
+ it.each([
+   "other only",
+   "configured bot name",
+-  "same reply to the bot",
++  "reply addressing another user",
++  "reply referring to another user",
+   "anchored bot name",
+   "bot reply with an aside",
+ ])("handles an adjacent native other-user mention: %s", async (address) => {
+@@ -43,7 +44,9 @@ it.each([
+     author: { id: botId, bot: true },
+   });
+   const reply =
+-    address === "same reply to the bot" || botAside
++    address === "reply addressing another user" ||
++    address === "reply referring to another user" ||
++    botAside
+       ? {
+           type: MessageType.Reply,
+           referencedMessage: target,
+@@ -58,7 +61,13 @@ it.each([
+     mentionedUsers: botAside ? [{ id: botId, username: "OpenClaw" }] : [],
+     author,
+   });
+-  const followupText = named ? "Hey Claw, include <@123>" : "<@123> this is for Riley";
++  // A reply to the bot can mention someone in the task. An explicit
++  // opening address to that person instead starts a separate conversation.
++  const followupText = named
++    ? "Hey Claw, include <@123>"
++    : address === "reply referring to another user"
++      ? "Also include <@123>."
++      : "<@123> this is for Riley";
+   const aside = createDiscordMessage({
+     ...reply,
+     id: "aside",
+@@ -114,7 +123,7 @@ it.each([
+   expect(processed.mock.calls.map(([ctx]) => [ctx.message.id, ctx.messageText])).toEqual(
+     botAside
+       ? [["request", "@OpenClaw Reply with ACK."]]
+-      : address === "other only"
++      : address === "other only" || address === "reply addressing another user"
+         ? [["request", "Reply with ACK."]]
+         : [["aside", `Reply with ACK.\n${followupText.replace("<@123>", "@Riley")}`]],
+   );
+diff --git a/extensions/discord/src/monitor/message-text.ts b/extensions/discord/src/monitor/message-text.ts
+index ecfd48488b6ec9ad20f537f2fc3bb6b0fd0350d2..a0634b633e1509095a3b29e98365e65ddace5097 100644
+--- a/extensions/discord/src/monitor/message-text.ts
++++ b/extensions/discord/src/monitor/message-text.ts
+@@ -78,8 +78,15 @@ function resolveDiscordMessageCommandSource(message: Message): ChannelCommandSou
+   const text = resolveDiscordMessageMentionDocuments(message)
+     .map((part) => part.trim())
+     .join("\n");
++  return resolveDiscordCommandMentions(text, message.mentionedUsers ?? []);
++}
++
++// History and live inputs must project mentions out of the same command text.
++export function resolveDiscordCommandMentions(
++  text: string,
++  mentions: readonly { id: string; username?: string | null; globalName?: string | null }[],
++): ChannelCommandSource {
+   const source = createChannelCommandSource(text);
+-  const mentions = message.mentionedUsers ?? [];
+   if (!Array.isArray(mentions) || mentions.length === 0) {
+     return source;
+   }
+diff --git a/extensions/discord/src/monitor/outage-history.test.ts b/extensions/discord/src/monitor/outage-history.test.ts
+index f8f7284df651aeb2bf893a651ee4028a2b361e1a..00df2ceb632ea03e2682649edbfa3e1b2ff40a76 100644
+--- a/extensions/discord/src/monitor/outage-history.test.ts
++++ b/extensions/discord/src/monitor/outage-history.test.ts
+@@ -37,6 +37,123 @@ describe("Discord offline interval", () => {
+     expect(h.submitted).toEqual([{ ...missed, guild_id: guildId, member: { roles: [] } }]);
+   });
+ 
++  describe("separately addressed owner messages", () => {
++    function request(offset: number, text: string) {
++      const row = message(offset, owner, `<@${bot}> ${text}`);
++      row.mentions = [{ id: bot } as APIMessage["mentions"][number]];
++      return row;
++    }
++
++    it.each([true, false])(
++      "recovers each original in order (requireMention %s)",
++      async (requireMention) => {
++        const rows = [
++          request(1, "Inspect the build."),
++          request(2, "Check the schedule."),
++          request(3, "Find the receipt."),
++        ];
++        const h = fixture(rows, { requireMention });
++        await h.reconcile();
++        expect(h.warn).not.toHaveBeenCalled();
++        expect(h.submitted).toHaveLength(rows.length);
++        for (const [index, row] of rows.entries()) {
++          expect(h.submitted[index]).toEqual({ ...row, guild_id: guildId, member: { roles: [] } });
++        }
++      },
++    );
++
++    it("resumes the unowned suffix without replaying the first admission", async () => {
++      const a = request(1, "First.");
++      const b = request(2, "Second.");
++      const c = request(3, "Third.");
++      const h = fixture([a, b, c], { admitted: [a.id] });
++      await h.reconcile();
++      expect(h.submitted.map((row) => row.id)).toEqual([b.id, c.id]);
++      expect(h.warn).not.toHaveBeenCalled();
++    });
++
++    it.each([true, false])("respects an explicitly addressed Stop (owned %s)", async (owned) => {
++      const a = request(1, "First.");
++      const stop = request(2, "stop");
++      const b = request(3, "What happened?");
++      const c = request(4, "Inspect the schedule.");
++      const h = fixture([a, stop, b, c], { admitted: owned ? [stop.id] : [] });
++      await h.reconcile();
++      expect(h.submitted.map((row) => row.id)).toEqual(
++        owned ? [b.id, c.id] : [stop.id, b.id, c.id],
++      );
++      expect(h.warn).not.toHaveBeenCalled();
++    });
++
++    it("does not infer independence from a quoted mention, another addressee or a reply", async () => {
++      const first = request(1, "Inspect A.");
++      const next = request(2, "Inspect B.");
++      const mixed = request(3, "Ask for the new value.");
++      mixed.mentions.push({ id: id(-11) } as APIMessage["mentions"][number]);
++      const quoted = request(3, "unused");
++      quoted.content = `\`<@${bot}>\` use three instead`;
++      const reply = message(3, owner, `<@${bot}> Use three instead.`, first);
++      reply.mentions = first.mentions;
++      for (const last of [message(3, owner, "Wait."), mixed, quoted, reply]) {
++        const h = fixture([first, next, last]);
++        await h.reconcile();
++        expect(h.submitted).toEqual([]);
++        expect(h.warn).toHaveBeenCalled();
++      }
++    });
++
++    it("respects a request to abandon earlier work even after the receiver restarts", async () => {
++      const first = request(1, "Inspect the report.");
++      const cancel = message(2, owner, "Never mind.");
++      const last = request(3, "When was it issued?");
++      const h = fixture([first, cancel, last]);
++      await h.reconcile();
++      expect(h.submitted.map((row) => row.id)).toEqual([cancel.id, last.id]);
++      expect(h.warn).not.toHaveBeenCalled();
++    });
++
++    it("does not dispatch an ambiguous group or split the one-hour limit", async () => {
++      const first = request(1, "Inspect the build.");
++      const next = request(2, "Inspect the schedule.");
++      const edited = request(3, "The latest build.");
++      edited.edited_timestamp = new Date(from + 4).toISOString();
++      const aged = fixture([first, request(89 * 60_000, "Second.")]);
++      await aged.reconcile(90);
++      expect(aged.submitted).toEqual([]);
++      expect(aged.warn).toHaveBeenCalledWith(expect.stringContaining("one-hour"));
++      for (const last of [edited, request(3, "")]) {
++        const h = fixture([first, next, last]);
++        await h.reconcile();
++        expect(h.submitted).toEqual([]);
++        expect(h.warn).toHaveBeenCalledWith(expect.stringContaining("multiple requests"));
++      }
++    });
++
++    it("stops at a failed admission and does not repeat a completed pair", async () => {
++      const rows = [request(1, "First."), request(2, "Second.")];
++      const h = fixture(rows);
++      const accept = vi.spyOn(h.common, "accept").mockResolvedValueOnce("ignored");
++      await h.reconcile();
++      expect(accept).toHaveBeenCalledTimes(1);
++      expect(h.warn).toHaveBeenCalledWith(
++        expect.stringContaining("did not confirm durable admission"),
++      );
++      const done = fixture(rows, { admitted: rows.map((r) => r.id) });
++      await done.reconcile();
++      expect(done.submitted).toEqual([]);
++      expect(done.warn).not.toHaveBeenCalled();
++    });
++
++    it("rechecks the running receiver between independent requests", async () => {
++      const first = request(1, "First.");
++      const h = fixture([first, request(2, "Second.")]);
++      vi.spyOn(h.common, "ownsCheckpoint").mockResolvedValueOnce(true).mockResolvedValue(false);
++      await h.reconcile();
++      expect(h.submitted.map((row) => row.id)).toEqual([first.id]);
++      expect(h.warn).toHaveBeenCalledWith(expect.stringContaining("no longer owns"));
++    });
++  });
++
+   describe("complete history across a long interruption", () => {
+     const minute = 60_000;
+     const early = message(minute, owner, "Describe the build.");
+@@ -720,7 +837,9 @@ describe("Discord provider connection checkpoint", () => {
+       const ids = new Set((await channelStore.entries()).map((row) => row.value.id));
+       const expected =
+         mode === "confirmed" || mode === "second-page" ? [unconfirmed, existingChild] : targets;
+-      expect(ids).toEqual(new Set(expected));
++      expect(ids, [...h.warn.mock.calls, ...h.common.report.mock.calls].flat().join("\n")).toEqual(
++        new Set(expected),
++      );
+       expect(h.submitted.map((row) => row.id)).toEqual([id(1)]);
+       if (mode === "confirmed" || mode === "second-page") {
+         expect(auditCalls).toEqual(
+diff --git a/extensions/discord/src/monitor/outage-history.ts b/extensions/discord/src/monitor/outage-history.ts
+index f8201bb5a7e2543d1ad48649927fdb7c8820bee2..6a1caa692b1f0a25af4740d5821b076d0f1d2e3d 100644
+--- a/extensions/discord/src/monitor/outage-history.ts
++++ b/extensions/discord/src/monitor/outage-history.ts
+@@ -5,6 +5,7 @@ import {
+   type APIChannel,
+   type APIMessage,
+ } from "discord-api-types/v10";
++import { projectChannelCommandText } from "openclaw/plugin-sdk/channel-inbound";
+ import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runtime";
+ import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import { isDiscordThreadChannelType } from "../channel-type.js";
+@@ -22,6 +23,8 @@ import type { DiscordIngressDisposition } from "./ingress.js";
+ import { matchesHeldSources } from "./install-checkpoint.js";
+ import type { DiscordLivePolicyReader } from "./live-policy.js";
+ import { resolveDiscordPreflightChannelAccess } from "./message-handler.preflight-channel-access.js";
++import { hasRawDiscordUserMention } from "./message-handler.preflight-helpers.js";
++import { resolveDiscordCommandMentions } from "./message-text.js";
+ import {
+   HistoryGap,
+   isOutageThread,
+@@ -31,13 +34,14 @@ import {
+   snowflake,
+ } from "./outage-history.provider.js";
+ import type { DiscordOutageLane } from "./outage.js";
++import { isDiscordCurrentTaskStop } from "./requester-stop.js";
+ 
+ const EPOCH = 1_420_070_400_000;
+ const MAX_MESSAGES = 50;
+ const MAX_REQUEST_AGE_MS = 60 * 60 * 1000;
+ 
+ type HistoryMessage = APIMessage & { guild_id?: string };
+-type OutageCandidate = { row: HistoryMessage; direct: boolean };
++type OutageCandidate = { row: HistoryMessage; direct: boolean; addressed: boolean; stop: boolean };
+ type OutageDecision = { rows?: HistoryMessage[]; uncertain?: string };
+ 
+ /** Resolve the whole visible interval before releasing even one source to the live dispatcher. */
+@@ -47,9 +51,7 @@ function selectDiscordOutageRequests(
+   admitted: ReadonlySet<string>,
+ ): OutageDecision {
+   // After a partial admission, a retained Stop still supersedes preceding work.
+-  const stoppedThrough = entries.findLastIndex(
+-    ({ row, direct }) => direct && admitted.has(row.id) && isAbortRequestText(row.content),
+-  );
++  const stoppedThrough = entries.findLastIndex(({ row, stop }) => stop && admitted.has(row.id));
+   if (
+     entries[stoppedThrough]?.row.edited_timestamp &&
+     entries.slice(stoppedThrough + 1).some(({ row, direct }) => direct && !admitted.has(row.id))
+@@ -63,7 +65,8 @@ function selectDiscordOutageRequests(
+     return {};
+   }
+   const interval = entries.slice(first);
+-  const requests = interval.filter(({ direct }) => direct).map(({ row }) => row);
++  const directEntries = interval.filter(({ direct }) => direct);
++  const requests = directEntries.map(({ row }) => row);
+   const earliest = requests[0];
+   if (!earliest) {
+     return {};
+@@ -99,11 +102,14 @@ function selectDiscordOutageRequests(
+   }
+   // Quoting Stop does not execute it. Admit the command under its own source ID
+   // before resolving any requests written after it.
+-  const stopAt = requests.findLastIndex((row) => isAbortRequestText(row.content));
++  const stopAt = directEntries.findLastIndex(({ stop }) => stop);
+   const stop = requests[stopAt];
+   const rows = stop ? [stop] : [];
+   const pending = requests.slice(stopAt + 1);
+-  if (pending.length <= 1) {
++  // A fresh, explicit address on each top-level message gives each request
++  // its own source, just as live ingress does. Never split an unaddressed
++  // follow-up or an unresolved reply from the request it may change.
++  if (pending.length <= 1 || directEntries.slice(stopAt + 1).every(({ addressed }) => addressed)) {
+     return { rows: [...rows, ...pending] };
+   }
+   const [original, correction] = pending;
+@@ -349,7 +355,26 @@ export async function reconcileDiscordOutage(params: {
+           !row.webhook_id &&
+           (row.type === MessageType.Default || row.type === MessageType.Reply) &&
+           (mentioned || ((!requiresMention || isDm) && !addressedElsewhere));
+-        return { row, direct };
++        const body = direct
++          ? projectChannelCommandText(
++              resolveDiscordCommandMentions(row.content ?? "", row.mentions),
++            ).trim()
++          : "";
++        const stop =
++          direct &&
++          !addressedElsewhere &&
++          (isAbortRequestText(body) || isDiscordCurrentTaskStop(body));
++        const addressed =
++          direct &&
++          mentioned &&
++          !addressedElsewhere &&
++          row.type === MessageType.Default &&
++          !row.message_reference &&
++          !row.referenced_message &&
++          !row.edited_timestamp &&
++          Boolean(body) &&
++          hasRawDiscordUserMention(row.content, params.botUserId);
++        return { row, direct, addressed, stop };
+       });
+       sourceIds = entries.filter((entry) => entry.direct).map(({ row }) => row.id);
+       if (!sourceIds.length) {
+diff --git a/extensions/discord/src/monitor/requester-stop.ts b/extensions/discord/src/monitor/requester-stop.ts
+index 77756cddd8f859f11a33f76707bc67f09e3a2103..87418ce5c12a50fb2576f3ca918210ba4cf2bb2e 100644
+--- a/extensions/discord/src/monitor/requester-stop.ts
++++ b/extensions/discord/src/monitor/requester-stop.ts
+@@ -30,7 +30,7 @@ export function isDiscordRequesterStop(message: Message, cfg: OpenClawConfig): b
+ }
+ 
+ /** Match a complete cancellation, never a phrase inside another instruction. */
+-function isDiscordCurrentTaskStop(text: string): boolean {
++export function isDiscordCurrentTaskStop(text: string): boolean {
+   const normalized = text
+     .trim()
+     .toLowerCase()
+diff --git a/extensions/discord/test/discord-api-types-v10-runtime.ts b/extensions/discord/test/discord-api-types-v10-runtime.ts
+index 7986213b2e5cad8045f4a63d655cea6cd2703660..09602eb3565d8fe71e0724ca56092475abab9093 100644
+--- a/extensions/discord/test/discord-api-types-v10-runtime.ts
++++ b/extensions/discord/test/discord-api-types-v10-runtime.ts
+@@ -11,6 +11,7 @@ export const {
+   ApplicationCommandOptionType,
+   ApplicationCommandType,
+   ApplicationFlags,
++  AuditLogEvent,
+   ButtonStyle,
+   ChannelFlags,
+   ChannelType,
+diff --git a/test/vitest/vitest.extension-database-workers-paths.mjs b/test/vitest/vitest.extension-database-workers-paths.mjs
+index 9f1deab0183663d6b19916f64ad9e73c6116a997..b94f9b46c9d3ed76da3a5a4ae6b76f95fa03194d 100644
+--- a/test/vitest/vitest.extension-database-workers-paths.mjs
++++ b/test/vitest/vitest.extension-database-workers-paths.mjs
+@@ -100,6 +100,8 @@ export const databaseWorkerExtensionTestFiles = [
+   "extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts",
+   "extensions/discord/src/monitor/native-command.guild-guards.test.ts",
+   "extensions/discord/src/monitor/native-command.interaction-boundary.test.ts",
++  "extensions/discord/src/monitor/outage-history.test.ts",
++  "extensions/discord/src/monitor/outage-install-checkpoint.test.ts",
+   "extensions/feishu/src/monitor.message-handler.ingress.test.ts",
+   "extensions/feishu/src/doctor.test.ts",
+   "extensions/googlechat/src/monitor-ingress.test.ts",

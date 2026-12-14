@@ -22,7 +22,7 @@ After committing, use `git diff HEAD^ HEAD` with the same path filters.
 | Which options reached the model? | `extensions/codex/src/app-server/thread-requests.ts` | Compare the requested model, effort and response verbosity for a new and resumed thread. |
 | What happened during a disconnect? | `extensions/discord/src/monitor/outage-history.ts` and `extensions/discord/src/monitor/source-message-revisions.ts` | Look for missed messages, edits and duplicates across the reconnect window. |
 
-Test a normal message and an interruption with `extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts`. Use `extensions/discord/src/monitor/native-command.think-autocomplete.test.ts` and `src/gateway/session-create-inheritance.test.ts` for the command list and fork behavior.
+Test a normal message and an interruption with `extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts`. For gaps during a restart, run `extensions/discord/src/monitor/outage-history.test.ts` and `extensions/discord/src/monitor/outage-install-checkpoint.test.ts`. Check the source IDs against the queue before and after reconnecting. Use `extensions/discord/src/monitor/native-command.think-autocomplete.test.ts` and `src/gateway/session-create-inheritance.test.ts` for the command list and fork behavior.
 
 ## Delegation and scheduled work
 
