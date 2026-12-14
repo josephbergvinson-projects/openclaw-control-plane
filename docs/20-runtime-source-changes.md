@@ -20,9 +20,16 @@ After committing, use `git diff HEAD^ HEAD` with the same path filters.
 | What did a dashboard turn inherit? | `src/gateway/server-methods/chat-send-dashboard-authority.ts` and `src/gateway/server-methods/chat-send-session-settings.ts` | Authenticated source, session and effective settings. |
 | Why did a thread keep or lose its effort setting? | `extensions/discord/src/monitor/native-command.options.ts`, `src/gateway/server-methods/sessions-patch-engine.ts` and `src/gateway/session-create-inheritance.ts` | Inspect the offered options, saved change and inheritance into a new session separately. |
 | Which options reached the model? | `extensions/codex/src/app-server/thread-requests.ts` | Compare the requested model, effort and response verbosity for a new and resumed thread. |
-| What happened during a disconnect? | `extensions/discord/src/monitor/outage-history.ts` and `extensions/discord/src/monitor/source-message-revisions.ts` | Look for missed messages, edits and duplicates across the reconnect window. |
+| What happened during a disconnect? | `extensions/discord/src/monitor/outage-history.ts` and `extensions/discord/src/monitor/ingress.ts` | Compare source IDs with queue entries and replies. Separate requests can arrive together after a restart. |
+| Did the answer reach the right thread? | `extensions/discord/src/monitor/source-message-revisions.ts` | Match the thread to its visible Discord parent, including messages sent through a proxy. |
+| Did the acknowledgment vanish while a worker ran? | `src/auto-reply/reply/waiting-status.ts` and `extensions/discord/src/monitor/message-handler.draft-preview.ts` | Check that Discord accepted the acknowledgment and the same message ID remains available for a reply while the result is pending. |
+| Did an edited status disappear? | `extensions/discord/src/draft-stream.ts` and `extensions/discord/src/draft-ownership.ts` | Compare the explicit edit with later preview updates and cleanup for the same message ID. |
 
-Test a normal message and an interruption with `extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts`. For gaps during a restart, run `extensions/discord/src/monitor/outage-history.test.ts` and `extensions/discord/src/monitor/outage-install-checkpoint.test.ts`. Check the source IDs against the queue before and after reconnecting. Use `extensions/discord/src/monitor/native-command.think-autocomplete.test.ts` and `src/gateway/session-create-inheritance.test.ts` for the command list and fork behavior.
+To verify a change, run the tests for the behavior you touched.
+
+- **Receipt and recovery.** Use `extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts`, `extensions/discord/src/monitor/outage-history.test.ts` and `extensions/discord/src/monitor/outage-install-checkpoint.test.ts`. Check the source IDs against the queue before and after reconnecting.
+- **Progress and edits.** Use `src/auto-reply/reply/waiting-status.delivery.test.ts` for ordinary and queued turns. Then check the visible result with `extensions/discord/src/monitor/message-handler.process.draft-final.test.ts` and `extensions/discord/src/actions/message-bodies.test.ts`.
+- **Effort and forks.** Use `extensions/discord/src/monitor/native-command.think-autocomplete.test.ts` and `src/gateway/session-create-inheritance.test.ts` for the command list and fork behavior.
 
 ## Delegation and scheduled work
 

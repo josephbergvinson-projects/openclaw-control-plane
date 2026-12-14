@@ -33,15 +33,17 @@ A command acknowledgment can be private to the invoking user. When reconstructin
 
 Use progress for a material finding, a real delay or a decision that changes the outcome. Repeated promises to continue provide little information. Edit the existing progress message when the channel supports it and keep a single clear final result.
 
+In Discord, once the assistant directly edits a message, automatic progress updates and cleanup leave that message alone. While the assistant waits for a worker, its visible acknowledgment gives the user a place to reply `Stop`. Only text the channel has already displayed can be kept this way. The worker’s private instructions stay out of chat.
+
 Include the qualification that would change the reader's conclusion. If a collection was screened automatically and only some items received a full review, state both counts. Keep source links and supporting details in the deliverable. An image collected for inspection stays private unless the requested result includes sharing it.
 
 ## Reconnect without duplicating work
 
 Record the last confirmed message and the gap caused by the interruption. Reconcile the source channel, thread, account and message IDs with accepted input. Check for an existing reply or a completed external effect before replaying anything. A typing indicator or a disconnected client cannot establish whether a send reached the provider.
 
-Discord checks the whole gap before accepting a request. When the same owner addresses the bot separately in each top-level message, it can recover the requests in order. A Stop cancels earlier work. If the first request is already in the queue, recovery resumes with the next unclaimed message. A reply that corrects the original stays with that request. If the relationship is unclear, check the channel before acting.
+Discord checks the entire gap before accepting work. When the owner addresses the assistant in two independent top-level messages, each gets a separate turn in order. If the first is already queued, recovery starts at the next unclaimed message. A correction stays with the request it refers to. A `Stop` cancels earlier work. Check the channel if the relationship is unclear.
 
-Test two messages during a controlled outage. Verify both inputs are represented once, the final answer addresses the latest instruction and the thread contains no duplicate response. Repeat with a stop or correction arriving during a worker return.
+To test recovery, send two independent requests during a controlled outage and verify one answer to each. Repeat with one request already queued. Then test a correction and a stop separately. Check which work ran as well as which replies arrived.
 
 ## Voice and paired devices
 
