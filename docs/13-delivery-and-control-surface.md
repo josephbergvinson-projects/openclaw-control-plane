@@ -33,6 +33,25 @@ A command acknowledgment can be private to the invoking user. When reconstructin
 
 Use progress for a material finding, a real delay or a decision that changes the outcome. Repeated promises to continue provide little information. Edit the existing progress message when the channel supports it and keep a single clear final result.
 
+For one plain update at a time, merge these fields into `channels.discord.streaming`. Keep any other streaming settings you use.
+
+```json
+{
+  "mode": "progress",
+  "progress": {
+    "commentary": true,
+    "label": false,
+    "maxLines": 1,
+    "toolProgress": false,
+    "narration": false
+  }
+}
+```
+
+`label` controls the icons supplied by the host. `maxLines` controls how many updates remain visible together. If an answer sounds repetitive, compare the provider instructions with the transcript. If only Discord shows a prefix or stale text, check each edit to the preview.
+
+The separate answer has its own message limits. For example, when a heading and its first list item fit together in a fresh post, the formatter moves them there. It also keeps a link intact when it fits in one post. Check the actual post boundaries, including line endings, if the recipient sees a broken link.
+
 In Discord, once the assistant directly edits a message, automatic progress updates and cleanup leave that message alone. While the assistant waits for a worker, its visible acknowledgment gives the user a place to reply `Stop`. Only text the channel has already displayed can be kept this way. The worker’s private instructions stay out of chat.
 
 Include the qualification that would change the reader's conclusion. If a collection was screened automatically and only some items received a full review, state both counts. Keep source links and supporting details in the deliverable. An image collected for inspection stays private unless the requested result includes sharing it.
@@ -48,6 +67,10 @@ To test recovery, send two independent requests during a controlled outage and v
 ## Voice and paired devices
 
 For a voice request, check the selected server, wake name and speaker identity. A handoff to an action needs a task owner and a return destination. Confirm the result reaches the intended voice or text surface. When meeting recording is enabled, verify participant scope, end of recording, transcript coverage and delivery of the summary independently.
+
+When following a member between rooms, check that the old connection stopped receiving audio before the new room opened. The old meeting can finish its notes separately. If a reconnect opens an empty room, compare the recording session ID with the member’s current room and the last recorded leave event.
+
+A missing profile detail can have a different cause. Voice loads trusted context for the speaker and room. An authorized agent can check a relevant source on demand even when it was left out of the initial prompt. Check the audience before speaking the result.
 
 For a desktop interaction, use a fresh observation of the target window. Keep subsequent input with the provider that owns that window. If a click closes it before acknowledgment, inspect the resulting state before clicking again. A disconnected device's last reported version is useful inventory information. A live operation requires a current connection.
 

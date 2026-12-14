@@ -1,6 +1,6 @@
 # Reconstruct OpenClaw
 
-The [current package](releases/2026.12.10-public.1/README.md) starts from the official OpenClaw **v2026.12.10** tag. It contains a patch series for the gateway and clients, plus an optional Apple Silicon distribution. The [source map](../docs/20-runtime-source-changes.md) shows where to look in the resulting checkout.
+The [current package](releases/2026.12.11-public.1/README.md) starts from the official OpenClaw **v2026.12.11** tag. It contains a patch series for the gateway and clients, plus an optional Apple Silicon distribution. The [source map](../docs/20-runtime-source-changes.md) shows where to look in the resulting checkout.
 
 Use Git and Python 3.12 or later. Start in the root of this control plane repository. Keep the paths below in the same shell.
 
@@ -8,10 +8,10 @@ Use Git and Python 3.12 or later. Start in the root of this control plane reposi
 
 ```sh
 reference_root="$PWD"
-packet="$reference_root/runtime/releases/2026.12.10-public.1"
-source_checkout="$reference_root/../openclaw-2026.12.10"
+packet="$reference_root/runtime/releases/2026.12.11-public.1"
+source_checkout="$reference_root/../openclaw-2026.12.11"
 python3 -B scripts/runtime_ci_config.py --package-dir "$packet"
-git clone --depth 1 --branch v2026.12.10 https://github.com/openclaw/openclaw.git "$source_checkout"
+git clone --depth 1 --branch v2026.12.11 https://github.com/openclaw/openclaw.git "$source_checkout"
 python3 -B scripts/reconstruct_runtime.py "$source_checkout" --package-dir "$packet"
 ```
 
@@ -38,7 +38,7 @@ Both variants stage changes for review. Expect `applied-and-staged`. The Apple v
 
 ## Source identities
 
-Compare `git write-tree` with the field for your variant in the [package manifest](releases/2026.12.10-public.1/manifest.json).
+Compare `git write-tree` with the field for your variant in the [package manifest](releases/2026.12.11-public.1/manifest.json).
 
 | Variant | Expected tree |
 | --- | --- |
@@ -56,7 +56,7 @@ Use the Node.js and pnpm versions printed by `runtime_ci_config.py`. Review the 
 cd "$source_checkout"
 git diff --cached --stat
 git write-tree
-git switch -c local/openclaw-2026.12.10
+git switch -c local/openclaw-2026.12.11
 git commit -m "Build the reviewed OpenClaw reference"
 source_commit=$(git rev-parse HEAD)
 node --version

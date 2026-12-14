@@ -27,7 +27,7 @@ Choose a destination that does not exist. A successful preview prints `planned` 
 ## Build an installation
 
 1. Follow the [adoption guide](docs/17-adoption-guide.md) to choose the components you need. The design assumes one trusted operator. Shared conversations have separate audiences.
-2. [Reconstruct OpenClaw 2026.12.10](runtime/README.md) from its pinned upstream tag. Source reconstruction works on macOS and Linux. The packaged native option targets Apple Silicon.
+2. [Reconstruct OpenClaw 2026.12.11](runtime/README.md) from its pinned upstream tag. Source reconstruction works on macOS and Linux. The packaged native option targets Apple Silicon.
 3. Bind your own accounts and devices, then [verify a real task](docs/15-evidence-audit-and-verification.md). Company Alpha and Company Beta are fictional examples.
 
 [Documentation index](docs/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE) · [Third-party notices](runtime/THIRD_PARTY_NOTICES.md)

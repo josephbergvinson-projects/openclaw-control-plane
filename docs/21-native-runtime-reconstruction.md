@@ -6,19 +6,19 @@ The [build guide](../runtime/README.md) offers an Apple Silicon variant. It stag
 
 Use `--apply --native-distribution --native-companion` together on a clean checkout. The helper applies the platform overlay after the portable source series. It checks the companion against the distribution and applies a companion delta only when the manifest declares one.
 
-In the [current manifest](../runtime/releases/2026.12.10-public.1/manifest.json), the distribution and companion have the same normalized tree. Compare `git write-tree` to `nativeCompanion.normalizedTree` before committing. Build the app with the reconstructed checkout's macOS instructions and your signing identity.
+In the [current manifest](../runtime/releases/2026.12.11-public.1/manifest.json), the distribution and companion have the same normalized tree. Compare `git write-tree` to `nativeCompanion.normalizedTree` before committing. Build the app with the reconstructed checkout's macOS instructions and your signing identity.
 
 ## Verify the supplied archive
 
-The helper provisions the file in `native-package-artifacts/` inside the checkout. The result records its relative path, byte count, SHA-256, SHA-512 and origin under `nativeDistribution.artifact`. Compare them with the package manifest and [native provenance](../runtime/releases/2026.12.10-public.1/native177/native177-provenance.json).
+The helper provisions the file in `native-package-artifacts/` inside the checkout. The result records its relative path, byte count, SHA-256, SHA-512 and origin under `nativeDistribution.artifact`. Compare them with the package manifest and [native provenance](../runtime/releases/2026.12.11-public.1/native177/native177-provenance.json).
 
 A valid existing archive can be reused. If a file fails verification, inspect the mismatch and repeat in an empty destination. Keep the exact verified input with the release material. The archive lives outside the normalized source tree.
 
 ## Rebuild Codex from source
 
-The [native build recipe](../runtime/releases/2026.12.10-public.1/native177/REBUILD.md) pins the Codex base, Rust toolchain, dependency inputs and tests. In that recipe `PACKET` points to the **native177 subdirectory**. In the OpenClaw commands `packet` points to the release directory containing `manifest.json`.
+The [native build recipe](../runtime/releases/2026.12.11-public.1/native177/REBUILD.md) pins the Codex base, Rust toolchain, dependency inputs and tests. In that recipe `PACKET` points to the **native177 subdirectory**. In the OpenClaw commands `packet` points to the release directory containing `manifest.json`.
 
-1. Reconstruct the Codex tree and compare its identity with [source inputs](../runtime/releases/2026.12.10-public.1/native177/source-inputs.json).
+1. Reconstruct the Codex tree and compare its identity with [source inputs](../runtime/releases/2026.12.11-public.1/native177/source-inputs.json).
 2. Build and package on ARM64 macOS. Verify the executable signatures, resource digests and [third-party notices](../runtime/THIRD_PARTY_NOTICES.md).
 3. Test the final package with its own executable. Record the local digest. Toolchains and signing can affect binary bytes even when the source trees match.
 

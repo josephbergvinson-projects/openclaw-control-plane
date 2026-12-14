@@ -1,0 +1,2793 @@
+diff --git a/src/cron/delivery-attempt-fence.ts b/src/cron/delivery-attempt-fence.ts
+index d304ef50bd9e681c51181f92fd579c19615b5355..3d2557275e188e9450ef4e0ba4e8310e9dc645b5 100644
+--- a/src/cron/delivery-attempt-fence.ts
++++ b/src/cron/delivery-attempt-fence.ts
+@@ -7,6 +7,8 @@ export type CronCompletionDeliveryFence = {
+   standingGrantAuthority?: CronStandingGrantAuthority;
+   beforeAttempt: () => Promise<void>;
+   assertCurrent: () => void;
++  /** Requester tools additionally depend on the original active job definition. */
++  assertRequesterSourceCurrent?: () => void;
+   /** Diagnostics settle through the captured receipt owner, never delivery authority. */
+   recordWithheld?: (outcome: {
+     runId: string;
+diff --git a/src/cron/execution-context-admission.ts b/src/cron/execution-context-admission.ts
+index c7ed229e901b66ab4dbaa6b3ec20edf0a3e9f077..0caa0f36446b9550cc685fe03c5f1fd0b6c438a4 100644
+--- a/src/cron/execution-context-admission.ts
++++ b/src/cron/execution-context-admission.ts
+@@ -334,7 +334,7 @@ export async function admitScheduledOccurrence(
+       let unbind = () => {};
+       return {
+         result,
+-        bind(admittedRun, assertAdmitted) {
++        bind(admittedRun, assertAdmitted, mcpRequester) {
+           if (result.status !== "ready") {
+             return;
+           }
+@@ -353,6 +353,7 @@ export async function admitScheduledOccurrence(
+             ...(requesterCeiling ? { requesterCeiling } : {}),
+             assertCurrent,
+             ...(result.facts.authority.owner ? { assertOwnerCurrent: assertCurrent } : {}),
++            ...(mcpRequester ? { mcpRequester } : {}),
+           };
+           const unbindContext = bindScheduledExecutionContext(admittedRun, context);
+           unbind = () => {
+diff --git a/src/cron/execution-context-registry.ts b/src/cron/execution-context-registry.ts
+index 835582dbf3af21483262f3217d711a125bfc6a18..bc5541f61a0eb55750299655ca8abb674eba78e3 100644
+--- a/src/cron/execution-context-registry.ts
++++ b/src/cron/execution-context-registry.ts
+@@ -10,10 +10,31 @@ import type {
+   ScheduledExecutionContextResult,
+   ScheduledExecutionFacts,
+ } from "./execution-context.js";
+-import type { ScheduledExecutionContext } from "./scheduled-occurrence.js";
++import type {
++  ScheduledExecutionContext,
++  ScheduledMcpRequesterAuthority,
++} from "./scheduled-occurrence.js";
+ 
+ const contextsByRun = new WeakMap<OperationalRunInstanceRef, ScheduledExecutionContext>();
+ 
++/** The embedded runtime uses the creator's account, independently of delivery routing. */
++export function readScheduledMcpRequester(
++  run: OperationalRunInstanceRef,
++): ScheduledMcpRequesterAuthority | undefined {
++  const context = contextsByRun.get(run);
++  const requester = context?.mcpRequester;
++  if (context && requester && context.principal.kind !== "ingress") {
++    return {
++      ...requester,
++      assertSourceCurrent: () => {
++        context.assertCurrent();
++        requester.assertSourceCurrent();
++      },
++    };
++  }
++  return undefined;
++}
++
+ /** Admission-only: binds an occurrence's context to its admitted run. */
+ export function bindScheduledExecutionContext(
+   run: OperationalRunInstanceRef,
+diff --git a/src/cron/execution-context.test.ts b/src/cron/execution-context.test.ts
+index 2ca6ce2f4f4ddf191a0bc11f2b449382e739d0c1..c2af0ce8ea7479e72697190899668ecc9c6e0999 100644
+--- a/src/cron/execution-context.test.ts
++++ b/src/cron/execution-context.test.ts
+@@ -467,3 +467,20 @@ describe("buildScheduledExecutionContext scopes", () => {
+     expect(ready(parentLinked(), facts()).inference).toEqual({ kind: "none" });
+   });
+ });
++
++it("keeps the scheduled account and tool cap on the command's repair turn", () => {
++  const stored = parentLinked({
++    payload: {
++      kind: "command",
++      argv: ["initial"],
++      toolsAllow: ["read"],
++      repair: {
++        onExitCodes: [3],
++        agentTurn: { kind: "agentTurn", message: "Inspect" },
++        verify: { kind: "command", argv: ["verify"] },
++      },
++    },
++  });
++  const context = ready(stored, facts());
++  expect(context.toolPolicy).toMatchObject({ allow: ["read"], policy: ACCOUNT_POLICY });
++});
+diff --git a/src/cron/execution-context.ts b/src/cron/execution-context.ts
+index 823a7c4f1b4dfd55bc22abe6fc995dce5525fd9a..729d8f92b217b7079608d1690c85f967a06d4c79 100644
+--- a/src/cron/execution-context.ts
++++ b/src/cron/execution-context.ts
+@@ -435,11 +435,13 @@ export function buildScheduledExecutionContext(
+ 
+   const placement = resolvePlacement(job, principal);
+   const authority = resolveAuthority(job, principal, facts);
+-  const allow =
+-    facts.resolvedToolsAllow ??
+-    (job.payload.kind === "agentTurn" ? job.payload.toolsAllow : undefined);
++  const storedAllow =
++    job.payload.kind === "agentTurn" || (job.payload.kind === "command" && job.payload.repair)
++      ? job.payload.toolsAllow
++      : undefined;
++  const allow = facts.resolvedToolsAllow ?? storedAllow;
+   const policy = resolveCronScheduledToolPolicy({
+-    toolsAllow: job.payload.kind === "agentTurn" ? job.payload.toolsAllow : undefined,
++    toolsAllow: storedAllow,
+     scheduledToolPolicy: job.scheduledToolPolicy,
+     owner: job.owner,
+   });
+diff --git a/src/cron/isolated-agent/run-admission.ts b/src/cron/isolated-agent/run-admission.ts
+index 1ecf590407b58871f7244f4775eae2e26f632477..5d73e561dffafd480f65e2a1422c574eb767e816 100644
+--- a/src/cron/isolated-agent/run-admission.ts
++++ b/src/cron/isolated-agent/run-admission.ts
+@@ -1,8 +1,76 @@
+ import type { CyberAccessProgram } from "../../../packages/gateway-protocol/src/schema/sessions-row.js";
+ import { AgentHarnessPreflightError } from "../../agents/harness/errors.js";
+ import { resolveCyberAccessProgramForProvider } from "../../agents/model-catalog-access-programs.js";
++import { resolveOwnerPermissionMode } from "../../agents/owner-permission-default.js";
+ import { resolvePreparedSandboxRuntimeStatus } from "../../agents/sandbox/runtime-status.js";
++import { intersectSessionPermissionModes } from "../../agents/session-permission-mode.js";
++import { isConfiguredCommandOwner } from "../../auto-reply/command-owner-facts.js";
++import type { CronAuthenticatedChannelRequester } from "../../gateway/cron-creator-authority-grant.types.js";
++import type { ScheduledExecutionContextResult } from "../execution-context.js";
+ import type { CronRuntimeAuthority } from "../runtime-authority.js";
++import type { CronRunExecutionParams } from "./run-execution.types.js";
++
++/** A current-session child may use its authenticated owner's default for this run only. */
++export function resolveCurrentCronPermissionMode(
++  {
++    job,
++    agentId,
++    cfgWithAgentDefaults,
++    cronSession,
++  }: Pick<CronRunExecutionParams, "job" | "agentId" | "cfgWithAgentDefaults" | "cronSession">,
++  result: ScheduledExecutionContextResult,
++  requester: CronAuthenticatedChannelRequester | undefined,
++) {
++  if (
++    !requester ||
++    job.sessionTarget !== "current" ||
++    job.payload.kind !== "agentTurn" ||
++    job.payload.externalContentSource ||
++    result.status !== "ready"
++  ) {
++    return undefined;
++  }
++  const { authority, placement, principal, toolPolicy } = result.facts;
++  if (
++    placement !== "child" ||
++    authority.basis !== "channel-owner" ||
++    authority.admissionSource !== "requester-schedule" ||
++    principal.kind !== "parent" ||
++    principal.requester.kind !== "channel" ||
++    principal.requester.requester.channel !== requester.channel ||
++    principal.requester.requester.senderId !== requester.senderId ||
++    principal.requester.requester.accountId !== requester.accountId ||
++    toolPolicy.policy?.mode !== "account" ||
++    toolPolicy.policy.ownerAccountId !== requester.accountId ||
++    toolPolicy.policy.ownerSessionKey !== principal.parent.sessionKey ||
++    principal.parent.sessionKey !== job.sessionKey ||
++    principal.parent.agentId !== agentId ||
++    job.owner?.agentId !== agentId
++  ) {
++    return undefined;
++  }
++  const parent = cronSession.store[principal.parent.sessionKey];
++  if (
++    !parent ||
++    parent.sessionId !== principal.parent.sessionId ||
++    parent.lifecycleRevision !== principal.parent.lifecycleRevision
++  ) {
++    return undefined;
++  }
++  const mode = resolveOwnerPermissionMode({
++    cfg: cfgWithAgentDefaults,
++    senderIsOwner: authority.owner && isConfiguredCommandOwner(cfgWithAgentDefaults, requester),
++    spawnedBy: parent.spawnedBy || cronSession.sessionEntry.spawnedBy,
++  });
++  if (!mode) {
++    return undefined;
++  }
++  const bounded = intersectSessionPermissionModes(parent.permissionMode ?? mode, mode);
++  return intersectSessionPermissionModes(
++    cronSession.sessionEntry.permissionMode ?? bounded,
++    bounded,
++  );
++}
+ 
+ // A CLI child in its parent's workspace runs native tools no tool check sees, so
+ // its process also ends when the parent resets.
+diff --git a/src/cron/isolated-agent/run-prompt-executor.ts b/src/cron/isolated-agent/run-prompt-executor.ts
+index 43069604efc04e93e22ae5160247cb87bed05556..eea6ef3feb01c08d298efcc0c60fb55b01b73b2a 100644
+--- a/src/cron/isolated-agent/run-prompt-executor.ts
++++ b/src/cron/isolated-agent/run-prompt-executor.ts
+@@ -52,6 +52,7 @@ import {
+   assertCronRuntimeAuthorityCandidate,
+   resolveCliChildAbortSignal,
+   resolveCronSandboxPlacement,
++  resolveCurrentCronPermissionMode,
+   type CronSandboxPlacement,
+ } from "./run-admission.js";
+ import {
+@@ -192,6 +193,7 @@ export function createCronPromptExecutor(
+       toolsAllow: params.agentPayload?.toolsAllow,
+       operatorAuthority: params.operatorAuthority,
+     });
++    const channelRequester = resolveCronAuthenticatedChannelRequester(params.job);
+     const cronAdmission = prepareCronRunAdmission({
+       storeAdmission: params.preRunSessionPersisted ? params.cronSession : undefined,
+       scheduledExecution,
+@@ -208,7 +210,7 @@ export function createCronPromptExecutor(
+       sessionId: params.cronSession.sessionEntry.sessionId,
+       sessionKey: params.runSessionKey,
+       jobId: params.job.id,
+-      channelRequester: resolveCronAuthenticatedChannelRequester(params.job),
++      channelRequester,
+       toolsAllow: params.agentPayload?.toolsAllow,
+       scheduledToolPolicy,
+       executionIdentity: params.executionIdentity,
+@@ -413,6 +415,11 @@ export function createCronPromptExecutor(
+           agentId: params.agentId,
+           sessionEntry: params.cronSession.sessionEntry,
+         });
++        const permissionMode = resolveCurrentCronPermissionMode(
++          params,
++          scheduledExecution.result,
++          channelRequester,
++        );
+         // Snapshot mutable session and transcript facts only when the runtime is invoked.
+         const buildCommonRunParams = () =>
+           ({
+@@ -429,6 +436,7 @@ export function createCronPromptExecutor(
+             // Embedded, Codex and CLI candidates share this one sender bit for the run;
+             // the CLI loopback reads the same decision from the run's context.
+             ...cronAdmission.scheduledSender,
++            ...(permissionMode ? { permissionMode } : {}),
+             messageActionTurnCapability: cronAdmission.messageActionTurnCapability,
+             config: params.cfgWithAgentDefaults,
+             prompt: promptText,
+@@ -543,7 +551,9 @@ export function createCronPromptExecutor(
+                 const candidateResult = await runCliAgent({
+                   ...buildCommonRunParams(),
+                   diagnosticOwner,
+-                  sessionEntry: params.cronSession.sessionEntry,
++                  sessionEntry: permissionMode
++                    ? { ...params.cronSession.sessionEntry, permissionMode }
++                    : params.cronSession.sessionEntry,
+                   contextWindow: params.cronSession.sessionEntry.contextWindow,
+                   cleanupCliLiveSessionOnRunEnd: params.usesDetachedRunSession,
+                   sessionFile: params.runSessionKey,
+diff --git a/src/cron/isolated-agent/run.account-policy.test.ts b/src/cron/isolated-agent/run.account-policy.test.ts
+index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..731b3ed3171f5668bb90d58035c9424c937ed70f 100644
+--- a/src/cron/isolated-agent/run.account-policy.test.ts
++++ b/src/cron/isolated-agent/run.account-policy.test.ts
+@@ -7,13 +7,17 @@ import {
+   setupCronRegressionFixtures,
+ } from "../../../test/helpers/cron/service-regression-fixtures.js";
+ import "../../agents/test-helpers/fast-coding-tools.js";
++import type { RunEmbeddedAgentParams } from "../../agents/embedded-agent-runner/run/params.js";
+ import { setRuntimeConfigSnapshot } from "../../config/config.js";
++import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
+ import { createScheduledGatewayRunner } from "../../gateway/scheduled-run-gateway-context.js";
++import { createDirectChatContext } from "../../gateway/server-chat.agent-events.test-helpers.js";
+ import { withOperatorToolGatewayAuthority } from "../../gateway/server-plugin-in-process-dispatch.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
+ import { closeOpenClawAgentDatabasesAsync } from "../../state/openclaw-agent-db-lifecycle.js";
+ import { admitScheduledOccurrence } from "../execution-context-admission.js";
++import { readScheduledMcpRequester } from "../execution-context-registry.js";
+ import {
+   readCronRunHistoryPageForTests,
+   readCronRunRecordsForTests,
+@@ -28,11 +32,13 @@ import { cronJobNeedsCreatorReauthorization } from "../tools-allow.js";
+ import type { CronEvent, CronStoredJob } from "../types.js";
+ import {
+   getChannelPluginMock,
++  isCliProviderMock,
+   loadRunCronIsolatedAgentTurn,
+   makeCronSession,
+   mockRunCronFallbackPassthrough,
+   resetRunCronIsolatedAgentTurnHarness,
+   resolveCronSessionMock,
++  runCliAgentMock,
+   runEmbeddedAgentMock,
+ } from "./run.test-harness.js";
+ 
+@@ -55,6 +61,222 @@ beforeEach(() => {
+ 
+ afterEach(() => vi.unstubAllEnvs());
+ 
++function makeCurrentJob(sessionKey: string): CronStoredJob {
++  return {
++    ...createDueIsolatedJob({
++      id: "scheduled-mcp-requester",
++      nowMs: Date.now(),
++      nextRunAtMs: Date.now(),
++    }),
++    agentId: "main",
++    owner: { agentId: "main", sessionKey, accountId: "work" },
++    sessionTarget: "current",
++    sessionKey,
++    payload: { kind: "agentTurn", message: "Read the status", toolsAllow: ["*"] },
++    delivery: { mode: "announce", channel: "whatsapp", to: "recipient", accountId: "delivery" },
++    scheduledToolPolicy: {
++      version: 1,
++      mode: "account",
++      ownerSessionKey: sessionKey,
++      ownerAccountId: "work",
++    },
++    toolsAllowProvenance: {
++      version: 1,
++      source: "authenticated-requester",
++      channelRequester: {
++        version: 1,
++        channel: "whatsapp",
++        accountId: "work",
++        senderId: "fixture-creator",
++      },
++    },
++  };
++}
++
++it("binds the stored requester to a detached current-session occurrence until settlement", async () => {
++  const sessionKey = "agent:main:whatsapp:group:team";
++  const { storePath } = fixtures.makeStorePath();
++  const sessionStorePath = join(dirname(storePath), "scheduled-mcp-sessions.json");
++  const sourceEntry = { sessionId: "fixture-source-session", updatedAt: Date.now() };
++  const cfg: OpenClawConfig = {
++    session: { store: sessionStorePath },
++    channels: { whatsapp: { accounts: { work: {}, delivery: {} } } },
++  };
++  setRuntimeConfigSnapshot(cfg);
++  await replaceSessionEntry(
++    { agentId: "main", sessionKey, storePath: sessionStorePath },
++    sourceEntry,
++  );
++  resolveCronSessionMock.mockReturnValue(
++    makeCronSession({
++      storePath: sessionStorePath,
++      store: { [sessionKey]: sourceEntry },
++    }),
++  );
++  const job = makeCurrentJob(sessionKey);
++  await saveCronStore(storePath, { version: 1, jobs: [job] });
++  const gateway = createDirectChatContext({ getRuntimeConfig: () => cfg });
++  let retained: ReturnType<typeof readScheduledMcpRequester>;
++  let verifiedWhileRunning = false;
++  runEmbeddedAgentMock.mockImplementationOnce(async (params: RunEmbeddedAgentParams) => {
++    const admitted = await expectDefined(params.preparedRunAdmission, "cron run admission").admit(
++      "embedded",
++    );
++    expect(params.sessionKey).toMatch(/:cron:scheduled-mcp-requester:run:/u);
++    retained = expectDefined(
++      readScheduledMcpRequester(admitted.operationalRunInstance),
++      "MCP requester",
++    );
++    expect(retained).toMatchObject({
++      ownerSessionKey: sessionKey,
++      requester: { channel: "whatsapp", accountId: "work", senderId: "fixture-creator" },
++      tools: new Set(["*"]),
++    });
++    expect(retained.resolveGatewayContext()).toBe(gateway);
++    retained.assertSourceCurrent();
++    verifiedWhileRunning = true;
++    return { payloads: [{ text: "Status read" }], meta: { agentMeta: {} } };
++  });
++  const state = createCronRegressionState({
++    storePath,
++    defaultAgentId: "main",
++    runSchedulerOwned: createScheduledGatewayRunner(() => gateway),
++    admitScheduledOccurrence: ({ job: stored }) =>
++      admitScheduledOccurrence({ cfg, job: stored, agentId: "main", trigger: "cron" }),
++    runIsolatedAgentJob: (params) =>
++      runCronIsolatedAgentTurn({ ...params, cfg, deps: {}, sessionKey: `cron:${params.job.id}` }),
++  });
++  try {
++    await list(state);
++    await onTimer(state);
++    expect(runEmbeddedAgentMock).toHaveBeenCalledOnce();
++    expect(verifiedWhileRunning).toBe(true);
++    expect(() => expectDefined(retained, "retained authority").assertSourceCurrent()).toThrow(
++      /settled/u,
++    );
++  } finally {
++    stop(state);
++  }
++});
++
++it.each([
++  ["embedded", "full"],
++  ["cli", "full"],
++  ["guarded parent", "guarded"],
++  ["configured workspace", "workspace"],
++  ["no default", undefined],
++  ["rolled parent", undefined],
++  ["narrowed run", "workspace"],
++  ["revoked", undefined],
++  ["external", undefined],
++  ["read-only parent", "read-only"],
++  ["unbound", undefined],
++  ["other account", undefined],
++  ["other parent", undefined],
++  ["isolated", undefined],
++  ["spawned", undefined],
++] as const)(
++  "uses only the admitted current owner's transient mode (%s)",
++  async (scenario, expected) => {
++    const sessionKey = "agent:main:whatsapp:group:team";
++    const storePath = join(
++      dirname(fixtures.makeStorePath().storePath),
++      `current-owner-${scenario}.json`,
++    );
++    const cfg: OpenClawConfig = {
++      session: { store: storePath },
++      channels: { whatsapp: { accounts: { work: {}, delivery: {} } } },
++      agents: {
++        defaults: {
++          ownerPermissionMode:
++            scenario === "configured workspace"
++              ? "workspace"
++              : scenario === "no default"
++                ? undefined
++                : "full",
++        },
++      },
++      commands: { ownerAllowFrom: [scenario === "revoked" ? "someone-else" : "fixture-creator"] },
++    };
++    setRuntimeConfigSnapshot(cfg);
++    const parent = {
++      sessionId: "current-owner-session",
++      lifecycleRevision: "initial",
++      updatedAt: Date.now(),
++      permissionMode:
++        scenario === "guarded parent"
++          ? ("guarded" as const)
++          : scenario === "read-only parent"
++            ? ("read-only" as const)
++            : undefined,
++      spawnedBy: scenario === "spawned" ? "agent:main:other" : undefined,
++    };
++    await replaceSessionEntry({ agentId: "main", sessionKey, storePath }, parent);
++    const session = makeCronSession({
++      storePath,
++      store: {
++        [sessionKey]:
++          scenario === "rolled parent" ? { ...parent, lifecycleRevision: "previous" } : parent,
++      },
++    });
++    if (scenario === "narrowed run") {
++      session.sessionEntry.permissionMode = "workspace";
++    }
++    resolveCronSessionMock.mockReturnValue(session);
++    const job = makeCurrentJob(sessionKey);
++    job.id = `current-${scenario.replaceAll(" ", "-")}`;
++    if (scenario !== "unbound") {
++      job.sourceConversation = { sessionKey, sessionId: parent.sessionId };
++    }
++    if (scenario === "external" && job.payload.kind === "agentTurn") {
++      job.payload.externalContentSource = "webhook";
++    }
++    if (scenario === "other account") {
++      expectDefined(job.toolsAllowProvenance?.channelRequester, "fixture requester").accountId =
++        "delivery";
++    }
++    if (scenario === "other parent") {
++      job.sessionKey = "agent:main:whatsapp:group:elsewhere";
++    }
++    if (scenario === "isolated") {
++      job.sessionTarget = "isolated";
++    }
++    if (scenario === "cli") {
++      isCliProviderMock.mockReturnValue(true);
++      runCliAgentMock.mockResolvedValue({ payloads: [{ text: "ok" }], meta: { agentMeta: {} } });
++    }
++    const occurrence = await admitScheduledOccurrence({
++      cfg,
++      job,
++      agentId: "main",
++      trigger: "cron",
++    });
++    try {
++      const result = await runCronIsolatedAgentTurn({
++        cfg,
++        job,
++        occurrence,
++        deps: {},
++        deliveryAttemptFence: null,
++        message: "Read the status",
++        sessionKey: `cron:${job.id}`,
++      });
++      expect(result.status, result.error).toBe("ok");
++      const runtime = scenario === "cli" ? runCliAgentMock : runEmbeddedAgentMock;
++      expect(runtime).toHaveBeenCalledOnce();
++      const invocation = runtime.mock.calls[0]?.[0];
++      const mode =
++        scenario === "cli" ? invocation.sessionEntry.permissionMode : invocation.permissionMode;
++      expect(mode).toBe(expected);
++      expect(session.sessionEntry.permissionMode).toBe(
++        scenario === "narrowed run" ? "workspace" : undefined,
++      );
++    } finally {
++      occurrence.release();
++    }
++  },
++);
++
+ type AccountCase = [
+   name: string,
+   accountId: string | undefined,
+diff --git a/src/cron/isolated-agent/session.test.ts b/src/cron/isolated-agent/session.test.ts
+index d43f62d80895c767d96a62948fa1e195f95fb463..94086dba82f185336e90ca1747b214f658c4b09a 100644
+--- a/src/cron/isolated-agent/session.test.ts
++++ b/src/cron/isolated-agent/session.test.ts
+@@ -304,3 +304,68 @@ it.each([true, false])(
+     expect(result.sessionEntry).toMatchObject(selection);
+   },
+ );
++
++const currentDiscordJob = {
++  sessionKey: "agent:main:cron:job-1",
++  sourceSessionKey: "agent:main:discord:channel:123",
++  forceNew: true,
++  exactRunSession: true,
++};
++const temporaryPersistent = {
++  thinkingLevel: "persistent",
++  agentRuntimeOverride: "codex",
++  agentRuntimeOverrideSource: "thinking",
++} as const;
++
++it.each([
++  {},
++  { modelOverrideSource: "default" as const },
++  { modelOverrideSource: "user" as const, modelOverride: "selected" },
++])("pairs a current job's Persistent preference with its runner (%j)", (pin) => {
++  const { sessionEntry } = resolveWithStoredEntry({
++    ...currentDiscordJob,
++    entry: { ...pin, ...temporaryPersistent },
++  });
++  expect(sessionEntry).toMatchObject({ ...pin, ...temporaryPersistent });
++});
++
++it.each([undefined, "max", "high"])("follows the current parent after a reset to %s", (level) => {
++  const { sessionEntry } = resolveWithStoredEntry({
++    ...currentDiscordJob,
++    entry: { thinkingLevel: level },
++    targetEntry: { sessionId: "prior", updatedAt: NOW_MS - 1_000, ...temporaryPersistent },
++  });
++  expect(sessionEntry.thinkingLevel).toBe(level);
++  expect(sessionEntry.agentRuntimeOverride).toBeUndefined();
++  expect(sessionEntry.agentRuntimeOverrideSource).toBeUndefined();
++});
++
++it("does not revive a temporary runtime from an isolated job's previous run", () => {
++  const { sessionEntry } = resolveWithStoredEntry({
++    sessionKey: currentDiscordJob.sessionKey,
++    forceNew: true,
++    entry: { ...temporaryPersistent, modelOverride: "selected", modelOverrideSource: "user" },
++  });
++  expect(sessionEntry.modelOverride).toBe("selected");
++  expect(sessionEntry.thinkingLevel).toBeUndefined();
++  expect(sessionEntry.agentRuntimeOverride).toBeUndefined();
++  expect(sessionEntry.agentRuntimeOverrideSource).toBeUndefined();
++});
++
++it("keeps a user-selected runtime and account independent of the thinking command", () => {
++  const { sessionEntry } = resolveWithStoredEntry({
++    ...currentDiscordJob,
++    entry: {
++      thinkingLevel: "max",
++      modelOverride: "selected",
++      modelOverrideSource: "user",
++      agentRuntimeOverride: "codex",
++      agentRuntimeOverrideSource: "user",
++      authProfileOverride: "existing",
++      authProfileOverrideSource: "user",
++    },
++  });
++  expect(sessionEntry.agentRuntimeOverride).toBe("codex");
++  expect(sessionEntry.agentRuntimeOverrideSource).not.toBe("thinking");
++  expect(sessionEntry.authProfileOverride).toBe("existing");
++});
+diff --git a/src/cron/isolated-agent/session.ts b/src/cron/isolated-agent/session.ts
+index 88000e006afcbe98480c19b768969f086eed0792..3e5b27555a8713d3745166e1a6cf7610cea2d475 100644
+--- a/src/cron/isolated-agent/session.ts
++++ b/src/cron/isolated-agent/session.ts
+@@ -275,6 +275,24 @@ export function resolveCronSession(
+       : entry
+     : undefined;
+ 
++  // A current job reads its parent's temporary thinking choice each time.
++  // An isolated job must not revive that choice from a previous run.
++  if (isNewSession && baseEntry && entry?.agentRuntimeOverrideSource === "thinking") {
++    if (
++      entry.thinkingLevel === "persistent" &&
++      entry.agentRuntimeOverride === "codex" &&
++      (sourceSessionDiffers || !params.forceNew)
++    ) {
++      baseEntry.agentRuntimeOverride = entry.agentRuntimeOverride;
++      baseEntry.agentRuntimeOverrideSource = entry.agentRuntimeOverrideSource;
++    } else {
++      delete baseEntry.agentRuntimeOverride;
++      if (baseEntry.thinkingLevel === "persistent") {
++        delete baseEntry.thinkingLevel;
++      }
++    }
++  }
++
+   // Reusing an incarnation in place keeps its revision: spawned children and
+   // memory-audience leases bind to it and treat any change as a new incarnation.
+   const reusedLifecycleRevision =
+diff --git a/src/cron/normalize.test.ts b/src/cron/normalize.test.ts
+index bb4e9d313cb9c149801cd56a9ffbfc0f83828a0e..9ae6fa020dd6f0dec3323e24ca462dde3b2a03df 100644
+--- a/src/cron/normalize.test.ts
++++ b/src/cron/normalize.test.ts
+@@ -233,6 +233,28 @@ it("normalizes trigger scripts and preserves patch clears", () => {
+   expect(normalizeCronJobPatch({ trigger: null })).toEqual({ trigger: null });
+ });
+ 
++it.each([
++  [1, true],
++  [120, true],
++  [300, true],
++  [0, false],
++  [301, false],
++  [1.5, false],
++  ["120", false],
++  [null, false],
++] as const)(
++  "retains an authored condition deadline for validation (%j)",
++  (timeoutSeconds, valid) => {
++    const trigger = { script: "return { fire: false }", timeoutSeconds };
++    const create = createAgent({ trigger });
++    const patch = normalizePatch({ trigger });
++    expect(create.trigger).toEqual(trigger);
++    expect(patch.trigger).toEqual(trigger);
++    expect(validateCronAddParams(create)).toBe(valid);
++    expect(validateCronUpdateParams({ id: "job", patch })).toBe(valid);
++  },
++);
++
+ it.each<[UnknownRecord, UnknownRecord]>([
+   [{ agentId: " Ops " }, { agentId: "ops" }],
+   [{ sessionKey: ` ${GROUP_SESSION} ` }, { sessionKey: GROUP_SESSION }],
+diff --git a/src/cron/normalize.ts b/src/cron/normalize.ts
+index f8deaa9e106d14e5acac6178bb957304b9a5cb8c..68db26d78299d5f42a6a8ba195db8275b51189b7 100644
+--- a/src/cron/normalize.ts
++++ b/src/cron/normalize.ts
+@@ -169,6 +169,7 @@ function coerceTrigger(trigger: UnknownRecord): UnknownRecord {
+   return {
+     script,
+     ...(once !== undefined ? { once } : {}),
++    ...(input.timeoutSeconds !== undefined ? { timeoutSeconds: input.timeoutSeconds } : {}),
+   };
+ }
+ 
+diff --git a/src/cron/persisted-shape.ts b/src/cron/persisted-shape.ts
+index bf64a3832437519edddea570087c95496f0f321d..744dfb8b4c37cb2f831174ff8bb96a76d714a399 100644
+--- a/src/cron/persisted-shape.ts
++++ b/src/cron/persisted-shape.ts
+@@ -4,6 +4,8 @@ import {
+   MAX_DATE_TIMESTAMP_MS,
+ } from "@openclaw/normalization-core/number-coercion";
+ import { asRecord } from "@openclaw/normalization-core/record-coerce";
++import { Value } from "typebox/value";
++import { CronTriggerTimeoutSecondsSchema } from "../../packages/gateway-protocol/src/schema/cron-shared.js";
+ import { compileSafeRegex } from "../security/safe-regex.js";
+ import { assertCronActiveHours } from "./active-hours.js";
+ import { parseAbsoluteTimeMs } from "./parse.js";
+@@ -245,8 +247,10 @@ export function getInvalidPersistedCronJobReason(
+     if (!trigger || typeof trigger !== "object" || Array.isArray(trigger)) {
+       return "invalid-trigger";
+     }
+-    const script = (trigger as Record<string, unknown>).script;
++    const { script, timeoutSeconds } = trigger as Record<string, unknown>;
+     if (
++      (timeoutSeconds !== undefined &&
++        !Value.Check(CronTriggerTimeoutSecondsSchema, timeoutSeconds)) ||
+       typeof script !== "string" ||
+       script.trim().length === 0 ||
+       scheduleKind === "at" ||
+diff --git a/src/cron/run-admission.ts b/src/cron/run-admission.ts
+index 698d150e6a5c51eb0451061937a4c7a8398fdcda..9db0fbb2aa00ce39acfef7fec2d1d83d2fdf8705 100644
+--- a/src/cron/run-admission.ts
++++ b/src/cron/run-admission.ts
+@@ -72,6 +72,26 @@ export function prepareCronRunAdmission(params: {
+   const operationalRunInstance = createOperationalRunInstanceRef(runId);
+   const resolveGatewayContext =
+     params.resolveGatewayContext ?? getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext;
++  const requester = params.channelRequester;
++  const assertRequesterSourceCurrent = params.deliveryAttemptFence?.assertRequesterSourceCurrent;
++  const mcpSelectors = new Set(
++    params.toolsAllow?.filter((name) => name === "*" || name.includes("__")),
++  );
++  const mcpRequester =
++    params.ingressBoundary !== "cron.script" &&
++    scheduledToolPolicy?.mode === "account" &&
++    requester?.accountId === scheduledToolPolicy.ownerAccountId &&
++    resolveGatewayContext &&
++    assertRequesterSourceCurrent &&
++    mcpSelectors.size > 0
++      ? {
++          requester,
++          ownerSessionKey: scheduledToolPolicy.ownerSessionKey,
++          tools: mcpSelectors,
++          resolveGatewayContext,
++          assertSourceCurrent: assertRequesterSourceCurrent,
++        }
++      : undefined;
+   let assertAdmitted: SessionSourceAssertion | undefined;
+   const readAdmittedSource = () => {
+     if (!assertAdmitted) {
+@@ -99,7 +119,11 @@ export function prepareCronRunAdmission(params: {
+       bindGatewayContextResolver(admitted, resolveGatewayContext);
+       assertAdmitted = resolveAdmittedRunActiveAssertion(admitted);
+       params.onAdmitted?.(admitted);
+-      params.scheduledExecution.bind(admitted.operationalRunInstance, () => readAdmittedSource()());
++      params.scheduledExecution.bind(
++        admitted.operationalRunInstance,
++        () => readAdmittedSource()(),
++        mcpRequester,
++      );
+     },
+   });
+   const preparedRunAdmission = params.executionIdentity?.onPostAdmission
+diff --git a/src/cron/scheduled-occurrence.ts b/src/cron/scheduled-occurrence.ts
+index a7c4137e182e89d84844c38519551980f4a6f303..4ace97d449da8b294580a49c5635b34b4adeb34e 100644
+--- a/src/cron/scheduled-occurrence.ts
++++ b/src/cron/scheduled-occurrence.ts
+@@ -10,7 +10,9 @@ import type { OperationalRunInstanceRef } from "../agents/operational-run-instan
+ import type { TelegramPostingRestriction } from "../channels/telegram-posting-restrictions.types.js";
+ import type { SessionEntry } from "../config/sessions/types.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
++import type { CronAuthenticatedChannelRequester } from "../gateway/cron-creator-authority-grant.types.js";
+ import type { ScheduledRequesterCeiling } from "../gateway/scheduled-requester-ceiling.types.js";
++import type { GatewayContextResolver } from "../gateway/server-methods/types.js";
+ import type { DeliveryContext } from "../utils/delivery-context.types.js";
+ import type {
+   ScheduledExecutionContextResult,
+@@ -18,6 +20,14 @@ import type {
+ } from "./execution-context.js";
+ import type { CronParentUnavailable } from "./types.js";
+ 
++export type ScheduledMcpRequesterAuthority = Readonly<{
++  requester: CronAuthenticatedChannelRequester;
++  ownerSessionKey: string;
++  tools: ReadonlySet<string>;
++  resolveGatewayContext: GatewayContextResolver;
++  assertSourceCurrent: () => void;
++}>;
++
+ export type ScheduledExecutionContext = ScheduledExecutionFacts &
+   Readonly<{
+     telegramPostingRestrictions?: readonly TelegramPostingRestriction[];
+@@ -27,6 +37,7 @@ export type ScheduledExecutionContext = ScheduledExecutionFacts &
+     assertCurrent: () => void;
+     /** Owner-only effects retain the same occurrence and run lifetime fence. */
+     assertOwnerCurrent?: () => void;
++    mcpRequester?: ScheduledMcpRequesterAuthority;
+   }>;
+ 
+ /** Run-specific facts an executor supplies when its run is admitted. */
+@@ -44,7 +55,11 @@ type ScheduledOccurrenceRun = {
+ export type MintedScheduledExecution = Readonly<{
+   result: ScheduledExecutionContextResult;
+   /** Binds the context to the admitted run; the admission owner reads it through `current`. */
+-  bind: (run: OperationalRunInstanceRef, assertAdmitted: () => void) => void;
++  bind: (
++    run: OperationalRunInstanceRef,
++    assertAdmitted: () => void,
++    mcpRequester?: ScheduledMcpRequesterAuthority,
++  ) => void;
+   current: () => ScheduledExecutionContext | undefined;
+   release: () => void;
+ }>;
+diff --git a/src/cron/service/agent-watchdog.ts b/src/cron/service/agent-watchdog.ts
+index fa0ba3fecc3f8d04243f3b32235384615cb77dbb..7eba176b76b5e43407a6f6a25d8fa11adf0dfe8a 100644
+--- a/src/cron/service/agent-watchdog.ts
++++ b/src/cron/service/agent-watchdog.ts
+@@ -149,6 +149,14 @@ export function createCronAgentWatchdog(params: {
+         startSetupTimeout();
+       }
+     },
++    noteConditionEvaluation: (evaluating: boolean) => {
++      // The condition has its own deadline. Its wall time still consumes the job budget.
++      if (evaluating) {
++        clearSetupTimeout();
++      } else {
++        startSetupTimeout();
++      }
++    },
+     noteLaneWait: () => {
+       waitingForLane = true;
+       if (timeoutId) {
+diff --git a/src/cron/service/command-repair.authority.test.ts b/src/cron/service/command-repair.authority.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a5b7d1a3204da8807ee25cd67245a112dc516d1
+--- /dev/null
++++ b/src/cron/service/command-repair.authority.test.ts
+@@ -0,0 +1,315 @@
++import { describe, expect, it, vi } from "vitest";
++import { createDeferred } from "../../../test/helpers/promise.js";
++import { useCommandRepairFixture } from "./command-repair.test-helpers.js";
++import { assertExecutionPolicy } from "./jobs-validation.js";
++import type { CronServiceDeps } from "./state.js";
++import { executeJobCore } from "./timer-execution.js";
++import { executeJobCoreWithTimeout } from "./timer-job-runner.js";
++
++const fixture = useCommandRepairFixture();
++
++describe("command repair owner and execution deadline", () => {
++  it("uses the same admitted occurrence for the first command, repair and independent verification", async () => {
++    const agent = vi.fn<CronServiceDeps["runIsolatedAgentJob"]>(async () => ({ status: "ok" }));
++    const { job, state, occurrence } = fixture(agent);
++    const commands = vi
++      .fn<NonNullable<CronServiceDeps["runCommandJob"]>>()
++      .mockResolvedValueOnce({
++        status: "error",
++        failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++      })
++      .mockResolvedValueOnce({ status: "ok" });
++    state.deps.runCommandJob = commands;
++    const providerRunSlot = { tryStart: () => true, wait: async () => {} };
++    expect(await executeJobCore(state, job, undefined, { providerRunSlot })).toMatchObject({
++      status: "ok",
++    });
++    expect(agent.mock.calls[0]?.[0].providerRunSlot).toBe(providerRunSlot);
++    expect(state.deps.admitScheduledOccurrence).toHaveBeenCalledOnce();
++    expect(commands.mock.calls[0]?.[0].occurrence).toBe(occurrence);
++    expect(agent.mock.calls[0]?.[0].occurrence).toBe(occurrence);
++    expect(commands.mock.calls[1]?.[0].occurrence).toBe(occurrence);
++    expect(occurrence.release).toHaveBeenCalledOnce();
++  });
++
++  it("retains a paused parent's original identity and starts no repair-capable work", async () => {
++    const agent = vi.fn<CronServiceDeps["runIsolatedAgentJob"]>();
++    const { job, state, occurrence, runCommandJob } = fixture(agent);
++    const pause = { reason: "removed", parentSessionKey: "agent:main:dashboard:original" } as const;
++    state.deps.admitScheduledOccurrence = async () => ({ ...occurrence, pause });
++    expect(await executeJobCore(state, job)).toMatchObject({
++      status: "skipped",
++      parentUnavailable: pause,
++    });
++    expect(runCommandJob).not.toHaveBeenCalled();
++    expect(agent).not.toHaveBeenCalled();
++    expect(occurrence.release).toHaveBeenCalledOnce();
++  });
++
++  it("charges repair lane waits against the already-running command's deadline", async () => {
++    vi.useFakeTimers();
++    const queued = createDeferred();
++    const release = createDeferred();
++    let signal: AbortSignal | undefined;
++    const { job, state } = fixture(async (params) => {
++      signal = params.abortSignal;
++      params.onLaneWait?.({ waiting: true });
++      queued.resolve();
++      await release.promise;
++      return { status: "error", error: "repair settled" };
++    });
++    state.deps.runCommandJob = vi.fn<NonNullable<CronServiceDeps["runCommandJob"]>>(async () => ({
++      status: "error",
++      failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++    }));
++    const running = executeJobCoreWithTimeout(state, job, { migrationPending: false });
++    try {
++      await Promise.race([
++        queued.promise,
++        running.then(() => {
++          throw new Error("repair never queued");
++        }),
++      ]);
++      await vi.advanceTimersByTimeAsync(30_001);
++      expect(signal?.aborted).toBe(true);
++    } finally {
++      release.resolve();
++      try {
++        await running;
++      } finally {
++        vi.useRealTimers();
++      }
++    }
++    expect(state.deps.runCommandJob).toHaveBeenCalledOnce();
++  });
++
++  it("preserves a restricted historical command cap when projecting a repair turn", async () => {
++    const agent = vi.fn<CronServiceDeps["runIsolatedAgentJob"]>(async ({ job: repairing }) => {
++      expect(repairing.payload.toolsAllow).toEqual(["read"]);
++      expect(repairing.payload.toolsAllowIsDefault).not.toBe(true);
++      return { status: "error" };
++    });
++    const { job, state } = fixture(agent);
++    job.payload.toolsAllow = ["read"];
++    job.payload.toolsAllowIsDefault = true;
++    state.deps.runCommandJob = vi.fn<NonNullable<CronServiceDeps["runCommandJob"]>>(async () => ({
++      status: "error",
++      failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++    }));
++    await executeJobCore(state, job);
++    expect(agent).toHaveBeenCalledOnce();
++  });
++
++  it("spends the original command deadline instead of restarting it for repair or verification", async () => {
++    let now = 0;
++    const runAgent = vi.fn<CronServiceDeps["runIsolatedAgentJob"]>(async (params) => {
++      expect(params.job.payload).toMatchObject({ timeoutSeconds: 18 });
++      now = 20_000;
++      return { status: "ok" };
++    });
++    const { job, state } = fixture(runAgent);
++    using clock = vi.spyOn(performance, "now");
++    clock.mockImplementation(() => now);
++    state.deps.nowMs = () => Date.now() - now; // wall-clock correction while the repair is running
++    const commands = vi.fn<NonNullable<CronServiceDeps["runCommandJob"]>>(
++      async ({ job: executing }) => {
++        if (commands.mock.calls.length === 1) {
++          now = 12_000;
++          return {
++            status: "error",
++            failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++          };
++        }
++        expect(executing.payload).toMatchObject({ timeoutSeconds: 10 });
++        return { status: "ok" };
++      },
++    );
++    state.deps.runCommandJob = commands;
++    const finalizeCommandJob = vi.fn<NonNullable<CronServiceDeps["finalizeCommandJob"]>>(
++      async ({ job: original, result }) => {
++        expect(original).toBe(job);
++        expect(original.payload).toMatchObject({ timeoutSeconds: 30 });
++        expect(now).toBe(20_000);
++        expect(commands).toHaveBeenCalledTimes(2);
++        return result;
++      },
++    );
++    state.deps.finalizeCommandJob = finalizeCommandJob;
++    expect(await executeJobCore(state, job)).toMatchObject({ status: "ok" });
++    expect(finalizeCommandJob).toHaveBeenCalledOnce();
++    expect(commands).toHaveBeenCalledTimes(2);
++    now = 0;
++    state.deps.runCommandJob = vi.fn<NonNullable<CronServiceDeps["runCommandJob"]>>(async () => {
++      now = 30_000;
++      return { status: "error", failureNotificationDetail: { kind: "command-exit", exitCode: 1 } };
++    });
++    await expect(executeJobCore(state, job)).rejects.toThrow("original job deadline");
++    expect(runAgent).toHaveBeenCalledOnce();
++    if (job.payload.kind !== "command") {
++      throw new Error("expected command fixture");
++    }
++    job.payload.timeoutSeconds = 0;
++    expect(() => assertExecutionPolicy(job)).toThrow("bounded original job timeout");
++  });
++
++  it.each(["failed", "cancelled"] as const)(
++    "joins the %s repair before returning and never starts verification",
++    async (mode) => {
++      const entered = createDeferred();
++      const release = createDeferred();
++      let settled = false;
++      const runAgent = vi.fn<CronServiceDeps["runIsolatedAgentJob"]>(async (params) => {
++        entered.resolve();
++        await release.promise;
++        settled = true;
++        return {
++          status: "error",
++          error: params.abortSignal?.aborted ? "cancelled" : "provider failed",
++        };
++      });
++      const { job, state, runCommandJob } = fixture(runAgent);
++      const controller = new AbortController();
++      let returned = false;
++      const executing = executeJobCore(state, job, controller.signal).then((result) => {
++        returned = true;
++        return result;
++      });
++      try {
++        await Promise.race([
++          entered.promise,
++          executing.then(() => {
++            throw new Error("repair never entered");
++          }),
++        ]);
++        if (mode === "cancelled") {
++          controller.abort(new Error("cancelled"));
++        }
++        expect(returned).toBe(false);
++      } finally {
++        release.resolve();
++      }
++      expect(await executing).toMatchObject({ status: "error" });
++      expect(settled).toBe(true);
++      expect(runCommandJob).toHaveBeenCalledOnce();
++    },
++  );
++
++  it("refuses verification after the original source authority changes", async () => {
++    let current = true;
++    const runAgent = vi.fn(async () => {
++      current = false;
++      return { status: "ok" as const };
++    });
++    const { job, state, runCommandJob } = fixture(runAgent);
++    state.deps.finalizeCommandJob = vi.fn<NonNullable<CronServiceDeps["finalizeCommandJob"]>>(
++      async ({ result }) => result,
++    );
++    await expect(
++      executeJobCore(state, job, undefined, {
++        assertRunCurrent: async () => {
++          if (!current) {
++            throw new Error("original job replaced");
++          }
++        },
++      }),
++    ).rejects.toThrow("original job replaced");
++    expect(state.deps.finalizeCommandJob).not.toHaveBeenCalled();
++    expect(runAgent).toHaveBeenCalledOnce();
++    expect(runCommandJob).toHaveBeenCalledOnce();
++  });
++
++  it("rechecks the original ordinary-command owner before final delivery", async () => {
++    const { job, state } = fixture(vi.fn(async () => ({ status: "ok" as const })));
++    let current = true;
++    state.deps.runCommandJob = vi.fn(async () => {
++      current = false;
++      return { status: "ok" as const, summary: "command complete" };
++    });
++    const finalizeCommandJob = vi.fn<NonNullable<CronServiceDeps["finalizeCommandJob"]>>(
++      async ({ result }) => result,
++    );
++    state.deps.finalizeCommandJob = finalizeCommandJob;
++    await expect(
++      executeJobCore(state, job, undefined, {
++        assertRunCurrent: async () => {
++          if (!current) {
++            throw new Error("original command owner replaced");
++          }
++        },
++      }),
++    ).rejects.toThrow("original command owner replaced");
++    expect(finalizeCommandJob).not.toHaveBeenCalled();
++  });
++
++  it("rechecks cancellation after awaited authority before dispatching a repair", async () => {
++    const held = createDeferred();
++    const entered = createDeferred();
++    const controller = new AbortController();
++    const runAgent = vi.fn(async () => ({ status: "ok" as const }));
++    const { job, state } = fixture(runAgent);
++    state.deps.runCommandJob = vi.fn(async () => ({
++      status: "error" as const,
++      failureNotificationDetail: { kind: "command-exit" as const, exitCode: 1 },
++    }));
++    let checks = 0;
++    const executing = executeJobCore(state, job, controller.signal, {
++      assertRunCurrent: async () => {
++        if (++checks === 2) {
++          entered.resolve();
++          await held.promise;
++        }
++      },
++    });
++    const terminal = expect(executing).rejects.toThrow("owner cancelled while checking");
++    await entered.promise;
++    controller.abort(new Error("owner cancelled while checking"));
++    held.resolve();
++    await terminal;
++    expect(runAgent).not.toHaveBeenCalled();
++    expect(state.deps.runCommandJob).toHaveBeenCalledOnce();
++  });
++
++  it("retains original requester and delivery fence through repair, verify and terminal delivery", async () => {
++    const runAgent = vi.fn<CronServiceDeps["runIsolatedAgentJob"]>(async () => ({
++      status: "ok" as const,
++    }));
++    const { job, state } = fixture(runAgent);
++    const fence = { beforeAttempt: vi.fn(async () => {}), assertCurrent: vi.fn() };
++    job.owner = { accountId: "original-company-account", sessionKey: job.sessionKey };
++    const runCommandJob = vi.fn<NonNullable<CronServiceDeps["runCommandJob"]>>(
++      async (): ReturnType<NonNullable<CronServiceDeps["runCommandJob"]>> =>
++        runCommandJob.mock.calls.length === 1
++          ? {
++              status: "error" as const,
++              failureNotificationDetail: { kind: "command-exit" as const, exitCode: 1 },
++            }
++          : { status: "ok" as const, summary: "fresh verification" },
++    );
++    state.deps.runCommandJob = runCommandJob;
++    const finalize = vi.fn<NonNullable<CronServiceDeps["finalizeCommandJob"]>>(
++      async ({ result, job: original, deliveryAttemptFence }) => {
++        expect(original).toBe(job);
++        expect(deliveryAttemptFence).toBe(fence);
++        await deliveryAttemptFence!.beforeAttempt();
++        return { ...result, delivered: true, deliveryAttempted: true };
++      },
++    );
++    state.deps.finalizeCommandJob = finalize;
++    expect(
++      await executeJobCore(state, job, undefined, { deliveryAttemptFence: fence }),
++    ).toMatchObject({
++      status: "ok",
++      summary: "fresh verification",
++      delivered: true,
++    });
++    expect(runAgent).toHaveBeenCalledOnce();
++    expect(runAgent.mock.calls[0]?.[0]).toMatchObject({
++      admissionSource: "requester-schedule",
++      deliveryAttemptFence: fence,
++      job: { owner: job.owner, delivery: { mode: "none" } },
++    });
++    expect(finalize).toHaveBeenCalledOnce();
++    expect(fence.beforeAttempt).toHaveBeenCalledOnce();
++    expect(state.deps.runCommandJob).toHaveBeenCalledTimes(2);
++  });
++});
+diff --git a/src/cron/service/command-repair.test-helpers.ts b/src/cron/service/command-repair.test-helpers.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4086b83e12cdcb0666f75627bf35036544f827e
+--- /dev/null
++++ b/src/cron/service/command-repair.test-helpers.ts
+@@ -0,0 +1,54 @@
++import path from "node:path";
++import { afterEach, vi } from "vitest";
++import { createCronRegressionState } from "../../../test/helpers/cron/service-regression-fixtures.js";
++import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
++import { runCronCommandJob } from "../command-runner.js";
++import { makeCronJob } from "../delivery.test-helpers.js";
++import { unadmittedScheduledOccurrence } from "../scheduled-occurrence.js";
++import type { CronServiceDeps } from "./state.js";
++
++export function useCommandRepairFixture() {
++  const tempDirs = useAutoCleanupTempDirTracker(afterEach);
++  return function fixture(runIsolatedAgentJob: CronServiceDeps["runIsolatedAgentJob"]) {
++    const root = tempDirs.make("cron-command-repair-");
++    const marker = path.join(root, "capacity-restored");
++    const argv = [
++      process.execPath,
++      "-e",
++      "const fs = require('node:fs'); const ok = fs.existsSync(process.argv[1]); console.log(ok ? 'capacity restored' : 'capacity still low'); process.exit(ok ? 0 : 1);",
++      marker,
++    ];
++    const job = makeCronJob({
++      id: "original-repair-job",
++      agentId: "main",
++      sessionKey: "agent:main:discord:channel:synthetic",
++      delivery: { mode: "announce", channel: "discord", to: "synthetic" },
++      payload: {
++        kind: "command",
++        argv,
++        timeoutSeconds: 30,
++        toolsAllow: ["read", "exec", "process"],
++        repair: {
++          onExitCodes: [1],
++          agentTurn: {
++            kind: "agentTurn",
++            message: "Restore the synthetic capacity marker using the authorized owner.",
++            model: "fixture/repair-model",
++            fallbacks: [],
++            thinking: "max",
++          },
++          verify: { kind: "command", argv },
++        },
++      },
++    });
++    const runCommandJob = vi.fn(runCronCommandJob);
++    const occurrence = { ...unadmittedScheduledOccurrence("fixture"), release: vi.fn() };
++    const state = createCronRegressionState({
++      admitScheduledOccurrence: vi.fn(async () => occurrence),
++      storePath: path.join(root, "jobs.json"),
++      runCommandJob,
++      runIsolatedAgentJob,
++    });
++    return { job, state, marker, runCommandJob, occurrence };
++  };
++}
+diff --git a/src/cron/service/command-repair.test.ts b/src/cron/service/command-repair.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7cf0842436225699d81a951be20e4a2d86ba7fa
+--- /dev/null
++++ b/src/cron/service/command-repair.test.ts
+@@ -0,0 +1,347 @@
++import fs from "node:fs/promises";
++import { describe, expect, it, vi } from "vitest";
++import {
++  validateCronAddParams,
++  validateCronUpdateParams,
++} from "../../../packages/gateway-protocol/src/index.js";
++import { createDeferred } from "../../../test/helpers/promise.js";
++import { applyDefaultCronToolsAllow } from "../tools-allow.js";
++import { useCommandRepairFixture } from "./command-repair.test-helpers.js";
++import { mergeCronPayload } from "./payload-merge.js";
++import type { CronServiceDeps } from "./state.js";
++import { executeJobCore } from "./timer-execution.js";
++
++const fixture = useCommandRepairFixture();
++
++describe("original command job repair", () => {
++  it("retains the closed repair contract through create, persistence normalization and patch clear", () => {
++    const { job } = fixture(vi.fn(async () => ({ status: "ok" as const })));
++    const create = {
++      name: job.name,
++      schedule: job.schedule,
++      sessionTarget: job.sessionTarget,
++      wakeMode: job.wakeMode,
++      payload: job.payload,
++    };
++    expect(validateCronAddParams(create)).toBe(true);
++    expect(
++      validateCronUpdateParams({
++        id: job.id,
++        patch: { payload: { kind: "command", repair: null } },
++      }),
++    ).toBe(true);
++    expect(mergeCronPayload(job.payload, { kind: "command", repair: null })).not.toHaveProperty(
++      "repair",
++    );
++    if (job.payload.kind !== "command" || !job.payload.repair) {
++      throw new Error("missing repair fixture");
++    }
++    expect(
++      mergeCronPayload(
++        { kind: "command", argv: ["true"] },
++        { kind: "command", repair: job.payload.repair },
++      ),
++    ).toHaveProperty("repair", job.payload.repair);
++    expect(
++      validateCronAddParams({
++        ...create,
++        payload: {
++          ...job.payload,
++          repair: {
++            ...job.payload.repair,
++            verify: { ...job.payload.repair.verify, repair: job.payload.repair },
++          },
++        },
++      }),
++    ).toBe(false);
++    expect(
++      validateCronAddParams({
++        ...create,
++        payload: {
++          ...job.payload,
++          repair: {
++            ...job.payload.repair,
++            agentTurn: { ...job.payload.repair.agentTurn, toolsAllow: ["*"] },
++          },
++        },
++      }),
++    ).toBe(false);
++  });
++
++  it("runs one admitted repair and a real fresh effect check under the original identity", async () => {
++    const runAgent = vi.fn<CronServiceDeps["runIsolatedAgentJob"]>();
++    const { job, state, marker, runCommandJob } = fixture(runAgent);
++    const controller = new AbortController();
++    const invoker = {
++      state: "present",
++      kind: "person",
++      rawPrincipalRef: "synthetic-owner",
++    } as const;
++    const assertRunCurrent = vi.fn(async () => {});
++    const finalizeCommandJob = vi.fn<NonNullable<CronServiceDeps["finalizeCommandJob"]>>(
++      async ({ job: original, result, abortSignal }) => {
++        expect(original).toBe(job);
++        expect(abortSignal).toBe(controller.signal);
++        expect(runCommandJob).toHaveBeenCalledTimes(2);
++        expect(result).toMatchObject({
++          status: "ok",
++          summary: "capacity restored",
++          model: "repair-model",
++        });
++        return { ...result, delivered: true, deliveryAttempted: true };
++      },
++    );
++    state.deps.finalizeCommandJob = finalizeCommandJob;
++    runAgent.mockImplementation(async (params) => {
++      expect(params.job.id).toBe(job.id);
++      expect(params.job.sessionKey).toBe(job.sessionKey);
++      expect(params.job.agentId).toBe(job.agentId);
++      expect(params.job.payload).toMatchObject({
++        kind: "agentTurn",
++        model: "fixture/repair-model",
++        fallbacks: [],
++        thinking: "max",
++        toolsAllow: ["read", "exec", "process"],
++      });
++      expect(params.job.delivery).toEqual({ mode: "none" });
++      expect(params.abortSignal).toBe(controller.signal);
++      expect(params.executionIdentity?.invoker).toBe(invoker);
++      await fs.writeFile(marker, "restored");
++      return { status: "ok", summary: "model said it completed", model: "repair-model" };
++    });
++
++    const result = await executeJobCore(state, job, controller.signal, {
++      assertRunCurrent,
++      executionIdentity: {
++        ingress: { kind: "schedule", boundary: "cron", state: "present" },
++        invoker,
++      },
++    });
++
++    expect(result).toMatchObject({ status: "ok", summary: "capacity restored", delivered: true });
++    expect(finalizeCommandJob).toHaveBeenCalledOnce();
++    expect(runAgent).toHaveBeenCalledOnce();
++    expect(runCommandJob).toHaveBeenCalledTimes(2);
++    expect(assertRunCurrent.mock.calls.length).toBeGreaterThanOrEqual(4);
++  });
++
++  it("keeps a verification wall-clock timeout when the scheduler aborts, with no late publication", async () => {
++    const { job, state } = fixture(vi.fn(async () => ({ status: "ok" as const })));
++    const controller = new AbortController();
++    const detail = { kind: "command-timeout", mode: "wall-clock" } as const;
++    state.deps.runCommandJob = vi
++      .fn<NonNullable<CronServiceDeps["runCommandJob"]>>()
++      .mockResolvedValueOnce({
++        status: "error",
++        summary: "initial report",
++        failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++      })
++      .mockImplementationOnce(async () => {
++        const reason = new Error("original deadline");
++        reason.name = "TimeoutError";
++        controller.abort(reason);
++        return { status: "error", error: "verify timed out", failureNotificationDetail: detail };
++      });
++    state.deps.finalizeCommandJob = vi.fn(async ({ result }) => result);
++    expect(await executeJobCore(state, job, controller.signal)).toMatchObject({
++      status: "error",
++      error: "verify timed out",
++      failureNotificationDetail: detail,
++      summary: expect.stringContaining(
++        "Before repair, the original command reported: initial report",
++      ),
++    });
++    expect(state.deps.finalizeCommandJob).not.toHaveBeenCalled();
++  });
++
++  it("cannot turn an unverified model success into a successful job", async () => {
++    const runAgent = vi.fn(async () => ({ status: "ok" as const, summary: "All fixed." }));
++    const { job, state, runCommandJob } = fixture(runAgent);
++    const result = await executeJobCore(state, job);
++    expect(runAgent).toHaveBeenCalledOnce();
++    expect(runCommandJob).toHaveBeenCalledTimes(2);
++    expect(result).toMatchObject({
++      status: "error",
++      summary: "capacity still low",
++      failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++    });
++  });
++
++  it.each(["wall-clock", "no-output"] as const)(
++    "reports an empty %s verification timeout with pre-repair context and unchanged failure evidence",
++    async (mode) => {
++      const runAgent = vi.fn(async () => ({ status: "ok" as const, summary: "All fixed." }));
++      const { job, state } = fixture(runAgent);
++      const verified = {
++        status: "error" as const,
++        error: "command timed out",
++        errorClassification: { kind: "reason" as const, reason: "timeout" as const },
++        failureNotificationDetail: { kind: "command-timeout" as const, mode },
++        diagnostics: {
++          entries: [
++            {
++              ts: 0,
++              source: "exec" as const,
++              severity: "error" as const,
++              message: "command error with no output",
++              exitCode: 124,
++            },
++          ],
++        },
++      };
++      state.deps.runCommandJob = vi
++        .fn<NonNullable<CronServiceDeps["runCommandJob"]>>()
++        .mockResolvedValueOnce({
++          status: "error",
++          summary: "capacity still low",
++          failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++        })
++        .mockResolvedValueOnce(verified);
++      const finalize = vi.fn<NonNullable<CronServiceDeps["finalizeCommandJob"]>>(
++        async ({ job: original, result }) => {
++          expect(original).toBe(job);
++          expect(result).toMatchObject(verified);
++          expect(result.diagnostics).toBe(verified.diagnostics);
++          expect(result.summary).toBe(
++            "The verification command timed out without a report. Before repair, the original command reported: capacity still low",
++          );
++          return { ...result, delivered: true, deliveryAttempted: true };
++        },
++      );
++      state.deps.finalizeCommandJob = finalize;
++      const result = await executeJobCore(state, job);
++      expect(result).toMatchObject({ ...verified, delivered: true });
++      expect(verified).not.toHaveProperty("summary");
++      expect(result.summary).not.toContain("All fixed.");
++      expect(runAgent).toHaveBeenCalledOnce();
++      expect(state.deps.runCommandJob).toHaveBeenCalledTimes(2);
++      expect(finalize).toHaveBeenCalledOnce();
++    },
++  );
++
++  it.each([
++    { status: "ok" as const, summary: undefined },
++    { status: "ok" as const, summary: "NO_REPLY" },
++    {
++      status: "error" as const,
++      summary: "fresh verification reached its own deadline",
++      failureNotificationDetail: { kind: "command-timeout" as const, mode: "wall-clock" as const },
++    },
++  ])("keeps the fresh verification report unchanged: $status / $summary", async (verified) => {
++    const { job, state } = fixture(vi.fn(async () => ({ status: "ok" as const })));
++    state.deps.runCommandJob = vi
++      .fn<NonNullable<CronServiceDeps["runCommandJob"]>>()
++      .mockResolvedValueOnce({
++        status: "error",
++        summary: "capacity still low",
++        failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++      })
++      .mockResolvedValueOnce(verified);
++    const result = await executeJobCore(state, job);
++    expect(result.status).toBe(verified.status);
++    expect(result.summary).toBe(verified.summary);
++  });
++
++  it("keeps a skipped repair failed and never verifies or retries it", async () => {
++    const runAgent = vi.fn(async () => ({
++      status: "skipped" as const,
++      executionStarted: false,
++      summary: "not executed",
++    }));
++    const { job, state, runCommandJob } = fixture(runAgent);
++    expect(await executeJobCore(state, job)).toMatchObject({
++      status: "error",
++      executionStarted: true,
++      summary: "capacity still low",
++      failureNotificationDetail: { kind: "command-exit", exitCode: 1 },
++    });
++    expect(runAgent).toHaveBeenCalledOnce();
++    expect(runCommandJob).toHaveBeenCalledOnce();
++  });
++
++  it("uses the ordinary cron tool cap only for opted-in commands", () => {
++    const { job } = fixture(vi.fn(async () => ({ status: "ok" as const })));
++    applyDefaultCronToolsAllow(job);
++    expect(job.payload.toolsAllow).toEqual(["read", "exec", "process"]);
++    delete job.payload.toolsAllow;
++    applyDefaultCronToolsAllow(job);
++    expect(job.payload.toolsAllow).toEqual(["*"]);
++    if (job.payload.kind !== "command") {
++      throw new Error("expected command fixture");
++    }
++    delete job.payload.repair;
++    delete job.payload.toolsAllow;
++    applyDefaultCronToolsAllow(job);
++    expect(job.payload.toolsAllow).toBeUndefined();
++  });
++
++  it("keeps adequate capacity fast and leaves reporting commands without repair unchanged", async () => {
++    const runAgent = vi.fn(async () => ({ status: "ok" as const }));
++    const { job, state, marker, runCommandJob } = fixture(runAgent);
++    await fs.writeFile(marker, "already adequate");
++    expect(await executeJobCore(state, job)).toMatchObject({ status: "ok" });
++    expect(runAgent).not.toHaveBeenCalled();
++    expect(runCommandJob).toHaveBeenCalledOnce();
++    await fs.unlink(marker);
++    if (job.payload.kind !== "command") {
++      throw new Error("expected command fixture");
++    }
++    delete job.payload.repair;
++    expect(await executeJobCore(state, job)).toMatchObject({ status: "error" });
++    expect(runAgent).not.toHaveBeenCalled();
++  });
++
++  it("does not repair unselected exits or native timeout failures", async () => {
++    const runAgent = vi.fn(async () => ({ status: "ok" as const }));
++    const { job, state } = fixture(runAgent);
++    state.deps.runCommandJob = vi.fn(async () => ({
++      status: "error" as const,
++      failureNotificationDetail: { kind: "command-timeout" as const, mode: "wall-clock" as const },
++    }));
++    expect(await executeJobCore(state, job)).toMatchObject({ status: "error" });
++    state.deps.runCommandJob = vi.fn(async () => ({
++      status: "error" as const,
++      failureNotificationDetail: { kind: "command-exit" as const, exitCode: 2 },
++    }));
++    expect(await executeJobCore(state, job)).toMatchObject({ status: "error" });
++    expect(runAgent).not.toHaveBeenCalled();
++  });
++
++  it.each(["repair", "verify", "delivery"] as const)(
++    "awaits durable authority before %s and refuses its rejected ownership",
++    async (phase) => {
++      const held = createDeferred();
++      const entered = createDeferred();
++      const runAgent = vi.fn(async () => ({ status: "ok" as const }));
++      const { job, state } = fixture(runAgent);
++      const runCommandJob = vi.fn(async () => ({
++        status: "error" as const,
++        failureNotificationDetail: { kind: "command-exit" as const, exitCode: 1 },
++      }));
++      state.deps.runCommandJob = runCommandJob;
++      const finalize = vi.fn<NonNullable<CronServiceDeps["finalizeCommandJob"]>>(
++        async ({ result }) => result,
++      );
++      state.deps.finalizeCommandJob = finalize;
++      let checks = 0;
++      const targetCheck = phase === "repair" ? 2 : phase === "verify" ? 3 : 5;
++      const executing = executeJobCore(state, job, undefined, {
++        assertRunCurrent: async () => {
++          if (++checks === targetCheck) {
++            entered.resolve();
++            await held.promise;
++            throw new Error("durable receipt replaced");
++          }
++        },
++      });
++      const terminal = expect(executing).rejects.toThrow("durable receipt replaced");
++      await entered.promise;
++      expect(runAgent).toHaveBeenCalledTimes(phase === "repair" ? 0 : 1);
++      expect(runCommandJob).toHaveBeenCalledTimes(phase === "delivery" ? 2 : 1);
++      expect(finalize).not.toHaveBeenCalled();
++      held.resolve();
++      await terminal;
++      expect(finalize).not.toHaveBeenCalled();
++    },
++  );
++});
+diff --git a/src/cron/service/command-repair.ts b/src/cron/service/command-repair.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..95927155917b3f2753ce86e649ead36f17d0611e
+--- /dev/null
++++ b/src/cron/service/command-repair.ts
+@@ -0,0 +1,147 @@
++import { remainingMonotonicMs } from "../../shared/monotonic-time.js";
++import { isCronActiveJobMarkerCurrent } from "../active-jobs.js";
++import { resolveCronRunAdmissionSource } from "../run-authority.js";
++import type { ScheduledOccurrence } from "../scheduled-occurrence.js";
++import type { CronStoredJob, CronRunTelemetry } from "../types.js";
++import { abortErrorMessage } from "./execution-errors.js";
++import type { CronServiceState } from "./state.js";
++import { resolveCronJobTimeoutMs } from "./timeout-policy.js";
++import type { ExecuteJobCoreOptions } from "./timer-execution-timeout.js";
++
++/** Await durable authority, then recheck synchronous cancellation immediately before effects. */
++export async function assertCronCommandRunCurrent(
++  options: ExecuteJobCoreOptions | undefined,
++  abortSignal: AbortSignal | undefined,
++): Promise<void> {
++  abortSignal?.throwIfAborted();
++  await options?.assertRunCurrent?.();
++  abortSignal?.throwIfAborted();
++  options?.deliveryAttemptFence?.assertCurrent();
++  if (options?.activeJobMarker?.cancellation?.kind === "requested") {
++    throw new Error(options.activeJobMarker.cancellation.reason);
++  }
++  if (!isCronActiveJobMarkerCurrent(options?.activeJobMarker)) {
++    throw new Error("Gateway restarting.");
++  }
++}
++
++type CronCommandRunResult = Awaited<
++  ReturnType<NonNullable<CronServiceState["deps"]["runCommandJob"]>>
++>;
++
++/** One opt-in repair turn stays inside the original command job and its deadline. */
++export async function repairCronCommand(params: {
++  state: CronServiceState;
++  job: CronStoredJob;
++  occurrence: ScheduledOccurrence;
++  initial: CronCommandRunResult;
++  startedAt: number;
++  abortSignal?: AbortSignal;
++  options?: ExecuteJobCoreOptions;
++}): Promise<CronCommandRunResult & CronRunTelemetry> {
++  const { state, job, initial, abortSignal, options } = params;
++  if (job.payload.kind !== "command" || !job.payload.repair || !state.deps.runCommandJob) {
++    return initial;
++  }
++  const repair = job.payload.repair;
++  const detail = initial.failureNotificationDetail;
++  if (
++    initial.status !== "error" ||
++    detail?.kind !== "command-exit" ||
++    !repair.onExitCodes.includes(detail.exitCode)
++  ) {
++    return initial;
++  }
++  const timeoutMs = resolveCronJobTimeoutMs(job);
++  if (timeoutMs === undefined) {
++    return { ...initial, error: "command repair requires a bounded original job timeout" };
++  }
++  const deadline = params.startedAt + timeoutMs;
++  const boundTimeout = (requested: number | undefined) => {
++    const remaining = remainingMonotonicMs(deadline) / 1000;
++    if (remaining <= 0) {
++      throw new Error("command repair exhausted the original job deadline");
++    }
++    return requested && requested > 0 ? Math.min(requested, remaining) : remaining;
++  };
++  await assertCronCommandRunCurrent(options, abortSignal);
++  const repairJob: CronStoredJob = {
++    ...job,
++    delivery: { mode: "none" },
++    payload: {
++      ...repair.agentTurn,
++      timeoutSeconds: boundTimeout(repair.agentTurn.timeoutSeconds),
++      // The command's existing cap remains binding in the temporary agent-turn projection.
++      toolsAllow: job.payload.toolsAllow,
++    },
++  };
++  const repaired = await state.deps.runIsolatedAgentJob({
++    occurrence: params.occurrence,
++    waitForIdle: options?.waitForIdle,
++    deliveryAttemptFence: options?.deliveryAttemptFence ?? null,
++    job: repairJob,
++    admissionSource: resolveCronRunAdmissionSource(job),
++    message: repair.agentTurn.message,
++    abortSignal,
++    onExecutionStarted: options?.onExecutionStarted,
++    onExecutionPhase: options?.onExecutionPhase,
++    onLaneWait: options?.onLaneWait,
++    providerRunSlot: options?.providerRunSlot,
++    executionIdentity: options?.executionIdentity,
++  });
++  if (abortSignal?.aborted) {
++    return { status: "error", error: abortErrorMessage(abortSignal) };
++  }
++  await assertCronCommandRunCurrent(options, abortSignal);
++  if (repaired.status !== "ok") {
++    return {
++      ...initial,
++      ...repaired,
++      status: "error",
++      executionStarted: true,
++      summary: initial.summary,
++    };
++  }
++  const verified = await state.deps.runCommandJob({
++    occurrence: params.occurrence,
++    deliveryAttemptFence: options?.deliveryAttemptFence ?? null,
++    job: {
++      ...job,
++      payload: {
++        ...repair.verify,
++        timeoutSeconds: boundTimeout(repair.verify.timeoutSeconds),
++        toolsAllow: job.payload.toolsAllow,
++        toolsAllowIsDefault: job.payload.toolsAllowIsDefault,
++      },
++    },
++    abortSignal,
++  });
++  // Preserve the runner's native timeout evidence. The original signal fences publication.
++  if (!abortSignal?.aborted) {
++    await assertCronCommandRunCurrent(options, abortSignal);
++  }
++  // Only the fresh command owns the domain outcome; model prose is not verification.
++  const verificationTimedOutWithoutReport =
++    verified.status === "error" &&
++    verified.failureNotificationDetail?.kind === "command-timeout" &&
++    !verified.summary?.trim();
++  const priorFailure = initial.summary?.trim();
++  return {
++    ...verified,
++    // Preserve the real timeout and its empty output as verification evidence.
++    // Earlier output is labeled as pre-repair context, never a current domain result.
++    ...(verificationTimedOutWithoutReport
++      ? {
++          summary:
++            "The verification command timed out without a report." +
++            (priorFailure ? ` Before repair, the original command reported: ${priorFailure}` : ""),
++        }
++      : {}),
++    executionStarted: true,
++    sessionId: repaired.sessionId,
++    sessionKey: repaired.sessionKey,
++    model: repaired.model,
++    provider: repaired.provider,
++    usage: repaired.usage,
++  };
++}
+diff --git a/src/cron/service/delivery-attempt-fence.ts b/src/cron/service/delivery-attempt-fence.ts
+index 5a3f43d754f5c37c755d617550e23fccc9c51895..21bed57f36d705623015d120cb74aede98486c78 100644
+--- a/src/cron/service/delivery-attempt-fence.ts
++++ b/src/cron/service/delivery-attempt-fence.ts
+@@ -5,6 +5,7 @@ import {
+   type CronActiveJobMarker,
+ } from "../active-jobs.js";
+ import { describeUnavailableCronAgent } from "../agent-availability.js";
++import { resolveCronJobConfigRevision } from "../config-revision.js";
+ import {
+   CronDeliveryAuthorityError,
+   type CronCompletionDeliveryFence,
+@@ -76,6 +77,21 @@ export function createCronCompletionDeliveryFence(params: {
+       },
+     },
+     assertCurrent,
++    assertRequesterSourceCurrent() {
++      assertCurrent();
++      const current = state.store?.jobs.find((job) => job.id === handle.jobId);
++      if (
++        !activeJobMarker ||
++        !current?.enabled ||
++        current.state.runningReceiptId !== handle.receiptId ||
++        activeJobMarker.messageSourceAuthorityRevoked ||
++        state.lifecycleGeneration !== generation ||
++        current.updatedAtMs !== params.job.updatedAtMs ||
++        resolveCronJobConfigRevision(current) !== handle.configRevision
++      ) {
++        throw new CronRunReceiptRevisionError(handle.receiptId, "cron requester source changed");
++      }
++    },
+     async recordWithheld({ runId, sessionKey, error }) {
+       // A continuation may outlive its completed occurrence. Keep that result and
+       // record the refused continuation separately, without changing the job or receipt.
+diff --git a/src/cron/service/jobs-validation.ts b/src/cron/service/jobs-validation.ts
+index d912ddb78f54c811f772f1a16357150c7f424d93..03a199bae3c8b7b4d1c0c48bdebe214de2a24c3b 100644
+--- a/src/cron/service/jobs-validation.ts
++++ b/src/cron/service/jobs-validation.ts
+@@ -37,6 +37,9 @@ export function assertExecutionPolicy(
+       throw new Error("cron cyberAccessProgram requires an agentTurn payload");
+     }
+   }
++  if (job.payload.kind === "command" && job.payload.repair && job.payload.timeoutSeconds === 0) {
++    throw new Error("command repair requires a bounded original job timeout");
++  }
+   if (job.activeHours !== undefined) {
+     assertCronActiveHours(job.activeHours);
+   }
+diff --git a/src/cron/service/occurrence-admission.ts b/src/cron/service/occurrence-admission.ts
+index fc4254ab6e397630edce683ba83120636aafce69..acc47c1e7e99a7711bf9a07ce96aaaac84c2b947 100644
+--- a/src/cron/service/occurrence-admission.ts
++++ b/src/cron/service/occurrence-admission.ts
+@@ -31,9 +31,8 @@ export function resolvePausedOccurrence(
+   job: CronStoredJob,
+   occurrence: ScheduledOccurrence,
+ ): CronJobExecutionResult | undefined {
+-  // Command jobs never pause: they run host commands, use none of the parent's
+-  // access, and still consume the occurrence.
+-  if (!occurrence.pause || job.payload.kind === "command") {
++  // A plain host command can run independently. An opted-in repair turn needs its parent.
++  if (!occurrence.pause || (job.payload.kind === "command" && !job.payload.repair)) {
+     return undefined;
+   }
+   return {
+diff --git a/src/cron/service/payload-merge.ts b/src/cron/service/payload-merge.ts
+index b385cb6b5611327627dc1e90eb45d8ef080b238f..9950b57618d58f87fb4e544ba2b1a40d13a9cbf8 100644
+--- a/src/cron/service/payload-merge.ts
++++ b/src/cron/service/payload-merge.ts
+@@ -61,6 +61,11 @@ function mergePayloadFields(existing: CronPayload, patch: CronPayloadPatch): Cro
+       next.text = patch.text;
+     }
+   } else if (patch.kind === "command" && next.kind === "command") {
++    if (patch.repair) {
++      next.repair = patch.repair;
++    } else if (patch.repair === null) {
++      delete next.repair;
++    }
+     if (Array.isArray(patch.argv)) {
+       next.argv = patch.argv;
+     }
+diff --git a/src/cron/service/state.ts b/src/cron/service/state.ts
+index 0afec182a406b36fbbb3ea4af2415fe6ce3c6216..1c27b739e94dc35b2e3cb277512457d6425e092f 100644
+--- a/src/cron/service/state.ts
++++ b/src/cron/service/state.ts
+@@ -303,6 +303,12 @@ export type CronServiceDeps = {
+     job: CronStoredJob;
+     abortSignal?: AbortSignal;
+   }) => Promise<CronRunOutcome & CronRunDeliveryResult>;
++  finalizeCommandJob?: (params: {
++    deliveryAttemptFence: CronCompletionDeliveryFence | null;
++    job: CronJob;
++    result: CronRunOutcome & CronRunTelemetry & CronRunDeliveryResult;
++    abortSignal?: AbortSignal;
++  }) => Promise<CronRunOutcome & CronRunTelemetry & CronRunDeliveryResult>;
+   runScriptJob?: (params: {
+     occurrence: ScheduledOccurrence;
+     deliveryAttemptFence: CronCompletionDeliveryFence | null;
+diff --git a/src/cron/service/timer-execution-timeout.ts b/src/cron/service/timer-execution-timeout.ts
+index 06435f133920f288116ca5c99e7838f621a12a0c..7b015f7248b66d22d016da296c7060d3532c5286 100644
+--- a/src/cron/service/timer-execution-timeout.ts
++++ b/src/cron/service/timer-execution-timeout.ts
+@@ -91,6 +91,7 @@ export type ExecuteJobCoreOptions = {
+   onExecutionPhase?: (info: CronAgentExecutionPhaseUpdate) => void;
+   onLaneWait?: (info?: { waiting?: boolean }) => void;
+   onReplyCommitted?: (result: CronJobExecutionResult) => void;
++  onConditionEvaluation?: (evaluating: boolean) => void;
+   /** The condition fired; resolves once the run holds a run slot or must stop without one. */
+   onConditionFired?: (wait: ConditionFiredWait) => Promise<ConditionFiredRunSlot>;
+   providerRunSlot?: CronProviderRunSlot;
+diff --git a/src/cron/service/timer-execution.ts b/src/cron/service/timer-execution.ts
+index d068e6ff80b41a1eeea95590bb054059442da580..3d9ffad1839877a245ccebf537eff67a48aefb2f 100644
+--- a/src/cron/service/timer-execution.ts
++++ b/src/cron/service/timer-execution.ts
+@@ -1,5 +1,6 @@
+ import { resolveAgentRunAbortLifecycleFields } from "../../agents/run-termination.js";
+ import { resolveSystemEventQueueKey } from "../../infra/system-event-ownership.js";
++import { monotonicNow } from "../../shared/monotonic-time.js";
+ import { isCronWithinActiveHours, OUTSIDE_CRON_ACTIVE_HOURS } from "../active-hours.js";
+ import { isCronActiveJobMarkerCurrent } from "../active-jobs.js";
+ import { tryResolveCronJobEffectiveAgentId } from "../agent-id.js";
+@@ -29,6 +30,7 @@ import type {
+   CronRunDeliveryResult,
+   CronTriggerEvalOutcome,
+ } from "../types.js";
++import { assertCronCommandRunCurrent, repairCronCommand } from "./command-repair.js";
+ import { abortErrorMessage, cronAbortErrorClassification } from "./execution-errors.js";
+ import { waitForCronExecutionIdle } from "./execution-idle.js";
+ import { admitCronOccurrence, resolvePausedOccurrence } from "./occurrence-admission.js";
+@@ -294,6 +296,7 @@ export async function executeJobCore(
+           ...cronScriptFailureMetadata("trigger", "runtime_unavailable"),
+         };
+       }
++      options?.onConditionEvaluation?.(true);
+       const evaluation = await evaluator({
+         occurrence,
+         deliveryAttemptFence: options?.deliveryAttemptFence ?? null,
+@@ -304,6 +307,7 @@ export async function executeJobCore(
+         abortSignal,
+         executionIdentity: options?.executionIdentity,
+       }).catch(cronOperatorSourceRefusal);
++      options?.onConditionEvaluation?.(false);
+       sessionPreparation?.notices.assertCurrent();
+       // Trigger scripts may settle after cancellation; never start payload work
+       // or persist trigger results for a run that has already been aborted.
+@@ -527,27 +531,52 @@ async function executeDetachedCronJob(
+       };
+     }
+     options?.onExecutionStarted?.();
+-    const res = await state.deps.runCommandJob({
++    const startedAt = monotonicNow();
++    const initial = await state.deps.runCommandJob({
+       occurrence,
+       deliveryAttemptFence: options?.deliveryAttemptFence ?? null,
+       job,
+       abortSignal,
+     });
+-    if (
+-      abortSignal?.aborted &&
+-      !(
+-        abortSignal.reason instanceof Error &&
+-        abortSignal.reason.name === "TimeoutError" &&
+-        res.failureNotificationDetail?.kind === "command-timeout" &&
+-        res.failureNotificationDetail.mode === "wall-clock"
+-      )
+-    ) {
++    let res = await repairCronCommand({
++      state,
++      job,
++      initial,
++      occurrence,
++      startedAt,
++      abortSignal,
++      options,
++    });
++    const timedOutCommand =
++      abortSignal?.reason instanceof Error &&
++      abortSignal.reason.name === "TimeoutError" &&
++      res.failureNotificationDetail?.kind === "command-timeout" &&
++      res.failureNotificationDetail.mode === "wall-clock";
++    if (abortSignal?.aborted && !timedOutCommand) {
+       return interrupted();
+     }
++    if (state.deps.finalizeCommandJob && !abortSignal?.aborted) {
++      await assertCronCommandRunCurrent(options, abortSignal);
++      res = await state.deps.finalizeCommandJob({
++        deliveryAttemptFence: options?.deliveryAttemptFence ?? null,
++        job,
++        result: res,
++        abortSignal,
++      });
++      if (abortSignal?.aborted) {
++        return interrupted();
++      }
++    }
+     return {
+       status: res.status,
+       error: res.error,
+       errorClassification: res.errorClassification,
++      executionStarted: res.executionStarted,
++      sessionId: res.sessionId,
++      sessionKey: res.sessionKey,
++      model: res.model,
++      provider: res.provider,
++      usage: res.usage,
+       deliveryError: res.deliveryError,
+       deliverySuppressionReason: res.deliverySuppressionReason,
+       deliveryState: res.deliveryState,
+diff --git a/src/cron/service/timer-job-runner.ts b/src/cron/service/timer-job-runner.ts
+index 361e0444ff83f2fb59710ae5300fd344fae77089..61d188daa54279541e475386ea8ec3583a03d7ca 100644
+--- a/src/cron/service/timer-job-runner.ts
++++ b/src/cron/service/timer-job-runner.ts
+@@ -390,7 +390,12 @@ async function executeJobCoreWithTimeoutUnfinalized(
+         untimedExecution = { ...untimedExecution, ...info };
+       }
+     };
++    let repairUsesRunningCommandBudget = false;
+     const noteLaneState = (info?: { waiting?: boolean }) => {
++      // After a command starts, waiting for its repair consumes the same deadline.
++      if (repairUsesRunningCommandBudget) {
++        return;
++      }
+       if (info?.waiting === false) {
+         watchdog?.noteLaneAdmitted();
+         return;
+@@ -398,6 +403,8 @@ async function executeJobCoreWithTimeoutUnfinalized(
+       watchdog?.noteLaneWait();
+     };
+     const noteRunnerStarted = (info?: CronAgentExecutionStarted) => {
++      repairUsesRunningCommandBudget =
++        job.payload.kind === "command" && Boolean(job.payload.repair);
+       if (info?.provider) {
+         opts?.onProviderAttempt?.(info.provider);
+       }
+@@ -429,6 +436,7 @@ async function executeJobCoreWithTimeoutUnfinalized(
+             }
+           : undefined,
+       assertRunCurrent,
++      onConditionEvaluation: watchdog?.noteConditionEvaluation,
+       onConditionFired: opts?.onConditionFired,
+       providerRunSlot: providerRunSlot && {
+         tryStart: providerRunSlot.tryStart,
+diff --git a/src/cron/service/timer-outcomes.regression.test.ts b/src/cron/service/timer-outcomes.regression.test.ts
+index 03379baaf81b8577ad3b7af6125e73ac39b33fca..929402441e282fa4deb132324b9ffb0358d1f6c3 100644
+--- a/src/cron/service/timer-outcomes.regression.test.ts
++++ b/src/cron/service/timer-outcomes.regression.test.ts
+@@ -898,3 +898,35 @@ it("tells an unrouted one-shot's agent session that its run ended without an acc
+     "This one-time run has ended; sign in, then run it again.",
+   );
+ });
++
++it.each(["at", "every"] as const)(
++  "keeps the %s schedule from replaying a command after its repair provider fails",
++  (kind) => {
++    const period = 3_600_000;
++    const { job, apply } = outcomeFixture(startedAt, {
++      schedule:
++        kind === "at"
++          ? { kind, at: new Date(startedAt).toISOString() }
++          : { kind, everyMs: period, anchorMs: startedAt },
++      payload: {
++        kind: "command",
++        argv: ["initial"],
++        repair: {
++          onExitCodes: [3],
++          agentTurn: { kind: "agentTurn", message: "Inspect" },
++          verify: { kind: "command", argv: ["verify"] },
++        },
++      },
++      state: { runningAtMs: startedAt },
++    });
++    apply({
++      status: "error",
++      executionStarted: true,
++      error: "Service unavailable",
++      errorClassification: { kind: "reason", reason: "server_error" },
++    });
++    expect(job.enabled).toBe(kind === "every");
++    expect(job.state.nextRunAtMs).toBe(kind === "every" ? startedAt + period : undefined);
++    expect(job.state.lastErrorReason).toBe("server_error");
++  },
++);
+diff --git a/src/cron/service/timer-outcomes.ts b/src/cron/service/timer-outcomes.ts
+index d9d7ae73d9af1c2efbd2d2220d371eb6763d1316..2d09685525cf97de3d06f288918481817746183f 100644
+--- a/src/cron/service/timer-outcomes.ts
++++ b/src/cron/service/timer-outcomes.ts
+@@ -105,6 +105,19 @@ export function applyJobResult(
+       candidate,
+       deferredNotifications: opts.deferredNotifications,
+     });
++  // A repair is the command's one retry. Its provider and verifier errors still
++  // belong in the result, but replaying the outer command can repeat its effects.
++  const resolveRetry = () =>
++    resolveTransientCronRetryDecision({
++      error: result.error,
++      errorClassification:
++        job.payload.kind === "command" && job.payload.repair && result.executionStarted !== false
++          ? { kind: "permanent" }
++          : result.errorClassification,
++      lastErrorReason: job.state.lastErrorReason,
++      executionStarted: result.executionStarted,
++      consecutiveErrors: job.state.consecutiveErrors,
++    });
+   const previousScheduleState = {
+     enabled: job.enabled,
+     nextRunAtMs: job.state.nextRunAtMs,
+@@ -376,13 +389,7 @@ export function applyJobResult(
+         job.enabled = false;
+         job.state.nextRunAtMs = undefined;
+       } else if (result.status === "error") {
+-        const retryDecision = resolveTransientCronRetryDecision({
+-          error: result.error,
+-          errorClassification: result.errorClassification,
+-          lastErrorReason: job.state.lastErrorReason,
+-          executionStarted: result.executionStarted,
+-          consecutiveErrors: job.state.consecutiveErrors,
+-        });
++        const retryDecision = resolveRetry();
+         if (retryDecision.retryable && retryDecision.backoffMs !== undefined) {
+           const backoffAtMs = result.endedAt + retryDecision.backoffMs;
+           if (scheduleNextRun(Math.max(backoffAtMs, retryFloorMs)) !== undefined) {
+@@ -467,13 +474,7 @@ export function applyJobResult(
+         job.state.forcePreservedNextRunAtMs = preservedNextRunAtMs;
+       }
+     } else if (result.status === "error" && isJobEnabled(job)) {
+-      const retryDecision = resolveTransientCronRetryDecision({
+-        error: result.error,
+-        errorClassification: result.errorClassification,
+-        lastErrorReason: job.state.lastErrorReason,
+-        executionStarted: result.executionStarted,
+-        consecutiveErrors: job.state.consecutiveErrors,
+-      });
++      const retryDecision = resolveRetry();
+       // Within the quick-retry budget the next run is at most minutes away, whether it is the
+       // retry itself or an earlier natural slot, so a provider outage holds notifications.
+       // A provider reset moves the quick retry to it, holding no alert once past this backoff.
+diff --git a/src/cron/service/timer.timeout-watchdog.test.ts b/src/cron/service/timer.timeout-watchdog.test.ts
+index ffd91d4354ba5af6d08a34d8895bfc6bc92307ed..3d84b6877bd4d62ddc0f65b0af9e2359f29b8524 100644
+--- a/src/cron/service/timer.timeout-watchdog.test.ts
++++ b/src/cron/service/timer.timeout-watchdog.test.ts
+@@ -12,8 +12,10 @@ import {
+   requestActiveCronJobCancellation,
+ } from "../active-jobs.js";
+ import { readCronRunRecordsForTests } from "../run-history.test-support.js";
++import { TEST_SCHEDULED_OCCURRENCE } from "../scheduled-occurrence.test-support.js";
+ import { saveCronStore } from "../store.js";
+ import { inspectActiveCronRunReceipt } from "../store/run-receipt-store.test-support.js";
++import { createCronScriptRuntime } from "../trigger-script.js";
+ import type { CronJob } from "../types.js";
+ import { getSuspensionVisibleCronTaskRunCount } from "./active-run-cancellation.js";
+ import { resetActiveCronTaskRunsForTests } from "./active-run-cancellation.test-support.js";
+@@ -113,6 +115,95 @@ async function drain(...runs: Promise<unknown>[]) {
+   await vi.waitFor(() => expect(getSuspensionVisibleCronTaskRunCount()).toBe(0));
+ }
+ 
++it.each([
++  { fires: false, jobSeconds: 180, deadline: "quiet" },
++  { fires: false, jobSeconds: 180, deadline: "condition" },
++  { fires: true, jobSeconds: 180, deadline: "setup" },
++  { fires: true, jobSeconds: 80, deadline: "job" },
++  { fires: true, jobSeconds: 180, deadline: "cancel" },
++] as const)(
++  "charges a slow real condition to its own and the total deadline ($deadline)",
++  async ({ fires, jobSeconds, deadline }) => {
++    const job = agentJob(`condition-${deadline}`, jobSeconds);
++    job.schedule = { kind: "every", everyMs: 300_000 };
++    const trigger = { script: `return { fire: ${fires} };`, timeoutSeconds: 120 };
++    job.trigger = trigger;
++    const preparing = createDeferred();
++    const finishPreparation = createDeferred();
++    const runtime = createCronScriptRuntime({
++      config: {},
++      prepareRuntime: async () => {
++        preparing.resolve();
++        await finishPreparation.promise;
++        return {
++          context: { config: {}, agentId: "main", sessionKey: `agent:main:cron:${job.id}:trigger` },
++          createTools: async () => [],
++          scheduledToolPolicy: undefined,
++        };
++      },
++    });
++    const runner = pendingRunner();
++    const { state, advance } = await fixture(job, {
++      defaultAgentId: "main",
++      admitScheduledOccurrence: async () => TEST_SCHEDULED_OCCURRENCE,
++      evaluateCronTrigger: runtime.evaluateTrigger,
++      runIsolatedAgentJob: runner.run,
++    });
++    const activeJobMarker = markCronJobActive(job.id);
++    const run = executeJobCoreWithTimeout(state, job, { migrationPending: false, activeJobMarker });
++    try {
++      await preparing.promise;
++      await advance(75_000);
++      if (deadline === "condition") {
++        const settled = vi.fn();
++        void run.then(settled);
++        await advance(44_999);
++        expect(settled).not.toHaveBeenCalled();
++        await advance(1);
++        expect(await run).toMatchObject({
++          status: "error",
++          error: expect.stringContaining("cron trigger evaluation failed (timeout)"),
++        });
++        expect(runner.run).not.toHaveBeenCalled();
++        return;
++      }
++      if (deadline === "cancel") {
++        requestActiveCronJobCancellation(job.id, "Cancelled by operator.");
++        expect(await run).toMatchObject({ status: "error", error: "Cancelled by operator." });
++        finishPreparation.resolve();
++        await drain(run);
++        expect(runner.run).not.toHaveBeenCalled();
++        return;
++      }
++      finishPreparation.resolve();
++      if (!fires) {
++        const result = await run;
++        expect(result.error).toBeUndefined();
++        expect(result).toMatchObject({ status: "ok", triggerEval: { fired: false } });
++        expect(runner.run).not.toHaveBeenCalled();
++        return;
++      }
++      const signal = await Promise.race([runner.started.promise, run.then(() => undefined)]);
++      expect(signal?.aborted).toBe(false);
++      await advance(deadline === "setup" ? 59_999 : 4_999);
++      expect(signal?.aborted).toBe(false);
++      await advance(1);
++      expect(await run).toMatchObject({
++        status: "error",
++        error: expect.stringContaining(
++          deadline === "setup" ? "setup timed out before runner start" : "job execution timed out",
++        ),
++      });
++      expect(signal?.aborted).toBe(true);
++    } finally {
++      finishPreparation.resolve();
++      runner.result.resolve(done);
++      await drain(run);
++      clearCronJobActive(job.id, activeJobMarker);
++    }
++  },
++);
++
+ it.each([false, true])(
+   "bounds session adoption without charging lane wait to the payload (lane wait: %s)",
+   async (waiting) => {
+@@ -487,9 +578,8 @@ it.each(["finite", "unlimited", "trigger evaluating"] as const)(
+         await timer;
+         expect(runSessionEvent).not.toHaveBeenCalled();
+       }
+-      expect(requireJob(state, job.id).state.lastError).toContain(
+-        finite ? "job execution timed out" : "setup timed out before runner start",
+-      );
++      // A non-cooperative evaluator still ends at the job deadline without starting a runner.
++      expect(requireJob(state, job.id).state.lastError).toContain("job execution timed out");
+     } finally {
+       if (unlimited) {
+         release.resolve();
+diff --git a/src/cron/session-run.test.ts b/src/cron/session-run.test.ts
+index e21c03a720f7c0839d19f0ff0635326fd3cfd8e1..5aa9ff77d39306a96106840d3444ac4b0e01c9ac 100644
+--- a/src/cron/session-run.test.ts
++++ b/src/cron/session-run.test.ts
+@@ -179,6 +179,63 @@ describe("scheduled session prompts", () => {
+     );
+   });
+ 
++  function channelTurn() {
++    const params = input();
++    const { job, sessionKey } = params;
++    delete job.operatorSource;
++    job.owner = { agentId: params.agentId, sessionKey, accountId: "work" };
++    job.scheduledToolPolicy = {
++      version: 1,
++      mode: "account",
++      ownerSessionKey: sessionKey,
++      ownerAccountId: "work",
++    };
++    job.toolsAllowProvenance = {
++      version: 1,
++      source: "authenticated-requester",
++      channelRequester: { version: 1, channel: "discord", accountId: "work", senderId: "456" },
++    };
++    job.payload = { kind: "agentTurn", message: params.text, toolsAllow: ["read"] };
++    return params;
++  }
++
++  it("passes the scheduled requester for a fresh owner check without widening the cap", async () => {
++    const params = channelTurn();
++    await runCronSessionTurn(params);
++    expect(fixture.capture.mock.calls[0]?.[2]?.scheduledRequester).toStrictEqual({
++      kind: "channel",
++      requester: { version: 1, channel: "discord", accountId: "work", senderId: "456" },
++    });
++    expect(fixture.enqueue.mock.calls[0]?.[1].scheduledAutomation?.job.payload.toolsAllow).toEqual([
++      "read",
++    ]);
++  });
++
++  it.each(["absent", "other account", "other session", "operator", "notification"])(
++    "does not project a channel requester for %s",
++    async (kind) => {
++      const params = channelTurn();
++      const { job } = params;
++      if (kind === "absent") {
++        delete job.toolsAllowProvenance;
++      } else if (kind === "other account") {
++        job.toolsAllowProvenance!.channelRequester!.accountId = "other";
++      } else if (kind === "other session") {
++        params.sessionKey = "agent:main:other";
++        job.sessionTarget = `session:${params.sessionKey}`;
++      } else if (kind === "operator") {
++        job.operatorSource = input().job.operatorSource;
++        fixture.restore.mockResolvedValue(restoredSource());
++      } else {
++        job.sessionTarget = "main";
++        job.payload = { kind: "systemEvent", text: params.text, toolsAllow: ["read"] };
++      }
++      await runCronSessionTurn(params);
++      expect(fixture.capture).toHaveBeenCalledOnce();
++      expect(fixture.capture.mock.calls[0]?.[2]?.scheduledRequester).toBeUndefined();
++    },
++  );
++
+   const threadId = "123456789012345678";
+   const sameThread = { threadId };
+   const baseRoute = { channel: "discord", accountId: "work", to: `channel:${threadId}` };
+diff --git a/src/cron/session-run.ts b/src/cron/session-run.ts
+index 33205a694755331e42eb0aafda8d1fd7b129ef08..2bdb744827c0f152b7a45e8b81640f04eacef9c7 100644
+--- a/src/cron/session-run.ts
++++ b/src/cron/session-run.ts
+@@ -31,6 +31,7 @@ import { readCronScratchSnapshot } from "./scratch-read.js";
+ import type { CronServiceDeps } from "./service/state.js";
+ import { resolveCronDeliverySessionKey } from "./session-target.js";
+ import { resolveCronJobsStorePathFromConfigAsync } from "./store.js";
++import { resolveCronAuthenticatedChannelRequester } from "./tools-allow-provenance.js";
+ import type { CronResolvedDeliveryState, CronRunErrorClassification } from "./types.js";
+ 
+ type SessionRun = NonNullable<CronServiceDeps["runSessionEvent"]>;
+@@ -126,8 +127,23 @@ export async function runCronSessionTurn(
+     const delivery =
+       job.payload.kind === "agentTurn" ? await resolveCronDeliveryContext(params) : undefined;
+     assertCurrent();
++    // Carry the authenticated creator only into its own conversation. The event
++    // rechecks the sender at admission, independently of the delivery route and tool cap.
++    const requester =
++      job.payload.kind === "agentTurn" &&
++      !job.operatorSource &&
++      job.owner?.sessionKey &&
++      resolveCronAgentSessionKey({
++        sessionKey: job.owner.sessionKey,
++        agentId: params.agentId,
++        mainKey: params.cfg.session?.mainKey,
++        cfg: params.cfg,
++      }) === params.sessionKey
++        ? resolveCronAuthenticatedChannelRequester(job)
++        : undefined;
+     const expectedTarget = await captureSessionEventTarget(params.agentId, params.sessionKey, {
+       assertCurrent,
++      ...(requester ? { scheduledRequester: { kind: "channel", requester } } : {}),
+     });
+     assertCurrent();
+     const admission = job.operatorSource ? await restoreOperator(params.abortSignal) : undefined;
+diff --git a/src/cron/store/trigger-codec.test.ts b/src/cron/store/trigger-codec.test.ts
+index 02b29bf7c4a6dac053cf373bcae66f0d36c97218..0a7f0f9adde96ad7a1493e28cbaf56603edc6c88 100644
+--- a/src/cron/store/trigger-codec.test.ts
++++ b/src/cron/store/trigger-codec.test.ts
+@@ -20,7 +20,7 @@ describe("cron trigger SQLite codec", () => {
+       createdAtMs: 1,
+       updatedAtMs: 2,
+       schedule: { kind: "every", everyMs: 30_000 },
+-      trigger: { script: "json({ fire: false })", once: false },
++      trigger: { script: "json({ fire: false })", once: false, timeoutSeconds: 120 },
+       sessionTarget: "main",
+       wakeMode: "now",
+       payload: { kind: "systemEvent", text: "changed" },
+diff --git a/src/cron/tools-allow.test.ts b/src/cron/tools-allow.test.ts
+index b1fc2d9d7227bf80b8d71d387465db256312804e..444e6973ae4da495e7b261fb9111eb5cd84a5afc 100644
+--- a/src/cron/tools-allow.test.ts
++++ b/src/cron/tools-allow.test.ts
+@@ -89,6 +89,18 @@ describe("cron job creator reauthorization detection", () => {
+     ).toBe(false);
+   });
+ 
++  it("accounts for a repair turn even when it cannot construct tools", () => {
++    const command = { kind: "command", argv: ["true"], toolsAllow: [] };
++    const repair = {
++      onExitCodes: [3],
++      agentTurn: { kind: "agentTurn", message: "Review the failed check" },
++      verify: { kind: "command", argv: ["true"] },
++    };
++    const job = { ...base, payload: { ...command, repair } };
++    expect(cronJobNeedsCreatorReauthorization({ job })).toBe(true);
++    expect(cronJobNeedsCreatorReauthorization({ job: { ...base, payload: command } })).toBe(false);
++  });
++
+   it("flags a retained cap only when the job still constructs agent tools", () => {
+     const command = { ...base, payload: { kind: "command", argv: ["true"], toolsAllow: ["exec"] } };
+     expect(cronJobNeedsCreatorReauthorization({ job: command })).toBe(false);
+diff --git a/src/cron/tools-allow.ts b/src/cron/tools-allow.ts
+index 4c94040f4b263e38e421a2c33951031e65f93f61..5734101e9e9ed836b83b51024eadeb7531caf411 100644
+--- a/src/cron/tools-allow.ts
++++ b/src/cron/tools-allow.ts
+@@ -9,13 +9,17 @@ import type { CronJob, CronStoredJob } from "./types.js";
+ 
+ type CronToolRuntimeSpec = Pick<CronJob, "payload" | "trigger">;
+ 
++function usesAgentTurn(payload?: { kind?: unknown; repair?: unknown }): boolean {
++  return payload?.kind === "agentTurn" || (payload?.kind === "command" && Boolean(payload.repair));
++}
++
+ /** Returns whether a cron job can construct or execute OpenClaw agent tools. */
+ export function cronJobUsesToolRuntime(job: {
+-  payload?: { kind?: unknown };
++  payload?: { kind?: unknown; repair?: unknown };
+   trigger?: { script?: unknown };
+ }): boolean {
+   return (
+-    job.payload?.kind === "agentTurn" ||
++    usesAgentTurn(job.payload) ||
+     job.payload?.kind === "script" ||
+     (typeof job.trigger?.script === "string" && job.trigger.script.trim().length > 0)
+   );
+@@ -66,7 +70,12 @@ export function cronScriptReferencesMcp(script: string): boolean {
+ }
+ 
+ type CronCreatorReauthorizationJob = {
+-  payload?: { kind?: unknown; toolsAllow?: string[] | undefined; script?: unknown };
++  payload?: {
++    kind?: unknown;
++    repair?: unknown;
++    toolsAllow?: string[] | undefined;
++    script?: unknown;
++  };
+   trigger?: { script?: unknown };
+   scheduledToolPolicy?: unknown;
+   owner?: { sessionKey?: string; accountId?: string };
+@@ -82,7 +91,7 @@ function cronJobRunAdmitsScheduledAccount(job: CronCreatorReauthorizationJob): b
+   if (!cronJobUsesToolRuntime(job)) {
+     return false;
+   }
+-  if (job.payload?.kind === "agentTurn") {
++  if (usesAgentTurn(job.payload)) {
+     return true;
+   }
+   const { constructTools } = resolveEmbeddedAttemptToolConstructionPlan({
+diff --git a/src/cron/trigger-script-mcp.ts b/src/cron/trigger-script-mcp.ts
+index 5ba042eebe58d190e5726d551ec4eeb371314e6e..0f3ab0b96d7b79953b296290fb99c2fd790c5769 100644
+--- a/src/cron/trigger-script-mcp.ts
++++ b/src/cron/trigger-script-mcp.ts
+@@ -5,14 +5,17 @@ import {
+   wrapToolWithBeforeToolCallHook,
+   type HookContext,
+ } from "../agents/agent-tools.before-tool-call.js";
++import type { createHeadlessDeadlineScope } from "../agents/code-mode-headless.js";
+ import type { ResolvedConversationCapabilityProfile } from "../agents/conversation-capability-profile.js";
+ import { applyFinalEffectiveToolPolicy } from "../agents/embedded-agent-runner/effective-tool-policy.js";
+ import { applyEmbeddedAttemptToolsAllow } from "../agents/embedded-agent-runner/run/attempt-tool-construction-plan.js";
++import { runAgentCleanupStep } from "../agents/run-cleanup-timeout.js";
+ import { normalizeToolPolicyName } from "../agents/tool-policy.js";
+ import type { AnyAgentTool } from "../agents/tools/common.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { logWarn } from "../logger.js";
+ import { getPluginToolMeta } from "../plugins/tool-metadata.js";
++import { cronScriptReferencesMcp } from "./tools-allow.js";
+ 
+ export type CronScriptMcpTools = {
+   /** Settles once the named servers have connected and listed tools, or names each that failed. */
+@@ -21,6 +24,50 @@ export type CronScriptMcpTools = {
+   dispose: () => Promise<void>;
+ };
+ 
++/** Keeps acquisition and server discovery inside one evaluation's deadline and owns late handles. */
++export function createCronScriptMcpLease(
++  runId: string,
++  scope: ReturnType<typeof createHeadlessDeadlineScope>,
++) {
++  let active: CronScriptMcpTools | undefined;
++  const retire = (handle: CronScriptMcpTools) =>
++    runAgentCleanupStep({
++      runId,
++      sessionId: runId,
++      step: "cron-script-mcp-retire",
++      timeoutMs: 1_000,
++      log: { warn: logWarn },
++      cleanup: handle.dispose,
++    });
++  return {
++    async acquire(
++      script: string,
++      start: () => Promise<CronScriptMcpTools | undefined> | undefined,
++    ) {
++      // Scripts that never name MCP cannot reach it and start no server.
++      if (!cronScriptReferencesMcp(script)) {
++        return undefined;
++      }
++      await scope.wait(async () => {
++        const handle = await start();
++        if (handle && scope.signal.aborted) {
++          await retire(handle);
++        } else {
++          active = handle;
++        }
++      });
++      return active && (await scope.wait(active.surface));
++    },
++    async close() {
++      if (active) {
++        const handle = active;
++        active = undefined;
++        await retire(handle);
++      }
++    },
++  };
++}
++
+ type AcquireCronScriptMcpToolsParams = {
+   /** Unique per evaluation: the runtime is never shared with another run. */
+   sessionId: string;
+diff --git a/src/cron/trigger-script.test.ts b/src/cron/trigger-script.test.ts
+index 9a429d40b123f8ec40fc4fba4c262e654869cf7a..e0a5111870ac283e838842158f74ef74cf2b5b2f 100644
+--- a/src/cron/trigger-script.test.ts
++++ b/src/cron/trigger-script.test.ts
+@@ -10,6 +10,9 @@ import { runCodeModeScriptHeadless, type CodeModeHeadlessResult } from "../agent
+ import { clearToolSearchCatalog } from "../agents/tool-search.js";
+ import { jsonResult, type AnyAgentTool } from "../agents/tools/common.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
++import { makeCronJob } from "./delivery.test-helpers.js";
++import { TEST_SCHEDULED_EXECUTION } from "./scheduled-occurrence.test-support.js";
++import { createCronScriptRuntime as createAdmittedScriptRuntime } from "./trigger-script.js";
+ import { createCronScriptRuntimeFixture as createCronScriptRuntime } from "./trigger-script.test-helpers.js";
+ 
+ type EvaluatorDeps = Parameters<typeof createCronScriptRuntime>[0];
+@@ -480,6 +483,124 @@ it("starts cold after cancellation without waiting for the old preparation to se
+   }
+ });
+ 
++it.each(["gateway admission", "tool construction", "MCP acquisition"] as const)(
++  "settles the condition deadline during uncooperative %s and ignores late work",
++  async (stage) => {
++    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
++    const entered = createDeferred();
++    const release = createDeferred();
++    const dispose = vi.fn(async () => {});
++    const hold = () => {
++      entered.resolve();
++      return release.promise;
++    };
++    const { evaluate, runHeadless } = createEvaluator(undefined, {
++      prepareRuntime: async ({ runtimeConfig }) => ({
++        ...createPreparedRuntime(runtimeConfig),
++        createTools: async () => {
++          if (stage === "tool construction") {
++            await hold();
++          }
++          return [];
++        },
++        acquireMcpTools: async () => {
++          await hold();
++          return { surface: Promise.resolve({ tools: [] }), dispose };
++        },
++      }),
++    });
++    const outcome = vi.fn();
++    const check = evaluate({
++      script: "return { fire: !!MCP };",
++      executionIdentity: {
++        ingress: { kind: "schedule", boundary: "cron.script", state: "present" },
++        onPostAdmission: stage === "gateway admission" ? hold : undefined,
++      },
++    }).then(outcome);
++    try {
++      await entered.promise;
++      await vi.advanceTimersByTimeAsync(29_999);
++      expect(outcome).not.toHaveBeenCalled();
++      await vi.advanceTimersByTimeAsync(1);
++      expect(outcome).toHaveBeenCalledWith(
++        expect.objectContaining({ kind: "error", code: "timeout" }),
++      );
++      release.resolve();
++      await vi.advanceTimersByTimeAsync(0);
++      expect(runHeadless).not.toHaveBeenCalled();
++      expect(dispose).toHaveBeenCalledTimes(stage === "MCP acquisition" ? 1 : 0);
++    } finally {
++      release.resolve();
++      await check;
++      vi.useRealTimers();
++    }
++  },
++);
++
++it.each(["deadline", "cancel"] as const)(
++  "releases a late occurrence without running its script after %s",
++  async (ending) => {
++    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
++    const entered = createDeferred();
++    const resume = createDeferred();
++    const release = vi.fn();
++    const bind = vi.fn();
++    const runHeadless = vi.fn(async () => completed({ fire: false }));
++    const runtime = createAdmittedScriptRuntime({
++      config: {},
++      prepareRuntime: async ({ runtimeConfig }) => createPreparedRuntime(runtimeConfig),
++      runHeadless,
++    });
++    const controller = new AbortController();
++    const script = "return { fire: false };";
++    const job = makeCronJob({ trigger: { script, timeoutSeconds: 1 } });
++    const settled = vi.fn();
++    const evaluation = runtime
++      .evaluateTrigger({
++        job,
++        script,
++        state: null,
++        abortSignal: controller.signal,
++        deliveryAttemptFence: null,
++        occurrence: {
++          async mint() {
++            entered.resolve();
++            await resume.promise;
++            return { ...TEST_SCHEDULED_EXECUTION, release, bind };
++          },
++          release() {},
++        },
++      })
++      .then(settled);
++    try {
++      await entered.promise;
++      if (ending === "cancel") {
++        controller.abort();
++        await vi.advanceTimersByTimeAsync(0);
++      } else {
++        await vi.advanceTimersByTimeAsync(999);
++        expect(settled).not.toHaveBeenCalled();
++        await vi.advanceTimersByTimeAsync(1);
++      }
++      expect(settled).toHaveBeenCalledWith(
++        expect.objectContaining({
++          kind: "error",
++          code: ending === "cancel" ? "aborted" : "timeout",
++        }),
++      );
++      resume.resolve();
++      await vi.advanceTimersByTimeAsync(0);
++      expect(release).toHaveBeenCalledTimes(1);
++      expect(bind).not.toHaveBeenCalled();
++      expect(runHeadless).not.toHaveBeenCalled();
++    } finally {
++      resume.resolve();
++      await evaluation;
++      vi.useRealTimers();
++    }
++  },
++);
++
+ it("reuses a preparation that outlives its first evaluation's deadline", async () => {
+   vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+   const release = createDeferred();
+diff --git a/src/cron/trigger-script.ts b/src/cron/trigger-script.ts
+index 2a9f32aa7c7a948a24fedbd1fcfff34139942b25..4fd2a19beadf30c15515f347389dea30419ea370 100644
+--- a/src/cron/trigger-script.ts
++++ b/src/cron/trigger-script.ts
+@@ -1,4 +1,9 @@
+ import crypto from "node:crypto";
++import { Value } from "typebox/value";
++import {
++  CronTriggerTimeoutSecondsSchema,
++  DEFAULT_CRON_TRIGGER_TIMEOUT_SECONDS,
++} from "../../packages/gateway-protocol/src/schema/cron-shared.js";
+ import {
+   resolveAdmittedRunActiveAssertion,
+   type AdmittedRunContext,
+@@ -27,7 +32,6 @@ import {
+   applyEmbeddedAttemptToolsAllow,
+   resolveEmbeddedAttemptToolConstructionPlan,
+ } from "../agents/embedded-agent-runner/run/attempt-tool-construction-plan.js";
+-import { runAgentCleanupStep } from "../agents/run-cleanup-timeout.js";
+ import { loadAgentRuntimePluginRegistryHandle } from "../agents/runtime-plugins.js";
+ import { resolveSandboxContext } from "../agents/sandbox/context.js";
+ import {
+@@ -50,7 +54,6 @@ import { operatorRefusalText } from "../gateway/operator-refusal.js";
+ import type { GatewayContextResolver } from "../gateway/server-methods/types.js";
+ import { formatErrorMessageWithCode } from "../infra/errors.js";
+ import { isOperatorAuthorityUnavailable } from "../infra/operator-authority-error.js";
+-import { logWarn } from "../logger.js";
+ import {
+   capturePluginLifecycleAuthority,
+   isPluginRegistryRecordSetAdmitting,
+@@ -78,9 +81,12 @@ import {
+ import type { CronServiceDeps } from "./service/state.js";
+ import { observePrAutoFix, prAutoFixFailureCode } from "./session-pr-auto-fix.js";
+ import { resolveCronAuthenticatedChannelRequester } from "./tools-allow-provenance.js";
+-import { cronScriptReferencesMcp } from "./tools-allow.js";
+ import { createCronScriptToolExecutor, triggerStateNamespace } from "./trigger-script-headless.js";
+-import { acquireCronScriptMcpTools, type CronScriptMcpTools } from "./trigger-script-mcp.js";
++import {
++  acquireCronScriptMcpTools,
++  createCronScriptMcpLease,
++  type CronScriptMcpTools,
++} from "./trigger-script-mcp.js";
+ import {
+   parseScriptPayloadResult,
+   parseTriggerResult,
+@@ -99,14 +105,10 @@ import type {
+ } from "./types.js";
+ 
+ const MAX_CACHED_TRIGGER_RUNTIMES = 128;
+-const HEADLESS_TRIGGER_WALL_CLOCK_MS = 30_000;
+ const HEADLESS_TRIGGER_TOOL_BUDGET = 5;
+ // Preparation can outlive the evaluation that started it so a slow host warms the
+ // cache for the next tick. Script budgets above this floor bound their own preparation.
+ const MIN_TRIGGER_PREPARATION_TIMEOUT_MS = 120_000;
+-// Holds a finished evaluation for MCP teardown at most this long; a hung connect or shutdown
+-// keeps retiring as tracked work instead of holding the result and trigger slot.
+-const CRON_SCRIPT_MCP_CLEANUP_GRACE_MS = 1_000;
+ 
+ // Compile-time sync with the leaf contract in ./types.ts: a new code-mode
+ // failure code must be added to CronTriggerFailureCode or this line errors.
+@@ -136,6 +138,7 @@ type PreparedTriggerRuntime = {
+   acquireMcpTools?: (
+     admitted: AdmittedRunContext,
+     reservedToolNames: readonly string[],
++    signal: AbortSignal,
+     authority?: ScriptToolAuthority,
+   ) => Promise<CronScriptMcpTools | undefined>;
+   context: HookContext & { config: OpenClawConfig; agentId: string; sessionKey: string };
+@@ -296,6 +299,10 @@ async function prepareTriggerRuntime(
+         authority,
+       ) => {
+         const assertSource = resolveAdmittedRunActiveAssertion(admitted, signal);
++        const conversationCapabilityProfile = toolPlan.constructTools
++          ? await resolveCapabilityProfile(admitted, authority)
++          : undefined;
++        signal.throwIfAborted();
+         const allTools = toolPlan.constructTools
+           ? await createOpenClawCodingToolsInternalAsync({
+               ...authority,
+@@ -324,7 +331,7 @@ async function prepareTriggerRuntime(
+               runtimeToolAllowlist: toolPlan.runtimeToolAllowlist,
+               inheritRuntimeToolAllowlist: Boolean(toolPlan.runtimeToolAllowlist),
+               scheduledToolPolicy,
+-              conversationCapabilityProfile: await resolveCapabilityProfile(admitted, authority),
++              conversationCapabilityProfile,
+               toolConstructionPlan: toolPlan.codingToolConstructionPlan,
+             })
+           : [];
+@@ -342,8 +349,11 @@ async function prepareTriggerRuntime(
+       const acquireMcpTools: PreparedTriggerRuntime["acquireMcpTools"] = async (
+         admitted,
+         reservedToolNames,
++        signal,
+         authority,
+       ) => {
++        const capabilityProfile = await resolveCapabilityProfile(admitted, authority);
++        signal.throwIfAborted();
+         const runId = admitted.operationalRunInstance.runId;
+         return acquireCronScriptMcpTools({
+           sessionId: runId,
+@@ -353,7 +363,7 @@ async function prepareTriggerRuntime(
+           workspaceDir: effectiveWorkspace,
+           agentDir,
+           toolsAllow: params.toolsAllow,
+-          capabilityProfile: await resolveCapabilityProfile(admitted, authority),
++          capabilityProfile,
+           reservedToolNames,
+           hookContext: { ...context, runId, trigger: "cron" },
+         });
+@@ -506,7 +516,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
+     const catalogRef = createToolSearchCatalogRef();
+     const runId = `cron-trigger:${params.job.id}:${crypto.randomUUID()}`;
+     let admission: ReturnType<typeof prepareCronRunAdmission> | undefined;
+-    let mcp: CronScriptMcpTools | undefined;
++    const mcp = createCronScriptMcpLease(runId, evaluationScope);
+     let releaseRuntime = () => {};
+     try {
+       // Conditions can act without a model run; restore the original source before preparation.
+@@ -550,13 +560,20 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
+         wallClockMs: params.wallClockMs,
+       });
+       releaseRuntime = release;
+-      const scheduledExecution = await params.occurrence.mint({
+-        cfg: runtime.context.config,
+-        agentId: runtime.context.agentId,
+-        runId,
+-        runSessionKey: runtime.context.sessionKey,
+-        toolsAllow: request.toolsAllow,
+-        operatorAuthority: operator?.authority,
++      const scheduledExecution = await evaluationScope.wait(async () => {
++        const execution = await params.occurrence.mint({
++          cfg: runtime.context.config,
++          agentId: runtime.context.agentId,
++          runId,
++          runSessionKey: runtime.context.sessionKey,
++          toolsAllow: request.toolsAllow,
++          operatorAuthority: operator?.authority,
++        });
++        if (evaluationScope.signal.aborted) {
++          execution.release();
++          evaluationScope.signal.throwIfAborted();
++        }
++        return execution;
+       });
+       // The runtime can honor its agent's sandbox, but it has no per-requester placement.
+       if (
+@@ -586,7 +603,8 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
+         ingressBoundary: "cron.script",
+         resolveGatewayContext: deps.resolveGatewayContext,
+       });
+-      const admitted = await admission.preparedRunAdmission.admit("gateway");
++      const { preparedRunAdmission } = admission;
++      const admitted = await evaluationScope.wait(() => preparedRunAdmission.admit("gateway"));
+       const assertAdmitted = resolveAdmittedRunActiveAssertion(admitted, evaluationScope.signal);
+       function assertActive() {
+         if (
+@@ -616,27 +634,29 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
+             ...senderBit,
+           }
+         : senderBit;
+-      let tools = await withPluginRuntimeRegistryScope(runtime.pluginRegistry, () =>
+-        runtime.createTools(
+-          admitted,
+-          evaluationScope.signal,
+-          admission?.messageActionTurnCapability,
+-          toolAuthority,
++      let tools = await evaluationScope.wait(() =>
++        withPluginRuntimeRegistryScope(runtime.pluginRegistry, () =>
++          runtime.createTools(
++            admitted,
++            evaluationScope.signal,
++            admission?.messageActionTurnCapability,
++            toolAuthority,
++          ),
+         ),
+       );
+       assertActive();
+-      if (cronScriptReferencesMcp(params.script)) {
+-        const reservedToolNames = tools.map((tool) => tool.name);
+-        mcp = await withPluginRuntimeRegistryScope(runtime.pluginRegistry, () =>
+-          runtime.acquireMcpTools?.(admitted, reservedToolNames, toolAuthority),
+-        );
+-      }
+-      let mcpUnavailable: string | undefined;
+-      if (mcp) {
+-        // Server connection and tool listing spend the evaluation's own deadline.
+-        const surface = await evaluationScope.wait(mcp.surface);
+-        tools = [...tools, ...surface.tools];
+-        mcpUnavailable = surface.unavailable;
++      const mcpSurface = await mcp.acquire(params.script, () =>
++        withPluginRuntimeRegistryScope(runtime.pluginRegistry, () =>
++          runtime.acquireMcpTools?.(
++            admitted,
++            tools.map((tool) => tool.name),
++            evaluationScope.signal,
++            toolAuthority,
++          ),
++        ),
++      );
++      if (mcpSurface) {
++        tools = [...tools, ...mcpSurface.tools];
+       }
+       const ctx: ToolSearchToolContext = {
+         ...runtime.context,
+@@ -669,7 +689,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
+         if (result.status === "failed") {
+           // A failed server is absent from `MCP`; name why when the script fails.
+           return scriptFailure(
+-            mcpUnavailable ? `${result.error} (${mcpUnavailable})` : result.error,
++            mcpSurface?.unavailable ? `${result.error} (${mcpSurface.unavailable})` : result.error,
+             result.code,
+           );
+         }
+@@ -694,16 +714,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
+         admission?.close();
+         clearToolSearchCatalog({ catalogRef });
+         evaluationScope.cleanup();
+-        if (mcp) {
+-          await runAgentCleanupStep({
+-            runId,
+-            sessionId: runId,
+-            step: "cron-script-mcp-retire",
+-            timeoutMs: CRON_SCRIPT_MCP_CLEANUP_GRACE_MS,
+-            log: { warn: logWarn },
+-            cleanup: mcp.dispose,
+-          });
+-        }
++        await mcp.close();
+       } finally {
+         releaseRuntime();
+       }
+@@ -715,9 +726,13 @@ export function createCronScriptRuntime(deps: CronTriggerEvaluatorDeps) {
+   const run = createCronCodeModeRunner(deps);
+   return {
+     evaluateTrigger: async (params: CronScriptInvocation): Promise<CronTriggerEvaluationResult> => {
++      const { timeoutSeconds = DEFAULT_CRON_TRIGGER_TIMEOUT_SECONDS } = params.job.trigger ?? {};
++      if (!Value.Check(CronTriggerTimeoutSecondsSchema, timeoutSeconds)) {
++        return scriptFailure("Condition timeout must be 1–300 whole seconds", "invalid_input");
++      }
+       const outcome = await run({
+         ...params,
+-        wallClockMs: HEADLESS_TRIGGER_WALL_CLOCK_MS,
++        wallClockMs: timeoutSeconds * 1000,
+         maxToolCalls: HEADLESS_TRIGGER_TOOL_BUDGET,
+         label: "cron trigger evaluation",
+       });
