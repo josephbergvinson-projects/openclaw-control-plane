@@ -4,12 +4,14 @@
 
 | Term | Meaning |
 | --- | --- |
-| Control plane | The configuration, code, instructions and operating procedures used to direct and verify the assistant. |
+| Control plane | The workspace, runtime changes, configuration and host tools that coordinate an agent’s work across sessions, projects and devices. |
 | Gateway | The long-running OpenClaw service that connects clients, channels, sessions and tools. |
 | Agent | A model operating with instructions, context, tools and an execution loop. |
 | Harness | The code that prepares model input, dispatches tools, handles results and continues a task. |
 | Workspace | The directory containing the agent's instructions, project records, registries, helpers and runbooks. |
 | Profile | A named selection of settings. An agent profile selects behavior. An authentication profile selects credentials. Check which kind a command expects. |
+| Requester | The person or session that initiated the work. A delegated task can have a parent session as its immediate requester. |
+| Audience | The people who can see or hear a result. A private chat and a shared voice room have different audiences even when the same person requested the task. |
 | Route | The binding between a requested operation and a service, account, workspace and access method. |
 | MCP | Model Context Protocol. An MCP server exposes tools or resources to a client. Its effective permissions depend on the connected identity. |
 | Node | A paired device that advertises actions such as screen observation. Node.js is the JavaScript runtime used to run OpenClaw. |
@@ -22,9 +24,9 @@
 | Turn | One interaction handled by the runtime. A task can span many turns. |
 | Goal | A saved objective, its status and the conditions for completion. |
 | Worker | A delegated session that returns findings to the requester. |
-| Yield | The parent pauses while represented work continues. The runtime retains a route for the result. |
+| Yield | The parent pauses while a worker continues. The runtime retains a route for the result. |
 | Compaction | A reduction in active conversation history. The assistant can still need the original record to answer an exact question. |
-| Readback | An observation of the resulting state, such as reopening a calendar event by ID. |
+| Readback | An independent check of the resulting state, such as opening a deployment by ID and verifying the revision it serves. |
 | Receipt | Evidence tied to a particular action or observation. A delivery receipt identifies the destination and message. |
 
 ## Releases

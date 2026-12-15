@@ -23,6 +23,6 @@ A useful instruction generalizes beyond its example. Ask the assistant to check 
 1. Identify the upstream component that owns the behavior. Reproduce the issue on the selected base using a small case.
 2. Apply the same check to the reconstructed release. Compare results, resource use and failure handling.
 3. If upstream covers the behavior, remove the redundant override and keep the regression case. If a difference remains, isolate it in the smallest component that can fix it.
-4. Update the [source map](20-runtime-source-changes.md) and the affected guide. Keep reconstruction inputs in the versioned package. Git records how the implementation evolved.
+4. Update the [source map](20-runtime-source-changes.md) and the affected guide. Keep reconstruction inputs together in the [runtime package](../runtime/README.md). Git records how the implementation evolved.
 
 [Evaluation](22-evaluation-and-future-work.md) · [Contributing](../CONTRIBUTING.md)

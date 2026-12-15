@@ -1101,7 +1101,8 @@ class RuntimeReconstructionTests(unittest.TestCase):
 
 
     def test_actual_candidate_packet_uses_the_existing_resource_contract(self) -> None:
-        path = ROOT / "runtime/native160/native160-provenance.json"
+        manifest = json.loads((ROOT / "runtime/manifest.json").read_bytes())
+        path = ROOT / "runtime" / manifest["nativeDistribution"]["provenanceFile"]
         artifact, package, raw = RUNTIME.load_native_provenance(path)
         self.assertEqual(package["archiveName"], artifact.file)
         self.assertEqual(package["publicAssetURL"], artifact.url)

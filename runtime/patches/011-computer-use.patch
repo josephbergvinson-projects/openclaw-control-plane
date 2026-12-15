@@ -1,0 +1,1759 @@
+diff --git a/extensions/cua-computer/src/commands.test.ts b/extensions/cua-computer/src/commands.test.ts
+index cc93f3d10b857825fa8d3177ea6ffdc4b62801fc..67a895fc80a4cdf4982fac8f8eb28b036c1592e4 100644
+--- a/extensions/cua-computer/src/commands.test.ts
++++ b/extensions/cua-computer/src/commands.test.ts
+@@ -149,6 +149,11 @@ describe("cua-computer provider", () => {
+       );
+       expect(actions).not.toContain("hold_key");
+       expect(actions).not.toContain("wait");
++      expect(actions).not.toContain("credential_prompts");
++      expect(actions).not.toContain("type_secret");
++      expect(actions).not.toContain("paste");
++      expect(actions).not.toContain("select_text");
++      expect(actions).not.toContain("perform_secondary_action");
+       expect(actions.includes("left_mouse_down")).toBe(platform === "linux");
+       expect(actions.includes("left_mouse_up")).toBe(platform === "linux");
+     }
+@@ -413,6 +418,19 @@ describe("cua-computer provider", () => {
+     },
+   );
+ 
++  it("never translates native window discovery to ordinary driver references", async () => {
++    const { session, callTool } = driver();
++    const computer = await execution(session, "darwin");
++    const executionId = "123e4567-e89b-42d3-a456-426614174000";
++    await expect(
++      computer.send("list_windows", { executionId, nativeAccessibility: true }),
++    ).rejects.toThrow("COMPUTER_UNSUPPORTED_ACTION");
++    await expect(
++      computer.send("paste", { executionId, windowRef: "native", text: "sample" }),
++    ).rejects.toThrow("COMPUTER_UNSUPPORTED_ACTION");
++    expect(callTool).not.toHaveBeenCalled();
++  });
++
+   it("rejects model-supplied app paths and commands before driver dispatch", async () => {
+     const { session, callTool } = driver();
+     const computer = await execution(session, "darwin");
+@@ -727,6 +745,39 @@ async function windowExecution(platform: NodeJS.Platform) {
+   return { native, computer };
+ }
+ 
++describe("CUA accessibility press acknowledgements", () => {
++  it.each([
++    { label: "an unacknowledged press", code: "tool_invocation_failed", denied: false },
++    { label: "a direct refusal", code: "permission_denied", denied: true },
++    {
++      label: "an explicit refusal packed inside a generic MCP error",
++      code: "tool_invocation_failed",
++      status: "refused",
++      refusal: { code: "permission_denied" },
++      denied: true,
++    },
++  ])("preserves the delivery semantics for $label", async ({ code, status, refusal, denied }) => {
++    const { native, computer } = await windowExecution("darwin");
++    const target = await windowTarget(computer);
++    native.callTool.mockResolvedValueOnce({
++      text: "AX action failed: AXUIElementPerformAction(AXPress) returned -25204",
++      images: [],
++      isError: true,
++      errorCode: code,
++      structuredContent: { code, status, refusal },
++      degraded: false,
++      rawJson: "{}",
++    });
++    const press = computer.read("left_click", { ...target, deliveryMode: "background" });
++    if (denied) {
++      await expect(press).rejects.toThrow("COMPUTER_REFUSED_permission_denied");
++    } else {
++      await expect(press).resolves.toMatchObject({ ok: false, effect: "unverifiable" });
++    }
++    expect(native.callTool.mock.calls.filter(([tool]) => tool === "click")).toHaveLength(1);
++  });
++});
++
+ describe("cua-computer platform modifiers", () => {
+   it.each([
+     {
+@@ -920,6 +971,31 @@ describe("execution authority preflight", () => {
+     await closing;
+     expect(typeText).not.toHaveBeenCalled();
+   });
++  it.each(["close", "state"])(
++    "drops the prior recording when discovery restores a session before %s",
++    async (next) => {
++      const { session, callTool, setGeneration } = driver();
++      callTool.mockImplementation(async (name, args) => {
++        if (name === "list_windows") {
++          setGeneration("restored");
++          return { ...cuaToolResult(fixtures.listWindows), sessionGeneration: session.generation };
++        }
++        return recordingResult(true, args.output_dir);
++      });
++      const computer = await execution(session, "darwin");
++      await computer.send("start_recording");
++      await computer.send("list_windows");
++      if (next === "state") {
++        const state = await computer.read<Recording>("get_recording_state");
++        expect(state.details).toEqual({ recording: false });
++      }
++      await computer.close("cancelled");
++      expect(callTool.mock.calls.map(([name]) => name)).toEqual([
++        "start_recording",
++        "list_windows",
++      ]);
++    },
++  );
+   it("does not recreate recording ownership when close interrupts a released runtime", async () => {
+     const { session, setGeneration } = driver();
+     const callTool = vi.fn(async (name: string, args: Record<string, unknown>) =>
+diff --git a/extensions/cua-computer/src/commands.ts b/extensions/cua-computer/src/commands.ts
+index f424a10085b864f615ea5a450581a08aa2b5873b..bd2f71a062b0a9b5bcaa42e3b958dd4f037c2505 100644
+--- a/extensions/cua-computer/src/commands.ts
++++ b/extensions/cua-computer/src/commands.ts
+@@ -24,6 +24,7 @@ import {
+ import {
+   actionEnvelope,
+   CUA_WIRE_ACTION_NAMES,
++  NATIVE_WINDOW_INPUTS,
+   platformActions,
+   projectedToolDetails,
+ } from "./driver-result.js";
+@@ -441,7 +442,7 @@ export function createCuaComputerProvider(): ComputerUseProvider {
+       if (stopped) {
+         throw new Error("COMPUTER_DRIVER_UNAVAILABLE: cua-computer is stopping");
+       }
+-      const executionDriver = createDriver();
++      let executionDriver = createDriver();
+       const resources = createLazyCuaExecutionResources();
+       const executionState: CuaExecutionState = { resources, recording: {} };
+       const queue = new KeyedAsyncQueue();
+@@ -453,10 +454,16 @@ export function createCuaComputerProvider(): ComputerUseProvider {
+         };
+         assertAuthority();
+         try {
++          // The queue admits a new request after the old proxy's terminal outcome.
++          if (executionDriver.isRetired?.()) {
++            await executionDriver.dispose();
++            assertAuthority();
++            executionDriver = createDriver();
++          }
+           await executionDriver.prepareExecution?.(signal, assertAuthority);
+         } finally {
+-          // Released recording ownership must not survive an interrupted renewal.
+-          if (frameState.generation !== executionDriver.generation) {
++          // A discovery call can renew the driver and update the frame before this check.
++          if (executionState.recording.active?.generation !== executionDriver.generation) {
+             executionState.recording.active = undefined;
+           }
+         }
+@@ -537,6 +544,11 @@ export function createCuaComputerProvider(): ComputerUseProvider {
+           await queue.enqueue("execution", async () => {
+             assertOpen();
+             const params = parseComputerActParamsJSON(paramsJSON);
++            if ("nativeAccessibility" in params || NATIVE_WINDOW_INPUTS.has(params.action)) {
++              throw new Error(
++                "COMPUTER_UNSUPPORTED_ACTION: native window actions require a paired Mac",
++              );
++            }
+             await prepareExecution(signal);
+             return await handleWindowAct(
+               platform,
+diff --git a/extensions/cua-computer/src/driver-client.ts b/extensions/cua-computer/src/driver-client.ts
+index eb4a833f89a27efc2fd9e17f7f7da2fe3ecd81f6..f75888ae36cfe624bf8fba71c7b8a17996154603 100644
+--- a/extensions/cua-computer/src/driver-client.ts
++++ b/extensions/cua-computer/src/driver-client.ts
+@@ -21,6 +21,8 @@ type CuaDriverSdk = Pick<
+ 
+ export type CuaToolResult = import("@trycua/cua-driver").ToolResult & {
+   structuredContent?: Record<string, unknown>;
++  /** Dispatch generation recorded by the host. */
++  sessionGeneration?: string;
+ };
+ 
+ export type CuaSessionState = Pick<
+@@ -48,6 +50,7 @@ export type ScrollDirection = (typeof ScrollDirection)[keyof typeof ScrollDirect
+ 
+ export type CuaDriverSession = Pick<DirectCuaDriverSession, keyof DirectCuaDriverSession> & {
+   readonly generation: string;
++  isRetired?(): boolean;
+   prepareAvailability?(): Promise<void>;
+   prepareExecution?(signal?: AbortSignal, assertAuthority?: () => void): Promise<void>;
+   resetAvailabilityCache(): void;
+@@ -140,7 +143,11 @@ class DirectCuaDriverSession {
+   isAvailable(): boolean {
+     return !this.disposed && this.runtime.isAvailable();
+   }
+-  async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
++  async callTool(
++    name: string,
++    args: Record<string, unknown>,
++    signal?: AbortSignal,
++  ): Promise<CuaToolResult> {
+     return await this.invoke(signal, () =>
+       this.session.callTool(
+         name,
+@@ -159,10 +166,10 @@ class DirectCuaDriverSession {
+       this.session.getSessionState({ session: this.publicSession }, asyncOptions(signal)),
+     );
+   }
+-  async getDesktopState(signal?: AbortSignal) {
++  async getDesktopState(signal?: AbortSignal): Promise<CuaToolResult> {
+     return await this.invoke(signal, () => this.session.getDesktopState({}, asyncOptions(signal)));
+   }
+-  async getScreenSize(signal?: AbortSignal) {
++  async getScreenSize(signal?: AbortSignal): Promise<CuaToolResult> {
+     return await this.invoke(signal, () => this.session.getScreenSize({}, asyncOptions(signal)));
+   }
+   async click(
+diff --git a/extensions/cua-computer/src/driver-result.ts b/extensions/cua-computer/src/driver-result.ts
+index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0fbb193502 100644
+--- a/extensions/cua-computer/src/driver-result.ts
++++ b/extensions/cua-computer/src/driver-result.ts
+@@ -7,6 +7,7 @@ import { canonicalizeBase64 } from "openclaw/plugin-sdk/media-runtime";
+ import { asOptionalRecord, isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import { z } from "zod";
+ import type { CuaDriverSession, CuaToolResult } from "./driver-client.js";
++import { isCuaGlobalDiscovery } from "./driver-session-recovery.js";
+ import {
+   adoptGeneration,
+   invalidateBrowserReferences,
+@@ -88,11 +89,21 @@ const MAX_BROWSER_ELEMENTS = 2_000;
+ const PARTIAL_EFFECT = 1 as import("@trycua/cua-driver").ActionEffect;
+ const VALUE_READBACK_EVIDENCE = 0 as import("@trycua/cua-driver").ActionEvidenceKind;
+ 
++export const NATIVE_WINDOW_INPUTS = new Set<ComputerUseV2ActionName>([
++  "paste",
++  "select_text",
++  "perform_secondary_action",
++]);
++
+ export function platformActions(platform: NodeJS.Platform): ComputerUseV2ActionName[] {
+   return COMPUTER_USE_V2_ACTION_NAMES.filter(
+     (action) =>
+       action !== "hold_key" &&
+       action !== "wait" &&
++      // Only the signed Mac companion adds native sign-in and accessibility actions.
++      action !== "credential_prompts" &&
++      action !== "type_secret" &&
++      !NATIVE_WINDOW_INPUTS.has(action) &&
+       (platform === "linux" || (action !== "left_mouse_down" && action !== "left_mouse_up")),
+   );
+ }
+@@ -178,10 +189,23 @@ function driverActionDetails(result: CuaToolResult): Record<string, unknown> | u
+   return Object.values(details).some((value) => value !== undefined) ? details : undefined;
+ }
+ 
++type WindowToolResult = CuaToolResult & { unacknowledgedPress?: true };
++
+ export function actionEnvelope(
+-  result: CuaToolResult,
++  result: WindowToolResult,
+   details?: Record<string, unknown>,
+ ): ComputerActResult {
++  if (result.unacknowledgedPress) {
++    return {
++      ok: false,
++      effect: "unverifiable",
++      details: {
++        route: "accessibility",
++        reason:
++          "The app did not acknowledge the press. Inspect the resulting state before further input.",
++      },
++    };
++  }
+   const effect = driverEffect(result);
+   const escalation = driverEscalation(result);
+   const driverDetails = driverActionDetails(result);
+@@ -199,19 +223,39 @@ export async function callWindowTool(
+   name: string,
+   args: Record<string, unknown>,
+   signal?: AbortSignal,
+-): Promise<CuaToolResult> {
++): Promise<WindowToolResult> {
+   const callGeneration = driver.generation;
+   const stateWasCurrent = state.generation === callGeneration;
+   const result = await driver.callTool(name, args, signal);
+-  if (stateWasCurrent && driver.generation !== callGeneration) {
+-    adoptGeneration(state, driver.generation);
++  const settledGeneration = driver.generation;
++  adoptGeneration(state, settledGeneration);
++  if (
++    stateWasCurrent &&
++    callGeneration !== settledGeneration &&
++    (!isCuaGlobalDiscovery(name, args) || result.sessionGeneration !== settledGeneration)
++  ) {
+     throw new Error("COMPUTER_STALE_OBSERVATION: computer driver generation changed during action");
+   }
+-  adoptGeneration(state, driver.generation);
+   // The SDK also puts successful diagnostic codes in errorCode.
+-  const refusalCode =
++  let refusalCode =
+     (result.isError ? result.errorCode : undefined) ?? structuredRefusalCode(result);
+   if (result.isError || refusalCode) {
++    // A button can dismiss its window before AXPress acknowledges delivery.
++    // Return the uncertainty to the normal post-action observer without retrying.
++    if (
++      name === "click" &&
++      (args.element_token !== undefined || args.element_index !== undefined) &&
++      result.isError &&
++      refusalCode === "tool_invocation_failed" &&
++      result.text.trim() === "AX action failed: AXUIElementPerformAction(AXPress) returned -25204"
++    ) {
++      // A packed MCP error can carry a generic code alongside a precise refusal.
++      const explicitRefusal = structuredRefusalCode(result);
++      if (!explicitRefusal) {
++        return { ...result, unacknowledgedPress: true };
++      }
++      refusalCode = explicitRefusal;
++    }
+     if (
+       refusalCode &&
+       [
+diff --git a/extensions/cua-computer/src/driver-session-recovery.ts b/extensions/cua-computer/src/driver-session-recovery.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0891c630d2204a057219ba787b4dbf49b6dc14d
+--- /dev/null
++++ b/extensions/cua-computer/src/driver-session-recovery.ts
+@@ -0,0 +1,15 @@
++// Only global discovery can be repeated after native session revival without
++// carrying a frame, window, element, browser, or recording reference forward.
++const GLOBAL_DISCOVERY_TOOLS = new Set([
++  "list_apps",
++  "list_windows",
++  "get_accessibility_tree",
++  "get_cursor_position",
++  "get_desktop_state",
++  "get_screen_size",
++  "get_session_state",
++]);
++
++export function isCuaGlobalDiscovery(name: string, args: Record<string, unknown>): boolean {
++  return GLOBAL_DISCOVERY_TOOLS.has(name) && Object.keys(args).length === 0;
++}
+diff --git a/extensions/cua-computer/src/mcp-driver-client.test.ts b/extensions/cua-computer/src/mcp-driver-client.test.ts
+index 1ed89fe1614eadc35caf4200c88b9f5adf6ed7f9..72d5b4ed56321fbee088fb368b3e2d0299b7ab37 100644
+--- a/extensions/cua-computer/src/mcp-driver-client.test.ts
++++ b/extensions/cua-computer/src/mcp-driver-client.test.ts
+@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
+ import { pipeline } from "node:stream/promises";
+ import { fileURLToPath } from "node:url";
+ import { describe, expect, it, onTestFinished, vi } from "vitest";
+-import { execution } from "./commands.test-helpers.js";
++import { execution, macOsEndpoint } from "./commands.test-helpers.js";
+ import { CUA_DRIVER_CONTRACT_FIXTURES } from "./cua-driver-contract.test-fixtures.js";
+ import { ClickButton } from "./driver-client.js";
+ import { projectedToolDetails } from "./driver-result.js";
+@@ -128,6 +128,23 @@ function managedDriver(options: Parameters<typeof createCuaMcpDriver>[0]) {
+   return driver;
+ }
+ 
++async function openProxyExecution(endpoint: FakeEndpoint) {
++  const { createCuaComputerProvider } = await import("./commands.js");
++  const env = macOsEndpoint({ binaryPath: endpoint.binaryPath, socketPath: endpoint.socketPath });
++  const previous = process.env.OPENCLAW_CUA_DRIVER_ENDPOINT;
++  const platform = vi.spyOn(process, "platform", "get").mockReturnValueOnce("darwin");
++  try {
++    vi.stubEnv("OPENCLAW_CUA_DRIVER_ENDPOINT", env.OPENCLAW_CUA_DRIVER_ENDPOINT);
++    const provider = createCuaComputerProvider();
++    const computer = await provider.openExecution({ executionId: "retry-test" });
++    onTestFinished(() => computer.close("completion"));
++    return computer;
++  } finally {
++    platform.mockRestore();
++    vi.stubEnv("OPENCLAW_CUA_DRIVER_ENDPOINT", previous);
++  }
++}
++
+ function toolCalls(endpoint: FakeEndpoint, name: string) {
+   return endpoint.requests.filter(
+     (request) => request.method === "tools/call" && request.params?.name === name,
+@@ -414,28 +431,61 @@ describe.runIf(process.platform !== "win32")("CUA MCP proxy transport", () => {
+     await driver.dispose();
+   });
+ 
+-  it("retires a pending initialize at the shared startup deadline", async () => {
++  it("opens a fresh proxy on the next call after the startup deadline", async () => {
+     const deadline = new AbortController();
++    let handshakes = 0;
+     const endpoint = await createFakeEndpoint((request) => {
+       if (request.method === "initialize") {
+-        deadline.abort(new Error("fixture startup deadline"));
++        if (++handshakes === 1) {
++          deadline.abort(new Error("fixture startup deadline"));
++        } else {
++          request.reply({ protocolVersion: "2025-06-18" });
++        }
++      } else if (request.method === "tools/call") {
++        request.reply(toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows));
+       }
+     });
+     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+-    const driver = managedDriver(endpoint);
++    const computer = await openProxyExecution(endpoint);
+     try {
+-      await expect(driver.getDesktopState()).rejects.toThrow(
++      await expect(computer.snapshot('{"format":"png"}')).rejects.toThrow(
+         "COMPUTER_DRIVER_UNAVAILABLE: CUA MCP initialize timed out after 10000ms",
+       );
+       expect(received(endpoint, "initialize")).toBe(true);
+-      expect(driver.isAvailable()).toBe(false);
+       expect(received(endpoint, "notifications/initialized")).toBe(false);
++      timeout.mockRestore();
++      const action = JSON.stringify({ action: "list_windows" });
++      const windows = await Promise.all([computer.act(action), computer.act(action)]);
++      expect(windows.map((value) => JSON.parse(value).details.windows.length)).toEqual([1, 1]);
++      expect(handshakes).toBe(2);
++      expect(toolCalls(endpoint, "get_desktop_state")).toHaveLength(0);
++      expect(toolCalls(endpoint, "start_session")).toHaveLength(1);
++      expect(toolCalls(endpoint, "list_windows")).toHaveLength(2);
+     } finally {
+       timeout.mockRestore();
+-      await driver.dispose();
+     }
+   });
+ 
++  it("reconnects after a lost action response without replaying it or accepting the old window", async () => {
++    const endpoint = await createSessionEndpoint((request) => {
++      if (request.params?.name === "bring_to_front") {
++        request.write("not-json\n");
++      } else if (request.method === "tools/call") {
++        request.reply(toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows));
++      }
++    });
++    const computer = await openProxyExecution(endpoint);
++    const discover = JSON.stringify({ action: "list_windows" });
++    const initial = JSON.parse(await computer.act(discover)).details.windows[0].windowRef;
++    const action = JSON.stringify({ action: "bring_to_front", windowRef: initial });
++    await expect(computer.act(action)).rejects.toThrow("invalid JSON");
++    await expect(computer.act(action)).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    const fresh = JSON.parse(await computer.act(discover)).details.windows[0].windowRef;
++    expect(fresh).not.toBe(initial);
++    expect(toolCalls(endpoint, "bring_to_front")).toHaveLength(1);
++    expect(toolCalls(endpoint, "start_session")).toHaveLength(2);
++  });
++
+   it.each([
+     ["disposal", "COMPUTER_DRIVER_UNAVAILABLE: CUA MCP proxy is stopping"],
+     ["timeout", "COMPUTER_DRIVER_UNAVAILABLE: CUA MCP tools/call timed out after 120000ms"],
+@@ -516,3 +566,401 @@ describe.runIf(process.platform !== "win32")("CUA MCP proxy transport", () => {
+     await driver.dispose();
+   });
+ });
++
++function endedSessionResult(request: RpcRequest): {
++  content: [{ type: "text"; text: string }];
++  isError: boolean;
++  structuredContent: { code: string; exit_code: number };
++} {
++  const session = request.params?.arguments?.session;
++  const tool = request.params?.name;
++  if (typeof session !== "string" || typeof tool !== "string") {
++    throw new Error("fixture tool/session binding is missing");
++  }
++  return {
++    content: [
++      {
++        type: "text",
++        text: `session has ended; tool call '${tool}' was rejected. Call start_session with session '${session}' to start it again, or use a new session label.`,
++      },
++    ],
++    isError: true,
++    structuredContent: { code: "tool_invocation_failed", exit_code: 1 },
++  };
++}
++
++describe.runIf(process.platform !== "win32")("CUA MCP ended-session recovery", () => {
++  it("recovers an ended session through the existing computer discovery flow", async () => {
++    let ended = false;
++    let starts = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        ended = false;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "list_windows") {
++        request.reply(
++          ended
++            ? endedSessionResult(request)
++            : toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows),
++        );
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    const computer = await execution(driver, "darwin");
++    onTestFinished(async () => {
++      await computer.close("completion");
++      await driver.dispose();
++    });
++    const before = JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" })));
++    const generation = driver.generation;
++    ended = true;
++    const after = JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" })));
++    expect(after.ok).toBe(true);
++    expect(after.details.windows).toHaveLength(before.details.windows.length);
++    expect(after.details.windows[0].windowRef).not.toBe(before.details.windows[0].windowRef);
++    expect(driver.generation).not.toBe(generation);
++    expect(starts).toBe(2);
++    const sessions = endpoint.requests
++      .filter((request) => request.method === "tools/call")
++      .map((request) => request.params?.arguments?.session);
++    expect(new Set(sessions).size).toBe(1);
++  });
++
++  it("restores an ended session without replaying an input with stale references", async () => {
++    let ended = false;
++    let inputs = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        ended = false;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "list_windows") {
++        request.reply(toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows));
++      } else if (request.params?.name === "bring_to_front") {
++        if (ended) {
++          request.reply(endedSessionResult(request));
++        } else {
++          inputs += 1;
++          request.reply(
++            toolResult({
++              status: "activated",
++              code: "bring_to_front_exact_window_verified",
++              activated: true,
++            }),
++          );
++        }
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    const computer = await execution(driver, "darwin");
++    onTestFinished(async () => {
++      await computer.close("completion");
++      await driver.dispose();
++    });
++    const before = JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" })));
++    const input = { action: "bring_to_front", windowRef: before.details.windows[0].windowRef };
++    ended = true;
++    await expect(computer.act(JSON.stringify(input))).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    expect(inputs).toBe(0);
++    await expect(computer.act(JSON.stringify(input))).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    expect(inputs).toBe(0);
++    const after = JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" })));
++    await expect(
++      computer.act(JSON.stringify({ ...input, windowRef: after.details.windows[0].windowRef })),
++    ).resolves.toBeDefined();
++    expect(inputs).toBe(1);
++  });
++  it.each([
++    "wrong session",
++    "wrong tool",
++    "extra text",
++    "other refusal",
++    "wrong exit",
++    "not an error",
++  ])("preserves %s instead of treating it as a pre-dispatch ended session", async (variant) => {
++    let starts = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "list_windows") {
++        const result = endedSessionResult(request);
++        if (variant === "wrong session") {
++          result.content[0].text = result.content[0].text.replace(
++            String(request.params.arguments?.session),
++            "another-session",
++          );
++        }
++        if (variant === "wrong tool") {
++          result.content[0].text = result.content[0].text.replace("'list_windows'", "'click'");
++        }
++        if (variant === "extra text") {
++          result.content[0].text += " Additional provider text.";
++        }
++        if (variant === "other refusal") {
++          result.structuredContent.code = "permission_denied";
++        }
++        if (variant === "wrong exit") {
++          result.structuredContent.exit_code = 0;
++        }
++        if (variant === "not an error") {
++          result.isError = false;
++        }
++        request.reply(result);
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    const generation = driver.generation;
++    const result = await driver.callTool("list_windows", {});
++    expect(result.isError).toBe(variant !== "not an error");
++    expect(starts).toBe(1);
++    expect(driver.generation).toBe(generation);
++  });
++
++  it("does not replay targeted observations after restoring the session", async () => {
++    let starts = 0;
++    let reads = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "get_accessibility_tree") {
++        reads += 1;
++        request.reply(endedSessionResult(request));
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    await expect(driver.callTool("get_accessibility_tree", { window_id: 99 })).rejects.toThrow(
++      "COMPUTER_STALE_OBSERVATION",
++    );
++    expect(starts).toBe(2);
++    expect(reads).toBe(1);
++  });
++
++  it("bounds repeated expiry to one revival and one discovery retry", async () => {
++    let starts = 0;
++    let reads = 0;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "get_desktop_state") {
++        reads += 1;
++        request.reply(endedSessionResult(request));
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    expect((await driver.getDesktopState()).isError).toBe(true);
++    expect(starts).toBe(2);
++    expect(reads).toBe(2);
++    await driver.dispose();
++    expect(endpoint.requests.filter((r) => r.params?.name === "end_session")).toHaveLength(1);
++  });
++
++  it("coalesces concurrent and late refusals into the same replacement", async () => {
++    let starts = 0;
++    const held: RpcRequest[] = [];
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        request.reply(sessionState("desktop"));
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      } else if (request.method === "tools/call") {
++        if (starts === 1) {
++          held.push(request);
++        } else {
++          request.reply(toolResult({ width: 100, height: 100 }));
++        }
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    const before = driver.generation;
++    const first = driver.getScreenSize();
++    const second = driver.getDesktopState();
++    await vi.waitFor(() => expect(held).toHaveLength(2));
++    const [firstRequest, secondRequest] = held;
++    if (!firstRequest || !secondRequest) {
++      throw new Error("fixture requests were not captured");
++    }
++    firstRequest.reply(endedSessionResult(firstRequest));
++    const one = await first;
++    secondRequest.reply(endedSessionResult(secondRequest));
++    const two = await second;
++    expect(starts).toBe(2);
++    expect(driver.generation).not.toBe(before);
++    expect(one.sessionGeneration).toBe(driver.generation);
++    expect(two.sessionGeneration).toBe(driver.generation);
++  });
++
++  it.each(["window", "desktop"] as const)(
++    "rejects a late old discovery result after a sibling revives the session (%s)",
++    async (entry) => {
++      let starts = 0;
++      let hold = false;
++      let held: RpcRequest | undefined;
++      const endpoint = await createFakeEndpoint((request) => {
++        if (request.method === "initialize") {
++          request.reply({ protocolVersion: "2025-06-18" });
++        } else if (request.params?.name === "start_session") {
++          starts += 1;
++          request.reply(sessionState("desktop"));
++        } else if (request.params?.name === "list_windows") {
++          if (hold && entry === "window") {
++            held = request;
++          } else {
++            request.reply(toolResult(CUA_DRIVER_CONTRACT_FIXTURES.listWindows));
++          }
++        } else if (request.params?.name === "get_desktop_state") {
++          held = request;
++        } else if (request.params?.name === "get_screen_size") {
++          request.reply(
++            starts === 1 ? endedSessionResult(request) : toolResult({ width: 100, height: 100 }),
++          );
++        } else if (request.params?.name === "end_session") {
++          request.reply(toolResult({ active: false }));
++        }
++      });
++      const driver = createCuaMcpDriver(endpoint);
++      const computer = await execution(driver, "darwin");
++      onTestFinished(() => computer.close("completion"));
++      await computer.act(JSON.stringify({ action: "list_windows" }));
++      hold = true;
++      const late =
++        entry === "desktop"
++          ? driver.getDesktopState()
++          : computer.act(JSON.stringify({ action: "list_windows" }));
++      const rejected = expect(late).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++      await vi.waitFor(() => expect(held).toBeDefined());
++      await driver.getScreenSize();
++      held!.reply(
++        toolResult(
++          entry === "desktop" ? { windows: [] } : CUA_DRIVER_CONTRACT_FIXTURES.listWindows,
++        ),
++      );
++      await rejected;
++      hold = false;
++      expect(JSON.parse(await computer.act(JSON.stringify({ action: "list_windows" }))).ok).toBe(
++        true,
++      );
++      expect(starts).toBe(2);
++    },
++  );
++
++  it("does not dispatch a discovery retry while disposal joins a delayed revival", async () => {
++    let starts = 0;
++    let reads = 0;
++    let revival: RpcRequest | undefined;
++    const endpoint = await createFakeEndpoint((request) => {
++      if (request.method === "initialize") {
++        request.reply({ protocolVersion: "2025-06-18" });
++      } else if (request.params?.name === "start_session") {
++        starts += 1;
++        if (starts === 1) {
++          request.reply(sessionState("desktop"));
++        } else {
++          revival = request;
++        }
++      } else if (request.params?.name === "get_desktop_state") {
++        reads += 1;
++        request.reply(starts === 1 ? endedSessionResult(request) : toolResult({ width: 100 }));
++      } else if (request.params?.name === "get_screen_size") {
++        request.reply(toolResult({ width: 100, height: 100 }));
++      } else if (request.params?.name === "end_session") {
++        request.reply(toolResult({ active: false }));
++      }
++    });
++    const driver = createCuaMcpDriver(endpoint);
++    onTestFinished(() => driver.dispose());
++    await driver.getScreenSize();
++    const pending = driver.getDesktopState();
++    const settled = Promise.allSettled([pending]);
++    await vi.waitFor(() => expect(revival).toBeDefined());
++    const disposal = driver.dispose();
++    revival!.reply(sessionState("desktop"));
++    await disposal;
++    expect(await settled).toEqual([
++      {
++        status: "rejected",
++        reason: expect.objectContaining({
++          message: expect.stringContaining("cua-computer is stopping"),
++        }),
++      },
++    ]);
++    expect(reads).toBe(1);
++    expect(endpoint.requests.filter((r) => r.params?.name === "end_session")).toHaveLength(1);
++    expect(driver.isAvailable()).toBe(false);
++  });
++
++  it.each(["refused", "cancelled"])(
++    "preserves a %s revival without retrying discovery",
++    async (outcome) => {
++      let starts = 0;
++      let reads = 0;
++      let revival: RpcRequest | undefined;
++      const controller = new AbortController();
++      const endpoint = await createFakeEndpoint((request) => {
++        if (request.method === "initialize") {
++          request.reply({ protocolVersion: "2025-06-18" });
++        } else if (request.params?.name === "start_session") {
++          starts += 1;
++          if (starts === 1) {
++            request.reply(sessionState("desktop"));
++          } else if (outcome === "refused") {
++            request.reply({
++              content: [{ type: "text", text: "session revival refused" }],
++              isError: true,
++              structuredContent: { code: "session_ended", exit_code: 1 },
++            });
++          } else {
++            revival = request;
++          }
++        } else if (request.params?.name === "get_desktop_state") {
++          reads += 1;
++          request.reply(endedSessionResult(request));
++        } else if (request.params?.name === "end_session") {
++          request.reply(toolResult({ active: false }));
++        }
++      });
++      const driver = createCuaMcpDriver(endpoint);
++      onTestFinished(() => driver.dispose());
++      const pending = driver.getDesktopState(controller.signal);
++      const rejected = expect(pending).rejects.toThrow(
++        outcome === "refused" ? "session revival refused" : "request was cancelled",
++      );
++      if (outcome === "cancelled") {
++        await vi.waitFor(() => expect(revival).toBeDefined());
++        controller.abort(new Error("fixture revival cancellation"));
++      }
++      await rejected;
++      expect(starts).toBe(2);
++      expect(reads).toBe(1);
++    },
++  );
++});
+diff --git a/extensions/cua-computer/src/mcp-driver-client.ts b/extensions/cua-computer/src/mcp-driver-client.ts
+index 8e5b071789903b75ef89309481f96c1f8638016c..9baea4d695989a3cbe118f102054d15f54da520a 100644
+--- a/extensions/cua-computer/src/mcp-driver-client.ts
++++ b/extensions/cua-computer/src/mcp-driver-client.ts
+@@ -11,6 +11,7 @@ import {
+   type CuaSessionState,
+   type CuaToolResult,
+ } from "./driver-client.js";
++import { isCuaGlobalDiscovery } from "./driver-session-recovery.js";
+ 
+ const MCP_PROTOCOL_VERSION = "2025-06-18";
+ const MCP_STARTUP_TIMEOUT_MS = 10_000;
+@@ -222,11 +223,14 @@ function sessionState(value: CuaToolResult): CuaSessionState {
+ }
+ 
+ class McpCuaDriverSession implements CuaDriverSession {
+-  readonly generation = randomUUID();
++  private generationValue = randomUUID();
++  get generation() {
++    return this.generationValue;
++  }
+   private readonly publicSession = `openclaw-${randomUUID()}`;
+   private startPromise: Promise<void> | undefined;
+   private started = false;
+-  private disposed = false;
++  private disposal?: Promise<void>;
+ 
+   private resolved?: Awaited<ReturnType<typeof createClient>>;
+ 
+@@ -239,7 +243,11 @@ class McpCuaDriverSession implements CuaDriverSession {
+   }
+ 
+   isAvailable(): boolean {
+-    return !this.disposed && this.resolved?.isAvailable() === true;
++    return !this.disposal && this.resolved?.isAvailable() === true;
++  }
++
++  isRetired(): boolean {
++    return this.resolved?.isRetired() === true;
+   }
+ 
+   resetAvailabilityCache(): void {}
+@@ -338,11 +346,11 @@ class McpCuaDriverSession implements CuaDriverSession {
+     );
+   }
+ 
+-  async dispose(): Promise<void> {
+-    if (this.disposed) {
+-      return;
+-    }
+-    this.disposed = true;
++  dispose(): Promise<void> {
++    return (this.disposal ??= this.closeClient());
++  }
++
++  private async closeClient(): Promise<void> {
+     let failure: unknown = await this.startPromise?.catch((error: unknown) => error);
+     try {
+       const client = await this.client;
+@@ -370,7 +378,50 @@ class McpCuaDriverSession implements CuaDriverSession {
+     signal?: AbortSignal,
+   ): Promise<CuaToolResult> {
+     await this.ensureStarted(signal);
+-    return await this.tool(name, args, signal);
++    const start = this.startPromise;
++    const generation = this.generationValue;
++    const globalDiscovery = isCuaGlobalDiscovery(name, args);
++    const stampResult = (result: CuaToolResult, observedGeneration: string) => {
++      if (globalDiscovery && observedGeneration !== this.generationValue) {
++        throw new Error(
++          "COMPUTER_STALE_OBSERVATION: computer generation changed during observation",
++        );
++      }
++      return { ...result, sessionGeneration: observedGeneration };
++    };
++    const result = await this.tool(name, args, signal);
++    if (!this.endedBeforeDispatch(name, result)) {
++      return stampResult(result, generation);
++    }
++    // Siblings join one replacement. A late refusal cannot retire its successor.
++    if (this.startPromise === start) {
++      this.startPromise = undefined;
++    }
++    await this.ensureStarted(signal);
++    if (!globalDiscovery) {
++      throw new Error(
++        "COMPUTER_STALE_OBSERVATION: computer session restored; take a fresh observation and retry",
++      );
++    }
++    const replacement = this.startPromise;
++    const replacementGeneration = this.generationValue;
++    const repeated = await this.tool(name, args, signal);
++    if (this.endedBeforeDispatch(name, repeated) && this.startPromise === replacement) {
++      this.startPromise = undefined;
++    }
++    return stampResult(repeated, replacementGeneration);
++  }
++
++  private endedBeforeDispatch(name: string, result: CuaToolResult): boolean {
++    // The pinned daemon sends this session-bound refusal before dispatching the action.
++    if (!result.isError || result.errorCode !== "tool_invocation_failed") {
++      return false;
++    }
++    return (
++      result.structuredContent?.exit_code === 1 &&
++      result.text ===
++        `session has ended; tool call '${name}' was rejected. Call start_session with session '${this.publicSession}' to start it again, or use a new session label.`
++    );
+   }
+ 
+   private async tool(
+@@ -379,6 +430,9 @@ class McpCuaDriverSession implements CuaDriverSession {
+     signal?: AbortSignal,
+   ): Promise<CuaToolResult> {
+     const client = await this.client;
++    if (this.disposal && name !== "end_session") {
++      throw driverUnavailable("cua-computer is stopping");
++    }
+     return normalizeMcpToolResult(
+       name,
+       await client.request(
+@@ -393,7 +447,7 @@ class McpCuaDriverSession implements CuaDriverSession {
+   }
+ 
+   private async ensureStarted(signal?: AbortSignal): Promise<void> {
+-    if (this.disposed) {
++    if (this.disposal) {
+       throw driverUnavailable("cua-computer is stopping");
+     }
+     this.startPromise ??= this.tool("start_session", {}, signal)
+@@ -401,6 +455,9 @@ class McpCuaDriverSession implements CuaDriverSession {
+         if (result.isError) {
+           throw driverProtocolError(result.text || "CUA MCP start_session failed");
+         }
++        if (this.started) {
++          this.generationValue = randomUUID();
++        }
+         this.started = true;
+       })
+       .catch((error: unknown) => {
+diff --git a/extensions/cua-computer/src/recording-actions.ts b/extensions/cua-computer/src/recording-actions.ts
+index efcf69345a7cfe540253ee6f7bfbf2dad9343222..4d941a19947b6d2ef4012250cd3894660ccfaebf 100644
+--- a/extensions/cua-computer/src/recording-actions.ts
++++ b/extensions/cua-computer/src/recording-actions.ts
+@@ -36,7 +36,7 @@ const ReplayResultSchema = z.object({
+ const MAX_REPLAY_TURNS = 200;
+ 
+ export type CuaRecordingState = {
+-  active?: { resourceHandle: string };
++  active?: { resourceHandle: string; generation: string };
+ };
+ 
+ function driverError(result: CuaToolResult, tool: string): Error {
+@@ -74,7 +74,8 @@ export async function closeRecordingExecution(params: {
+ }): Promise<void> {
+   const active = params.state.active;
+   params.state.active = undefined;
+-  if (!active) {
++  // stop_recording is unconditional. Never send it to a replacement session.
++  if (!active || active.generation !== params.driver.generation) {
+     return;
+   }
+   let failure: unknown;
+@@ -148,7 +149,7 @@ export async function handleRecordingAct(
+         if (!native.enabled) {
+           throw new Error("COMPUTER_DRIVER_ERROR: start_recording returned disabled state");
+         }
+-        state.active = { resourceHandle: resource.handle };
++        state.active = { resourceHandle: resource.handle, generation: driver.generation };
+         return JSON.stringify({
+           ok: true,
+           details: projectRecordingState(native, resource.handle),
+diff --git a/src/node-host/connection.ts b/src/node-host/connection.ts
+index bf4a592edabd9cbeb44cc6484824e08817450635..f7a61fa0d763cdee736236df54a063d5f939822a 100644
+--- a/src/node-host/connection.ts
++++ b/src/node-host/connection.ts
+@@ -469,7 +469,11 @@ export function startNodeHostConnection({
+       optionalPublicationStates.delete(NODE_RUNNER_INVENTORY_UPDATE_METHOD);
+       publishRunnerInventory();
+     },
+-    connect(connection: NodeHostGatewayConnection, connectionClient: NodeHostClient = client) {
++    connect(
++      connection: NodeHostGatewayConnection,
++      connectionClient: NodeHostClient = client,
++      onReady?: () => void,
++    ) {
+       retireGatewayConnection();
+       const generation = gatewayConnectionGeneration;
+       const publish = () => {
+@@ -486,6 +490,7 @@ export function startNodeHostConnection({
+         gatewayCapabilities = new Set(connection.capabilities);
+         publishRunnerInventory();
+         publishInventory();
++        onReady?.();
+       };
+       if (disconnectCleanup) {
+         disconnectCleanup = disconnectCleanup.catch((error: unknown) => {
+diff --git a/src/node-host/local-gateway-auth.test.ts b/src/node-host/local-gateway-auth.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ec0936fcc457d397fce413c967d2d903058517d
+--- /dev/null
++++ b/src/node-host/local-gateway-auth.test.ts
+@@ -0,0 +1,300 @@
++import fsSync from "node:fs";
++import fs from "node:fs/promises";
++import os from "node:os";
++import path from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { requestExitAfterOneShotOutput } from "../cli/one-shot-exit.js";
++import { readConfigFileSnapshot } from "../config/config.js";
++import { runExec } from "../process/exec.js";
++import { writeSecretStoreEntry } from "../secrets/store/secret-store.js";
++import { closeOpenClawStateDatabaseAsync } from "../state/openclaw-state-db.js";
++import { mockProcessPlatform } from "../test-utils/vitest-spies.js";
++import { runLocalGatewayAuth } from "./local-gateway-auth.js";
++
++vi.mock("../process/exec.js", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("../process/exec.js")>()),
++  runExec: vi.fn(),
++}));
++vi.mock("../cli/one-shot-exit.js", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("../cli/one-shot-exit.js")>()),
++  requestExitAfterOneShotOutput: vi.fn(),
++}));
++
++let root: string;
++let previousExitCode: typeof process.exitCode;
++const ref = { source: "store", provider: "default", id: "NATIVE_GATEWAY_TOKEN" };
++
++beforeEach(async () => {
++  previousExitCode = process.exitCode;
++  process.exitCode = undefined;
++  root = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-native-auth-"));
++  vi.stubEnv("OPENCLAW_STATE_DIR", root);
++  vi.stubEnv("OPENCLAW_CONFIG_PATH", path.join(root, "openclaw.json"));
++  vi.stubEnv("OPENCLAW_GATEWAY_TOKEN", "");
++  vi.stubEnv("OPENCLAW_GATEWAY_PASSWORD", "");
++});
++
++afterEach(async () => {
++  vi.restoreAllMocks();
++  vi.mocked(runExec).mockReset();
++  vi.mocked(requestExitAfterOneShotOutput).mockClear();
++  process.exitCode = previousExitCode;
++  await closeOpenClawStateDatabaseAsync();
++  vi.unstubAllEnvs();
++  await fs.rm(root, { recursive: true, force: true });
++});
++
++function requestFor(auth: object, field: "token" | "password" = "token", route = "primary-local") {
++  return { version: 1, route, field, auth };
++}
++
++describe("private native local Gateway auth producer", () => {
++  const parentIdentity = `1:2:3:${"a".repeat(40)}`;
++  const auth = { mode: "token", token: ref };
++  const futureVoice = { futureRecorderPolicy: true };
++
++  async function writeConfig(gateway: object, voice = futureVoice, extra: object = {}) {
++    await fs.writeFile(
++      path.join(root, "openclaw.json"),
++      JSON.stringify({ gateway, channels: { discord: { voice } }, ...extra }),
++    );
++  }
++
++  async function nativePipes(request: unknown = requestFor(auth)) {
++    mockProcessPlatform("darwin");
++    const realpath = fsSync.realpathSync.native;
++    vi.spyOn(fsSync.realpathSync, "native").mockImplementation((target, options) =>
++      target === process.execPath
++        ? path.join(root, "Signed.app/Contents/Resources/runtime/bin/bun")
++        : realpath(target, options),
++    );
++    const stats = await fs.stat(root);
++    const isFIFO = vi.spyOn(stats, "isFIFO").mockReturnValue(true);
++    const fstat = fsSync.fstatSync;
++    vi.spyOn(fsSync, "fstatSync").mockImplementation((fd, options) =>
++      fd === 0 || fd === 1 ? stats : fstat(fd, options),
++    );
++    vi.spyOn(process.stdin, Symbol.asyncIterator).mockImplementation(async function* () {
++      yield Buffer.from(JSON.stringify(request));
++      return undefined;
++    });
++    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
++    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
++    vi.mocked(runExec).mockResolvedValue({ stdout: parentIdentity, stderr: "" });
++    return { stdout, stderr, isFIFO };
++  }
++
++  it("boots through future Discord plugin metadata while the full config reader rejects it", async () => {
++    await writeConfig({ mode: "local", auth });
++    await store("synthetic-bootstrap-token");
++    const full = await readConfigFileSnapshot({ observe: false });
++    expect(full.valid).toBe(false);
++    expect(full.issues.some((issue) => issue.path === "channels.discord.voice")).toBe(true);
++    const pipes = await nativePipes();
++
++    await runLocalGatewayAuth();
++
++    expect(pipes.stdout).toHaveBeenCalledExactlyOnceWith(
++      `${JSON.stringify({ version: 1, token: "synthetic-bootstrap-token" })}\n`,
++    );
++    expect(pipes.stderr).not.toHaveBeenCalled();
++    expect(process.exitCode).toBeUndefined();
++    expect(runExec).toHaveBeenCalledTimes(2);
++    expect(requestExitAfterOneShotOutput).toHaveBeenCalledOnce();
++  });
++
++  it.each([
++    ["invalid core Gateway", { mode: "local", port: "invalid", auth }],
++    ["changed selected auth", { mode: "local", auth: { mode: "token", token: "changed" } }],
++    ["remote Gateway", { mode: "remote", auth }],
++  ])("refuses %s without returning a credential", async (_label, gateway) => {
++    await writeConfig(gateway);
++    await store("synthetic-bootstrap-token");
++    const pipes = await nativePipes();
++
++    await runLocalGatewayAuth();
++
++    expect(pipes.stdout).not.toHaveBeenCalled();
++    expect(process.exitCode).toBe(1);
++  });
++
++  it("refuses a missing selected SecretRef instead of falling back to ambient auth", async () => {
++    await writeConfig({ mode: "local", auth });
++    vi.stubEnv("OPENCLAW_GATEWAY_TOKEN", "unrelated-ambient-token");
++    const pipes = await nativePipes();
++
++    await runLocalGatewayAuth();
++
++    expect(pipes.stdout).not.toHaveBeenCalled();
++    expect(pipes.stderr).not.toHaveBeenCalled();
++    expect(process.exitCode).toBe(1);
++  });
++
++  it("rechecks the native parent after resolution before emitting auth", async () => {
++    await writeConfig({ mode: "local", auth });
++    await store("synthetic-bootstrap-token");
++    const pipes = await nativePipes();
++    vi.mocked(runExec)
++      .mockResolvedValueOnce({ stdout: parentIdentity, stderr: "" })
++      .mockResolvedValueOnce({ stdout: `4:5:6:${"b".repeat(40)}`, stderr: "" });
++
++    await runLocalGatewayAuth();
++
++    expect(pipes.stdout).not.toHaveBeenCalled();
++    expect(pipes.stderr).not.toHaveBeenCalled();
++    expect(process.exitCode).toBe(1);
++  });
++
++  it.each(["non-pipe", "invalid-parent"])("refuses %s native authority", async (kind) => {
++    await writeConfig({ mode: "local", auth });
++    await store("synthetic-bootstrap-token");
++    const pipes = await nativePipes();
++    if (kind === "non-pipe") {
++      pipes.isFIFO.mockReturnValue(false);
++    } else {
++      vi.mocked(runExec).mockResolvedValue({ stdout: "invalid", stderr: "" });
++    }
++
++    await runLocalGatewayAuth();
++
++    expect(pipes.stdout).not.toHaveBeenCalled();
++    expect(pipes.stderr).not.toHaveBeenCalled();
++    expect(process.exitCode).toBe(1);
++  });
++
++  it.skipIf(process.platform === "win32")(
++    "rejects a full source config edit while the real credential provider is suspended",
++    async () => {
++      const marker = path.join(root, "provider-started");
++      const gate = path.join(root, "provider-release");
++      const command = path.join(root, "delayed-provider.sh");
++      await fs.writeFile(
++        command,
++        [
++          "#!/bin/sh",
++          "cat >/dev/null",
++          ': > "$1"',
++          'while [ ! -f "$2" ]; do sleep 0.01; done',
++          'printf \'%s\' \'{"protocolVersion":1,"values":{"token":"synthetic-delayed-token"}}\'',
++        ].join("\n"),
++        { mode: 0o700 },
++      );
++      const delayedAuth = {
++        mode: "token",
++        token: { source: "exec", provider: "delayed", id: "token" },
++      };
++      const extra = {
++        secrets: {
++          providers: {
++            delayed: {
++              source: "exec",
++              command,
++              args: [marker, gate],
++              jsonOnly: true,
++              timeoutMs: 5000,
++            },
++          },
++        },
++      };
++      await writeConfig({ mode: "local", auth: delayedAuth }, futureVoice, extra);
++      const pipes = await nativePipes(requestFor(delayedAuth));
++      const running = runLocalGatewayAuth();
++      try {
++        await vi.waitFor(() => expect(fsSync.existsSync(marker)).toBe(true));
++        await writeConfig(
++          { mode: "local", auth: delayedAuth },
++          { futureRecorderPolicy: false },
++          extra,
++        );
++      } finally {
++        await fs.writeFile(gate, "release");
++        await running;
++      }
++
++      expect(pipes.stdout).not.toHaveBeenCalled();
++      expect(pipes.stderr).not.toHaveBeenCalled();
++      expect(process.exitCode).toBe(1);
++      expect(runExec).toHaveBeenCalledOnce();
++    },
++  );
++  it("observes a store rotation on the next native request", async () => {
++    await writeConfig({ mode: "local", auth });
++    await store("synthetic-first-token");
++    const pipes = await nativePipes();
++    await runLocalGatewayAuth();
++    await store("synthetic-rotated-token");
++    await runLocalGatewayAuth();
++    expect(pipes.stdout.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
++      { version: 1, token: "synthetic-first-token" },
++      { version: 1, token: "synthetic-rotated-token" },
++    ]);
++    expect(
++      JSON.parse(await fs.readFile(path.join(root, "openclaw.json"), "utf8")).gateway.auth,
++    ).toEqual(auth);
++  });
++
++  it.each([
++    ["auxiliary-local", "token", true],
++    ["primary-local", "token", false],
++    ["auxiliary-local", "password", false],
++  ] as const)(
++    "checks a remote primary with the %s route and %s field",
++    async (route, field, accepted) => {
++      await writeConfig({
++        mode: "remote",
++        auth,
++        remote: { url: "ws://127.0.0.1:18889", token: "remote-only" },
++      });
++      vi.stubEnv("OPENCLAW_GATEWAY_TOKEN", "unrelated-ambient-token");
++      await store("synthetic-local");
++      const pipes = await nativePipes(requestFor(auth, field, route));
++      await runLocalGatewayAuth();
++      if (accepted) {
++        expect(pipes.stdout).toHaveBeenCalledExactlyOnceWith(
++          JSON.stringify({ version: 1, token: "synthetic-local" }) + "\n",
++        );
++      } else {
++        expect(pipes.stdout).not.toHaveBeenCalled();
++        expect(process.exitCode).toBe(1);
++      }
++    },
++  );
++
++  it.each([{ mode: "password", password: ref, token: "stale-sibling" }, { password: ref }])(
++    "resolves the selected password without substituting an ambient token",
++    async (configured) => {
++      await store("synthetic-password");
++      await writeConfig({ mode: "local", auth: configured });
++      vi.stubEnv("OPENCLAW_GATEWAY_TOKEN", "unrelated-ambient-token");
++      const pipes = await nativePipes(requestFor(configured, "password"));
++      await runLocalGatewayAuth();
++      expect(pipes.stdout).toHaveBeenCalledExactlyOnceWith(
++        JSON.stringify({ version: 1, password: "synthetic-password" }) + "\n",
++      );
++    },
++  );
++
++  it("uses the canonical environment SecretRef resolver", async () => {
++    const configured = {
++      mode: "token",
++      token: { source: "env", provider: "default", id: "NATIVE_AUTH_ENV" },
++    };
++    await writeConfig({ mode: "local", auth: configured });
++    vi.stubEnv("NATIVE_AUTH_ENV", "synthetic-env-token");
++    const pipes = await nativePipes(requestFor(configured));
++    await runLocalGatewayAuth();
++    expect(pipes.stdout).toHaveBeenCalledExactlyOnceWith(
++      JSON.stringify({ version: 1, token: "synthetic-env-token" }) + "\n",
++    );
++  });
++});
++
++async function store(value: string) {
++  await writeSecretStoreEntry({
++    scope: { kind: "team" },
++    name: ref.id,
++    value,
++    kind: "secret",
++    updatedBy: "native-auth-test",
++  });
++}
+diff --git a/src/node-host/local-gateway-auth.ts b/src/node-host/local-gateway-auth.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..48b49edb1b4c72d2128ef75bdeab101bee09429b
+--- /dev/null
++++ b/src/node-host/local-gateway-auth.ts
+@@ -0,0 +1,129 @@
++/** Private, pipe-only bootstrap auth for the signed Mac app's local connection. */
++import fs from "node:fs";
++import path from "node:path";
++import { isDeepStrictEqual } from "node:util";
++import { requestExitAfterOneShotOutput } from "../cli/one-shot-exit.js";
++import { readConfigFileSnapshot } from "../config/config.js";
++import type { ConfigFileSnapshot } from "../config/types.js";
++import { resolveGatewayInteractiveSurfaceAuth } from "../gateway/auth-surface-resolution.js";
++import { runExec } from "../process/exec.js";
++import { isSecretRef } from "../secrets/ref-contract.js";
++import { isRecord } from "../utils.js";
++
++const MAX_FRAME_BYTES = 32 * 1024;
++const UNAVAILABLE = "Local Gateway credentials could not be resolved.";
++
++async function verifyNativeParent(): Promise<string> {
++  if (process.platform !== "darwin") {
++    throw new Error(UNAVAILABLE);
++  }
++  let bundle = path.dirname(fs.realpathSync.native(process.execPath));
++  while (!bundle.endsWith(".app") && path.dirname(bundle) !== bundle) {
++    bundle = path.dirname(bundle);
++  }
++  if (!bundle.endsWith(".app")) {
++    throw new Error(UNAVAILABLE);
++  }
++  const result = await runExec(
++    path.join(bundle, "Contents/MacOS/openclaw-mac"),
++    ["_verify-local-auth-parent"],
++    { timeoutMs: 15000, maxBuffer: 1024, logOutput: false },
++  );
++  const identity = result.stdout.trim();
++  if (!/^\d+:\d+:\d+:[a-f0-9]{40}$/.test(identity)) {
++    throw new Error(UNAVAILABLE);
++  }
++  return identity;
++}
++
++async function resolveLocalGatewayAuth(
++  request: unknown,
++  snapshot: ConfigFileSnapshot,
++  env: NodeJS.ProcessEnv,
++): Promise<{ token?: string; password?: string }> {
++  const parsed = snapshot.parsed;
++  if (
++    !isRecord(request) ||
++    request.version !== 1 ||
++    !snapshot.valid ||
++    !isRecord(parsed) ||
++    !isRecord(parsed.gateway) ||
++    !isRecord(parsed.gateway.auth) ||
++    !isDeepStrictEqual(parsed.gateway.auth, request.auth) ||
++    (request.field !== "token" && request.field !== "password") ||
++    !isSecretRef(parsed.gateway.auth[request.field]) ||
++    (parsed.gateway.auth.mode !== undefined && parsed.gateway.auth.mode !== request.field)
++  ) {
++    throw new Error(UNAVAILABLE);
++  }
++  const remotePrimary =
++    parsed.gateway.mode === "remote" ||
++    (parsed.gateway.mode !== "local" &&
++      isRecord(parsed.gateway.remote) &&
++      typeof parsed.gateway.remote.url === "string" &&
++      parsed.gateway.remote.url.trim() !== "");
++  if (request.route !== (remotePrimary ? "auxiliary-local" : "primary-local")) {
++    throw new Error(UNAVAILABLE);
++  }
++  // The signed app selected the running local service's auth surface. A Mac can
++  // host that service alongside a remote primary whose credentials stay separate.
++  const gateway = snapshot.config.gateway;
++  const field = request.field;
++  const auth = await resolveGatewayInteractiveSurfaceAuth({
++    config: {
++      ...snapshot.config,
++      gateway: { ...gateway, auth: { ...gateway?.auth, mode: field } },
++    },
++    env,
++    surface: "local",
++  });
++  const value = auth[field];
++  if (auth.failureReason || !value) {
++    // Provider errors may contain secret material. Never relay their diagnostics.
++    throw new Error(UNAVAILABLE);
++  }
++  return { [field]: value };
++}
++
++export async function runLocalGatewayAuth(): Promise<void> {
++  try {
++    // This is app IPC, never terminal output or a credential export file.
++    if (!fs.fstatSync(0).isFIFO() || !fs.fstatSync(1).isFIFO()) {
++      throw new Error(UNAVAILABLE);
++    }
++    const parentIdentity = await verifyNativeParent();
++    const chunks: Buffer[] = [];
++    let size = 0;
++    for await (const chunk of process.stdin) {
++      const bytes = Buffer.from(chunk);
++      size += bytes.length;
++      if (size > MAX_FRAME_BYTES) {
++        throw new Error(UNAVAILABLE);
++      }
++      chunks.push(bytes);
++    }
++    const request: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
++    const snapshot = await readConfigFileSnapshot({
++      pluginValidation: "core-only",
++      observe: false,
++    });
++    const auth = await resolveLocalGatewayAuth(request, snapshot, process.env);
++    // A provider may suspend. Do not return credentials against an edited config.
++    const current = await readConfigFileSnapshot({ pluginValidation: "core-only", observe: false });
++    if (!current.valid || !isDeepStrictEqual(current.sourceConfig, snapshot.sourceConfig)) {
++      throw new Error(UNAVAILABLE);
++    }
++    const output = JSON.stringify({ version: 1, ...auth });
++    if (Buffer.byteLength(output) > MAX_FRAME_BYTES) {
++      throw new Error(UNAVAILABLE);
++    }
++    if ((await verifyNativeParent()) !== parentIdentity) {
++      throw new Error(UNAVAILABLE);
++    }
++    process.stdout.write(`${output}\n`);
++  } catch {
++    process.exitCode = 1;
++    // Neither stdout nor stderr exposes secret values or provider errors.
++  }
++  requestExitAfterOneShotOutput();
++}
+diff --git a/src/node-host/mac-worker-entry.test.ts b/src/node-host/mac-worker-entry.test.ts
+index a700b2b9bee437f934663846f8be6bd580662bb4..0e7305d516d1a10fef5cec85eea767af4d9501e6 100644
+--- a/src/node-host/mac-worker-entry.test.ts
++++ b/src/node-host/mac-worker-entry.test.ts
+@@ -32,6 +32,17 @@ describe("Mac node worker entry", () => {
+     });
+   });
+ 
++  it("accepts the signed app credential operation on the sealed worker", () => {
++    const args = [
++      "/runtime/bun",
++      "/runtime/mac-node-worker.js",
++      "node",
++      "worker",
++      "--resolve-local-auth",
++    ];
++    expect(resolveMacNodeWorkerArgv(args).resolveLocalAuth).toBe(true);
++  });
++
+   it.each([
+     ["gateway"],
+     ["node", "run"],
+diff --git a/src/node-host/mac-worker-entry.ts b/src/node-host/mac-worker-entry.ts
+index c2eb5d26af3222335f762734b87679e5a27daf53..843062f2ec21d9a150b1c7f8536cebb40be3357e 100644
+--- a/src/node-host/mac-worker-entry.ts
++++ b/src/node-host/mac-worker-entry.ts
+@@ -2,6 +2,7 @@
+ // Sealed CLI composition root for the private macOS app node-host worker.
+ import process from "node:process";
+ import { fileURLToPath } from "node:url";
++import { Option } from "commander";
+ import { ensureCliExecutionBootstrap } from "../cli/command-execution-startup.js";
+ import { resolveCliStartupPolicy } from "../cli/command-startup-policy.js";
+ import { loadCliDotEnv } from "../cli/dotenv.js";
+@@ -28,6 +29,7 @@ export function resolveMacNodeWorkerArgv(argv: string[]): {
+   argv: string[];
+   profile: string | null;
+   desktopSharingEnabled?: boolean;
++  resolveLocalAuth?: true;
+ } {
+   const parsed = parseCliProfileArgs(argv);
+   if (!parsed.ok) {
+@@ -35,7 +37,7 @@ export function resolveMacNodeWorkerArgv(argv: string[]): {
+   }
+   const command = parsed.argv.slice(2);
+   // Share the CLI's option semantics without registering its other commands.
+-  const worker = createNodeWorkerCommand();
++  const worker = createNodeWorkerCommand().addOption(new Option("--resolve-local-auth").hideHelp());
+   const remaining = worker.parseOptions(command.slice(COMMAND_PATH.length));
+   if (
+     !COMMAND_PATH.every((value, index) => command[index] === value) ||
+@@ -47,6 +49,7 @@ export function resolveMacNodeWorkerArgv(argv: string[]): {
+   return {
+     argv: parsed.argv,
+     profile: parsed.profile,
++    ...(worker.opts().resolveLocalAuth ? { resolveLocalAuth: true as const } : {}),
+     desktopSharingEnabled: worker.opts<{ desktopSharing?: boolean }>().desktopSharing,
+   };
+ }
+@@ -77,6 +80,11 @@ async function runMacNodeWorkerEntry(argv: string[] = process.argv): Promise<voi
+         commandPath: [...COMMAND_PATH],
+         startupPolicy,
+       });
++      if (parsed.resolveLocalAuth) {
++        const { runLocalGatewayAuth } = await import("./local-gateway-auth.js");
++        await runLocalGatewayAuth();
++        return;
++      }
+       await runNodeHostWorker({ desktopSharingEnabled: parsed.desktopSharingEnabled });
+     },
+     { machineOutput: true, retainRoutingUntilProcessExit: true },
+diff --git a/src/node-host/node-worker-environment.ts b/src/node-host/node-worker-environment.ts
+index 8306820c0cdeab1f3b1aeefbd2a23f94f3729ee9..781007355f69a22a37e6ce68a61575304c044df8 100644
+--- a/src/node-host/node-worker-environment.ts
++++ b/src/node-host/node-worker-environment.ts
+@@ -1,4 +1,5 @@
+ import path from "node:path";
++import { resolveConfiguredOpenSSLCAEnvironment } from "../bootstrap/node-startup-env.js";
+ import { NODE_SERVICE_KIND, resolveNodeLaunchAgentLabel } from "../daemon/constants.js";
+ import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
+ import { registerSecretValueForRedaction } from "../logging/secret-redaction-registry.js";
+@@ -31,12 +32,14 @@ export function applyNodeWorkerPlatformTrust(
+   env: NodeJS.ProcessEnv,
+   trust: NodeWorkerPlatformTrust,
+ ): void {
++  delete env.NODE_OPTIONS;
+   for (const key of PLATFORM_TRUST_KEYS) {
+     delete env[key];
+     if (trust[key] !== undefined) {
+       env[key] = trust[key];
+     }
+   }
++  Object.assign(env, resolveConfiguredOpenSSLCAEnvironment(trust));
+ }
+ 
+ export function captureNodeWorkerManagedIdentityTransport(
+diff --git a/src/node-host/worker-runtime.test.ts b/src/node-host/worker-runtime.test.ts
+index dd2612109e72721dab9ed90b70acdb55d256793b..db98af9ba6d9c48b4928ceb4c273309566323cb3 100644
+--- a/src/node-host/worker-runtime.test.ts
++++ b/src/node-host/worker-runtime.test.ts
+@@ -34,7 +34,7 @@ const fixture = vi.hoisted(() => ({
+     invoke: vi.fn(),
+     handleInput: vi.fn(),
+     cancel: vi.fn(),
+-    cancelAll: vi.fn(async () => undefined),
++    cancelAll: vi.fn(async (): Promise<void> => undefined),
+     updateGatewayConnection: vi.fn(),
+     close: vi.fn(),
+   },
+@@ -88,6 +88,8 @@ const readyMessage = (messages: Record<string, unknown>[]) =>
+   messages.find((message) => message.type === "ready");
+ const messagesOfType = (messages: Record<string, unknown>[], type: string) =>
+   messages.filter((message) => message.type === type);
++const waitForGateway = (messages: Record<string, unknown>[], generation: number) =>
++  vi.waitFor(() => expect(messages).toContainEqual({ type: "gateway-ready", generation }));
+ const runnerPublication = (workerHost: object, generation?: number) =>
+   expect.objectContaining({
+     type: "gateway-request",
+@@ -364,6 +366,55 @@ it("keeps configured MCP tools on the Gateway route for the private app bridge",
+   });
+ });
+ 
++it("rejects unavailable invokes and acknowledges only the current generation after cleanup", async () => {
++  const { ready, connect, send, messages, stop } = startWorkerFixture();
++  const cleanup = createDeferredCore();
++  const request = { id: "which", nodeId: "desktop", command: "system.which" };
++  const expectUnavailable = (generation: number, id = request.id) =>
++    expect(messages).toContainEqual({
++      type: "invoke-result",
++      generation,
++      result: {
++        id,
++        ok: false,
++        error: { code: "UNAVAILABLE", message: "node-host worker route is not ready" },
++      },
++    });
++  try {
++    await ready();
++    expect(readyMessage(messages)).toMatchObject({ gatewayReadinessVersion: 1 });
++    fixture.runtime.cancelAll
++      .mockReturnValueOnce(cleanup.promise)
++      .mockReturnValueOnce(cleanup.promise);
++    connect(1);
++    send({ type: "invoke", generation: 1, request });
++    expectUnavailable(1);
++    connect(2);
++    send({ type: "invoke", generation: 2, request });
++    expectUnavailable(2);
++    expect(messagesOfType(messages, "gateway-ready")).toEqual([]);
++    expect(fixture.runtime.invoke).not.toHaveBeenCalled();
++
++    cleanup.resolve();
++    await waitForGateway(messages, 2);
++    expect(messagesOfType(messages, "gateway-ready")).toEqual([
++      { type: "gateway-ready", generation: 2 },
++    ]);
++    send({ type: "invoke", generation: 1, request: { ...request, id: "retired" } });
++    expectUnavailable(1, "retired");
++    send({ type: "invoke", generation: 2, request });
++    expect(fixture.runtime.invoke).toHaveBeenCalledExactlyOnceWith(request);
++
++    connect(3, null);
++    send({ type: "invoke", generation: 3, request });
++    expectUnavailable(3);
++    expect(fixture.runtime.invoke).toHaveBeenCalledTimes(1);
++  } finally {
++    cleanup.resolve();
++    await stop();
++  }
++});
++
+ it("publishes hosting through the app route and retires it on disconnect", async () => {
+   const { send, connect, ready, messages, stderr, stop } = startWorkerFixture();
+   const resumeInvocation = createDeferredCore();
+@@ -572,11 +623,13 @@ it.runIf(process.platform !== "win32").for([
+             };
+             await worker.ready();
+             connect(1, "a");
++            await waitForGateway(messages, 1);
+             expectExecuted(await invoke(1, "a-warm"));
+             worker.connect(2, null);
+             // Advance expiry only after the real process has completed.
+             elapsedMs = scenario.elapsedMs;
+             connect(3, scenario.target);
++            await waitForGateway(messages, 3);
+             const replacement = await invoke(3, "new-invoke");
+             if (scenario.target === "a") {
+               expectExecuted(replacement);
+diff --git a/src/node-host/worker.ts b/src/node-host/worker.ts
+index cfd8885d97b27f3f2c402a12ddefb8436e2cc82c..99db09c75dbdc434eef99f32b567a30e4dd31ae9 100644
+--- a/src/node-host/worker.ts
++++ b/src/node-host/worker.ts
+@@ -56,6 +56,7 @@ export async function runNodeHostWorker(
+ 
+   let generation = 0;
+   let connected = false;
++  let gatewayReady = false;
+   let readySent = false;
+   let workerHostingEnabled = false;
+   let currentManifest = prepared.manifest;
+@@ -73,6 +74,7 @@ export async function runNodeHostWorker(
+       currentManifest = manifest;
+       if (readySent) {
+         connected = false;
++        gatewayReady = false;
+         client.setConnection(generation, false);
+         runtime.disconnect();
+         writeMessage({ type: "manifest", version: VERSION, manifest });
+@@ -84,6 +86,7 @@ export async function runNodeHostWorker(
+     version: VERSION,
+     manifest: currentManifest,
+     workerHostingEnabled,
++    gatewayReadinessVersion: 1,
+   });
+ 
+   readySent = true;
+@@ -104,16 +107,27 @@ export async function runNodeHostWorker(
+       }
+       generation = message.generation;
+       connected = message.connection !== null;
++      gatewayReady = false;
+       client.setConnection(generation, connected);
+       runtime.disconnect();
+       if (message.connection) {
+         // Publication belongs to this connection, even when a supervisor update
+         // originates during cleanup of an invocation from the retired route.
+         const connectionGeneration = generation;
+-        runtime.connect(message.connection, {
+-          request: <T>(...args: Parameters<NodeHostClient["request"]>) =>
+-            client.withConnection(connectionGeneration, () => client.request<T>(...args)),
+-        });
++        runtime.connect(
++          message.connection,
++          {
++            request: <T>(...args: Parameters<NodeHostClient["request"]>) =>
++              client.withConnection(connectionGeneration, () => client.request<T>(...args)),
++          },
++          () => {
++            if (stopping || !connected || generation !== connectionGeneration) {
++              return;
++            }
++            gatewayReady = true;
++            writeMessage({ type: "gateway-ready", generation: connectionGeneration });
++          },
++        );
+       }
+       return;
+     }
+@@ -126,6 +140,23 @@ export async function runNodeHostWorker(
+       void stop(0);
+       return;
+     }
++    if (message.type === "invoke") {
++      if (!gatewayReady || message.generation !== generation) {
++        // Keep failures in the caller's generation. The app discards results from retired routes.
++        writeMessage({
++          type: "invoke-result",
++          generation: message.generation,
++          result: {
++            id: message.request.id,
++            ok: false,
++            error: { code: "UNAVAILABLE", message: "node-host worker route is not ready" },
++          },
++        });
++      } else {
++        void client.withConnection(generation, () => runtime.invoke(message.request));
++      }
++      return;
++    }
+     if (!connected || message.generation !== generation) {
+       return;
+     }
+@@ -139,9 +170,7 @@ export async function runNodeHostWorker(
+     }
+     if (message.type === "invoke-cancel") {
+       runtime.cancel(message.invokeId);
+-      return;
+     }
+-    void client.withConnection(generation, () => runtime.invoke(message.request));
+   });
+   input.on("close", () => void stop(0));
+   const onInterrupt = () => void stopNodeHostWorkerFromSignal(input, stop, 130);

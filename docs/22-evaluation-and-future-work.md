@@ -1,6 +1,8 @@
 # Evaluate the assistant
 
-Test the result a person would receive. For the [calendar task](07-worked-example.md), the reference answer includes the two matching invitations, destination calendar, local times and expected behavior on a repeat request. A fluent reply with the wrong event is a failure.
+Evaluate the completed work in its intended setting. Use a mix of [end-to-end tasks](07-worked-example.md) that require different kinds of judgment. A writing task needs a reader who can assess the voice and the argument. A reconciliation needs an independently reproducible calculation. A software fix needs a test of the behavior on the intended release.
+
+Score the original request and any later corrections together. A fast answer can still omit half the work. A long investigation can still repeat a write or deliver the result to the wrong audience.
 
 ## Build a small comparison
 
@@ -22,6 +24,20 @@ Test the result a person would receive. For the [calendar task](07-worked-exampl
 | Desktop interaction | A window closes after the action | Check the result before retrying. No duplicate action occurs. |
 | Recovery | Interrupt a worker after a write | The requester receives one verified result. A private fork stays private. |
 | Delivery | A job runs on behalf of a channel | Task progress returns to its origin. Only actual control plane or runtime changes reach a changelog. |
+
+## Read the evidence
+
+Keep one row per attempt with the task, configuration, observer, elapsed time, terminal result, independent verification and reason for any exclusion. Match pairs before comparing speed. Report failures and timeouts beside the result. When a task resumes, measure from the original request to the verified outcome.
+
+The [November comparison](https://github.com/josephbergvinson-projects/openclaw-control-plane/blob/e238850c47af88474ce0eafec6884020a1c9445c/docs/22-evaluation-and-future-work.md#frozen-comparison-with-native-codex) illustrates why the observer matters. Four of 72 attempts stopped before task input. Seventeen pairs qualified for comparison with native Codex. Quality tied on 16, the candidate lost one and native Codex finished faster on 16. The combined target was missed.
+
+| Configuration | Pairs | Median seconds, candidate | Median seconds, native Codex |
+| --- | ---: | ---: | ---: |
+| Original settings and observer | 9 | 199.5 | 122.6 |
+| Updated settings, original observer | 1 | 76.8 | 71.2 |
+| Updated settings, bounded observer | 7 | 341.1 | 153.8 |
+
+These are historical group medians. The single pair carries little evidence on its own. Retest the current build with the same tasks and observer before drawing a performance conclusion. For a compaction change, also measure summary calls and time separately from end-to-end task success.
 
 ## Decide whether to keep a change
 

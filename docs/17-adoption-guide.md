@@ -14,7 +14,7 @@ Use absolute paths. Keep the workspace and mutable state outside source and rele
 
 ## 1. Reconstruct and check the runtime
 
-Run the [repository checks and workspace fixtures](../CONTRIBUTING.md#workspace-behavioral-fixtures). Follow [reconstruction and build](../runtime/README.md), including the explicit versioned package path. Choose the native variant if you need the paired Mac companion. Record `source_commit` before building. Confirm the built CLI runs with the pinned Node executable.
+Run the [repository checks and workspace fixtures](../CONTRIBUTING.md#workspace-behavioral-fixtures). Follow [reconstruction and build](../runtime/README.md) using the [runtime manifest](../runtime/manifest.json). Choose the native variant if you need the paired Mac companion. Record `source_commit` before building. Confirm the built CLI runs with the pinned Node executable.
 
 ```sh
 node_executable=$(command -v node)
@@ -341,9 +341,12 @@ Render [maintenance definitions](../workspace/runbooks/host-maintenance.md) into
 
 ## 7. Test the experience
 
+Choose cases that exercise the components you installed. Use controlled accounts and disposable objects for changes. The [workflow guide](07-worked-example.md) shows how to combine these checks into a whole task.
+
 | Test | Expected result |
 | --- | --- |
-| [Two calendar invitations](07-worked-example.md) | Correct calendar, local times, details and no duplicates on repeat. |
+| A private brief prepared for a shared audience | The deliverable reflects the operator’s preferences and includes only material suitable for its readers. |
+| Two projects on the same provider | Each operation uses the intended identity and resource. A missing grant on one project never redirects the action to the other. |
 | A prior decision in a fresh session | Correct project, primary source and updated decision. |
 | A background task with a follow-up | Work resumes in the intended conversation and reports the verified outcome once. |
 | A task interrupted after a write | The assistant reconciles the existing effect before trying again. |

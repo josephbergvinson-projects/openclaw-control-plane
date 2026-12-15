@@ -15,7 +15,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WORKFLOWS = ("verify-reference.yml",)
 STEP = re.compile(r"^(\s*)- (?:name|uses|run|id):")
-SOURCE_PATH = re.compile(r"(?<![\w.-])(?:src|extensions|test|packages|scripts)/[\w./+-]+\.(?:[cm]?[jt]sx?|json|py)\b")
+SOURCE_PATH = re.compile(r"(?<![\w.-])(?:src|extensions|test|packages|scripts|ui)/[\w./+-]+\.(?:[cm]?[jt]sx?|json|py)\b")
 
 
 def runtime_targets(text: str) -> set[str]:
@@ -36,7 +36,7 @@ def runtime_targets(text: str) -> set[str]:
     targets: set[str] = set()
     for lines in steps:
         step = "\n".join(lines)
-        if not re.search(r"working-directory:\s*.*runner\.temp.*openclaw-reference", step):
+        if not re.search(r"working-directory:\s*.*runner\.temp.*openclaw-(?:companion-)?reference\b", step):
             continue
         for match in SOURCE_PATH.finditer(step):
             prefix = step[max(0, match.start() - 40):match.start()]

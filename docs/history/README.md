@@ -1,12 +1,14 @@
 # Reproduce an earlier build
 
-For a new installation, follow the [current build guide](../../runtime/README.md). Use the packages below when comparing older behavior or rebuilding a known release.
+Use the [current manifest](../../runtime/manifest.json) for new builds. To reproduce an older build, check out the **control plane revision** that published it. Keep its scripts, manifests, licenses and patch files together. The upstream OpenClaw tag alone does not identify a customized build.
 
-| Source family | Selection |
-| --- | --- |
-| Versioned releases | Choose the exact edition under [runtime/releases](../../runtime/releases/) and supply its directory to `--package-dir`. |
-| Compatibility build | Use [runtime/manifest.json](../../runtime/manifest.json). This is the default when no package directory is supplied. |
+The [earlier release index](https://github.com/josephbergvinson-projects/openclaw-control-plane/tree/4564c3c92cf74e68ba6255352e734477958b7ab9/runtime/releases) includes November editions and the first December packages. The [October reference](https://github.com/josephbergvinson-projects/openclaw-control-plane/blob/4564c3c92cf74e68ba6255352e734477958b7ab9/runtime/manifest.json) lives at that revision's runtime root. For example, inspect 12.10 from a clone that has the revision.
 
-Read that package's `upstream` and `toolchain` fields before cloning. Keep the patches, native artifacts, notices and digests from the same edition together. The repository history contains the previous guides and screenshots.
+```sh
+revision=4564c3c92cf74e68ba6255352e734477958b7ab9
+git show "$revision:runtime/releases/2026.12.10-public.1/manifest.json"
+```
 
-[Developer guide](../README.md)
+For a rebuild, use a separate checkout at that revision. Follow its runtime guide and supply the exact edition via `--package-dir` where the guide requires it. Check the native archive against that edition's digest. Leave the current workspace in place.
+
+[Current build guide](../../runtime/README.md) · [Developer guide](../README.md)

@@ -1,6 +1,6 @@
 # Runtime source map
 
-These paths are relative to the **reconstructed OpenClaw checkout**. They point to the code behind the [architecture](04-system-architecture.md). The control plane repository contains the [package and patches](../runtime/releases/2026.12.11-public.1/README.md), workspace helpers and inspection tools.
+These paths are relative to the **reconstructed OpenClaw checkout**. They point to the code behind the [architecture](04-system-architecture.md). The control plane repository contains the [package and patches](../runtime/README.md), workspace helpers and inspection tools.
 
 After [reconstruction](../runtime/README.md), inspect the staged changes before making the local build commit.
 
@@ -11,6 +11,29 @@ git diff --cached --name-only -- '*test.ts' '*Tests.swift'
 ```
 
 After committing, use `git diff HEAD^ HEAD` with the same path filters.
+
+## Review a patch
+
+Start with the [patch series](../runtime/manifest.json) and the [corresponding diffs](../runtime/patches/). Each row below gives a failure to rule out. In the control plane checkout, `git apply --stat runtime/patches/013-*.patch` lists the affected files without applying the patch. In the reconstructed checkout, run the relevant tests below.
+
+| Patches | What must survive a change |
+| --- | --- |
+| 001–003 | A request retains its identity through plugin dispatch and session storage. A memory search still works when the index format changes. |
+| 004–006 | An account switch during compaction preserves the task. A child gets the intended tools and delivers its result to its requester. |
+| 007–009 | A restart keeps separate requests distinct. A scheduled retry checks which effects and replies already succeeded. |
+| 010–012 | A browser or computer action uses the observed target. Transcript finalization uses the recorder that owned that visit. |
+| 013–014 | Discord handles voice and message delivery in `extensions/discord/`. A channel change drains the old recording and edited progress keeps the final reply. |
+| 015–016 | The installed client reports its own version and session state. Check the UI and the gateway separately when they disagree. |
+| 017 | The release workflow signals when it publishes a draft. Repeating the same release must leave the announcement step idle. See `test/scripts/release-publish-finalize.test.ts`. |
+| 018 | A discarded, finished child clears the parent's activity indicator. A waiting child or active descendant keeps it visible. |
+
+### Where the extension meets the host
+
+Patches 013 and 014 change only `extensions/discord/`. The host also needs to know who can edit or stop a running request. In patch 007, `src/channels/inbound-event/host-context-builder.ts` binds the verified participant to the incoming turn. Follow that identity through `src/channels/message-access/verified-discord-participant.ts` into `src/auto-reply/reply/source-message-revision.ts` and `src/auto-reply/reply/active-requester-stop.ts`.
+
+When changing this boundary, check that a correction reaches the same operation and that a different participant or a retired session cannot redirect it. Start with `src/channels/message-access/discord-requester-read.test.ts` and `src/auto-reply/reply/source-message-revision.test.ts`.
+
+The portable source includes the client and extension code. The optional [Apple distribution](21-native-runtime-reconstruction.md) adds the pinned native dependency after the source series. Verify that variant separately.
 
 ## Follow an incoming request
 
@@ -43,8 +66,11 @@ To verify a change, run the tests for the behavior you touched.
 
 | Symptom | Inspect | Test |
 | --- | --- | --- |
+| A finished task still shows activity | `src/agents/subagents/registry/subagent-session-metrics.ts` and `src/gateway/session-utils-display.ts` | `src/gateway/session-utils.subagent.test.ts` |
 | A task loses scope after compaction | `src/agents/sessions/compaction/checkpoint.ts` | `src/agents/sessions/compaction/checkpoint.test.ts` |
+| A retry after compaction uses an unexpected account | `src/agents/embedded-agent-runner/run/attempt-recovery.ts` | `src/agents/embedded-agent-runner/run/attempt-recovery.test.ts` compares automatic selection, an explicit pin and mismatched accounts, models or providers. |
 | A usage limit interrupts a summary | `src/agents/embedded-agent-runner/compact.ts` and `src/agents/embedded-agent-runner/run/auth-controller.ts` | `src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts` |
+| An account update fails during compaction | `src/agents/embedded-agent-runner/direct-compaction.ts` | `src/agents/embedded-agent-runner/compact.auth-fallback.test.ts` checks that a failed usage write preserves a completed summary, the next eligible account or the original limit on a pinned account. |
 | A local index is rebuilding | `extensions/memory-core/src/memory/manager-search-orchestration.ts` | `extensions/memory-core/src/memory/manager-search-upgrade.test.ts` |
 | An existing memory database starts slowly | `packages/memory-host-sdk/src/host/memory-schema.ts` | `packages/memory-host-sdk/src/host/memory-schema-admission.test.ts` |
 | A page has visible information absent from the extract | `src/agents/tools/web-fetch-visibility.ts` and `src/web-fetch/content-extractors.runtime.ts` | `src/agents/tools/web-fetch-visibility.test.ts` and `src/web-fetch/content-extractors.runtime.test.ts` |
@@ -69,6 +95,8 @@ Check observation ownership in `src/agents/tools/computer-tool.observation.test.
 ## Voice and delivery
 
 In `extensions/discord/src/voice/`, follow `participant-context.ts` for speaker context, `realtime-consults.ts` for handoff and `playback-recording.ts` for audio actually played. Check the final record in `src/transcripts/store.ts` and the summary path in `src/transcripts/summary.ts`. Compare the result with what the intended listener heard and received.
+
+For a recording with fallback notes, start with `src/transcripts/summary-model.ts`. Check the selected model, account and reasoning effort for the agent bound to the room. `src/transcripts/summary-record-consult.ts` checks the optional memory tools against the conversation's tool policy. It considers file reads only when the agent's file access is confined to the workspace. If none of those tools are available, the model receives the transcript directly. Exercise both paths with `src/transcripts/summary-model.test.ts`. The gateway test in `test/e2e/gateway-transcripts-discord-capture.e2e.test.ts` checks for `source: "model"` in the saved summary.
 
 For a missed room change, trace the member event through `extensions/discord/src/voice/follow-recording.ts`. The transport drains before the next visit. `extensions/discord/src/voice/transcripts-source.ts` keeps a drained session out of reconnects. `src/transcripts/capture.ts` retains the recorder that owns the visit through finalization. Verify close, retry and reconnect behavior with `src/transcripts/configured-capture.test.ts` and `extensions/discord/src/voice/transcripts-follow-retirement.test.ts`.
 

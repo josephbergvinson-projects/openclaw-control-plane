@@ -15,6 +15,14 @@ flowchart TB
 
 [Diagram source](../diagrams/identity-convergence.mmd)
 
+## Choose a method for each operation
+
+The same task can use several methods without changing its project. In the [preview workflow](07-worked-example.md#investigate-a-regression-and-verify-a-preview), the issue comes from Linear through MCP, the fix lives in a project checkout and the deployment belongs to a Vercel team. A working GitHub login says little about access to the other two.
+
+Start with the connected native tool when it supports the operation. An API, CLI or authenticated browser can supply another method on the same route. For a desktop action, check the paired device and current observation. Carry the account, resource and audience through any change of method.
+
+[Inspect the example routes locally](07-worked-example.md#inspect-the-routes-locally) to see which actions the registry declares for two teams using the same provider.
+
 ## Inspect a route
 
 The [route registry](../workspace/registry/integration_routes.json) describes account bindings, operations and supported methods. [Project topology](../workspace/registry/project_topology.json) identifies the project. Put installation-specific values in the private operator configuration.
@@ -59,4 +67,4 @@ For personal data, distinguish a provider account number from a connector ID or 
 
 Use two accounts with similar project names. Confirm that a fresh conversation selects the right one, a worker keeps the same scope and a resumed task retains its destination. An explicitly targeted account check must identify the account that answered. A successful fallback on another account cannot verify the original login.
 
-[Worked example](07-worked-example.md) · [Trust model](16-security-and-trust-model.md)
+[End-to-end workflows](07-worked-example.md) · [Trust model](16-security-and-trust-model.md)
