@@ -44,7 +44,9 @@ Compare `git write-tree` with the field for your variant in the [package manifes
 | Apple Silicon distribution | `nativeDistribution.normalizedTree` |
 | Distribution with companion | `nativeCompanion.normalizedTree` |
 
-The manifest identifies the originating commits and the paths normalized for publication. Your commit will have its own author and timestamp. Check the tree before creating that commit. The native archive has a separate file digest.
+The manifest records the originating commits. During packaging, the listed private CI workflows and their tests revert to upstream contents. Files unique to that CI setup drop out of the tree. Shared release logic travels with its tests in the [patch series](../docs/20-runtime-source-changes.md#review-a-patch).
+
+Compare the tree before you commit. Your commit will have its own author and timestamp. Verify the native archive separately with its file digest.
 
 ## Build from the reviewed commit
 

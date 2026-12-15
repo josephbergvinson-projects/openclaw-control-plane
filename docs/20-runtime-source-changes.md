@@ -23,7 +23,8 @@ Start with the [patch series](../runtime/manifest.json) and the [corresponding d
 | 007–009 | A restart keeps separate requests distinct. A scheduled retry checks which effects and replies already succeeded. |
 | 010–012 | A browser or computer action uses the observed target. Transcript finalization uses the recorder that owned that visit. |
 | 013–014 | Discord handles voice and message delivery in `extensions/discord/`. A channel change drains the old recording and edited progress keeps the final reply. |
-| 015–017 | The installed client reports its own version and session state. Check the UI and the gateway separately when they disagree. |
+| 015–016 | The installed client reports its own version and session state. Check the UI and the gateway separately when they disagree. |
+| 017 | The release workflow signals when it publishes a draft. Repeating the same release must leave the announcement step idle. See `test/scripts/release-publish-finalize.test.ts`. |
 | 018 | A discarded, finished child clears the parent's activity indicator. A waiting child or active descendant keeps it visible. |
 
 ### Where the extension meets the host
