@@ -186,7 +186,15 @@ class WorkspaceInstallTests(unittest.TestCase):
         manifest_path = Path("runtime/manifest.json")
         self.assertIn(manifest_path, names)
         manifest = json.loads(files[manifest_path][0])
-        self.assertIn(manifest_path.parent / manifest["patch"]["file"], names)
+        series = manifest["patch"]["series"]
+        self.assertTrue(series)
+        for step in series:
+            self.assertIn(manifest_path.parent / "patches" / step["file"], names)
+        distribution = manifest["nativeDistribution"]
+        self.assertIn(manifest_path.parent / distribution["patch"]["file"], names)
+        self.assertIn(manifest_path.parent / distribution["provenanceFile"], names)
+        self.assertIn(manifest_path.parent / manifest["license"]["licenseFile"], names)
+        self.assertIn(Path("scripts/runtime_ci_config.py"), names)
         self.assertIn(Path("scripts/reconstruct_runtime.py"), names)
         self.assertIn(Path("scripts/materialize_host.py"), names)
         for name, (payload, _mode) in files.items():
@@ -211,6 +219,8 @@ class WorkspaceInstallTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(self.destination / "scripts/reconstruct_runtime.py"), "--help"], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertTrue((self.destination / "runtime/manifest.json").is_file())
+        self.assertTrue((self.destination / "scripts/runtime_ci_config.py").is_file())
+        self.assertFalse((self.destination / "runtime/releases").exists())
 
     def test_installed_calendar_lifecycle_preserves_app_ownership(self):
         INSTALLER.install(self.destination, INSTALLER.make_plan(self.destination))

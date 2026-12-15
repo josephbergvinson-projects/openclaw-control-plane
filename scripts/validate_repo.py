@@ -528,25 +528,24 @@ def validate_tree() -> list[Finding]:
     except (OSError, ImportError, ValueError) as error:
         findings.append(Finding(manifest_path, f"reconstruction helper unavailable: {error}"))
     else:
-        releases = ROOT / "runtime/releases"
-        manifests = [manifest_path, *(entry / "manifest.json" for entry in sorted(releases.glob("*"))
-                                      if entry.is_dir() and not entry.is_symlink())]
-        for packet_manifest in manifests:
-            directory = packet_manifest.parent
-            try:
-                current = json.loads(packet_manifest.read_text(encoding="utf-8"))
-                companion = current.get("nativeCompanion")
-                has_companion_source = ((isinstance(companion, dict) and "delta" in companion)
-                                        or companion_uses_native_source(current))
-                runtime = package.load_package(directory, native_distribution=True, native_companion=has_companion_source)
-                if runtime.native is not None:
-                    findings.extend(validate_native_provenance(runtime.native.artifact,
-                                    current["nativeDistribution"].get("provenanceFile"), directory))
-            except (package.ReconstructionError, OSError, ValueError, KeyError, TypeError) as error:
-                findings.append(Finding(packet_manifest, f"invalid reconstruction package: {error}"))
+        directory = manifest_path.parent
+        try:
+            current = json.loads(manifest_path.read_text(encoding="utf-8"))
+            companion = current.get("nativeCompanion")
+            has_companion_source = ((isinstance(companion, dict) and "delta" in companion)
+                                    or companion_uses_native_source(current))
+            runtime = package.load_package(directory, native_distribution=True,
+                                           native_companion=has_companion_source)
+            if runtime.native is not None:
+                findings.extend(validate_native_provenance(
+                    runtime.native.artifact, current["nativeDistribution"].get("provenanceFile"), directory))
+        except (package.ReconstructionError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            findings.append(Finding(manifest_path, f"invalid reconstruction package: {error}"))
     for path in ROOT.rglob("*"):
         if any(part in SKIP_PARTS for part in path.parts):
             continue
+        if path.name == "manifest.json" and path.is_relative_to(manifest_path.parent) and path != manifest_path:
+            findings.append(Finding(path, "extra runtime manifest, keep older releases in Git history"))
         if path.is_symlink():
             findings.append(Finding(path, "symlinks are not allowed in this tree"))
     return findings

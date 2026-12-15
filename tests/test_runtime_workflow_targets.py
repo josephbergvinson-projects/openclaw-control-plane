@@ -28,7 +28,8 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
         jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
                                workflow.split("\njobs:\n", 1)[1], re.M | re.S))
         expected = {
-            "reference-checks": "blacksmith-6vcpu-macos-15",
+            "reference-checks": ("${{ github.event_name == 'workflow_dispatch' && inputs.verify_apple "
+                                 "&& 'blacksmith-6vcpu-macos-26' || 'blacksmith-6vcpu-macos-15' }}"),
             "runtime-checks": "blacksmith-4vcpu-ubuntu-2404",
             "runtime-build": "blacksmith-4vcpu-ubuntu-2404",
             "reconstruct-and-build": "blacksmith-2vcpu-ubuntu-2404",
@@ -68,6 +69,9 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
         run: |
           node scripts/run-vitest.mjs --config test/vitest/owner.config.ts src/owner.test.ts src/current-view.test.tsx
           python3 "$GITHUB_WORKSPACE/scripts/public-only.py"
+      - name: Native companion
+        working-directory: ${{ runner.temp }}/openclaw-companion-reference
+        run: pnpm test:serial ./scripts/apple.test.ts ui/src/pages/settings.test.tsx
       - name: Another public step
         run: node scripts/another-public.mjs
       - name: Steering owner
@@ -76,7 +80,8 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
 '''
         self.assertEqual(
             {"scripts/run-vitest.mjs", "test/vitest/owner.config.ts", "src/owner.test.ts",
-             "src/current-view.test.tsx", "src/queue.test.ts"},
+             "src/current-view.test.tsx", "src/queue.test.ts",
+             "scripts/apple.test.ts", "ui/src/pages/settings.test.tsx"},
             MODULE.runtime_targets(workflow),
         )
 
@@ -86,33 +91,57 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
         focused = next(step for step in steps
                        if re.search(r"^        id: focused-reliability$", step, re.M))
         self.assertIn("working-directory: ${{ runner.temp }}/openclaw-reference", focused)
-        self.assertIn("node scripts/run-vitest.mjs", focused)
+        self.assertIn("pnpm test:serial", focused)
         targets = MODULE.runtime_targets(focused)
-        for target in ["src/agents/mcp-oauth.fresh-token.test.ts",
-                       "extensions/memory-core/src/memory-tool-contract.profile-context.test.ts",
-                       "src/agents/embedded-agent-runner/run/terminal-resolution.test.ts",
-                       "src/agents/embedded-agent-runner/run/attempt-trajectory-status.test.ts",
-                       "src/agents/embedded-agent-runner/run/attempt-finalize.media.test.ts",
-                       "src/agents/subagents/registry/subagent-delivery-state.test.ts",
-                       "src/agents/tools/message-tool-execution.test.ts",
-                       "src/agents/agent-command.cleanup-failure.test.ts",
-                       "src/audit/execution-owner-binding.test.ts",
-                       "src/infra/diagnostic-tool-execution-liveness.test.ts",
-                       "src/logging/diagnostic-run-activity-owners.test.ts",
-                       "src/logging/diagnostic-session-attention.test.ts",
-                       "src/logging/diagnostic-stuck-session-exec-deadline.test.ts",
-                       "src/agents/subagents/registry/subagent-registry-read-snapshot.test.ts",
-                       "src/agents/embedded-agent-runner/run.compaction-delivery.integration.test.ts",
-                       "src/config/sessions/session-accessor.sqlite-artifact-planning.test.ts",
-                       "src/gateway/agent-turn/agent-run-dispatch.owner.test.ts",
-                       "src/auto-reply/reply/dispatch-from-config.continuation-settlement.native.test.ts",
-                       "src/auto-reply/reply/waiting-status.delivery.test.ts",
-                       "src/auto-reply/reply/followup-turn-execution.lifecycle.test.ts",
-                       "extensions/telegram/src/bot-message-dispatch.progress-lifecycle.telegram-http.test.ts",
-                       "src/gateway/agent-turn/agent-run-execution-phase.start-admission.test.ts"]:
+        for target in [
+            "extensions/telegram/src/bot-message-dispatch.progress-lifecycle.telegram-http.test.ts",
+            "src/agents/embedded-agent-runner/run/attempt-finalize.media.test.ts",
+            "src/agents/embedded-agent-runner/run/terminal-resolution.test.ts",
+            "src/agents/mcp-oauth-refresh.test.ts",
+            "src/agents/sessions/compaction/checkpoint.test.ts",
+            "src/agents/subagents/registry/subagent-delivery-state.test.ts",
+            "src/agents/subagents/registry/subagent-registry-read-snapshot.test.ts",
+            "src/agents/tools/message-tool-execution.test.ts",
+            "src/audit/execution-owner-binding.test.ts",
+            "src/auto-reply/reply/waiting-status.delivery.test.ts",
+            "src/config/sessions/session-accessor.sqlite-artifact-planning.test.ts",
+            "src/gateway/agent-turn/agent-run-dispatch.owner.test.ts",
+            "src/gateway/session-utils.subagent.test.ts",
+            "src/infra/diagnostic-tool-execution-liveness.test.ts",
+            "src/logging/diagnostic-run-activity-owners.test.ts",
+            "src/logging/diagnostic-session-attention.test.ts",
+            "src/logging/diagnostic-stuck-session-exec-deadline.test.ts",
+        ]:
             self.assertIn(target, targets)
             self.assertRegex(focused, r"(?m)^            " + re.escape(target) + r" \\$")
-        self.assertIn('2>&1 | tee "$RUNNER_TEMP/reference-focused-reliability.log"', focused)
+        self.assertIn('2>&1 | tee "$RUNNER_TEMP/reference-evidence/focused-reliability.log"', focused)
+
+    def test_qualification_jobs_share_the_default_package(self):
+        root = SCRIPT.parents[1]
+        workflow = (root / ".github/workflows/verify-reference.yml").read_text()
+        self.assertEqual([root / "runtime/manifest.json"], list((root / "runtime").rglob("manifest.json")))
+        jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
+                               workflow.split("\njobs:\n", 1)[1], re.M | re.S))
+        for name in ("reference-checks", "runtime-checks", "runtime-build"):
+            with self.subTest(job=name):
+                self.assertIn('scripts/runtime_ci_config.py >> "$GITHUB_OUTPUT"', jobs[name])
+                self.assertIn("scripts/reconstruct_runtime.py", jobs[name])
+                self.assertNotIn("--package-dir", jobs[name])
+
+    def test_every_patched_offline_suite_is_a_native_argument(self):
+        root = SCRIPT.parents[1]
+        workflow = (root / ".github/workflows/verify-reference.yml").read_text()
+        patched = {
+            path
+            for patch in (root / "runtime/patches").glob("*.patch")
+            for path in re.findall(r"^\+\+\+ b/(\S+\.test\.[cm]?[jt]sx?)$", patch.read_text(), re.M)
+            if ".live.test." not in path
+        }
+        self.assertTrue(patched)
+        build = workflow.split("\n  runtime-build:\n", 1)[1].split("\n  reconstruct-and-build:", 1)[0]
+        arguments = set(re.findall(r"^ +([\w./+-]+\.test\.[cm]?[jt]sx?)(?: \\)?$", build, re.M))
+        self.assertFalse({path for path in MODULE.runtime_targets(workflow) if ".live.test." in path})
+        self.assertEqual(set(), patched - (arguments & MODULE.runtime_targets(build)))
 
     def test_a_stale_target_or_checkout_escape_is_a_failure(self):
         with tempfile.TemporaryDirectory() as directory:

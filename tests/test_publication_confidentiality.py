@@ -221,11 +221,15 @@ class PublicationConfidentialityTests(unittest.TestCase):
             guard = steps[index - 1]
             guard_id = re.search(r"^        id: (.+)$", guard, re.M).group(1)
             self.assertIn(f"steps.{guard_id}.outcome == 'success'", step)
-            self.assertIn('scripts/validate_repo.py" "${args[@]}"', guard)
-            paths = re.search(r"^          path: \|\n((?:            .*\n)+)", step, re.M).group(1)
-            for path in paths.splitlines():
-                self.assertIn(path.strip().replace("${{ runner.temp }}", "$RUNNER_TEMP"), guard)
-        self.assertGreater(uploads, 0)
+            upload = re.search(r"^          path: (.+)$", step, re.M).group(1)
+            self.assertRegex(upload, r"^\$\{\{ runner\.temp \}\}/reference-[\w-]+$")
+            directory = upload.replace("${{ runner.temp }}", "$RUNNER_TEMP")
+            self.assertEqual(
+                [f'python3 -B scripts/validate_repo.py --publication-input "{directory}"'],
+                re.findall(r"^        run: (.+)$", guard, re.M),
+            )
+            self.assertIn("if-no-files-found: error", step)
+        self.assertEqual(uploads, 2)
 
     def test_git_commit_text_and_deleted_historical_blobs_are_checked(self):
         def run(*args):

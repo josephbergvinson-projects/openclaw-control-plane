@@ -1,6 +1,6 @@
 # Runtime source map
 
-These paths are relative to the **reconstructed OpenClaw checkout**. They point to the code behind the [architecture](04-system-architecture.md). The control plane repository contains the [package and patches](../runtime/releases/2026.12.11-public.1/README.md), workspace helpers and inspection tools.
+These paths are relative to the **reconstructed OpenClaw checkout**. They point to the code behind the [architecture](04-system-architecture.md). The control plane repository contains the [package and patches](../runtime/README.md), workspace helpers and inspection tools.
 
 After [reconstruction](../runtime/README.md), inspect the staged changes before making the local build commit.
 
@@ -11,6 +11,28 @@ git diff --cached --name-only -- '*test.ts' '*Tests.swift'
 ```
 
 After committing, use `git diff HEAD^ HEAD` with the same path filters.
+
+## Review a patch
+
+Start with the [patch series](../runtime/manifest.json) and the [corresponding diffs](../runtime/patches/). Each row below gives a failure to rule out. In the control plane checkout, `git apply --stat runtime/patches/013-*.patch` lists the affected files without applying the patch. In the reconstructed checkout, run the relevant tests below.
+
+| Patches | What must survive a change |
+| --- | --- |
+| 001–003 | A request retains its identity through plugin dispatch and session storage. A memory search still works when the index format changes. |
+| 004–006 | An account switch during compaction preserves the task. A child gets the intended tools and delivers its result to its requester. |
+| 007–009 | A restart keeps separate requests distinct. A scheduled retry checks which effects and replies already succeeded. |
+| 010–012 | A browser or computer action uses the observed target. Transcript finalization uses the recorder that owned that visit. |
+| 013–014 | Discord handles voice and message delivery in `extensions/discord/`. A channel change drains the old recording and edited progress keeps the final reply. |
+| 015–017 | The installed client reports its own version and session state. Check the UI and the gateway separately when they disagree. |
+| 018 | A discarded, finished child clears the parent's activity indicator. A waiting child or active descendant keeps it visible. |
+
+### Where the extension meets the host
+
+Patches 013 and 014 change only `extensions/discord/`. The host also needs to know who can edit or stop a running request. In patch 007, `src/channels/inbound-event/host-context-builder.ts` binds the verified participant to the incoming turn. Follow that identity through `src/channels/message-access/verified-discord-participant.ts` into `src/auto-reply/reply/source-message-revision.ts` and `src/auto-reply/reply/active-requester-stop.ts`.
+
+When changing this boundary, check that a correction reaches the same operation and that a different participant or a retired session cannot redirect it. Start with `src/channels/message-access/discord-requester-read.test.ts` and `src/auto-reply/reply/source-message-revision.test.ts`.
+
+The portable source includes the client and extension code. The optional [Apple distribution](21-native-runtime-reconstruction.md) adds the pinned native dependency after the source series. Verify that variant separately.
 
 ## Follow an incoming request
 

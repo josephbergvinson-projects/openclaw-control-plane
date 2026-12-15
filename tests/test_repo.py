@@ -23,28 +23,28 @@ PROVENANCE_LEVELS = {"policy-only", "helper-backed", "runtime-backed", "live-pro
 
 
 class RepositoryTests(unittest.TestCase):
-    def test_november_public_editions_preserve_reference_and_archive_identities(self) -> None:
-        releases = ROOT / "runtime/releases"
-        fixture = "extensions/browser/src/browser/routes/operator-login-handoff.chromium.test.ts"
-        for version in ("2026.11.12", "2026.11.13"):
-            with self.subTest(version=version):
-                historical = json.loads((releases / version / "manifest.json").read_text())
-                edition = releases / (version + "-public.2")
-                current = json.loads((edition / "manifest.json").read_text())
-                self.assertEqual(historical["upstream"], current["upstream"])
-                for section, reference in (("source", "referenceCommit"),
-                                           ("nativeDistribution", "referenceCommit"),
-                                           ("nativeCompanion", "sourceCommit")):
-                    self.assertEqual(historical[section][reference], current[section][reference])
-                self.assertEqual(historical["nativeDistribution"]["artifact"], current["nativeDistribution"]["artifact"])
-                self.assertIn(fixture, current["source"]["normalization"]["paths"])
-                self.assertIn(fixture, current["nativeCompanion"]["normalization"]["paths"])
-                accounts = []
-                for step in current["patch"]["series"]:
-                    for change in (edition / "patches" / step["file"]).read_bytes().split(b"diff --git ")[1:]:
-                        if change.startswith(f"a/{fixture} b/{fixture}\n".encode()):
-                            accounts.extend(re.findall(rb'^\+\s*const account = "([^"]+)";$', change, re.M))
-                self.assertEqual([b"operator@example.test"], accounts)
+    def test_quick_start_and_clone_use_the_manifest_release(self) -> None:
+        manifest = json.loads((ROOT / "runtime/manifest.json").read_text())
+        tag = manifest["upstream"]["tag"]
+        repository = manifest["upstream"]["repository"]
+        self.assertIn(manifest["source"]["version"], (ROOT / "README.md").read_text())
+        guide = (ROOT / "runtime/README.md").read_text()
+        self.assertEqual([(tag, repository)], re.findall(r"^git clone .*--branch (\S+) (\S+)", guide, re.M))
+
+    def test_current_manifest_accounts_for_every_published_patch(self) -> None:
+        root = ROOT / "runtime"
+        manifest = json.loads((root / "manifest.json").read_text())
+        self.assertEqual(manifest["upstream"]["tag"], "v" + manifest["source"]["version"])
+        self.assertEqual(root / "LICENSE", root / manifest["license"]["licenseFile"])
+        native = manifest["nativeDistribution"]
+        provenance = root / native["provenanceFile"]
+        source_patch = json.loads(provenance.read_text())["source"]["patch"]
+        declared = {root / "patches" / step["file"] for step in manifest["patch"]["series"]}
+        declared.add(root / native["patch"]["file"])
+        declared.add(provenance.parent / source_patch["path"])
+        if delta := manifest["nativeCompanion"].get("delta"):
+            declared.add(root / delta["file"])
+        self.assertEqual(declared, set(root.rglob("*.patch")))
 
     def test_repository_checks_pass(self) -> None:
         files = VALIDATOR.candidate_files()
@@ -58,17 +58,19 @@ class RepositoryTests(unittest.TestCase):
         findings.extend(VALIDATOR.validate_headings())
         self.assertEqual([], [finding.render() for finding in findings])
 
-    def test_versioned_release_requires_its_own_manifest(self) -> None:
+    def test_extra_runtime_copy_is_reported_even_with_a_valid_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
             (root / "scripts/reconstruct_runtime.py").write_bytes(
                 (ROOT / "scripts/reconstruct_runtime.py").read_bytes())
-            versioned = root / "runtime/releases/2026.11.12"
-            versioned.mkdir(parents=True)
+            duplicate = root / "runtime/releases/previous/manifest.json"
+            duplicate.parent.mkdir(parents=True)
+            duplicate.write_bytes((ROOT / "runtime/manifest.json").read_bytes())
             with patch.object(VALIDATOR, "ROOT", root), patch.object(VALIDATOR, "REQUIRED", set()):
                 findings = VALIDATOR.validate_tree()
-            self.assertTrue(any(f.path == versioned / "manifest.json" and
+            self.assertTrue(any(f.path == duplicate and "extra runtime manifest" in f.label for f in findings))
+            self.assertTrue(any(f.path == root / "runtime/manifest.json" and
                                 "invalid reconstruction package" in f.label for f in findings))
 
     def test_documentation_is_contiguously_numbered(self) -> None:
@@ -168,9 +170,11 @@ class RepositoryTests(unittest.TestCase):
             (root / "scripts").mkdir()
             (root / "scripts/reconstruct_runtime.py").write_bytes(
                 (ROOT / "scripts/reconstruct_runtime.py").read_bytes())
-            for binding in (current["patch"], native["patch"]):
-                (root / "runtime" / binding["file"]).write_bytes(
-                    (ROOT / "runtime" / binding["file"]).read_bytes())
+            (root / "runtime/patches").mkdir()
+            files = [Path("patches") / step["file"] for step in current["patch"]["series"]]
+            files.append(Path(native["patch"]["file"]))
+            for name in files:
+                (root / "runtime" / name).write_bytes((ROOT / "runtime" / name).read_bytes())
             path = root / "runtime/manifest.json"
             required = {"runtime/manifest.json", "scripts/reconstruct_runtime.py"}
             with patch.object(VALIDATOR, "ROOT", root), \

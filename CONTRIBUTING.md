@@ -39,20 +39,18 @@ confinement when adding tests; do not run host maintenance as a test substitute.
 
 ## Publish a runtime package
 
-Select the intended source, distribution and companion commits independently of the proposed public files. Compare them with the versioned manifest. Reconstruct both variants from independent clean clones using [the build guide](runtime/README.md).
+The [runtime manifest](runtime/manifest.json) selects one release for installation, reconstruction and CI. Identify the intended upstream, source, distribution and companion commits independently before replacing that package.
 
-1. Check `upstream`, `source.referenceCommit`, `nativeDistribution.referenceCommit` and `nativeCompanion.sourceCommit` against the reviewed inputs. Compare each reconstructed tree with the matching normalized tree.
-2. Verify the native archive, dependency notices and tool versions. Keep private runner configuration and operational evidence out of the published tree.
-3. Update the package overview, runtime guide, source map and onboarding instructions together. Keep older reproducible packages discoverable in the [package index](docs/history/README.md).
-4. Review the outgoing commits and verify the remote branch, merge result and downloadable assets. Report deployment separately from publication.
-
-The `--expected-source-commit`, `--expected-distribution-commit` and `--expected-companion-commit` options of `validate_repo.py` inspect the compatibility manifest at `runtime/manifest.json`. Use them when changing that manifest. They do not select a package under `runtime/releases/`.
+1. Validate the reviewed inputs with `scripts/validate_repo.py` and its `--expected-source-commit`, `--expected-distribution-commit` and `--expected-companion-commit` options. Reconstruct the variants from independent clean clones using the [build guide](runtime/README.md). Compare each result with its recorded tree.
+2. Check the native archive, dependency notices and tool versions. Map moved or deleted tests to their current behavior owners. Run `python3 -B scripts/validate_runtime_targets.py /path/to/reconstructed-checkout` before submitting.
+3. Update the [source map](docs/20-runtime-source-changes.md), guides and [historical references](docs/history/README.md) together. Link to the previous revision for older packages.
+4. Inspect the outgoing commits, then verify the remote branch, merge result and downloadable assets. Record any live deployment separately.
 
 ## Continuous integration
 
-[Verify reference](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/workflows/verify-reference.yml) runs on pull requests, qualifying pushes and manual dispatch. A macOS job checks repository and workspace behavior. Two Linux jobs run native checks and a build on the compatibility source. The `reconstruct-and-build` result combines the jobs. Review the workflow's runner labels and GitHub App access before enabling it on a fork.
+[Verify reference](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/workflows/verify-reference.yml) runs on pull requests, pushes to `main` and manual dispatch. The macOS job checks the repository, workspace and companion source. Two Linux jobs run native checks and build the same release. All three must pass for `reconstruct-and-build` to succeed.
 
-Historical package workflows have separate triggers. A package-specific change can select individual editions. Shared reconstruction inputs, missing diff history or manual rebuilds can select a full matrix. Batch related changes and check the path filters before pushing.
+Batch related changes. For manual qualification, supply the reviewed commits. Select `verify_apple` to run the additional Apple Silicon checks on macOS 26. Review runner labels and GitHub App access before enabling CI on a fork.
 
 ## Publication review
 

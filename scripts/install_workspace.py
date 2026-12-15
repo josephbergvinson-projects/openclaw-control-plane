@@ -69,7 +69,7 @@ def collect_files() -> dict[Path, tuple[bytes, int]]:
             add(source.relative_to(ROOT), source)
         origins[(ROOT / directory).resolve()] = Path(directory)
     origins[(ROOT / "workspace").resolve()] = Path(".")
-    for name in ("reconstruct_runtime.py", "materialize_host.py"):
+    for name in ("reconstruct_runtime.py", "runtime_ci_config.py", "materialize_host.py"):
         add(Path("scripts") / name, ROOT / "scripts" / name)
     for name in ("LICENSE", "SECURITY.md", "CONTRIBUTING.md"):
         add(Path(name), ROOT / name)

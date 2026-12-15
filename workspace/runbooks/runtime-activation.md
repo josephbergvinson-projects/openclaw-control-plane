@@ -235,7 +235,9 @@ to put in the contract.
 Set `runtime.expected_auth_order_count` and `runtime.expected_auth_order_sha256`
 to the reviewed values. Repeat enrollment when you deliberately change the
 account order. The activator independently reads the persisted policy, confirms
-every selected account is usable and checks the expected order. The inspection interface depends on the installed release. The compatibility package uses a combined check. For the current versioned package, check the asynchronous policy snapshot, native credential eligibility and local socket store. During a
+every selected account is usable and checks the expected order. Inspect the
+asynchronous policy snapshot, native credential eligibility and local socket
+store using the interfaces provided by the installed release. During a
 stopped upgrade, the activator checks credential and socket continuity across
 the Doctor write before it starts the candidate. Each installation keeps its own
 policy, account material and socket.

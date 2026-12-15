@@ -23,6 +23,20 @@ Test the result a person would receive. For the [calendar task](07-worked-exampl
 | Recovery | Interrupt a worker after a write | The requester receives one verified result. A private fork stays private. |
 | Delivery | A job runs on behalf of a channel | Task progress returns to its origin. Only actual control plane or runtime changes reach a changelog. |
 
+## Read the evidence
+
+Keep one row per attempt with the task, configuration, observer, elapsed time, terminal result, independent verification and reason for any exclusion. Match pairs before comparing speed. Report failures and timeouts beside the result. When a task resumes, measure from the original request to the verified outcome.
+
+The [November comparison](https://github.com/josephbergvinson-projects/openclaw-control-plane/blob/e238850c47af88474ce0eafec6884020a1c9445c/docs/22-evaluation-and-future-work.md#frozen-comparison-with-native-codex) illustrates why the observer matters. Four of 72 attempts stopped before task input. Seventeen pairs qualified for comparison with native Codex. Quality tied on 16, the candidate lost one and native Codex finished faster on 16. The combined target was missed.
+
+| Configuration | Pairs | Median seconds, candidate | Median seconds, native Codex |
+| --- | ---: | ---: | ---: |
+| Original settings and observer | 9 | 199.5 | 122.6 |
+| Updated settings, original observer | 1 | 76.8 | 71.2 |
+| Updated settings, bounded observer | 7 | 341.1 | 153.8 |
+
+These are historical group medians. The single pair carries little evidence on its own. Retest the current build with the same tasks and observer before drawing a performance conclusion. For a compaction change, also measure summary calls and time separately from end-to-end task success.
+
 ## Decide whether to keep a change
 
 Compare both easy and demanding tasks. A longer prompt can increase latency on every turn without improving the difficult cases. More reasoning time can help a draft and still leave a broken tool route untouched. Inspect the first failed step and change its owner.

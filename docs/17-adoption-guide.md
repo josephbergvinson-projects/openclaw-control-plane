@@ -14,7 +14,7 @@ Use absolute paths. Keep the workspace and mutable state outside source and rele
 
 ## 1. Reconstruct and check the runtime
 
-Run the [repository checks and workspace fixtures](../CONTRIBUTING.md#workspace-behavioral-fixtures). Follow [reconstruction and build](../runtime/README.md), including the explicit versioned package path. Choose the native variant if you need the paired Mac companion. Record `source_commit` before building. Confirm the built CLI runs with the pinned Node executable.
+Run the [repository checks and workspace fixtures](../CONTRIBUTING.md#workspace-behavioral-fixtures). Follow [reconstruction and build](../runtime/README.md) using the [runtime manifest](../runtime/manifest.json). Choose the native variant if you need the paired Mac companion. Record `source_commit` before building. Confirm the built CLI runs with the pinned Node executable.
 
 ```sh
 node_executable=$(command -v node)
