@@ -1,6 +1,6 @@
 # Verify a change
 
-Define what the user should be able to do and where the effect should appear. Then choose a check that reaches that destination. For example, a calendar API can accept a request even when the event went to the wrong calendar. Open the intended calendar and compare the event, participants, time zone and recurrence.
+Start with the outcome the requester cares about. In the [export investigation](07-worked-example.md#investigate-a-regression-and-verify-a-preview), a passing unit test covers the pagination fix. An export from the intended preview checks the deployed behavior. Opening the updated issue checks that the team received the right link. Each observation answers a different question.
 
 ## Choose evidence for the claim
 

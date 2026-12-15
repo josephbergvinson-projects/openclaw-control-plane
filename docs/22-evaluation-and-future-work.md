@@ -1,6 +1,8 @@
 # Evaluate the assistant
 
-Test the result a person would receive. For the [calendar task](07-worked-example.md), the reference answer includes the two matching invitations, destination calendar, local times and expected behavior on a repeat request. A fluent reply with the wrong event is a failure.
+Evaluate the completed work in its intended setting. Use a mix of [end-to-end tasks](07-worked-example.md) that require different kinds of judgment. A writing task needs a reader who can assess the voice and the argument. A reconciliation needs an independently reproducible calculation. A software fix needs a test of the behavior on the intended release.
+
+Score the original request and any later corrections together. A fast answer can still omit half the work. A long investigation can still repeat a write or deliver the result to the wrong audience.
 
 ## Build a small comparison
 

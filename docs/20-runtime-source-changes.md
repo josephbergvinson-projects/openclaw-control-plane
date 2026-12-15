@@ -67,6 +67,7 @@ To verify a change, run the tests for the behavior you touched.
 | --- | --- | --- |
 | A finished task still shows activity | `src/agents/subagents/registry/subagent-session-metrics.ts` and `src/gateway/session-utils-display.ts` | `src/gateway/session-utils.subagent.test.ts` |
 | A task loses scope after compaction | `src/agents/sessions/compaction/checkpoint.ts` | `src/agents/sessions/compaction/checkpoint.test.ts` |
+| A retry after compaction uses an unexpected account | `src/agents/embedded-agent-runner/run/attempt-recovery.ts` | `src/agents/embedded-agent-runner/run/attempt-recovery.test.ts` compares automatic selection, an explicit pin and mismatched accounts, models or providers. |
 | A usage limit interrupts a summary | `src/agents/embedded-agent-runner/compact.ts` and `src/agents/embedded-agent-runner/run/auth-controller.ts` | `src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts` |
 | A local index is rebuilding | `extensions/memory-core/src/memory/manager-search-orchestration.ts` | `extensions/memory-core/src/memory/manager-search-upgrade.test.ts` |
 | An existing memory database starts slowly | `packages/memory-host-sdk/src/host/memory-schema.ts` | `packages/memory-host-sdk/src/host/memory-schema-admission.test.ts` |

@@ -59,6 +59,16 @@ The [example profile](../config/openclaw.preferences.json) sets `keepRecentToken
 
 A memory flush writes durable facts. Compaction reduces active history. Index maintenance updates retrieval. Diagnose the operation actually in progress before treating a “saving memory” indicator as a stalled turn.
 
-For a regression test, make a correction early in a long task, preserve a source reference and finish one observable step. Trigger ordinary compaction or resume a compacted fixture. Verify the correction, the source and the remaining steps. Confirm the completed step ran once.
+### When a model account reaches its limit
+
+An agent may need to summarize a long investigation after it has already updated a shared document. Two independent choices matter here. The model account provides inference. The document account determines whose files the agent can read and change.
+
+On a retry from a compacted transcript, the runtime can move to another eligible model account if the unavailable profile matches the active account, provider and model, and the runtime selected the account automatically. An explicit account pin stays in force. A limit on a different summary model does not displace the foreground account. These decisions leave the [service route](11-integrations-and-capability-routing.md) for the document intact.
+
+If a required summary cannot finish, preserve the pending transcript and surface the limit. On resumption, check the document for the earlier edit before attempting to write again. The [source map](20-runtime-source-changes.md#context-accounts-and-sources) points to separate tests for switching accounts and preserving an unfinished request.
+
+### Test what survives
+
+Make a correction early in a long task, preserve a source reference and finish one observable step. Trigger ordinary compaction or resume a compacted fixture. Verify the correction, the source and the remaining steps. Confirm the completed step ran once.
 
 [Scheduling](12-scheduling-and-background-work.md) · [Evaluation](22-evaluation-and-future-work.md)
