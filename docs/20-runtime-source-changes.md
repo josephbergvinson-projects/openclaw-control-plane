@@ -95,6 +95,8 @@ Check observation ownership in `src/agents/tools/computer-tool.observation.test.
 
 In `extensions/discord/src/voice/`, follow `participant-context.ts` for speaker context, `realtime-consults.ts` for handoff and `playback-recording.ts` for audio actually played. Check the final record in `src/transcripts/store.ts` and the summary path in `src/transcripts/summary.ts`. Compare the result with what the intended listener heard and received.
 
+For a recording with fallback notes, start with `src/transcripts/summary-model.ts`. Check the selected model, account and reasoning effort for the agent bound to the room. `src/transcripts/summary-record-consult.ts` checks the optional memory tools against the conversation's tool policy. It considers file reads only when the agent's file access is confined to the workspace. If none of those tools are available, the model receives the transcript directly. Exercise both paths with `src/transcripts/summary-model.test.ts`. The gateway test in `test/e2e/gateway-transcripts-discord-capture.e2e.test.ts` checks for `source: "model"` in the saved summary.
+
 For a missed room change, trace the member event through `extensions/discord/src/voice/follow-recording.ts`. The transport drains before the next visit. `extensions/discord/src/voice/transcripts-source.ts` keeps a drained session out of reconnects. `src/transcripts/capture.ts` retains the recorder that owns the visit through finalization. Verify close, retry and reconnect behavior with `src/transcripts/configured-capture.test.ts` and `extensions/discord/src/voice/transcripts-follow-retirement.test.ts`.
 
 [Runtime package](../runtime/README.md) · [Apple Silicon](21-native-runtime-reconstruction.md) · [Verification](15-evidence-audit-and-verification.md)

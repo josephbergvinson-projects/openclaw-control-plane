@@ -50,7 +50,7 @@ For one plain update at a time, merge these fields into `channels.discord.stream
 
 `label` controls the icons supplied by the host. `maxLines` controls how many updates remain visible together. If an answer sounds repetitive, compare the provider instructions with the transcript. If only Discord shows a prefix or stale text, check each edit to the preview.
 
-The separate answer has its own message limits. For example, when a heading and its first list item fit together in a fresh post, the formatter moves them there. It also keeps a link intact when it fits in one post. Check the actual post boundaries, including line endings, if the recipient sees a broken link.
+The final answer has its own message limits. The formatter keeps links intact and moves a heading with its first list item to a new post when they fit there. A short code block needs at least three lines for its opening marker, content and closing marker. If the caption uses up the space, the block can follow in a separate post. Check the actual post boundaries, including line endings, when debugging a broken link or an empty code block.
 
 In Discord, once the assistant directly edits a message, automatic progress updates and cleanup leave that message alone. While the assistant waits for a worker, its visible acknowledgment gives the user a place to reply `Stop`. Only text the channel has already displayed can be kept this way. The worker’s private instructions stay out of chat.
 
@@ -69,6 +69,8 @@ To test recovery, send two independent requests during a controlled outage and v
 ## Voice and paired devices
 
 For a voice request, check the selected server, wake name and speaker identity. A handoff to an action needs a task owner and a return destination. Confirm the result reaches the intended voice or text surface. When meeting recording is enabled, verify participant scope, end of recording, transcript coverage and delivery of the summary independently.
+
+A room can permit transcription without allowing access to stored records. The meeting agent can still summarize the transcript with its selected model and account. If the recording has a transcript but only basic fallback notes, inspect the [summary request](20-runtime-source-changes.md#voice-and-delivery) before changing permissions.
 
 When following a member between rooms, check that the old connection stopped receiving audio before the new room opened. The old meeting can finish its notes separately. If a reconnect opens an empty room, compare the recording session ID with the member’s current room and the last recorded leave event.
 

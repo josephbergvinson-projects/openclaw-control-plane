@@ -956,7 +956,7 @@ index b1ad88ae763907898b9bea2d96fc5cf3726a9a17..3feff4faac6f1d92ec503447d521e24a
      if (actions.has("react")) {
        schema.push({
 diff --git a/extensions/discord/src/chunk.test.ts b/extensions/discord/src/chunk.test.ts
-index f316869e91085cbcbb2e9d4822c0bb8a8f1100e8..2d4f694005b57e7cd63f14fe44b83d1caf9f9cd7 100644
+index f316869e91085cbcbb2e9d4822c0bb8a8f1100e8..05e76650e6453c3a5b64c5ba1cea79fcef380ecc 100644
 --- a/extensions/discord/src/chunk.test.ts
 +++ b/extensions/discord/src/chunk.test.ts
 @@ -46,6 +46,128 @@ describe("chunkDiscordText", () => {
@@ -1088,7 +1088,26 @@ index f316869e91085cbcbb2e9d4822c0bb8a8f1100e8..2d4f694005b57e7cd63f14fe44b83d1c
    it("splits paragraphs at Discord's limit in newline mode when maxChars is higher", () => {
      const paragraph = "a".repeat(1200);
      const chunks = split(
-@@ -174,6 +296,7 @@ describe("chunkDiscordText", () => {
+@@ -68,6 +190,18 @@ describe("chunkDiscordText", () => {
+     expect(crlfChunks.every((chunk) => !/^[\r\n]/u.test(chunk))).toBe(true);
+   });
+ 
++  it.each([1, 2, 3])("keeps a short code fence with its body at a %i-line limit", (maxLines) => {
++    for (const lf of ["\n", "\r\n"]) {
++      const block = ["```txt", "abc ", "```"].join(lf);
++      expect(split(block, { maxLines })).toEqual([block]);
++      expect(split("Caption" + lf + block, { maxLines })).toEqual(["Caption", block]);
++      expect(split(block + lf + "After", { maxLines, maxChars: block.length })).toEqual([
++        block,
++        "After",
++      ]);
++    }
++  });
++
+   it("keeps closed fenced code blocks balanced across chunks", () => {
+     const body = Array.from({ length: 30 }, (_, i) => `console.log(${i});`).join("\n");
+     const text = `Here is code:\n\n\`\`\`js\n${body}\n\`\`\`\n\nDone.`;
+@@ -174,6 +308,7 @@ describe("chunkDiscordText", () => {
    it.each([
      { text: "`aaaa``b`", maxChars: 6, maxLines: 17 },
      { text: "`\naaaa\r\nbbbb `", maxChars: 6, maxLines: 17 },
@@ -1097,7 +1116,7 @@ index f316869e91085cbcbb2e9d4822c0bb8a8f1100e8..2d4f694005b57e7cd63f14fe44b83d1c
    ])("preserves rendered inline content at $maxChars chars and $maxLines lines", (options) => {
      const chunks = split(options.text, options);
 diff --git a/extensions/discord/src/chunk.ts b/extensions/discord/src/chunk.ts
-index 8195adeb0f2e028ad08e593136a83e2b9850dc4a..da01b2d5e483523faca83fe27205452f05f6ddaa 100644
+index 8195adeb0f2e028ad08e593136a83e2b9850dc4a..28815d97cac0e7755ad697e92578b53c30b393d1 100644
 --- a/extensions/discord/src/chunk.ts
 +++ b/extensions/discord/src/chunk.ts
 @@ -47,11 +47,15 @@ function countLines(text: string) {
@@ -1175,15 +1194,50 @@ index 8195adeb0f2e028ad08e593136a83e2b9850dc4a..da01b2d5e483523faca83fe27205452f
  function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string[] {
    const hardMaxChars = resolveIntegerOption(opts.maxChars, DEFAULT_MAX_CHARS, {
      min: 1,
-@@ -142,12 +197,96 @@ function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string
+@@ -102,15 +157,16 @@ function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string
+   };
+   const fits = (frame: DiscordFrame) => {
+     const payload = render(frame);
+-    // The line limit is soft: a balanced fence needs its opener, body and closer.
++    // A complete fence ends just outside the range. Its original closer gets the
++    // same three-line allowance as a synthetic closer on a continued block.
++    const inFence =
++      ranges.fenceAt(frame.start)?.reopenLine ||
++      ranges.fenceAt(frame.end)?.reopenLine ||
++      ranges.fenceAt(frame.end - 1)?.start === frame.start;
+     return (
+       payload !== undefined &&
+       payload.length <= maxChars &&
+-      countLines(payload) <=
+-        Math.max(
+-          maxLines,
+-          ranges.fenceAt(frame.start)?.reopenLine || ranges.fenceAt(frame.end)?.reopenLine ? 3 : 1,
+-        )
++      countLines(payload) <= Math.max(maxLines, inFence ? 3 : 1)
+     );
+   };
+   const flush = (frame: DiscordFrame) => {
+@@ -142,12 +198,114 @@ function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string
      consumed = end;
      return dropsCrLf || end >= frame.end ? undefined : { start: end, end: frame.end };
    };
 -  for (const line of text.split("\n")) {
++  const flushBeforeLine = (frame: DiscordFrame) => {
++    const end = frame.end;
++    if (text[end - 1] === "\r" && text[end] === "\n" && !ranges.cutsSpan(end)) {
++      frame.end--;
++    }
++    return flush(frame);
++  };
 +  const lines = text.split("\n");
 +  for (let index = 0; index < lines.length; index++) {
-+    const line = lines[index]!;
      const openFence = ranges.fenceAt(lineStart - 1);
++    // A closing line ends before CRLF. Keep the original source offsets for the next line.
++    const originalLine = lines[index]!;
++    const line =
++      openFence?.closeStart === lineStart && index + 1 < lines.length && originalLine.endsWith("\r")
++        ? originalLine.slice(0, -1)
++        : originalLine;
 +    // At a blank line, keep the following paragraph together when a fresh post can hold it.
 +    // For longer replies, prefer breaks that leave enough capacity in the remaining posts.
 +    if (
@@ -1246,15 +1300,7 @@ index 8195adeb0f2e028ad08e593136a83e2b9850dc4a..da01b2d5e483523faca83fe27205452f
 +          fits({ start: lineStart, end })
 +        ) {
 +          if (current && !fits({ start: current.start, end })) {
-+            const prefixEnd = current.end;
-+            if (
-+              text[prefixEnd - 1] === "\r" &&
-+              text[prefixEnd] === "\n" &&
-+              !ranges.cutsSpan(prefixEnd)
-+            ) {
-+              current.end -= 1;
-+            }
-+            current = flush(current);
++            current = flushBeforeLine(current);
 +          }
 +          const start = current?.start ?? lineStart;
 +          if (fits({ start, end })) {
@@ -1268,13 +1314,27 @@ index 8195adeb0f2e028ad08e593136a83e2b9850dc4a..da01b2d5e483523faca83fe27205452f
 +    }
      const candidateFence = ranges.fenceAt(lineStart + line.length) ?? openFence;
      const fence = candidateFence?.reopenLine ? candidateFence : null;
++    // Reserve the first line of code with its opener. Otherwise a caption can
++    // end with an empty block and the code starts on the following message.
++    // Keep oversized openers on the existing source-preserving split path.
++    if (
++      current &&
++      fence?.start === lineStart &&
++      fence.reopenLine === line &&
++      fence.bodyStart < fence.closeStart
++    ) {
++      const end = fence.bodyStart + (lines[index + 1]?.length ?? 0);
++      if (!fits({ start: current.start, end })) {
++        current = flushBeforeLine(current);
++      }
++    }
      const charLimit = maxChars - (fence ? fence.closeLine.length + 1 : 0);
 -    const lineLimit = Math.max(1, maxLines - (fence ? 1 : 0));
 +    const lineLimit = fence ? Math.max(2, maxLines - 1) : maxLines;
      const content = current ? raw(current) : (ranges.fenceAt(consumed)?.reopenLine ?? "");
      // An original closer consumes its reservation; splitting it first would turn markers into code.
      const segmentLimit =
-@@ -164,9 +303,13 @@ function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string
+@@ -164,9 +322,13 @@ function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string
                ),
            );
      let segmentStart = lineStart;
@@ -1291,7 +1351,16 @@ index 8195adeb0f2e028ad08e593136a83e2b9850dc4a..da01b2d5e483523faca83fe27205452f
        const end = segmentStart + segment.length;
        const start =
          current?.start ?? (ranges.joins(consumed, segmentStart) ? consumed : segmentStart);
-@@ -230,7 +373,7 @@ function leadingCodePrefixEnd(body: string): number {
+@@ -188,7 +350,7 @@ function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string
+       current = candidateText ? candidate : undefined;
+       segmentStart = end;
+     }
+-    lineStart += line.length + 1;
++    lineStart += originalLine.length + 1;
+   }
+   while (current) {
+     current = flush(current);
+@@ -230,7 +392,7 @@ function leadingCodePrefixEnd(body: string): number {
      // Fence continuations keep the legacy close rule; inline runs must match exactly,
      // including spans across CRLF or blank lines that CommonMark treats as blocks.
      const pattern = fence
@@ -1300,6 +1369,18 @@ index 8195adeb0f2e028ad08e593136a83e2b9850dc4a..da01b2d5e483523faca83fe27205452f
        : "(?<!`)`{" + marker.length + "}(?!`)";
      const delimiter = new RegExp(pattern, "g");
      delimiter.lastIndex = fence ? 0 : marker.length;
+@@ -378,7 +540,10 @@ function createDiscordRanges(source: string, maxChars: number, maxLines: number)
+       fences.push(fence);
+     } else if (info && fence && closesFence(fence, info)) {
+       fence.closeStart = offset;
+-      fence.end = offset + line.length;
++      fence.end =
++        offset +
++        line.length -
++        (source[offset + line.length] === "\n" && line.endsWith("\r") ? 1 : 0);
+       fence = undefined;
+       plainStart = offset + line.length + 1;
+     }
 diff --git a/extensions/discord/src/config-schema.test.ts b/extensions/discord/src/config-schema.test.ts
 index 126ec7780b7a7afa5f1c79e3df44156e23d6ea13..2a1419dbb59970f11b8d267339a1db840bafd46d 100644
 --- a/extensions/discord/src/config-schema.test.ts
@@ -7911,10 +7992,28 @@ index 1f2a0b8e4d8a86a7493c75c657fa4fbd60ab40de..92d57aeda4ff0f457333c294021034b8
  }
  
 diff --git a/extensions/discord/src/send.sends-basic-channel-messages.test.ts b/extensions/discord/src/send.sends-basic-channel-messages.test.ts
-index 823daf1fa2318cf5507fa6d85721f5fc261d7abc..b3bbf1c6edb96e9527eaffd8c4c225e94a0a762c 100644
+index 823daf1fa2318cf5507fa6d85721f5fc261d7abc..3cd7df0329425c098c27e03df67d3e370022548c 100644
 --- a/extensions/discord/src/send.sends-basic-channel-messages.test.ts
 +++ b/extensions/discord/src/send.sends-basic-channel-messages.test.ts
-@@ -791,6 +791,30 @@ it.each([
+@@ -350,7 +350,7 @@ it("sends a pre-sized fenced media tail once", async () => {
+   });
+   const body = "abc ".repeat(14);
+   const onDeliveryResult = vi.fn();
+-  const result = await sendMessageDiscord("channel:789", `\`\`\`txt\n${body}\n\`\`\``, {
++  const result = await sendMessageDiscord("channel:789", `Caption\n\`\`\`txt\n${body}\n\`\`\``, {
+     ...clientOptions(loopback.rest),
+     mediaUrl: "file:///tmp/photo.jpg",
+     maxLinesPerMessage: 2,
+@@ -359,6 +359,8 @@ it("sends a pre-sized fenced media tail once", async () => {
+   const requests = loopback.requests.filter((request) => request.method === "POST");
+   expect(requests).toHaveLength(2);
+   expect(requests[0]?.contentType).toMatch(/^multipart\/form-data; boundary=/);
++  expect(requests[0]?.body).toContain("Caption");
++  expect(requests[0]?.body).not.toContain("```");
+   expect(JSON.parse(requests[1]?.body ?? "{}").content).toBe(`\`\`\`txt\n${body}\n\`\`\``);
+   expect(result).toMatchObject({
+     messageId: "message-1",
+@@ -791,6 +793,30 @@ it.each([
    }
  });
  
