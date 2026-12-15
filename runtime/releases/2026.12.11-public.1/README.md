@@ -16,5 +16,6 @@ python3 -B scripts/reconstruct_runtime.py /path/to/openclaw --package-dir runtim
 | 010–012 | Browser, desktop, transcript capture and audio |
 | 013–014 | Discord voice and message handling |
 | 015–017 | Native and web clients, tests and developer guidance |
+| 018 | Session activity for completed and waiting child runs |
 
 For Apple Silicon, add `--native-distribution --native-companion` to include the matching Codex 0.177.3 package. The [native build instructions](native177/REBUILD.md) describe how to check its inputs and rebuild it locally.

@@ -58,6 +58,8 @@ Include the qualification that would change the reader's conclusion. If a collec
 
 ## Reconnect without duplicating work
 
+If a conversation keeps spinning, check `sessions.list` for `hasActiveSubagentRun` and inspect the child sessions. A child waiting for a result keeps its parent active. If restart recovery discarded its result, the old yield stays in history. Check for a newer run or active descendants before retrying the request.
+
 Record the last confirmed message and the gap caused by the interruption. Reconcile the source channel, thread, account and message IDs with accepted input. Check for an existing reply or a completed external effect before replaying anything. A typing indicator or a disconnected client cannot establish whether a send reached the provider.
 
 Discord checks the entire gap before accepting work. When the owner addresses the assistant in two independent top-level messages, each gets a separate turn in order. If the first is already queued, recovery starts at the next unclaimed message. A correction stays with the request it refers to. A `Stop` cancels earlier work. Check the channel if the relationship is unclear.
