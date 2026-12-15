@@ -1609,9 +1609,246 @@ index 018900e6b4989cb529379fcadbf84048c64a00e9..5ff6210526f0a7cbbbb64a91ac264753
      params.warn?.(`realtime bootstrap context unavailable: ${String(error)}`);
    }
    return sections.join("\n\n");
+diff --git a/src/agents/scheduled-requester-mcp-policy.ts b/src/agents/scheduled-requester-mcp-policy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f8db2928b9a5d09a1578045d2e911e6939cde7a
+--- /dev/null
++++ b/src/agents/scheduled-requester-mcp-policy.ts
+@@ -0,0 +1,174 @@
++import { withGuardedFetchRequestAuthority } from "../infra/net/fetch-request-authority.js";
++import type {
++  McpCatalogTool,
++  McpToolCatalog,
++  McpToolCatalogDiagnostic,
++} from "./agent-bundle-mcp-catalog.types.js";
++import { TOOL_NAME_SEPARATOR } from "./agent-bundle-mcp-names.js";
++import type { loadSessionMcpConfig } from "./agent-bundle-mcp-runtime-config.js";
++import type { SessionMcpRuntime } from "./agent-bundle-mcp-types.js";
++import { resolveMcpAuthProfileId } from "./mcp-auth-profile.js";
++import { normalizeMcpToolFilter } from "./mcp-tool-filter.js";
++import { resolveMcpTransportConfig } from "./mcp-transport-config.js";
++
++export type ScheduledMcpOperations = {
++  name: string;
++  safeName: string;
++  exact: ReadonlySet<string>;
++  configuredReads: ReadonlySet<string>;
++  allowsCreatorTool?: (name: string) => boolean;
++};
++const isRawToolName = (tool: string) => /^[A-Za-z][A-Za-z0-9_-]*$/u.test(tool);
++
++/** Select each eligible per-requester endpoint and its exact raw operations. */
++export function selectScheduledMcpServers(
++  config: ReturnType<typeof loadSessionMcpConfig>,
++  tools: ReadonlySet<string>,
++) {
++  return Object.entries(config.loaded.mcpServers).flatMap(([name, server]) => {
++    const safeName = config.safeServerNamesByServer.get(name);
++    if (!safeName || resolveMcpAuthProfileId(server)) {
++      return [];
++    }
++    const prefix = `${safeName}${TOOL_NAME_SEPARATOR}`;
++    const exact = new Set(
++      [...tools]
++        .filter((tool) => tool.startsWith(prefix) && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(tool))
++        .map((tool) => tool.slice(prefix.length))
++        .filter(isRawToolName),
++    );
++    // The existing provider's exact include list may narrow a standing wildcard.
++    // A remote read-only annotation cannot select a tool on its own.
++    const configuredReads = new Set(
++      tools.has("*") || tools.has(`${prefix}*`)
++        ? normalizeMcpToolFilter(server.toolFilter)?.include?.filter(isRawToolName)
++        : [],
++    );
++    const transport =
++      exact.size || configuredReads.size ? resolveMcpTransportConfig(name, server) : undefined;
++    return transport?.kind === "http" &&
++      transport.transportType === "streamable-http" &&
++      transport.auth === "oauth" &&
++      transport.oauth?.identity === "per-requester"
++      ? [{ name, safeName, server, exact, configuredReads }]
++      : [];
++  });
++}
++
++export function scheduledMcpDiagnostic(
++  selected: Pick<ScheduledMcpOperations, "name" | "safeName">,
++  message: string,
++): McpToolCatalogDiagnostic {
++  return {
++    serverName: selected.name,
++    safeServerName: selected.safeName,
++    launchSummary: "Scheduled requester MCP",
++    message,
++  };
++}
++
++/** Give the model only the admitted operations and reuse the runtime's wire-level current check. */
++export function restrictScheduledMcpRuntime(
++  runtime: SessionMcpRuntime,
++  selected: ScheduledMcpOperations,
++  authorization: { assertCurrent: () => void; revalidate: () => Promise<void> },
++): SessionMcpRuntime {
++  const { name, exact, configuredReads } = selected;
++  const assertCurrent = authorization.assertCurrent;
++  const isAllowed = (tool: McpCatalogTool) =>
++    tool.serverName === name &&
++    selected.allowsCreatorTool?.(tool.toolName) !== false &&
++    (exact.has(tool.toolName) ||
++      (configuredReads.has(tool.toolName) &&
++        tool.codexAnnotations?.readOnlyHint === true &&
++        tool.codexAnnotations.destructiveHint !== true)) &&
++    !tool.oauthConnectBootstrap &&
++    !tool.deniedBySession &&
++    !tool.excludedFromOpenClawCatalog &&
++    (!tool.uiVisibility || tool.uiVisibility.includes("model"));
++  const project = (catalog: McpToolCatalog): McpToolCatalog => {
++    const server = catalog.servers[name];
++    const tools = catalog.tools
++      .filter(isAllowed)
++      .map(
++        ({ appExtensions: _app, uiResourceUri: _resource, uiVisibility: _visibility, ...tool }) =>
++          tool,
++      );
++    const exposed = new Set(tools.map((tool) => tool.toolName));
++    const unavailable = [...new Set([...exact, ...configuredReads])].filter(
++      (tool) => !exposed.has(tool),
++    );
++    return {
++      version: catalog.version,
++      generatedAt: catalog.generatedAt,
++      servers: server
++        ? {
++            [name]: {
++              serverName: name,
++              safeServerName: server.safeServerName,
++              launchSummary: server.launchSummary,
++              toolCount: tools.length,
++              codexApprovalMode: server.codexApprovalMode,
++            },
++          }
++        : {},
++      tools,
++      diagnostics: [
++        ...(catalog.diagnostics ?? []),
++        ...(unavailable.length > 0
++          ? [
++              scheduledMcpDiagnostic(
++                selected,
++                `No verified tool is available for these scheduled operations: ${unavailable.join(", ")}`,
++              ),
++            ]
++          : []),
++      ],
++    };
++  };
++  return {
++    ...runtime,
++    sessionKey: undefined,
++    mcpAppsEnabled: false,
++    requesterConnect: undefined,
++    listTools: undefined,
++    listResources: undefined,
++    readResource: undefined,
++    listResourceTemplates: undefined,
++    listPrompts: undefined,
++    getPrompt: undefined,
++    peekCatalog() {
++      const catalog = runtime.peekCatalog();
++      return catalog ? project(catalog) : null;
++    },
++    async getCatalog() {
++      await authorization.revalidate();
++      return await withGuardedFetchRequestAuthority(assertCurrent, async () => {
++        const catalog = await runtime.getCatalog();
++        assertCurrent();
++        return project(catalog);
++      });
++    },
++    async callTool(serverName, toolName, input, options) {
++      const assertCallCurrent = () => {
++        assertCurrent();
++        options?.assertCurrent?.();
++        const listing = runtime.peekCatalog();
++        if (
++          serverName !== name ||
++          !listing?.tools.some((tool) => tool.toolName === toolName && isAllowed(tool))
++        ) {
++          throw new Error("MCP operation is outside the current scheduled tool scope");
++        }
++      };
++      assertCallCurrent();
++      await authorization.revalidate();
++      return await withGuardedFetchRequestAuthority(assertCallCurrent, () =>
++        runtime.callTool(serverName, toolName, input, {
++          ...options,
++          assertCurrent: assertCallCurrent,
++        }),
++      );
++    },
++  };
++}
+diff --git a/src/agents/scheduled-requester-mcp-runtime.ts b/src/agents/scheduled-requester-mcp-runtime.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ec9adfc41837e845b6396723bcfc1d237f832a0
+--- /dev/null
++++ b/src/agents/scheduled-requester-mcp-runtime.ts
+@@ -0,0 +1,51 @@
++import { materializeBundleMcpToolsForRun } from "./agent-bundle-mcp-materialize.js";
++import { runWithSessionMcpRequestSignal } from "./agent-bundle-mcp-request-context.js";
++import type { BundleMcpToolRuntime, SessionMcpRuntime } from "./agent-bundle-mcp-types.js";
++import { recordAgentCleanupFailure } from "./run-cleanup-timeout.js";
++import {
++  restrictScheduledMcpRuntime,
++  type ScheduledMcpOperations,
++} from "./scheduled-requester-mcp-policy.js";
++
++/** One private runtime and one credential lease share an idempotent disposal owner. */
++export async function materializeScheduledMcpRuntime(params: {
++  runtime: SessionMcpRuntime;
++  selected: ScheduledMcpOperations;
++  authorization: {
++    assertCurrent: () => void;
++    revalidate: () => Promise<void>;
++    release: () => void;
++  };
++  reservedToolNames: Iterable<string>;
++  signal?: AbortSignal;
++}): Promise<BundleMcpToolRuntime> {
++  let disposal: Promise<void> | undefined;
++  const disposeRuntime = () =>
++    (disposal ??= (async () => {
++      try {
++        await params.runtime.dispose();
++      } finally {
++        params.authorization.release();
++      }
++    })());
++  try {
++    const runtime = restrictScheduledMcpRuntime(
++      params.runtime,
++      params.selected,
++      params.authorization,
++    );
++    return await runWithSessionMcpRequestSignal(params.signal, () =>
++      materializeBundleMcpToolsForRun({
++        runtime,
++        reservedToolNames: params.reservedToolNames,
++        disposeRuntime,
++      }),
++    );
++  } catch (error) {
++    // The materializer normally owns this cleanup. A failure before handoff still owns the runtime.
++    if (!disposal) {
++      await disposeRuntime().catch(recordAgentCleanupFailure);
++    }
++    throw error;
++  }
++}
 diff --git a/src/agents/scheduled-requester-mcp.test.ts b/src/agents/scheduled-requester-mcp.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..11be5250fd07a2e55fff29dabd0724659b453c63
+index 0000000000000000000000000000000000000000..de329b70a8e1f0d74c8a04a25271659fa2543e3c
 --- /dev/null
 +++ b/src/agents/scheduled-requester-mcp.test.ts
 @@ -0,0 +1,270 @@
@@ -1624,11 +1861,11 @@ index 0000000000000000000000000000000000000000..11be5250fd07a2e55fff29dabd072465
 +import { createSessionMcpRuntimeParts } from "./agent-bundle-mcp-runtime-parts.js";
 +import type { SessionMcpRuntime } from "./agent-bundle-mcp-types.js";
 +import {
-+  materializeScheduledMcpRuntime,
-+  prepareScheduledRequesterMcpTools,
 +  restrictScheduledMcpRuntime,
 +  selectScheduledMcpServers,
-+} from "./scheduled-requester-mcp.js";
++} from "./scheduled-requester-mcp-policy.js";
++import { materializeScheduledMcpRuntime } from "./scheduled-requester-mcp-runtime.js";
++import { prepareScheduledRequesterMcpTools } from "./scheduled-requester-mcp.js";
 +
 +const explorer = {
 +  url: "https://example.test/mcp",
@@ -1887,236 +2124,27 @@ index 0000000000000000000000000000000000000000..11be5250fd07a2e55fff29dabd072465
 +});
 diff --git a/src/agents/scheduled-requester-mcp.ts b/src/agents/scheduled-requester-mcp.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..7898a395a414f314810aa1f6120ec076bc542515
+index 0000000000000000000000000000000000000000..05c38b8d464f85ef61172243e0d99bab9a617a38
 --- /dev/null
 +++ b/src/agents/scheduled-requester-mcp.ts
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,159 @@
 +import { isDeepStrictEqual } from "node:util";
 +import { resolveRuntimeConfigCacheKey } from "../config/runtime-snapshot.js";
 +import type { ScheduledMcpRequesterAuthority } from "../cron/scheduled-occurrence.js";
-+import { withGuardedFetchRequestAuthority } from "../infra/net/fetch-request-authority.js";
-+import type {
-+  McpCatalogTool,
-+  McpToolCatalog,
-+  McpToolCatalogDiagnostic,
-+} from "./agent-bundle-mcp-catalog.types.js";
-+import { materializeBundleMcpToolsForRun } from "./agent-bundle-mcp-materialize.js";
++import type { McpToolCatalogDiagnostic } from "./agent-bundle-mcp-catalog.types.js";
 +import { TOOL_NAME_SEPARATOR } from "./agent-bundle-mcp-names.js";
-+import { runWithSessionMcpRequestSignal } from "./agent-bundle-mcp-request-context.js";
 +import { loadSessionMcpConfig } from "./agent-bundle-mcp-runtime-config.js";
 +import type { CreateSessionMcpRuntime } from "./agent-bundle-mcp-runtime-shared.js";
-+import type { BundleMcpToolRuntime, SessionMcpRuntime } from "./agent-bundle-mcp-types.js";
-+import { resolveMcpAuthProfileId } from "./mcp-auth-profile.js";
-+import { normalizeMcpToolFilter } from "./mcp-tool-filter.js";
-+import { resolveMcpTransportConfig } from "./mcp-transport-config.js";
++import type { BundleMcpToolRuntime } from "./agent-bundle-mcp-types.js";
 +import { recordAgentCleanupFailure } from "./run-cleanup-timeout.js";
++import {
++  scheduledMcpDiagnostic,
++  selectScheduledMcpServers,
++} from "./scheduled-requester-mcp-policy.js";
++import { materializeScheduledMcpRuntime } from "./scheduled-requester-mcp-runtime.js";
 +import { createToolPolicyMatcher } from "./tool-policy-match.js";
 +
 +type Config = Parameters<CreateSessionMcpRuntime>[0];
-+type ScheduledMcpOperations = {
-+  name: string;
-+  safeName: string;
-+  exact: ReadonlySet<string>;
-+  configuredReads: ReadonlySet<string>;
-+  allowsCreatorTool?: (name: string) => boolean;
-+};
-+const isRawToolName = (tool: string) => /^[A-Za-z][A-Za-z0-9_-]*$/u.test(tool);
-+
-+/** Select each eligible per-requester endpoint and its exact raw operations. */
-+export function selectScheduledMcpServers(
-+  config: ReturnType<typeof loadSessionMcpConfig>,
-+  tools: ReadonlySet<string>,
-+) {
-+  return Object.entries(config.loaded.mcpServers).flatMap(([name, server]) => {
-+    const safeName = config.safeServerNamesByServer.get(name);
-+    if (!safeName || resolveMcpAuthProfileId(server)) {
-+      return [];
-+    }
-+    const prefix = `${safeName}${TOOL_NAME_SEPARATOR}`;
-+    const exact = new Set(
-+      [...tools]
-+        .filter((tool) => tool.startsWith(prefix) && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(tool))
-+        .map((tool) => tool.slice(prefix.length))
-+        .filter(isRawToolName),
-+    );
-+    // The existing provider's exact include list may narrow a standing wildcard.
-+    // A remote read-only annotation cannot select a tool on its own.
-+    const configuredReads = new Set(
-+      tools.has("*") || tools.has(`${prefix}*`)
-+        ? normalizeMcpToolFilter(server.toolFilter)?.include?.filter(isRawToolName)
-+        : [],
-+    );
-+    const transport =
-+      exact.size || configuredReads.size ? resolveMcpTransportConfig(name, server) : undefined;
-+    return transport?.kind === "http" &&
-+      transport.transportType === "streamable-http" &&
-+      transport.auth === "oauth" &&
-+      transport.oauth?.identity === "per-requester"
-+      ? [{ name, safeName, server, exact, configuredReads }]
-+      : [];
-+  });
-+}
-+
-+function scheduledMcpDiagnostic(
-+  selected: Pick<ScheduledMcpOperations, "name" | "safeName">,
-+  message: string,
-+): McpToolCatalogDiagnostic {
-+  return {
-+    serverName: selected.name,
-+    safeServerName: selected.safeName,
-+    launchSummary: "Scheduled requester MCP",
-+    message,
-+  };
-+}
-+
-+/** Give the model only the admitted operations and reuse the runtime's wire-level current check. */
-+export function restrictScheduledMcpRuntime(
-+  runtime: SessionMcpRuntime,
-+  selected: ScheduledMcpOperations,
-+  authorization: { assertCurrent: () => void; revalidate: () => Promise<void> },
-+): SessionMcpRuntime {
-+  const { name, exact, configuredReads } = selected;
-+  const assertCurrent = authorization.assertCurrent;
-+  const isAllowed = (tool: McpCatalogTool) =>
-+    tool.serverName === name &&
-+    selected.allowsCreatorTool?.(tool.toolName) !== false &&
-+    (exact.has(tool.toolName) ||
-+      (configuredReads.has(tool.toolName) &&
-+        tool.codexAnnotations?.readOnlyHint === true &&
-+        tool.codexAnnotations.destructiveHint !== true)) &&
-+    !tool.oauthConnectBootstrap &&
-+    !tool.deniedBySession &&
-+    !tool.excludedFromOpenClawCatalog &&
-+    (!tool.uiVisibility || tool.uiVisibility.includes("model"));
-+  const project = (catalog: McpToolCatalog): McpToolCatalog => {
-+    const server = catalog.servers[name];
-+    const tools = catalog.tools
-+      .filter(isAllowed)
-+      .map(
-+        ({ appExtensions: _app, uiResourceUri: _resource, uiVisibility: _visibility, ...tool }) =>
-+          tool,
-+      );
-+    const exposed = new Set(tools.map((tool) => tool.toolName));
-+    const unavailable = [...new Set([...exact, ...configuredReads])].filter(
-+      (tool) => !exposed.has(tool),
-+    );
-+    return {
-+      version: catalog.version,
-+      generatedAt: catalog.generatedAt,
-+      servers: server
-+        ? {
-+            [name]: {
-+              serverName: name,
-+              safeServerName: server.safeServerName,
-+              launchSummary: server.launchSummary,
-+              toolCount: tools.length,
-+              codexApprovalMode: server.codexApprovalMode,
-+            },
-+          }
-+        : {},
-+      tools,
-+      diagnostics: [
-+        ...(catalog.diagnostics ?? []),
-+        ...(unavailable.length > 0
-+          ? [
-+              scheduledMcpDiagnostic(
-+                selected,
-+                `No verified tool is available for these scheduled operations: ${unavailable.join(", ")}`,
-+              ),
-+            ]
-+          : []),
-+      ],
-+    };
-+  };
-+  return {
-+    ...runtime,
-+    sessionKey: undefined,
-+    mcpAppsEnabled: false,
-+    requesterConnect: undefined,
-+    listTools: undefined,
-+    listResources: undefined,
-+    readResource: undefined,
-+    listResourceTemplates: undefined,
-+    listPrompts: undefined,
-+    getPrompt: undefined,
-+    peekCatalog() {
-+      const catalog = runtime.peekCatalog();
-+      return catalog ? project(catalog) : null;
-+    },
-+    async getCatalog() {
-+      await authorization.revalidate();
-+      return await withGuardedFetchRequestAuthority(assertCurrent, async () => {
-+        const catalog = await runtime.getCatalog();
-+        assertCurrent();
-+        return project(catalog);
-+      });
-+    },
-+    async callTool(serverName, toolName, input, options) {
-+      const assertCallCurrent = () => {
-+        assertCurrent();
-+        options?.assertCurrent?.();
-+        const listing = runtime.peekCatalog();
-+        if (
-+          serverName !== name ||
-+          !listing?.tools.some((tool) => tool.toolName === toolName && isAllowed(tool))
-+        ) {
-+          throw new Error("MCP operation is outside the current scheduled tool scope");
-+        }
-+      };
-+      assertCallCurrent();
-+      await authorization.revalidate();
-+      return await withGuardedFetchRequestAuthority(assertCallCurrent, () =>
-+        runtime.callTool(serverName, toolName, input, {
-+          ...options,
-+          assertCurrent: assertCallCurrent,
-+        }),
-+      );
-+    },
-+  };
-+}
-+
-+/** One private runtime and one credential lease share an idempotent disposal owner. */
-+export async function materializeScheduledMcpRuntime(params: {
-+  runtime: SessionMcpRuntime;
-+  selected: ScheduledMcpOperations;
-+  authorization: {
-+    assertCurrent: () => void;
-+    revalidate: () => Promise<void>;
-+    release: () => void;
-+  };
-+  reservedToolNames: Iterable<string>;
-+  signal?: AbortSignal;
-+}): Promise<BundleMcpToolRuntime> {
-+  let disposal: Promise<void> | undefined;
-+  const disposeRuntime = () =>
-+    (disposal ??= (async () => {
-+      try {
-+        await params.runtime.dispose();
-+      } finally {
-+        params.authorization.release();
-+      }
-+    })());
-+  try {
-+    const runtime = restrictScheduledMcpRuntime(
-+      params.runtime,
-+      params.selected,
-+      params.authorization,
-+    );
-+    return await runWithSessionMcpRequestSignal(params.signal, () =>
-+      materializeBundleMcpToolsForRun({
-+        runtime,
-+        reservedToolNames: params.reservedToolNames,
-+        disposeRuntime,
-+      }),
-+    );
-+  } catch (error) {
-+    // The materializer normally owns this cleanup. A failure before handoff still owns the runtime.
-+    if (!disposal) {
-+      await disposeRuntime().catch(recordAgentCleanupFailure);
-+    }
-+    throw error;
-+  }
-+}
 +
 +export async function prepareScheduledRequesterMcpTools(params: {
 +  authority: ScheduledMcpRequesterAuthority;

@@ -114,18 +114,26 @@ index 0000000000000000000000000000000000000000..f4dc1913d30fc432367718b1273aa028
 +  onSettled?: () => void;
 +};
 diff --git a/src/agents/command/types.ts b/src/agents/command/types.ts
-index 8ba87455a9a719284e9ecb90721f2ba8f6dc1d23..57d8496f41f849e88d69cc9da70162f650f8f5ee 100644
+index 8ba87455a9a719284e9ecb90721f2ba8f6dc1d23..2b0cf99e217777c85b09e00b991b6cfaa44dcc49 100644
 --- a/src/agents/command/types.ts
 +++ b/src/agents/command/types.ts
-@@ -58,6 +58,7 @@ export type AgentRunContext = {
+@@ -29,6 +29,7 @@ import type { RequesterOrigin } from "../requester-origin.js";
+ import type { ScheduledToolPolicyContext } from "../scheduled-tool-policy.js";
+ import type { TrustedSubagentCompletionHandoff } from "../subagents/announce/subagent-announce-handoff.js";
+ import type { AgentRunTranscriptContext } from "./execution-context.types.js";
++import type { AgentCommandRequesterFinalBinding } from "./requester-final-binding.types.js";
+ import type { AgentStreamParams, ClientToolDefinition } from "./shared-types.js";
+ 
+ export type ImageContent = Pick<LlmImageContent, "type" | "data" | "mimeType">;
+@@ -58,6 +59,7 @@ export type AgentRunContext = {
  
  /** Full trusted option surface for running an agent command. */
  export type AgentCommandOpts = {
-+  requesterFinalBinding?: import("./requester-final-binding.types.js").AgentCommandRequesterFinalBinding;
++  requesterFinalBinding?: AgentCommandRequesterFinalBinding;
    message: string;
    /** User-visible transcript body; defaults to message and excludes runtime-only context. */
    transcriptMessage?: string;
-@@ -297,6 +298,7 @@ export const AGENT_COMMAND_PUBLIC_INGRESS_DEFAULTS = {
+@@ -297,6 +299,7 @@ export const AGENT_COMMAND_PUBLIC_INGRESS_DEFAULTS = {
    messageActionTurnCapability: undefined,
    onAdmittedRunContext: undefined,
    onPostAdmittedRunContext: undefined,
@@ -176,10 +184,10 @@ index 3d6511d00b11d16d1b8c77af26ec17e755b2f864..9bca34b758bca632daac190da6483fe0
    return describeFailoverError(error);
 diff --git a/src/agents/embedded-agent-runner/compact.auth-fallback.test.ts b/src/agents/embedded-agent-runner/compact.auth-fallback.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb3220a760cb9a439d308c2be045d50d0f10cb7b
+index 0000000000000000000000000000000000000000..bdd3dd4ef6f59021c942ed12a2118b1d1d6ebd51
 --- /dev/null
 +++ b/src/agents/embedded-agent-runner/compact.auth-fallback.test.ts
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,250 @@
 +import { join } from "node:path";
 +import { expectDefined } from "@openclaw/normalization-core";
 +import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -293,8 +301,7 @@ index 0000000000000000000000000000000000000000..cb3220a760cb9a439d308c2be045d50d
 +          authProfileIdSource: source,
 +          modelFallbacksOverride: [],
 +          trigger: "budget",
-+          forcePreflight: true,
-+          preflightRequired: true,
++          force: true,
 +          config,
 +        }),
 +      );
@@ -340,6 +347,38 @@ index 0000000000000000000000000000000000000000..cb3220a760cb9a439d308c2be045d50d
 +      expect.objectContaining({ provider: "openai", profileId: "openai:second" }),
 +    );
 +  });
++
++  it("keeps a completed summary when recording credential success fails", async () => {
++    vi.mocked(authProfiles.markAuthProfileSuccess).mockRejectedValueOnce(
++      new Error("profile store unavailable"),
++    );
++
++    expect(await compact()).toMatchObject({ ok: true, compacted: true });
++    expect(sessionCompactImpl).toHaveBeenCalledOnce();
++    expect(authProfiles.markAuthProfileSuccess).toHaveBeenCalledOnce();
++    expect(authProfiles.markAuthProfileFailure).not.toHaveBeenCalled();
++  });
++
++  it.each(["auto", "user"] as const)(
++    "honors the %s selection when recording quota fails",
++    async (source) => {
++      sessionCompactImpl.mockRejectedValueOnce(usageLimitReached());
++      vi.mocked(authProfiles.markAuthProfileFailure).mockRejectedValueOnce(
++        new Error("profile store unavailable"),
++      );
++
++      const result = await compact(source);
++      const canRetry = source === "auto";
++      expect(result).toMatchObject({ ok: canRetry, compacted: canRetry });
++      expect(authProfiles.markAuthProfileFailure).toHaveBeenCalledOnce();
++      expect(getApiKeyForModelMock.mock.calls.map(([params]) => params?.profileId)).toEqual(
++        canRetry ? ["openai:first", "openai:second"] : ["openai:first"],
++      );
++      if (!canRetry) {
++        expect(result.failure?.reason).toBe("rate_limit");
++      }
++    },
++  );
 +
 +  it("preserves original history when all prepared authorized credentials fail", async () => {
 +    const originalHistory = structuredClone(sessionMessages);
@@ -477,10 +516,10 @@ index a8b7607a58bd634247b2153f9d6973897a4670c9..4ddc2aff79bb8ed2ce40b608d470f827
          resolvedRuntimeAuthPlan,
          hasRuntimeAuthExchange,
 diff --git a/src/agents/embedded-agent-runner/direct-compaction.ts b/src/agents/embedded-agent-runner/direct-compaction.ts
-index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..0731c0cefff3045cd406877e4e4f9aa61d6a24e4 100644
+index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..b2931be6f45269b960eaf314141a9788037b3803 100644
 --- a/src/agents/embedded-agent-runner/direct-compaction.ts
 +++ b/src/agents/embedded-agent-runner/direct-compaction.ts
-@@ -6,6 +6,11 @@ import {
+@@ -6,6 +6,12 @@ import {
    getAsyncWorkSignal,
  } from "../../shared/async-work-scope.js";
  import { createDeferredCore } from "../../shared/deferred.js";
@@ -489,10 +528,11 @@ index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..0731c0cefff3045cd406877e4e4f9aa6
 +  markAuthProfileFailure,
 +  markAuthProfileSuccess,
 +} from "../auth-profiles.js";
++import { logDroppedAuthProfileBookkeeping } from "../auth-profiles/state-observation.js";
  import { hasModelFallbackStop } from "../failover-error.js";
  import { executePreparedCompactionSession } from "./compaction-session-execution.js";
  import {
-@@ -16,6 +21,7 @@ import {
+@@ -16,6 +22,7 @@ import {
    buildPreparedCompactionRuntime,
    type PreparedCompactionCleanup,
  } from "./prepared-compaction-runtime.js";
@@ -500,7 +540,7 @@ index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..0731c0cefff3045cd406877e4e4f9aa6
  import type { EmbeddedAgentCompactResult } from "./types.js";
  
  export async function compactEmbeddedAgentSessionDirectOnce(
-@@ -32,29 +38,121 @@ export async function compactEmbeddedAgentSessionDirectOnce(
+@@ -32,29 +39,125 @@ export async function compactEmbeddedAgentSessionDirectOnce(
    const context = work.run(() => AsyncLocalStorage.snapshot());
    const cleanupWork = new AsyncWorkScope();
    const cleanupContext = cleanupWork.run(() => AsyncLocalStorage.snapshot());
@@ -561,14 +601,18 @@ index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..0731c0cefff3045cd406877e4e4f9aa6
 +
 +      const { profileId } = prepared.apiKeyInfo;
 +      const store = prepared.runtimeAuthProfileStore;
++      // Usage records can fail after the session has committed a summary. Preserve the
++      // actual result and let the prepared credential plan govern any retry.
 +      if (result.ok) {
 +        if (result.compacted && profileId) {
 +          await markAuthProfileSuccess({
 +            store,
 +            provider: prepared.provider,
++            modelId: prepared.modelId,
 +            profileId,
 +            agentDir: prepared.agentDir,
-+          });
++          }).catch(() => logDroppedAuthProfileBookkeeping("success", profileId));
++          work.signal.throwIfAborted();
 +        }
 +        return result;
 +      }
@@ -594,7 +638,7 @@ index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..0731c0cefff3045cd406877e4e4f9aa6
 +        modelId: prepared.modelId,
 +        message: failure?.rawError,
 +        retryAfterMs: failure?.summaryUsageLimit?.retryAfterMs,
-+      });
++      }).catch(() => logDroppedAuthProfileBookkeeping("failure", profileId));
 +      work.signal.throwIfAborted();
 +
 +      const plan = prepared.resolvedRuntimeAuthPlan;
@@ -642,7 +686,7 @@ index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..0731c0cefff3045cd406877e4e4f9aa6
      }
    };
    void trackOwner(async () => {
-@@ -79,7 +177,18 @@ export async function compactEmbeddedAgentSessionDirectOnce(
+@@ -79,7 +182,18 @@ export async function compactEmbeddedAgentSessionDirectOnce(
          );
          await AsyncWorkScope.runWhenAllIdle(
            () => [work],
@@ -662,7 +706,7 @@ index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..0731c0cefff3045cd406877e4e4f9aa6
          );
        } finally {
          try {
-@@ -93,8 +202,13 @@ export async function compactEmbeddedAgentSessionDirectOnce(
+@@ -93,8 +207,13 @@ export async function compactEmbeddedAgentSessionDirectOnce(
                Promise.all([context(() => work.drain()), cleanupContext(() => cleanupWork.drain())]),
            );
          } finally {
@@ -829,7 +873,7 @@ index 73358824e708e37e093410c3a588582b5d151a8b..d824dedf062eb14c9df4fb4569f71c73
  
    return { promptStartedAt, transcriptLeafId };
 diff --git a/src/agents/embedded-agent-runner/run/attempt-recovery.test.ts b/src/agents/embedded-agent-runner/run/attempt-recovery.test.ts
-index f244630b551ff33752a3a580aeb939e03659f3a9..e9da32a12da3e0ea40d06467f0b761aa3778ea40 100644
+index f244630b551ff33752a3a580aeb939e03659f3a9..bd01738c57ed47f72994789e7b79efcf0bb7ade7 100644
 --- a/src/agents/embedded-agent-runner/run/attempt-recovery.test.ts
 +++ b/src/agents/embedded-agent-runner/run/attempt-recovery.test.ts
 @@ -5,9 +5,11 @@ import { WEBSOCKET_NON_RETRYABLE_CLOSE_ERROR_CODE } from "@openclaw/ai/diagnosti
@@ -855,7 +899,7 @@ index f244630b551ff33752a3a580aeb939e03659f3a9..e9da32a12da3e0ea40d06467f0b761aa
    makeEmbeddedRunnerAttempt,
  } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
  import { normalizeUsage } from "../../usage.js";
-+import { makeCompactionSuccess, makeOverflowError } from "../run.overflow-compaction.fixture.js";
++import { makeOverflowError } from "../run.overflow-compaction.fixture.js";
  import { createUsageAccumulator } from "../usage-accumulator.js";
  import { recoverEmbeddedRunAttempt } from "./attempt-recovery.js";
  import {
@@ -913,11 +957,11 @@ index f244630b551ff33752a3a580aeb939e03659f3a9..e9da32a12da3e0ea40d06467f0b761aa
 +        tokensBefore: 400,
 +        tokensAfter: 200,
 +      });
-+      return makeCompactionSuccess({
-+        summary: "compacted history",
-+        tokensBefore: 400,
-+        tokensAfter: 200,
-+      });
++      return {
++        ok: true,
++        compacted: true,
++        result: { summary: "compacted history", tokensBefore: 400, tokensAfter: 200 },
++      };
 +    });
 +    const advanceAttemptAuthProfile = vi.fn(async (_excluded?: ReadonlySet<string>) => true);
 +    await withRecovery(
