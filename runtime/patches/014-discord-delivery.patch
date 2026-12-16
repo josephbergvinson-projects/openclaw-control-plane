@@ -557,10 +557,11 @@ index 6297394b5c803be3edb7c8cc678dcea8bddd496b..12e3774ae69b385605a9c7c0332198e3
    params: Record<string, unknown>,
  ): string | null | undefined {
 diff --git a/extensions/discord/src/active-turn-thread-route.ts b/extensions/discord/src/active-turn-thread-route.ts
-index 74e757b445e4223925bbd5aa77c9a410d208294c..bf732ccefe3ecbc8c5e47d6d539f0ea36b8eb055 100644
+index 74e757b445e4223925bbd5aa77c9a410d208294c..041964dcc27a2db3d6430fc44f917d5359ef28c1 100644
 --- a/extensions/discord/src/active-turn-thread-route.ts
 +++ b/extensions/discord/src/active-turn-thread-route.ts
-@@ -1,5 +1,38 @@
+@@ -1,15 +1,56 @@
++import { resolveGlobalMap } from "openclaw/plugin-sdk/global-singleton";
 +import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
  import { normalizeOptionalString as normalizeId } from "openclaw/plugin-sdk/string-coerce-runtime";
 +import { getChannelMessage } from "./internal/api.messages.js";
@@ -599,17 +600,41 @@ index 74e757b445e4223925bbd5aa77c9a410d208294c..bf732ccefe3ecbc8c5e47d6d539f0ea3
    accountId?: string;
    sourceChannelId: string;
    sourceMessageId: string;
-@@ -10,6 +43,9 @@ type ActiveDiscordTurnThreadRoute = {
+   adoptedThreadId?: string;
++  sendProgress?: (text: string) => Promise<{ channelId: string; messageId: string; text: string }>;
+   onThreadAdopted: (threadId: string) => Promise<void> | void;
+   onThreadReplyDelivered?: (threadId: string) => void;
+   onThreadAdoptionError?: (error: unknown) => void;
  };
  
- const activeRoutes = new Map<string, Set<ActiveDiscordTurnThreadRoute>>();
+-const activeRoutes = new Map<string, Set<ActiveDiscordTurnThreadRoute>>();
++// Listener and message actions may run in separate plugin bundles.
++const activeRoutes = resolveGlobalMap<string, Set<ActiveDiscordTurnThreadRoute>>(
++  Symbol.for("openclaw.discord.activeTurnThreadRoutes"),
++);
 +const requesterRoutes = new Map<string, Set<ActiveDiscordTurnThreadRoute>>();
 +const requesterRoomKey = (account: string, guild: string, room: string, author: string) =>
 +  JSON.stringify([account, guild, room, author]);
  
  function findSourceRoute(params: {
    sessionKey?: string | null;
-@@ -46,7 +82,24 @@ export function beginDiscordActiveTurnThreadRoute(
+@@ -31,6 +72,15 @@ function findSourceRoute(params: {
+   return undefined;
+ }
+ 
++export function resolveDiscordProgressWriter(
++  params: Parameters<typeof findSourceRoute>[0] & { channelId: string },
++) {
++  const route = findSourceRoute(params);
++  return route && (route.adoptedThreadId ?? route.sourceChannelId) === params.channelId
++    ? route.sendProgress
++    : undefined;
++}
++
+ export function resolveDiscordAdoptedReplyThread(params: Parameters<typeof findSourceRoute>[0]) {
+   return findSourceRoute(params)?.adoptedThreadId;
+ }
+@@ -46,7 +96,24 @@ export function beginDiscordActiveTurnThreadRoute(
    const routes = activeRoutes.get(key) ?? new Set<ActiveDiscordTurnThreadRoute>();
    routes.add(route);
    activeRoutes.set(key, routes);
@@ -634,7 +659,7 @@ index 74e757b445e4223925bbd5aa77c9a410d208294c..bf732ccefe3ecbc8c5e47d6d539f0ea3
      routes.delete(route);
      if (routes.size === 0 && activeRoutes.get(key) === routes) {
        activeRoutes.delete(key);
-@@ -54,6 +107,186 @@ export function beginDiscordActiveTurnThreadRoute(
+@@ -54,6 +121,186 @@ export function beginDiscordActiveTurnThreadRoute(
    };
  }
  
@@ -891,18 +916,43 @@ index 4254e331894655931353e813fb55cd2818021a7b..9cb3b6f219910456183dd58f9ca3dde0
        expect(requiresTrusted(action)).toBe(false);
      }
 diff --git a/extensions/discord/src/channel-actions.ts b/extensions/discord/src/channel-actions.ts
-index b1ad88ae763907898b9bea2d96fc5cf3726a9a17..3feff4faac6f1d92ec503447d521e24a2ee026e6 100644
+index b1ad88ae763907898b9bea2d96fc5cf3726a9a17..d9b25edbe776d92cfc26a8cf662b4414cebae412 100644
 --- a/extensions/discord/src/channel-actions.ts
 +++ b/extensions/discord/src/channel-actions.ts
-@@ -21,6 +21,7 @@ import { coerceDiscordComponentParam, readDiscordComponentSpec } from "./compone
+@@ -1,9 +1,11 @@
+ import {
+   createUnionActionGate,
++  jsonResult,
+   optionalNonNegativeIntegerSchema,
+ } from "openclaw/plugin-sdk/channel-actions";
+ import type {
+   ChannelMessageActionAdapter,
++  ChannelMessageActionContext,
+   ChannelMessageActionName,
+   ChannelMessageToolSchemaContribution,
+ } from "openclaw/plugin-sdk/channel-contract";
+@@ -12,15 +14,20 @@ import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+ import {
+   asNonArrayRecord,
+   normalizeOptionalString,
++  normalizeOptionalStringifiedId,
+ } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import { extractToolSend } from "openclaw/plugin-sdk/tool-send";
+ import { Type, type TSchema } from "typebox";
+ import { inspectDiscordAccount } from "./account-inspect.js";
+ import { createDiscordActionGate, listDiscordAccountIds } from "./accounts.js";
++import { resolveDiscordProgressWriter } from "./active-turn-thread-route.js";
++import { resolveDiscordAttachedOutboundTarget } from "./channel.conversation.js";
+ import { coerceDiscordComponentParam, readDiscordComponentSpec } from "./components.js";
  import { withDiscordInboundEventDeliveryMetadata } from "./inbound-event-delivery.js";
++import { withDiscordRequestAuthority } from "./internal/request-authority.js";
  import { matchesDiscordToolContextTarget, normalizeDiscordMessagingTarget } from "./normalize.js";
  import { isTrustedRequesterGuildAdminAction } from "./trusted-requester-actions.js";
 +import { resolveDiscordVoiceEnabled } from "./voice/config.js";
  
  const localExecutionActions = new Set<ChannelMessageActionName>([
    "send",
-@@ -54,7 +55,11 @@ const discordActionGroups: ReadonlyArray<{
+@@ -54,7 +61,11 @@ const discordActionGroups: ReadonlyArray<{
    { gate: "roleInfo", actions: ["role-info"] },
    { gate: "emojiUploads", actions: ["emoji-upload"] },
    { gate: "stickerUploads", actions: ["sticker-upload"] },
@@ -915,7 +965,7 @@ index b1ad88ae763907898b9bea2d96fc5cf3726a9a17..3feff4faac6f1d92ec503447d521e24a
    { gate: "channelInfo", actions: ["channel-info", "channel-list"] },
    {
      gate: "channels",
-@@ -122,6 +127,28 @@ const discordActionFieldSchemas: readonly ChannelMessageToolSchemaContribution[]
+@@ -122,6 +133,28 @@ const discordActionFieldSchemas: readonly ChannelMessageToolSchemaContribution[]
      { guildId: optionalStringSchema() },
    ),
    actionFields(["role-add", "role-remove"], { roleId: optionalStringSchema() }),
@@ -944,7 +994,58 @@ index b1ad88ae763907898b9bea2d96fc5cf3726a9a17..3feff4faac6f1d92ec503447d521e24a
    actionFields(["search"], { authorIds: Type.Optional(Type.Array(Type.String())) }),
    actionFields(["emoji-upload"], {
      emojiName: optionalStringSchema("Name for an uploaded custom emoji."),
-@@ -196,6 +223,10 @@ export const discordMessageActions: ChannelMessageActionAdapter = {
+@@ -152,6 +185,50 @@ const discordActionFieldSchemas: readonly ChannelMessageToolSchemaContribution[]
+   }),
+ ];
+ 
++function sourceProgressWriter(ctx: ChannelMessageActionContext, to: string) {
++  const source = ctx.toolContext;
++  if (
++    !ctx.isSourceProgress ||
++    ctx.params.components ||
++    ctx.params.embeds ||
++    ctx.params.threadName ||
++    ctx.params.buffer ||
++    ctx.params.filename ||
++    ctx.params.silent ||
++    ctx.action !== "send" ||
++    ctx.dryRun ||
++    source?.currentChannelProvider !== "discord" ||
++    !source.currentChannelId ||
++    typeof source.currentMessageId !== "string" ||
++    !ctx.accountId ||
++    (ctx.requesterAccountId && ctx.accountId !== ctx.requesterAccountId) ||
++    (ctx.reply?.source === "explicit" && ctx.reply.replyToId !== source.currentMessageId)
++  ) {
++    return;
++  }
++  const origin = normalizeDiscordMessagingTarget(source.currentChannelId);
++  if (!origin?.startsWith("channel:")) {
++    return;
++  }
++  const threadId = normalizeOptionalStringifiedId(ctx.params.threadId);
++  const channel =
++    !threadId &&
++    source.currentChatType === "direct" &&
++    matchesDiscordToolContextTarget({ target: to, toolContext: source })
++      ? origin
++      : normalizeDiscordMessagingTarget(resolveDiscordAttachedOutboundTarget({ to, threadId }));
++  if (!channel?.startsWith("channel:")) {
++    return;
++  }
++  return resolveDiscordProgressWriter({
++    sessionKey: ctx.sessionKey,
++    accountId: ctx.accountId,
++    sourceChannelId: origin.slice("channel:".length),
++    sourceMessageId: source.currentMessageId,
++    channelId: channel.slice("channel:".length),
++  });
++}
++
+ export const discordMessageActions: ChannelMessageActionAdapter = {
+   providerOwnedReadGates: true,
+   readAuthorityActions: [
+@@ -196,6 +273,10 @@ export const discordMessageActions: ChannelMessageActionAdapter = {
          }
        }
      }
@@ -955,6 +1056,62 @@ index b1ad88ae763907898b9bea2d96fc5cf3726a9a17..3feff4faac6f1d92ec503447d521e24a
      const schema: ChannelMessageToolSchemaContribution[] = [];
      if (actions.has("react")) {
        schema.push({
+@@ -294,10 +375,23 @@ export const discordMessageActions: ChannelMessageActionAdapter = {
+     }
+     return null;
+   },
+-  prepareSendPayload: ({ ctx, payload }) => {
++  prepareSendPayload: ({ ctx, to, payload }) => {
+     if (ctx.action !== "send") {
+       return null;
+     }
++    // A live text checkpoint edits the provider draft. Durable posts and files
++    // keep their ordinary outbound delivery and recovery.
++    if (
++      payload.text?.trim() &&
++      !payload.mediaUrl &&
++      !payload.mediaUrls?.length &&
++      !payload.presentation &&
++      !payload.interactive &&
++      !payload.channelData &&
++      sourceProgressWriter(ctx, to)
++    ) {
++      return null;
++    }
+     const payloadWithDeliveryMetadata = withDiscordInboundEventDeliveryMetadata(payload, {
+       sessionKey: ctx.sessionKey,
+       inboundEventKind: ctx.inboundEventKind,
+@@ -334,9 +428,27 @@ export const discordMessageActions: ChannelMessageActionAdapter = {
+       },
+     };
+   },
+-  handleAction: async ({ channel: _channel, sessionKey, ...ctx }) =>
+-    (await loadDiscordChannelActionsRuntime()).handleDiscordMessageAction({
++  handleAction: async (action) => {
++    const { channel: _channel, sessionKey, ...ctx } = action;
++    const write = sourceProgressWriter(action, normalizeOptionalString(ctx.params.to) ?? "");
++    const text = normalizeOptionalString(ctx.params.message);
++    if (write && text) {
++      ctx.assertDirectAdapterHandoff?.();
++      const { text: acceptedText, ...result } = await withDiscordRequestAuthority(
++        ctx.assertDirectAdapterHandoff,
++        () => write(text),
++      );
++      return Object.assign(jsonResult({ ok: true, result }), {
++        [Symbol.for("openclaw.messageAction.sentPost")]: {
++          channelId: result.channelId,
++          messageIds: [result.messageId],
++          text: acceptedText,
++        },
++      });
++    }
++    return (await loadDiscordChannelActionsRuntime()).handleDiscordMessageAction({
+       ...ctx,
+       ...(sessionKey ? { sessionKey } : {}),
+-    }),
++    });
++  },
+ };
 diff --git a/extensions/discord/src/chunk.test.ts b/extensions/discord/src/chunk.test.ts
 index f316869e91085cbcbb2e9d4822c0bb8a8f1100e8..05e76650e6453c3a5b64c5ba1cea79fcef380ecc 100644
 --- a/extensions/discord/src/chunk.test.ts
@@ -2356,15 +2513,24 @@ index e5246b7465ba3d3f1f80baf875224152fd9350e2..379c22ab8a0dd2218895df804facaa51
          : [["aside", `Reply with ACK.\n${followupText.replace("<@123>", "@Riley")}`]],
    );
 diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
-index 302654175b1327a197a6d8a3d0c563171e84e800..9de3c460928eb5a406f82e1d21465cfe86d0a14d 100644
+index 302654175b1327a197a6d8a3d0c563171e84e800..7fc3392f236e6a661912d3c79de2febf0b9fdc08 100644
 --- a/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
 +++ b/extensions/discord/src/monitor/message-handler.draft-preview.rest.test.ts
-@@ -226,6 +226,52 @@ function pushTool(
+@@ -7,6 +7,8 @@ import {
+   type ReplyDispatchRuntimeInfo,
+ } from "openclaw/plugin-sdk/reply-runtime";
+ import { describe, expect, it, onTestFinished, vi } from "vitest";
++import { beginDiscordActiveTurnThreadRoute } from "../active-turn-thread-route.js";
++import { discordMessageActions } from "../channel-actions.js";
+ import { RequestClient } from "../internal/discord.js";
+ import { withDiscordRequestAuthority } from "../internal/request-authority.js";
+ import { createDiscordDraftPreviewController } from "./message-handler.draft-preview.js";
+@@ -226,6 +228,236 @@ function pushTool(
  }
  
  describe("Discord draft preview REST lifecycle", () => {
-+  it("edits a single plain update across handoff without leaking plans, labels or tool details", async () => {
-+    const harness = createContinuationHarness({
++  const plainProgress = () =>
++    createContinuationHarness({
 +      discordConfig: {
 +        streaming: {
 +          mode: "progress",
@@ -2380,6 +2546,9 @@ index 302654175b1327a197a6d8a3d0c563171e84e800..9de3c460928eb5a406f82e1d21465cfe
 +        },
 +      },
 +    });
++
++  it("edits a single plain update across handoff without leaking plans, labels or tool details", async () => {
++    const harness = plainProgress();
 +    const { controller, visible, requests, stream } = harness;
 +    const updates = [
 +      "I’ll check the delivery history.",
@@ -2406,14 +2575,195 @@ index 302654175b1327a197a6d8a3d0c563171e84e800..9de3c460928eb5a406f82e1d21465cfe
 +    expect([...visible.entries()]).toEqual([["1", progressText]]);
 +    harness.draft.retire();
 +    await vi.advanceTimersByTimeAsync(0);
-+    expect(visible.size).toBe(0);
++    expect([...visible.entries()]).toEqual([["1", progressText]]);
++    expect(requests).toEqual(["POST", "PATCH", "PATCH", "PATCH"]);
++  });
++
++  it("keeps file changes and plan counters out of plain Discord progress", async () => {
++    const { controller, visible, requests } = plainProgress();
++    for (let i = 0; i < 8; i++) {
++      const toolCallId = `edit-${i}`;
++      await controller.pushToolEvent({
++        name: "edit",
++        toolCallId,
++        phase: "start",
++        args: {
++          path: `part-${i}.md`,
++          oldText: Array(i < 4 ? 2 : 1)
++            .fill("old")
++            .join("\n"),
++          newText: Array(i < 4 ? 76 : 75)
++            .fill("new")
++            .join("\n"),
++        },
++      });
++      await controller.pushItemEvent(
++        projectAgentToolActivity({
++          name: "edit",
++          toolCallId,
++          phase: "result",
++          status: "completed",
++        }),
++      );
++    }
++    await advancePreview(controller, 15_000);
++    expect([...visible.values()]).toEqual([]);
++    await controller.pushPlanProgress([{ step: "Draft the proof", status: "completed" }]);
++    await advancePreview(controller);
++    expect(requests).toEqual([]);
++    const progressText = "The proof works for the first example.";
++    await controller.pushItemEvent({ itemId: "one", kind: "preamble", phase: "end", progressText });
++    await advancePreview(controller);
++    expect([...visible.entries()]).toEqual([["1", progressText]]);
++  });
++
++  it("edits explicit checkpoints and commentary in place, then creates a separate final", async () => {
++    const { controller, visible, requests, rest } = plainProgress();
++    const sessionKey = "agent:main:discord:channel:c1";
++    const close = beginDiscordActiveTurnThreadRoute(sessionKey, {
++      accountId: "default",
++      sourceChannelId: "c1",
++      sourceMessageId: "1001",
++      onThreadAdopted: () => {},
++      sendProgress: controller.sendProgress,
++    });
++    onTestFinished(close);
++    const to = "channel:c1";
++    const ctx = {
++      action: "send",
++      channel: "discord",
++      cfg: {},
++      accountId: "default",
++      sessionKey,
++      toolContext: {
++        currentChannelProvider: "discord",
++        currentChannelId: to,
++        currentMessageId: "1001",
++      },
++      isSourceProgress: true,
++      params: { to, message: "I’ll check the claim." },
++    } as const;
++    const prepare = discordMessageActions.prepareSendPayload!;
++    const send = async (message: string) => {
++      const input = { ...ctx, params: { to, message } };
++      expect(await prepare({ ctx: input, to, payload: { text: message } })).toBeNull();
++      const result = await discordMessageActions.handleAction!(input);
++      expect(result.details).toMatchObject({
++        ok: true,
++        result: { channelId: "c1", messageId: "1" },
++      });
++      expect(Reflect.get(result, Symbol.for("openclaw.messageAction.sentPost"))).toEqual({
++        channelId: "c1",
++        messageIds: ["1"],
++        text: message,
++      });
++    };
++
++    await send(ctx.params.message);
++    expect([...visible.entries()]).toEqual([["1", ctx.params.message]]);
++    await controller.pushItemEvent({
++      itemId: "update",
++      kind: "preamble",
++      phase: "end",
++      progressText: "The first example passed.",
++    });
++    await advancePreview(controller);
++    expect([...visible.entries()]).toEqual([["1", "The first example passed."]]);
++    const last = "I’m checking [the assumptions](https://example.org/notes).";
++    await send(last);
++    const payload = { text: "The proof holds." };
++    for (const unrelated of [
++      { ...ctx, isSourceProgress: undefined },
++      { ...ctx, accountId: "other" },
++      { ...ctx, toolContext: { ...ctx.toolContext, currentMessageId: "1002" } },
++    ]) {
++      expect(await prepare({ ctx: unrelated, to, payload })).toEqual(payload);
++    }
++    expect(await prepare({ ctx, to: "channel:c2", payload })).toEqual(payload);
++    const file = { ...payload, mediaUrl: "https://example.org/notes.pdf" };
++    expect(await prepare({ ctx, to, payload: file })).toEqual(file);
++
++    await controller.lifecycle.deliver({
++      kind: "final",
++      payload,
++      deliverNormally: async () => {
++        await rest.post(Routes.channelMessages("c1"), { body: { content: payload.text } });
++        return { visibleReplySent: true };
++      },
++    });
++    await controller.cleanup();
++    expect(requests).toEqual(["POST", "PATCH", "PATCH", "POST"]);
++    expect([...visible.entries()]).toEqual([
++      ["1", last],
++      ["2", payload.text],
++    ]);
++    close();
++    expect(await prepare({ ctx, to, payload })).toEqual(payload);
++  });
++
++  it("keeps the acknowledgement after an observed final and refuses a late checkpoint", async () => {
++    const { controller, visible, requests } = plainProgress();
++    const post = controller.sendProgress!;
++    await post("I’ll check the original proof.");
++    await controller.lifecycle.observeDelivery({ visibleReplySent: true });
++    await expect(post("Stale progress")).rejects.toThrow("no longer active");
++    await controller.cleanup();
++    expect(requests).toEqual(["POST"]);
++    expect([...visible.values()]).toEqual(["I’ll check the original proof."]);
++  });
++
++  it("does not treat an acknowledgement as a delivered final after a failed send", async () => {
++    const { controller, requests } = plainProgress();
++    await controller.sendProgress!("I’ll check the proof.");
++    await expect(
++      controller.lifecycle.deliver({
++        kind: "final",
++        payload: { text: "It holds." },
++        deliverNormally: async () => {
++          throw new Error("Final failed");
++        },
++      }),
++    ).rejects.toThrow("Final failed");
++    expect(controller.lifecycle.previewFinalized).toBe(false);
++    expect(controller.lifecycle.finalSucceeded).toBe(false);
++    expect(controller.lifecycle.finalFailed).toBe(true);
++    expect(requests).toEqual(["POST"]);
++  });
++
++  it("never reports the previous edit as the receipt for a failed update", async () => {
++    const { controller, visible, failures } = plainProgress();
++    const post = controller.sendProgress!;
++    await post("I’ll check the proof.");
++    failures.edit = true;
++    const failed = expect(post("The first case holds.")).rejects.toThrow("did not confirm");
++    await vi.advanceTimersByTimeAsync(30_000);
++    await failed;
++    expect([...visible.entries()]).toEqual([["1", "I’ll check the proof."]]);
++  });
++
++  it("keeps background activity from replacing a plain authored acknowledgement", async () => {
++    const { controller, visible, requests } = plainProgress();
++    await controller.sendProgress!("I’ll check the proof.");
++    await controller.pushItemEvent(childProgress("running"));
++    await advancePreview(controller);
++    await controller.pushItemEvent(childProgress("completed"));
++    await advancePreview(controller);
++    await controller.pushItemEvent({
++      kind: "model-wait",
++      itemId: "wait",
++      phase: "start",
++      progressText: "Waiting on model",
++    });
++    await advancePreview(controller);
++    expect([...visible.entries()]).toEqual([["1", "I’ll check the proof."]]);
++    expect(requests).toEqual(["POST"]);
 +  });
 +
    it("keeps ambient room events private even with default progress", async () => {
      const { controller, visible } = createContinuationHarness({
        discordConfig: {},
 diff --git a/extensions/discord/src/monitor/message-handler.draft-preview.ts b/extensions/discord/src/monitor/message-handler.draft-preview.ts
-index 67acb1c197e91a5127fbfd409176121b725bd0ff..fe5736d2de546f8c25dc7b39049d0cd5b806dcda 100644
+index 67acb1c197e91a5127fbfd409176121b725bd0ff..fa4e6c88261eee0f2a66b0ffbb8d9914614e9de1 100644
 --- a/extensions/discord/src/monitor/message-handler.draft-preview.ts
 +++ b/extensions/discord/src/monitor/message-handler.draft-preview.ts
 @@ -28,6 +28,7 @@ import {
@@ -2449,7 +2799,82 @@ index 67acb1c197e91a5127fbfd409176121b725bd0ff..fe5736d2de546f8c25dc7b39049d0cd5
      update: async (previewText, options) => {
        if (!draftStream) {
          return false;
-@@ -246,6 +251,19 @@ export function createDiscordDraftPreviewController(params: {
+@@ -129,7 +134,10 @@ export function createDiscordDraftPreviewController(params: {
+       lastPartialText = previewText;
+       draftText = previewText;
+       draftChunker?.reset();
+-      draftStream.update(previewText, { complete: true });
++      draftStream.update(previewText, {
++        complete: true,
++        assertCurrent: captureDiscordRequestAuthority(),
++      });
+       if (options?.flush) {
+         await draftStream.flush();
+       }
+@@ -146,6 +154,13 @@ export function createDiscordDraftPreviewController(params: {
+     shouldStartNow: shouldStartDiscordProgressDraftNow,
+   });
+ 
++  // A plain, quiet draft belongs to the author. Even with the tool log off,
++  // raw tool starts would otherwise feed the compositor's independent diff row.
++  const plainProgress =
++    discordStreamMode === "progress" &&
++    !presentation.toolIcons &&
++    !progressDraft.previewToolProgressEnabled;
++
+   const freezeProgress = () => {
+     progressDraft.markFinalReplyStarted();
+     progressNarratorLifecycle?.stopTurn();
+@@ -179,7 +194,14 @@ export function createDiscordDraftPreviewController(params: {
+           discardPending: async () => {
+             await draftStream?.discardPending();
+           },
+-          clear: async () => await draftStream?.clear(),
++          clear: async (): Promise<boolean | void> => {
++            // A separate summary leaves the last authored update in place.
++            // Counting it as a final would mask a failed summary delivery.
++            if (plainProgress && lifecycle.finalSucceeded && progressDraft.hasAuthoredProgress) {
++              return true;
++            }
++            return await draftStream?.clear();
++          },
+         }
+       : undefined,
+     retainOnError: true,
+@@ -225,6 +247,32 @@ export function createDiscordDraftPreviewController(params: {
+   };
+ 
+   return {
++    sendProgress:
++      plainProgress && progressDraft.commentaryProgressEnabled && draftStream
++        ? async (text: string) => {
++            const stream = draftStream;
++            params.abortSignal?.throwIfAborted();
++            if (
++              !stream ||
++              stream.isStopped() ||
++              lifecycle.finalStarted ||
++              lifecycle.previewFinalized
++            ) {
++              throw new Error("Discord progress is no longer active.");
++            }
++            await progressDraft.pushCommentaryProgress(text, { complete: true });
++            await stream.flush();
++            const messageId = stream.messageId();
++            if (
++              !messageId ||
++              stream.isStopped() ||
++              stream.lastDeliveredText() !== progressDraft.getText().trimEnd()
++            ) {
++              throw new Error("Discord did not confirm the progress update.");
++            }
++            return { channelId: currentChannelId, messageId, text: stream.lastDeliveredText() };
++          }
++        : undefined,
+     get draftStream() {
+       return draftStream;
+     },
+@@ -246,6 +294,19 @@ export function createDiscordDraftPreviewController(params: {
        progressNarratorLifecycle = narratorLifecycle;
      },
      freezeProgress,
@@ -2469,7 +2894,15 @@ index 67acb1c197e91a5127fbfd409176121b725bd0ff..fe5736d2de546f8c25dc7b39049d0cd5
      async adoptProgressDraft(payload: ReplyPayload, info: ReplyDispatchRuntimeInfo) {
        const stream = draftStream;
        const adopt = info.adoptProgressDraft;
-@@ -315,7 +333,7 @@ export function createDiscordDraftPreviewController(params: {
+@@ -299,6 +360,7 @@ export function createDiscordDraftPreviewController(params: {
+         return false;
+       }
+       assertCurrent();
++      const keepAcknowledgement = plainProgress && progressDraft.hasAuthoredProgress;
+       const retainedEntry = params.discordConfig;
+       const retainedLog = params.log;
+       let retired = false;
+@@ -315,7 +377,7 @@ export function createDiscordDraftPreviewController(params: {
          active: true,
          seed: progressSeed,
          reasoningGate: false,
@@ -2478,6 +2911,47 @@ index 67acb1c197e91a5127fbfd409176121b725bd0ff..fe5736d2de546f8c25dc7b39049d0cd5
          initialSnapshot: snapshot,
          update: async (retainedText, options) => {
            if (retired) {
+@@ -342,7 +404,7 @@ export function createDiscordDraftPreviewController(params: {
+         !adopt({
+           push: (item) =>
+             enqueue(async () => {
+-              if (retired) {
++              if (retired || (plainProgress && item.kind === "model-wait")) {
+                 return;
+               }
+               if (!started) {
+@@ -359,7 +421,11 @@ export function createDiscordDraftPreviewController(params: {
+             retainedCompositor.markFinalReplyStarted();
+             enqueue(() =>
+               withDiscordRequestAuthority(assertChannelAuthority, async () => {
+-                await stream.clear();
++                if (keepAcknowledgement) {
++                  await stream.discardPending();
++                } else {
++                  await stream.clear();
++                }
+                 await stream.cleanupPendingMessages();
+               }),
+             );
+@@ -393,10 +459,15 @@ export function createDiscordDraftPreviewController(params: {
+       return Boolean(draftStream.messageId());
+     },
+     disableBlockStreamingForDraft: draftStream ? true : undefined,
+-    pushToolEvent: progressDraft.pushToolEvent,
+-    pushItemEvent: progressDraft.pushItemEvent.bind(progressDraft),
++    pushToolEvent: plainProgress ? async () => false : progressDraft.pushToolEvent,
++    pushItemEvent: async (payload: Parameters<typeof progressDraft.pushItemEvent>[0]) =>
++      plainProgress && payload.kind === "model-wait"
++        ? false
++        : await progressDraft.pushItemEvent(payload),
+     pushApprovalEvent: progressDraft.pushApprovalEvent.bind(progressDraft),
+-    pushPlanProgress: progressDraft.pushPlanProgress.bind(progressDraft),
++    pushPlanProgress: plainProgress
++      ? async () => false
++      : progressDraft.pushPlanProgress.bind(progressDraft),
+     pushReasoningProgress: progressDraft.pushReasoningProgress.bind(progressDraft),
+     pushNarrationProgress: progressDraft.pushNarrationProgress.bind(progressDraft),
+     updateFromPartial(text?: string) {
 diff --git a/extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts b/extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts
 index 2fc5b72836974c36c613898284cf972cfdc03fc7..12a306471e621ad4b20ef7702c2906bbbdf25034 100644
 --- a/extensions/discord/src/monitor/message-handler.ingress-recovery.test.ts
@@ -3075,10 +3549,18 @@ index 25caf0e695e8ddc29ef138148e534c6c97be25b3..da2e51c248efb54399ada88d62c3b4a2
 +  );
 +});
 diff --git a/extensions/discord/src/monitor/message-handler.process.draft-final.test.ts b/extensions/discord/src/monitor/message-handler.process.draft-final.test.ts
-index 8b4b81d15c804fe385261f73cdd0aeae51fabde3..3877788688c70e69668a43c493b46788f5ef2fd3 100644
+index 8b4b81d15c804fe385261f73cdd0aeae51fabde3..259715a491238eaf9b51a67007e730091d42fa1c 100644
 --- a/extensions/discord/src/monitor/message-handler.process.draft-final.test.ts
 +++ b/extensions/discord/src/monitor/message-handler.process.draft-final.test.ts
-@@ -118,6 +118,25 @@ describe("processDiscordMessage draft streaming final delivery", () => {
+@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
+ import {
+   notifyDiscordActiveTurnThreadCreated,
+   notifyDiscordActiveTurnThreadReplyDelivered,
++  resolveDiscordProgressWriter,
+ } from "../active-turn-thread-route.js";
+ import {
+   BASE_CHANNEL_ROUTE,
+@@ -118,6 +119,25 @@ describe("processDiscordMessage draft streaming final delivery", () => {
      },
    );
  
@@ -3104,7 +3586,7 @@ index 8b4b81d15c804fe385261f73cdd0aeae51fabde3..3877788688c70e69668a43c493b46788
    it("keeps the last message as the queued reply target for a shared-parent batch", async () => {
      await runDraft({
        ...createDirectMessageContextOverrides(),
-@@ -431,6 +450,14 @@ describe("processDiscordMessage draft streaming recovery", () => {
+@@ -431,6 +451,14 @@ describe("processDiscordMessage draft streaming recovery", () => {
      });
    });
  
@@ -3119,7 +3601,7 @@ index 8b4b81d15c804fe385261f73cdd0aeae51fabde3..3877788688c70e69668a43c493b46788
    it("renders reasoning-tagged final payloads as a 🧠 blockquote, never the final", async () => {
      mockFinalReply({
        text: "Reasoning:\nthis renders as a quoted thinking message",
-@@ -471,6 +498,56 @@ async function runProgressScenario(
+@@ -471,6 +499,89 @@ async function runProgressScenario(
  }
  
  describe("processDiscordMessage draft streaming progress", () => {
@@ -3173,11 +3655,44 @@ index 8b4b81d15c804fe385261f73cdd0aeae51fabde3..3877788688c70e69668a43c493b46788
 +    },
 +  );
 +
++  it("keeps one plain acknowledgement across assistant turns, then delivers the summary separately", async () => {
++    const draft = createMockDraftStreamForTest();
++    const source = {
++      accountId: "default",
++      sourceChannelId: "c1",
++      sourceMessageId: "1001",
++      channelId: "c1",
++    };
++    let sessionKey = "";
++    mockDispatch(async (params) => {
++      sessionKey = String(params?.ctx?.SessionKey);
++      const send = resolveDiscordProgressWriter({ ...source, sessionKey });
++      if (!send) {
++        throw new Error("missing active progress route");
++      }
++      await send("I’ll check the claim.");
++      await startPreparedTool(params);
++      await params?.replyOptions?.onAssistantMessageStart?.();
++      await send("The first example passed.");
++      await params?.replyOptions?.onAssistantMessageStart?.();
++      return await sendFinal(params, { text: "Both examples passed." }, true);
++    });
++    await runProgressScenario({ label: false, maxLines: 1, toolProgress: false, commentary: true });
++    expect(draft.update.mock.calls.map(([text]) => text)).toEqual([
++      "I’ll check the claim.",
++      "The first example passed.",
++    ]);
++    expect(draft.forceNewMessage).not.toHaveBeenCalled();
++    expect(draft.clear).not.toHaveBeenCalled();
++    expect(getDeliveredFinalTexts()).toEqual(["Both examples passed."]);
++    expect(resolveDiscordProgressWriter({ ...source, sessionKey })).toBeUndefined();
++  });
++
    it("moves progress and final delivery into a thread created from the source message", async () => {
      const draftStream = createMockDraftStreamForTest();
      mockDispatch(async (params) => {
 diff --git a/extensions/discord/src/monitor/message-handler.process.ts b/extensions/discord/src/monitor/message-handler.process.ts
-index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a4667a542fa7 100644
+index da267382dac60a3f4641412c19afc18a5970a288..7c88ebfd0ae2065c83a190cb16ba10dd991d1bf2 100644
 --- a/extensions/discord/src/monitor/message-handler.process.ts
 +++ b/extensions/discord/src/monitor/message-handler.process.ts
 @@ -25,7 +25,6 @@ import type {
@@ -3196,7 +3711,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
  
  const TARGETED_ONLY_ALLOWED_MENTIONS: APIAllowedMentions = {
    parse: [AllowedMentionsTypes.User, AllowedMentionsTypes.Role],
-@@ -177,11 +177,31 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+@@ -177,11 +177,32 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
      feedbackRest: reactions.feedbackRest,
      deliveryRest: reactions.deliveryRest,
    });
@@ -3219,6 +3734,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
 +      !abortSignal?.aborted &&
 +      isPolicyCurrent?.() !== false,
 +    {
++      sendProgress: draftPreview.sendProgress,
 +      requesterStop: guildId
 +        ? {
 +            client: ctx.client,
@@ -3233,7 +3749,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
        onThreadAdopted: async (threadId) => {
          // Route identity must change before migration so a successful thread
          // reply remains current-source even when moving the draft later fails.
-@@ -192,14 +212,8 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+@@ -192,14 +213,8 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
        onThreadReplyDelivered: () => {
          threadReplyDelivered = true;
        },
@@ -3250,7 +3766,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
    const hasCompletedFinalReply = () => lifecycle.finalSucceeded || lifecycle.previewFinalized;
    const observeFinalDelivery = async () => {
      if (lifecycle.finalSucceeded) {
-@@ -279,6 +293,9 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+@@ -279,6 +294,9 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
        : undefined,
      // Queued turns can finish after dispatch closeout has already cleaned up.
      onQueuedFollowupSettled: draftPreview.draftStream ? () => draftPreview.cleanup() : undefined,
@@ -3260,7 +3776,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
      suppressDefaultToolProgressMessages:
        (sourceRepliesAreToolOnly && reactions.statusReactionsExplicitlyEnabled) ||
        draftPreview.suppressDefaultToolProgressMessages
-@@ -445,7 +462,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+@@ -445,7 +463,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
          chunkMode,
        });
        const replies = (chunks.length ? chunks : [body])
@@ -3269,7 +3785,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
          .filter((quote): quote is string => Boolean(quote))
          .map((quote) => Object.assign({}, payload, { text: quote, isReasoning: undefined }));
        if (!replies.length) {
-@@ -652,6 +669,16 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+@@ -652,6 +670,16 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
            },
        replyOptions: {
          groupThreadReplyFormatter: formatDiscordGroupThreadReply,
@@ -3286,7 +3802,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
          ...(turnAdoptionLifecycle ? bindIngressLifecycleToReplyOptions(turnAdoptionLifecycle) : {}),
          abortSignal,
          skillFilter: ctx.channelConfig?.skills,
-@@ -668,13 +695,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+@@ -668,13 +696,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
          // needs a fresh owner so its eventual delivery clears room history.
          queuedDeliveryCorrelations: [
            ...(isRoomEvent ? [{ begin: beginQueuedDeliveryCorrelation }] : []),
@@ -3301,7 +3817,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
          ],
          suppressTyping: isRoomEvent ? true : undefined,
          allowProgressCallbacksWhenSourceDeliverySuppressed:
-@@ -723,6 +744,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+@@ -723,6 +745,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
            assertPlatformSendAuthorized: () => undefined,
          }),
        onDiscordDeliveryError,
@@ -3309,7 +3825,7 @@ index da267382dac60a3f4641412c19afc18a5970a288..66c0b05033e6e9b4fc0e806acc53a466
      );
      if (conflictOutcome) {
        runtime.error(
-@@ -734,7 +756,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
+@@ -734,7 +757,7 @@ export async function processDiscordMessage(ctx: DiscordMessagePreflightContext)
      }
      throw err;
    } finally {
@@ -7644,7 +8160,7 @@ index 0000000000000000000000000000000000000000..6dd8fdfe5ca0db81de83ed26b68d55b6
 +});
 diff --git a/extensions/discord/src/monitor/source-message-revisions.ts b/extensions/discord/src/monitor/source-message-revisions.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..5c6b5bc5389149714332aa325cef3db6005c63d0
+index 0000000000000000000000000000000000000000..9e5e8dcf76645736acb0c13199464e3efdfadf70
 --- /dev/null
 +++ b/extensions/discord/src/monitor/source-message-revisions.ts
 @@ -0,0 +1,258 @@
@@ -7873,7 +8389,7 @@ index 0000000000000000000000000000000000000000..5c6b5bc5389149714332aa325cef3db6
 +  beforeFinal: () => boolean,
 +  callbacks: Pick<
 +    Parameters<typeof beginDiscordActiveTurnThreadRoute>[1],
-+    "onThreadAdopted" | "onThreadReplyDelivered" | "requesterStop"
++    "onThreadAdopted" | "onThreadReplyDelivered" | "requesterStop" | "sendProgress"
 +  >,
 +) {
 +  const sourceRevisions = createDiscordSourceMessageRevisions(ctx, beforeFinal);

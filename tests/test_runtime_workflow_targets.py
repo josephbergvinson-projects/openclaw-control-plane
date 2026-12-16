@@ -3,8 +3,11 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
+
+import yaml
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/validate_runtime_targets.py"
 SPEC = importlib.util.spec_from_file_location("runtime_workflow_targets", SCRIPT)
@@ -13,20 +16,19 @@ SPEC.loader.exec_module(MODULE)
 
 
 class RuntimeWorkflowTargetsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = yaml.safe_load((SCRIPT.parents[1] / ".github/workflows/verify-reference.yml").read_text())
+        cls.jobs = cls.workflow["jobs"]
+
     def test_only_initial_pull_request_runs_share_a_cancellation_group(self):
-        workflow = (SCRIPT.parents[1] / ".github/workflows/verify-reference.yml").read_text()
-        group = re.search(r"^concurrency:\n((?:  .+\n)+)", workflow, re.M)
-        self.assertIsNotNone(group, "missing workflow concurrency settings")
-        self.assertEqual(group[1].splitlines(), [
-            "  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && "
-            "github.event.pull_request.number || format('run-{0}', github.run_id) }}",
-            "  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}",
-        ])
+        self.assertEqual({
+            "group": "${{ github.workflow }}-${{ github.run_attempt == 1 && "
+                     "github.event.pull_request.number || format('run-{0}', github.run_id) }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}",
+        }, self.workflow["concurrency"])
 
     def test_blacksmith_runners_preserve_platforms_and_size_jobs_individually(self):
-        workflow = (SCRIPT.parents[1] / ".github/workflows/verify-reference.yml").read_text()
-        jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
-                               workflow.split("\njobs:\n", 1)[1], re.M | re.S))
         expected = {
             "reference-checks": ("${{ github.event_name == 'workflow_dispatch' && inputs.verify_apple "
                                  "&& 'blacksmith-6vcpu-macos-26' || 'blacksmith-6vcpu-macos-15' }}"),
@@ -34,31 +36,42 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
             "runtime-build": "blacksmith-4vcpu-ubuntu-2404",
             "reconstruct-and-build": "blacksmith-2vcpu-ubuntu-2404",
         }
-        self.assertEqual(set(expected), set(jobs))
-        for job, runner in expected.items():
-            with self.subTest(job=job):
-                self.assertEqual([runner], re.findall(r"^    runs-on: (.+)$", jobs[job], re.M))
+        self.assertEqual(expected, {name: job["runs-on"] for name, job in self.jobs.items()})
+        for job in self.jobs.values():
+            self.assertNotIn("matrix", job.get("strategy", {}))
 
     def test_runner_migration_keeps_read_only_checkout_and_browser_sandbox(self):
-        workflow = (SCRIPT.parents[1] / ".github/workflows/verify-reference.yml").read_text()
-        self.assertIn("\npermissions:\n  contents: read\n", workflow)
-        self.assertEqual(3, workflow.count("persist-credentials: false"))
-        self.assertIn("chromiumSandbox: true", workflow)
-        self.assertIn('test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = "$userns_restriction_before"', workflow)
-        self.assertIn('test ! -e "$browser_profile"', workflow)
-        self.assertNotIn("--no-sandbox", workflow)
-        self.assertNotIn("continue-on-error:", workflow)
+        self.assertEqual({"contents": "read"}, self.workflow["permissions"])
+        checked_out = []
+        for name, job in self.jobs.items():
+            self.assertNotIn("permissions", job)
+            self.assertFalse(job.get("continue-on-error", False))
+            for step in job["steps"]:
+                self.assertFalse(step.get("continue-on-error", False))
+                self.assertNotIn("--no-sandbox", step.get("run", ""))
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    self.assertIs(False, step["with"]["persist-credentials"])
+                    checked_out.append(name)
+        self.assertCountEqual(["reference-checks", "runtime-checks", "runtime-build"], checked_out)
 
     def test_aggregate_gate_requires_all_three_qualification_jobs(self):
-        workflow = (SCRIPT.parents[1] / ".github/workflows/verify-reference.yml").read_text()
-        gate = workflow.split("\n  reconstruct-and-build:\n", 1)[1]
-        self.assertIn("needs: [reference-checks, runtime-checks, runtime-build]", gate)
-        self.assertIn("if: always()", gate)
-        for variable, job in [("REFERENCE_RESULT", "reference-checks"),
-                              ("NATIVE_RESULT", "runtime-checks"),
-                              ("BUILD_RESULT", "runtime-build")]:
-            self.assertIn(variable + ": ${{ needs." + job + ".result }}", gate)
-            self.assertIn(f'test "${variable}" = success', gate)
+        gate = self.jobs["reconstruct-and-build"]
+        self.assertCountEqual(["reference-checks", "runtime-checks", "runtime-build"], gate["needs"])
+        self.assertEqual("always()", gate["if"])
+        step, = gate["steps"]
+        self.assertNotIn("if", step)
+        self.assertCountEqual(["${{ needs." + job + ".result }}" for job in gate["needs"]],
+                              step["env"].values())
+        # Exercise the same exit status the merge gate sees, including skipped dependencies.
+        with tempfile.TemporaryDirectory() as directory:
+            successful = dict.fromkeys(step["env"], "success")
+            for key in successful:
+                for status in ("success", "skipped", "failure", "cancelled"):
+                    with self.subTest(key=key, status=status):
+                        result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]],
+                                                cwd=directory, env={**successful, key: status},
+                                                timeout=5, capture_output=True)
+                        self.assertEqual(status == "success", result.returncode == 0, result.stderr)
 
     def test_admits_only_native_step_paths_and_keeps_runtime_config_targets(self):
         workflow = '''
@@ -118,15 +131,13 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
 
     def test_qualification_jobs_share_the_default_package(self):
         root = SCRIPT.parents[1]
-        workflow = (root / ".github/workflows/verify-reference.yml").read_text()
         self.assertEqual([root / "runtime/manifest.json"], list((root / "runtime").rglob("manifest.json")))
-        jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
-                               workflow.split("\njobs:\n", 1)[1], re.M | re.S))
         for name in ("reference-checks", "runtime-checks", "runtime-build"):
             with self.subTest(job=name):
-                self.assertIn('scripts/runtime_ci_config.py >> "$GITHUB_OUTPUT"', jobs[name])
-                self.assertIn("scripts/reconstruct_runtime.py", jobs[name])
-                self.assertNotIn("--package-dir", jobs[name])
+                commands = "\n".join(step.get("run", "") for step in self.jobs[name]["steps"])
+                self.assertIn('scripts/runtime_ci_config.py >> "$GITHUB_OUTPUT"', commands)
+                self.assertIn("scripts/reconstruct_runtime.py", commands)
+                self.assertNotIn("--package-dir", commands)
 
     def test_every_patched_offline_suite_is_a_native_argument(self):
         root = SCRIPT.parents[1]

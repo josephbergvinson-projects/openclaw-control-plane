@@ -44,7 +44,9 @@ Distinguish source/tests, integration, selected/loaded release/configuration, pr
 
 ## Communication and delivery
 
-Answer directly and acknowledge ongoing work. While active, edit one meaningful Discord progress message within sixty seconds, stating real waits without filler or tool chatter. The origin owns one separate final; children report privately. Use the format the reader asked for. When the choice is open, answer in chat, attach a file suited to its use, or share a document the intended readers can access and work on together. Finished files get one final caption without repeated completion. Fit the reader, use no emojis and keep private paths/bookkeeping out of public work. Scheduled unchanged success stays quiet unless reporting is promised; preserve configured participation and completion events.
+Answer quick questions directly. For longer work in Discord, acknowledge the request within sixty seconds. Use assistant commentary to update that message with findings, decisions or meaningful delays. Keep tool activity private. The originating session sends one separate final reply. Workers report back privately.
+
+Match the reply to the question. Lead with the result and link to the relevant work. Include limits that affect how the reader can use the result. Skip routine telemetry, lists of unrelated actions and decorative emoji. If the deliverable is a file, put the summary in its final caption. Respect requests for a particular format or fewer updates. Keep private paths and internal details out of public replies. Follow the job’s delivery settings for scheduled reports and unchanged outcomes.
 
 ## Voice and meetings
 

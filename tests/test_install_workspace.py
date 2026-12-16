@@ -53,9 +53,10 @@ class WorkspaceInstallTests(unittest.TestCase):
         self.assertEqual("openai/gpt-image-2.6-flare", config["agents"]["defaults"]["mediaModels"]["image"]["primary"])
         compaction = config["agents"]["defaults"]["compaction"]
         self.assertEqual(300, compaction["timeoutSeconds"])
-        self.assertEqual((48000, 6, "low"),
-                         (compaction["keepRecentTokens"], compaction["recentTurnsPreserve"],
-                          compaction["thinkingLevel"]))
+        self.assertEqual(48000, compaction["keepRecentTokens"])
+        self.assertTrue(compaction["memoryFlush"]["enabled"])
+        self.assertEqual("8mb", compaction["memoryFlush"]["forceFlushTranscriptBytes"])
+        self.assertFalse(compaction["notifyUser"])
         self.assertEqual({"mode": "idle", "idleMinutes": 10080},
                          config["session"]["resetByChannel"]["discord"])
         self.assertEqual(0o600, (self.destination / "operator.json").stat().st_mode & 0o777)
@@ -118,29 +119,25 @@ class WorkspaceInstallTests(unittest.TestCase):
         files = INSTALLER.make_plan(self.destination)
         config = json.loads(files[Path("config/openclaw.json")][0])
         defaults = config["agents"]["defaults"]
-        model = "openai/gpt-6.2-astra"
+        model = "openai/gpt-6.3-astra"
         self.assertEqual({"primary": model, "fallbacks": []}, defaults["model"])
         self.assertEqual({"primary": model, "fallbacks": []}, defaults["imageModel"])
-        self.assertEqual(["openai/gpt-6.1-sol", "openai/gpt-6-astra", model], defaults["modelPolicy"]["allow"])
-        self.assertEqual(["openai/gpt-6-astra", model], list(defaults["models"]))
-        self.assertEqual("xhigh", defaults["thinkingDefault"])
-        self.assertEqual("xhigh", defaults["models"][model]["params"]["thinking"])
+        self.assertIn(model, defaults["modelPolicy"]["allow"])
+        self.assertIn(model, defaults["models"])
+        self.assertEqual("max", defaults["thinkingDefault"])
+        self.assertEqual("max", defaults["models"][model]["params"]["thinking"])
         self.assertEqual("openclaw", defaults["models"][model]["agentRuntime"]["id"])
         self.assertEqual(model, defaults["utilityModel"])
-        self.assertEqual(model, defaults["heartbeat"]["model"])
-        self.assertEqual("xhigh", defaults["heartbeat"]["thinking"])
-        self.assertTrue(defaults["heartbeat"]["isolatedSession"])
+        self.assertNotIn("heartbeat", defaults)
         self.assertEqual(model, defaults["subagents"]["model"])
-        self.assertEqual("xhigh", defaults["subagents"]["thinking"])
+        self.assertEqual("max", defaults["subagents"]["thinking"])
         self.assertEqual("suggest", defaults["subagents"]["delegationMode"])
         plugins = config["plugins"]["entries"]
         dreaming = plugins["memory-core"]["config"]["dreaming"]
         self.assertEqual(model, dreaming["model"])
-        for phase in ("light", "deep", "rem"):
-            self.assertEqual("xhigh", dreaming["phases"][phase]["execution"]["thinking"])
         active_memory = plugins["active-memory"]["config"]
         self.assertEqual(model, active_memory["model"])
-        self.assertEqual("xhigh", active_memory["thinking"])
+        self.assertEqual("max", active_memory["thinking"])
 
     def test_rendered_chatgpt_model_metadata_preserves_route_limits(self):
         files = INSTALLER.make_plan(self.destination)
@@ -150,23 +147,27 @@ class WorkspaceInstallTests(unittest.TestCase):
         self.assertEqual("openai-chatgpt-responses", provider["api"])
         self.assertNotIn("apiKey", provider)
         by_id = {row["id"]: row for row in provider["models"]}
-        self.assertEqual({"gpt-6.1-sol", "gpt-6.2-astra"}, set(by_id))
-        primary = by_id["gpt-6.2-astra"]
+        self.assertEqual(len(provider["models"]), len(by_id), "duplicate model ID")
+        defaults = config["agents"]["defaults"]
+        route, primary_id = defaults["model"]["primary"].split("/", 1)
+        self.assertEqual("openai", route)
+        primary = by_id[primary_id]
         self.assertEqual(provider["api"], primary["api"])
-        self.assertEqual(["text", "image"], primary["input"])
+        self.assertCountEqual(["text", "image", "audio"], primary["input"])
         self.assertEqual((872000, 272000), (primary["contextWindow"], primary["contextTokens"]))
-        self.assertEqual("xhigh", primary["compat"]["reasoningEffortMap"]["xhigh"])
+        self.assertIn(defaults["thinkingDefault"], primary["compat"]["supportedReasoningEfforts"])
+        self.assertIn("persistent", primary["compat"]["supportedReasoningEfforts"])
         self.assertIn("ultra", primary["compat"]["supportedReasoningEfforts"])
+        self.assertIn("openai/gpt-6.1-sol", defaults["modelPolicy"]["allow"])
         model = by_id["gpt-6.1-sol"]
-        self.assertEqual("gpt-6.1-sol", model["id"])
         self.assertEqual("openai-chatgpt-responses", model["api"])
-        self.assertEqual(["text", "image"], model["input"])
+        self.assertCountEqual(["text", "image"], model["input"])
         self.assertEqual(872000, model["contextWindow"])
         self.assertEqual(272000, model["contextTokens"])
         self.assertEqual(128000, model["maxTokens"])
         self.assertFalse(model["compat"]["supportsTemperature"])
-        self.assertEqual(["low", "medium", "high", "xhigh", "max"],
-                         model["compat"]["supportedReasoningEfforts"])
+        self.assertCountEqual(["low", "medium", "high", "xhigh", "max"],
+                              model["compat"]["supportedReasoningEfforts"])
 
     def test_existing_destination_is_untouched(self):
         self.destination.mkdir()

@@ -3,14 +3,21 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 import tempfile
-import textwrap
 import unittest
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ChromiumSandboxAdmissionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/verify-reference.yml").read_text())
+        cls.steps = workflow["jobs"]["runtime-build"]["steps"]
+        cls.by_id = {step["id"]: step for step in cls.steps if "id" in step}
+
     def run_admission(self, directory, *, restriction=None, apparmor=None,
                       mode="", browser="/fixture/chromium/chrome"):
         root = Path(directory)
@@ -29,11 +36,7 @@ class ChromiumSandboxAdmissionTests(unittest.TestCase):
         profile.parent.mkdir(parents=True)
         if mode == "existing-profile":
             profile.write_text("existing profile")
-        workflow = (ROOT / ".github/workflows/verify-reference.yml").read_text()
-        admission = workflow.split("          # Admit only this pinned browser", 1)[1]
-        admission = "          # Admit only this pinned browser" + admission.split(
-            "      - name: Verify managed Chromium startup", 1)[0]
-        admission = textwrap.dedent(admission)
+        admission = self.by_id["admit-chromium"]["run"]
         # Replace only kernel/filesystem boundaries; execute the actual workflow
         # shell with fake sysctl/sudo/stat, never alter the test host's policy.
         admission = admission.replace("/proc/sys/kernel/", str(root / "proc/sys/kernel") + "/")
@@ -70,7 +73,7 @@ stat() {
         script.write_text(prelude + admission)
         result = subprocess.run(["/bin/bash", "-e", str(script)], cwd=root,
                                 env={"PATH": "/usr/bin:/bin", "FIXTURE_ROOT": str(root),
-                                     "MODE": mode, "playwright_chromium": browser},
+                                     "MODE": mode, "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH": browser},
                                 capture_output=True, text=True)
         calls = (root / "calls").read_text() if (root / "calls").exists() else ""
         return result, calls, profile
@@ -118,14 +121,17 @@ stat() {
             self.assertFalse(profile.exists())
 
     def test_sandbox_startup_remains_an_unconditional_gate_before_build(self):
-        workflow = (ROOT / ".github/workflows/verify-reference.yml").read_text()
-        startup = workflow.split("      - name: Verify managed Chromium startup\n", 1)[1]
-        startup = startup.split("      - name: Build the reconstructed runtime\n", 1)[0]
-        self.assertIn("chromiumSandbox: true", startup)
-        self.assertIn("const browser = await chromium.launch({", startup)
-        self.assertNotIn("if:", startup)
-        self.assertNotIn("continue-on-error", startup)
-        self.assertNotIn("--no-sandbox", startup)
+        admission = self.by_id["admit-chromium"]
+        startup = self.by_id["managed-chromium"]
+        build = self.by_id["build"]
+        self.assertLess(self.steps.index(admission), self.steps.index(startup))
+        self.assertLess(self.steps.index(startup), self.steps.index(build))
+        for step in (admission, startup):
+            self.assertNotIn("if", step)
+            self.assertFalse(step.get("continue-on-error", False))
+        self.assertIn("chromium.launch(", startup["run"])
+        self.assertIn("chromiumSandbox: true", startup["run"])
+        self.assertNotIn("--no-sandbox", startup["run"])
 
 
 if __name__ == "__main__":

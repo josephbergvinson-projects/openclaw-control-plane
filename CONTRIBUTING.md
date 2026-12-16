@@ -4,11 +4,14 @@ Find the [owner of the behavior](docs/18-architecture-evolution.md). Include a f
 
 ## Repository checks
 
-Use Python 3.12 or later, Git and Node.js. From the repository root, run the checks below. Install the test dependencies in [a disposable environment](#workspace-behavioral-fixtures) for the full suite.
+Use Python 3.12 or later, Git and Node.js. From the repository root, use one disposable Python environment for the repository and workspace tests. The workflow checks use the YAML parser already pinned in the workspace dependencies.
 
 ```sh
+python3 -m venv /path/to/openclaw-reference-test-env
+/path/to/openclaw-reference-test-env/bin/python -m pip install \
+  -r workspace/dependencies/requirements.txt pytest jsonschema
 python3 -B scripts/validate_repo.py
-python3 -B -m unittest discover -s tests -p 'test_*.py'
+/path/to/openclaw-reference-test-env/bin/python -B -m unittest discover -s tests -p 'test_*.py'
 node --test tests/native-reference-checks.test.mjs workspace/tests/openclaw_runtime_stable_approvals.test.mjs
 git diff --check
 git diff --cached --check
@@ -20,12 +23,9 @@ Keep the README focused on what the project does, how to try it and where to fin
 
 ## Workspace behavioral fixtures
 
-The host fixtures exercise macOS filesystem metadata and extended attributes. Use a separate environment from the repository root.
+The host fixtures exercise macOS filesystem metadata and extended attributes. Use the [environment above](#repository-checks) from the repository root.
 
 ```bash
-python3 -m venv /path/to/openclaw-reference-test-env
-/path/to/openclaw-reference-test-env/bin/python -m pip install \
-  -r workspace/dependencies/requirements.txt pytest jsonschema
 /path/to/openclaw-reference-test-env/bin/python workspace/tests/run_periphery_tests.py
 ```
 

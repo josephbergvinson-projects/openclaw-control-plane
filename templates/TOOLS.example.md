@@ -281,11 +281,11 @@ choices through native precedence and verify the accepted selection. Historical
 examples do not select today's route. `AGENTS.md` owns when to execute directly
 or use bounded delegation.
 
-Preserve explicitly owned scheduler and review overrides. Operator-authored
-`agentTurn` payloads select model/thinking where their interface requires it;
-native heartbeat, dreaming, skill-review and inference-hook declarations retain
-their owners, inheritance and disabled state. Pure command jobs need no scheduler
-model; inspect nested inference. Keep schedules and delivery scope intact.
+Preserve explicit model and effort choices on operator-owned `agentTurn` jobs.
+Check migrated monitoring tasks under automations. Keep dreaming, skill review
+and inference hooks with their native owners. Preserve schedules, disabled jobs
+and delivery scope. Command jobs need no scheduler model. Check whether the
+command itself calls a model.
 
 Use supported scoped model/effort overrides when work needs them. Child selection
 follows the [native precedence reference](../config/README.md#child-model-and-effort);
