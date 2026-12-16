@@ -96,6 +96,8 @@ Check observation ownership in `src/agents/tools/computer-tool.observation.test.
 
 ## Voice and delivery
 
+For unexpected image attachments, start with `extensions/codex/src/app-server/event-projector-media.ts`. A tool can return an image for the model to inspect. That image stays out of automatic replies, even when a nested call returns it without the original tool metadata. Image generation produces an attachment. An explicit file send uses the message tool and records its destination. The cases in `event-projector.media.test.ts` cover these three paths.
+
 In `extensions/discord/src/voice/`, follow `participant-context.ts` for speaker context, `realtime-consults.ts` for handoff and `playback-recording.ts` for audio actually played. Check the final record in `src/transcripts/store.ts` and the summary path in `src/transcripts/summary.ts`. Compare the result with what the intended listener heard and received.
 
 For a recording with fallback notes, start with `src/transcripts/summary-model.ts`. Check the selected model, account and reasoning effort for the agent bound to the room. `src/transcripts/summary-record-consult.ts` checks the optional memory tools against the conversation's tool policy. It considers file reads only when the agent's file access is confined to the workspace. If none of those tools are available, the model receives the transcript directly. Exercise both paths with `src/transcripts/summary-model.test.ts`. The gateway test in `test/e2e/gateway-transcripts-discord-capture.e2e.test.ts` checks for `source: "model"` in the saved summary.

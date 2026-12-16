@@ -57,7 +57,9 @@ The final answer has its own message limits. The formatter keeps links intact an
 
 In Discord, once the assistant directly edits a message, automatic progress updates and cleanup leave that message alone. While the assistant waits for a worker, its visible acknowledgment gives the user a place to reply `Stop`. Only text the channel has already displayed can be kept this way. The worker’s private instructions stay out of chat.
 
-Include the qualification that would change the reader's conclusion. If a collection was screened automatically and only some items received a full review, state both counts. Keep source links and supporting details in the deliverable. An image collected for inspection stays private unless the requested result includes sharing it.
+Include the qualification that would change the reader's conclusion. If a collection was screened automatically and only some items received a full review, state both counts. Keep source links and supporting details in the deliverable.
+
+A desktop screenshot or a file preview is an observation. Viewing it leaves the reply unchanged. To share a requested screenshot, attach the selected file to the intended message. Generated images still travel with the answer.
 
 ## Scheduled reports
 
