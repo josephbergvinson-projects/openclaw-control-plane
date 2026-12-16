@@ -40,7 +40,7 @@ A successful preview prints `planned` and leaves the destination absent. You can
 
 ## Run your own installation
 
-Start with the [adoption guide](docs/17-adoption-guide.md). Choose the workspace components you want or [reconstruct OpenClaw 2026.12.11](runtime/README.md) from its pinned upstream tag. Source reconstruction works on macOS and Linux. The packaged native option targets Apple Silicon.
+Start with the [adoption guide](docs/17-adoption-guide.md). Choose the workspace components you want or [reconstruct OpenClaw 2026.12.12](runtime/README.md) from its pinned upstream tag. Source reconstruction works on macOS and Linux. The packaged native option targets Apple Silicon.
 
 The design assumes one trusted operator. Company Alpha and Company Beta are fictional. Bind your own accounts, services and devices, then [verify the operations you need](docs/03-capability-provenance.md) in their intended environments.
 

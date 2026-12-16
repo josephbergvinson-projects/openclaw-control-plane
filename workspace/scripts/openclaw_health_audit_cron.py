@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+
+try:
+    from .scheduled_report import ATTENTION, OK, scheduled_report
+except ImportError:
+    from scheduled_report import ATTENTION, OK, scheduled_report
+
 try:
     from .operator_contract import load_operator_contract
 except ImportError:
@@ -679,10 +685,11 @@ def run_native_run_health(openclaw_bin: str) -> tuple[str, str | None]:
     return f'native checks={data["checksRun"]}; informational={len(findings)}', None
 
 
-def emit(message: str, *, exit_code: int = 0) -> int:
+def emit(message: str, *, weekly: bool = False, exit_code: int = 0) -> int:
     """Keep the process outcome consistent with the reader-facing audit result."""
 
-    print(message)
+    print(scheduled_report('Weekly health' if weekly else 'Daily health', message,
+                           status=ATTENTION if exit_code else OK))
     return exit_code
 
 
@@ -858,7 +865,6 @@ def public_failure_message(
     account_access_problem: str | None = None,
     readiness_note: str = '',
 ) -> str:
-    audit_name = 'weekly deep health audit' if weekly else 'daily health audit'
     problems: list[str] = []
     if not gateway_ok:
         problems.append('the gateway RPC check failed')
@@ -874,7 +880,7 @@ def public_failure_message(
         problems.append(account_access_problem)
 
     if not problems and readiness_note:
-        return f"OpenClaw's {audit_name} needs attention. The gateway and Discord are reachable. {readiness_note}"
+        return f'The gateway and Discord are reachable. {readiness_note}'
     if not problems:
         problems.append('one or more required checks did not complete')
     detail = '; '.join(problems)
@@ -882,14 +888,9 @@ def public_failure_message(
         security_problems and gateway_ok and status_ok and not readiness_note
         and (not weekly or deep_security_ok) and not native_run_health_blocker and not account_access_problem
     ):
-        outcome = (
-            'The operational checks passed, but the audit remains failed pending security review. '
-            'Message delivery was not tested.'
-        )
-    else:
-        outcome = 'No healthy result was recorded; inspect the affected check before relying on scheduled delivery.'
+        return f'Review required because {detail}. The operational checks passed.'
     note = f' {readiness_note}' if readiness_note else ''
-    return f"OpenClaw's {audit_name} needs attention: {detail}.{note} {outcome}"
+    return f'The audit failed because {detail}.{note}'
 
 
 MAINTENANCE_JOB_IDS = dict(OPERATOR.get('scheduler.maintenance_job_ids', {}))
@@ -940,9 +941,8 @@ def main(argv: list[str] | None = None) -> int:
     openclaw_bin = resolve_openclaw_bin()
     if not openclaw_bin:
         return emit(
-            f"OpenClaw's {'weekly deep health audit' if args.weekly else 'daily health audit'} "
-            'could not run because the local OpenClaw command was unavailable. '
-            'Restore the command before the next scheduled audit.',
+            'The local OpenClaw command was unavailable. '
+            'Restore the command before the next scheduled audit.', weekly=args.weekly,
             exit_code=1,
         )
 
@@ -1031,20 +1031,18 @@ def main(argv: list[str] | None = None) -> int:
     schedule_problems = maintenance_problems(openclaw_bin) if args.maintenance else []
     if schedule_problems:
         return emit(
-            f"OpenClaw's {'weekly deep health audit' if args.weekly else 'daily health audit'} needs attention: "
-            + '; '.join(schedule_problems)
-            + (f'. {failure_message}' if failure_message else '. Runtime and native run health checks passed.'),
-            exit_code=1,
+            '. '.join(item[:1].upper() + item[1:] for item in schedule_problems) + '.'
+            + (f' {failure_message}' if failure_message else ' Runtime and native run health checks passed.'),
+            weekly=args.weekly, exit_code=1,
         )
 
     if failure_message:
-        return emit(failure_message, exit_code=1)
+        return emit(failure_message, weekly=args.weekly, exit_code=1)
 
     return emit(
-        f"OpenClaw's {'weekly deep health audit' if args.weekly else 'daily health audit'} passed. "
-        'The gateway and Discord are reachable, the security audit found no new unapproved issues, '
-        'and the native runtime and harness checks completed cleanly.'
-        + (' The scheduler is active and daily maintenance runs have confirmed reports.' if args.maintenance else '')
+        'The gateway, Discord, runtime, security and Google access checks passed.'
+        + (' The scheduler and daily maintenance reports are current.' if args.maintenance else ''),
+        weekly=args.weekly,
     )
 
 

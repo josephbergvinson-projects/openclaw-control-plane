@@ -24,8 +24,9 @@ Start with the [patch series](../runtime/manifest.json) and the [corresponding d
 | 010–012 | A browser or computer action uses the observed target. Transcript finalization uses the recorder that owned that visit. |
 | 013–014 | Discord handles voice and message delivery in `extensions/discord/`. A channel change drains the old recording and edited progress keeps the final reply. |
 | 015–016 | The installed client reports its own version and session state. Check the UI and the gateway separately when they disagree. |
-| 017 | The release workflow signals when it publishes a draft. Repeating the same release must leave the announcement step idle. See `test/scripts/release-publish-finalize.test.ts`. |
-| 018 | A discarded, finished child clears the parent's activity indicator. A waiting child or active descendant keeps it visible. |
+| 017 | Developer tooling, configuration baselines and operator documentation agree with the reconstructed runtime. |
+
+To verify session activity, follow a child task through patches 006 and 009. A waiting child or active descendant keeps the parent busy. A discarded child that has finished clears the indicator. In patch 016, the team row uses the same attention state as the individual session. Reading a failed run clears its warning while keeping the error in history.
 
 ### Where the extension meets the host
 

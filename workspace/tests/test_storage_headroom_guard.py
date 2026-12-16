@@ -30,8 +30,8 @@ class StorageHeadroomGuardTests(unittest.TestCase):
     def test_success_is_always_human_visible(self):
         rc, text, payload, calls = self.run_guard(self.disks())
         self.assertEqual(rc, 0)
-        self.assertIn('Internal 40.0 GiB free', text)
-        self.assertIn('Workspace 1500.0 GiB free', text)
+        self.assertIn('- Internal: 40.0 GiB free', text)
+        self.assertIn('- Workspace: 1500.0 GiB free', text)
         self.assertNotIn('NO_REPLY', text)
         self.assertEqual(payload['alert_authority'], 'both_disks')
         self.assertEqual(calls, 0)
@@ -40,7 +40,7 @@ class StorageHeadroomGuardTests(unittest.TestCase):
         rc, text, payload, _ = self.run_guard(self.disks(external=15))
         self.assertEqual(rc, 1)
         self.assertEqual(payload['level'], 'emergency')
-        self.assertIn('Workspace 15.0 GiB free (emergency)', text)
+        self.assertIn('- Workspace: 15.0 GiB free (emergency)', text)
 
     def test_pressure_runs_cleanup_and_remeasures_both_disks(self):
         rc, text, payload, calls = self.run_guard(self.disks(5), self.disks(45),
@@ -48,8 +48,9 @@ class StorageHeadroomGuardTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(calls, 1)
         self.assertEqual(payload['action'], 'guarded_cleanup_attempted')
-        self.assertIn('Internal 45.0 GiB free', text)
-        self.assertIn('Safe cleanup completed', text)
+        self.assertIn('- Internal: 45.0 GiB free', text)
+        self.assertIn('**Storage** · Back to normal ·', text)
+        self.assertIn('during cleanup)', text)
 
     def test_cleanup_does_not_mask_remaining_pressure(self):
         rc, text, payload, _ = self.run_guard(self.disks(5), self.disks(9),
@@ -62,7 +63,7 @@ class StorageHeadroomGuardTests(unittest.TestCase):
         disks['workspace'] = {'level': 'unavailable'}
         rc, text, payload, calls = self.run_guard(disks, apply=True)
         self.assertEqual(rc, 1)
-        self.assertIn('Workspace unavailable', text)
+        self.assertIn('- Workspace: Unavailable', text)
         self.assertIsNone(payload)
         self.assertEqual(calls, 0)
 
@@ -76,7 +77,8 @@ class StorageHeadroomGuardTests(unittest.TestCase):
         with mock.patch.object(guard.openclaw_storage_prune, 'write_receipt', side_effect=OSError('full')):
             rc, text, _, _ = self.run_guard(self.disks())
         self.assertEqual(rc, 1)
-        self.assertIn('could not save its receipt', text)
+        self.assertIn('**Storage** · Attention ·', text)
+        self.assertIn('could not save its record', text)
 
     def test_distinct_capacity_thresholds(self):
         self.assertEqual(guard.classify_free_gib(40), 'ok')

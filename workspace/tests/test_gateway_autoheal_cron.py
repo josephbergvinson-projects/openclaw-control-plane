@@ -93,6 +93,11 @@ def gateway_status_output(pid: int) -> str:
 
 
 class GatewayAutohealCronTests(unittest.TestCase):
+    def assert_report(self, text, status, body):
+        header, message = text.split('\n', 1)
+        self.assertTrue(header.startswith(f'**Gateway** · {status} · '), header)
+        self.assertEqual(message, body + '\n')
+
     def test_listener_identity_rejects_supervisor_listener_split(self):
         payload = json.loads(gateway_status_output(4242))
         payload['service']['runtime']['pid'] = 9000
@@ -106,7 +111,8 @@ class GatewayAutohealCronTests(unittest.TestCase):
                 rc = cron.main()
 
         self.assertEqual(rc, 1)
-        self.assertEqual(buf.getvalue(), 'The gateway health check could not run because the OpenClaw command is unavailable.\n')
+        self.assertTrue(buf.getvalue().startswith('**Gateway** · Attention · '))
+        self.assertEqual(buf.getvalue().splitlines()[1], 'The health check could not find the OpenClaw command.')
         self.assertEqual(json.loads(details.getvalue())['result'], 'runtime_prereq_missing')
         self.assertIn('configured OpenClaw executable is unavailable', details.getvalue())
         self.assertIn((str(OPERATOR.require_path('paths.openclaw_cli'))), details.getvalue())
@@ -119,7 +125,7 @@ class GatewayAutohealCronTests(unittest.TestCase):
             buf, details = io.StringIO(), io.StringIO()
             with redirect_stdout(buf), redirect_stderr(details):
                 self.assertEqual(cron.main(), 0)
-        self.assertEqual(buf.getvalue(), 'OpenClaw gateway check passed. The gateway is responding normally; no restart was needed.\n')
+        self.assert_report(buf.getvalue(), 'OK', 'The gateway is responding normally.')
         self.assertEqual(details.getvalue(), '')
         restart.assert_not_called()
         observe.assert_not_called()
@@ -153,7 +159,7 @@ class GatewayAutohealCronTests(unittest.TestCase):
              mock.patch.object(cron, 'run', return_value=(0, 'Runtime: running\nRPC probe: ok')) as cli, \
              mock.patch.object(cron, 'request_safe_restart') as restart, redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cron.main(), 0)
-        self.assertEqual(output.getvalue(), 'OpenClaw gateway is responding. Unavailable: whatsapp, worker. Degraded: discord.\n')
+        self.assert_report(output.getvalue(), 'Attention', 'Unavailable: whatsapp, worker. Degraded: discord.')
         cli.assert_called_once()
         restart.assert_not_called()
 
@@ -183,7 +189,7 @@ class GatewayAutohealCronTests(unittest.TestCase):
                                return_value=(0, '', {'requestAccepted': True, 'targetPid': 4242})), \
              redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cron.main(), 0)
-        self.assertEqual(output.getvalue(), 'The replacement OpenClaw gateway is responding. Unavailable: whatsapp.\n')
+        self.assert_report(output.getvalue(), 'Attention', 'The gateway is responding again after a restart. Unavailable: whatsapp.')
 
     def test_run_returns_bounded_timeout_without_retry(self):
         with mock.patch.object(
@@ -297,7 +303,8 @@ class GatewayAutohealCronTests(unittest.TestCase):
                 rc = cron.main()
 
         self.assertEqual(rc, 0)
-        self.assertEqual(buf.getvalue(), 'OpenClaw recovered after a safe gateway restart. The replacement is responding normally.\n')
+        self.assertTrue(buf.getvalue().startswith('**Gateway** · Back to normal · '))
+        self.assertEqual(buf.getvalue().splitlines()[1], 'The gateway is responding again after a restart.')
         runner.assert_called_once_with(
             [
                 (str(OPERATOR.require_path('paths.openclaw_cli'))),
@@ -321,7 +328,7 @@ class GatewayAutohealCronTests(unittest.TestCase):
                 rc = cron.main()
 
         self.assertEqual(rc, 1)
-        self.assertEqual(buf.getvalue(), 'The gateway was unhealthy and recovery could not be confirmed.\n')
+        self.assert_report(buf.getvalue(), 'Attention', 'The gateway failed its health check and recovery could not be confirmed.')
         self.assertIn('restart_request_accepted=false', details.getvalue())
         self.assertEqual(runner.call_count, 1)
 
@@ -339,7 +346,7 @@ class GatewayAutohealCronTests(unittest.TestCase):
                 rc = cron.main()
 
         self.assertEqual(rc, 1)
-        self.assertEqual(buf.getvalue(), 'The gateway was unhealthy and recovery could not be confirmed.\n')
+        self.assert_report(buf.getvalue(), 'Attention', 'The gateway failed its health check and recovery could not be confirmed.')
         self.assertIn('restart_request_accepted=true', details.getvalue())
         self.assertIn('restart_request_status=deferred', details.getvalue())
         self.assertIn('gateway pid remains 4242', details.getvalue())
@@ -457,13 +464,13 @@ class GatewayAutohealCronTests(unittest.TestCase):
     def test_real_supervisor_delivers_outcomes_and_retains_failure_details_privately(self):
         source_root = Path(__file__).resolve().parents[1]
         cases = [
-            ('healthy', True, False, None, 0, 'OpenClaw gateway check passed. The gateway is responding normally; no restart was needed.'),
+            ('healthy', True, False, None, 0, 'The gateway is responding normally.'),
             ('recovered', False, True, None, 0,
-             'OpenClaw recovered after a safe gateway restart. The replacement is responding normally.'),
+             'The gateway is responding again after a restart.'),
             ('unverified', False, False, None, 1,
-             'The gateway was unhealthy and recovery could not be confirmed.'),
+             'The gateway failed its health check and recovery could not be confirmed.'),
             ('request-failed', False, False, 'private-fixture-request-failure', 1,
-             'The gateway was unhealthy, but its safe restart request could not be confirmed. Recovery is not verified.'),
+             'The gateway stopped responding and the restart request could not be confirmed.'),
         ]
         for name, healthy, recovered, request_error, expected_code, expected_message in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory(prefix='autoheal-reporting-') as raw:
@@ -494,7 +501,7 @@ class GatewayAutohealCronTests(unittest.TestCase):
                     '--what', cron.WHAT, '--cwd', str(root),
                 ], capture_output=True, text=True, check=False)
                 self.assertEqual(completed.returncode, expected_code, completed.stderr)
-                self.assertEqual(completed.stdout, expected_message + '\n')
+                self.assert_report(completed.stdout, 'Attention' if expected_code else 'Back to normal' if recovered else 'OK', expected_message)
                 self.assertEqual(completed.stderr, '')
                 receipt_path = next((root / 'receipts').glob('*.json'))
                 receipt = json.loads(receipt_path.read_text())

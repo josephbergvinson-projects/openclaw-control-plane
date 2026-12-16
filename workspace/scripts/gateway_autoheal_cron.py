@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+
+try:
+    from .scheduled_report import ATTENTION, RECOVERED, scheduled_report
+except ImportError:
+    from scheduled_report import ATTENTION, RECOVERED, scheduled_report
+
 try:
     from .operator_contract import load_operator_contract
 except ImportError:
@@ -397,11 +403,12 @@ def fail(
         file=sys.stderr,
     )
     if result == 'runtime_prereq_missing':
-        print('The gateway health check could not run because the OpenClaw command is unavailable.')
+        message = 'The health check could not find the OpenClaw command.'
     elif result == 'restart_contract_unavailable':
-        print('The gateway was unhealthy, but its safe restart request could not be confirmed. Recovery is not verified.')
+        message = 'The gateway stopped responding and the restart request could not be confirmed.'
     else:
-        print('The gateway was unhealthy and recovery could not be confirmed.')
+        message = 'The gateway failed its health check and recovery could not be confirmed.'
+    print(scheduled_report('Gateway', message, status=ATTENTION))
     return 1
 
 
@@ -416,10 +423,8 @@ def main() -> int:
 
     precheck = probe_health(openclaw_bin)
     if precheck.healthy:
-        if precheck.readiness_note:
-            print(f'OpenClaw gateway is responding. {precheck.readiness_note}')
-        else:
-            print('OpenClaw gateway check passed. The gateway is responding normally; no restart was needed.')
+        print(scheduled_report('Gateway', precheck.readiness_note or 'The gateway is responding normally.',
+                               status=ATTENTION if precheck.readiness_note else 'OK'))
         return 0
 
     try:
@@ -438,10 +443,9 @@ def main() -> int:
             previous_pid=target_pid,
         )
     if restart_rc == 0 and restart_request['requestAccepted'] is True and postcheck.healthy:
-        if postcheck.readiness_note:
-            print(f'The replacement OpenClaw gateway is responding. {postcheck.readiness_note}')
-        else:
-            print('OpenClaw recovered after a safe gateway restart. The replacement is responding normally.')
+        message = 'The gateway is responding again after a restart.'
+        print(scheduled_report('Gateway', ' '.join(filter(None, (message, postcheck.readiness_note))),
+                               status=ATTENTION if postcheck.readiness_note else RECOVERED))
         return 0
 
     return fail(
