@@ -46,6 +46,7 @@ The portable source includes the client and extension code. The optional [Apple 
 | Which options reached the model? | `extensions/codex/src/app-server/thread-requests.ts` | Compare the requested model, effort and response verbosity for a new and resumed thread. |
 | What happened during a disconnect? | `extensions/discord/src/monitor/outage-history.ts` and `extensions/discord/src/monitor/ingress.ts` | Compare source IDs with queue entries and replies. Separate requests can arrive together after a restart. |
 | Did the answer reach the right thread? | `extensions/discord/src/monitor/source-message-revisions.ts` | Match the thread to its visible Discord parent, including messages sent through a proxy. |
+| Did each progress update start a new message? | `extensions/discord/src/channel-actions.ts` and `extensions/discord/src/active-turn-thread-route.ts` | Compare plain text checkpoints with commentary in the same request. Check that both edit the same message and that the final has a new ID. |
 | Did the acknowledgment vanish while a worker ran? | `src/auto-reply/reply/waiting-status.ts` and `extensions/discord/src/monitor/message-handler.draft-preview.ts` | Check that Discord accepted the acknowledgment and the same message ID remains available for a reply while the result is pending. |
 | Did an edited status disappear? | `extensions/discord/src/draft-stream.ts` and `extensions/discord/src/draft-ownership.ts` | Compare the explicit edit with later preview updates and cleanup for the same message ID. |
 
@@ -94,6 +95,8 @@ For a form, check the observed browser origin and field in `extensions/browser/s
 Check observation ownership in `src/agents/tools/computer-tool.observation.test.ts` and `apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift`. Use an installed application to verify the result on the intended device.
 
 ## Voice and delivery
+
+For unexpected image attachments, start with `extensions/codex/src/app-server/event-projector-media.ts`. A tool can return an image for the model to inspect. That image stays out of automatic replies, even when a nested call returns it without the original tool metadata. Image generation produces an attachment. An explicit file send uses the message tool and records its destination. The cases in `event-projector.media.test.ts` cover these three paths.
 
 In `extensions/discord/src/voice/`, follow `participant-context.ts` for speaker context, `realtime-consults.ts` for handoff and `playback-recording.ts` for audio actually played. Check the final record in `src/transcripts/store.ts` and the summary path in `src/transcripts/summary.ts`. Compare the result with what the intended listener heard and received.
 

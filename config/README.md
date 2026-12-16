@@ -10,28 +10,9 @@ Follow the [adoption guide](../docs/17-adoption-guide.md) to initialize native s
 
 ## Model and context preferences
 
-The installer example is a reproducible fixture. It selects `openai/gpt-6.2-astra` at `xhigh`. Choose a model supported by the provider account and review all fields that select it before applying the profile.
+The [installer profile](openclaw.preferences.json) selects `openai/gpt-6.3-astra` at `max` for ordinary replies and delegated work. The same model handles image understanding, utility calls and memory tasks. Image generation uses a separate model. Persistent mode is [opt-in per conversation](../docs/13-delivery-and-control-surface.md).
 
-For an installation using Astra 6.3 at Max, the following fragment illustrates the ordinary default and model parameters. Merge these choices into your private preferences. Inspect model-specific settings, agent entries, background tasks and any saved session overrides separately.
-
-```json
-{
-  "agents": {
-    "defaults": {
-      "model": { "primary": "openai/gpt-6.3-astra" },
-      "thinkingDefault": "max",
-      "models": {
-        "openai/gpt-6.3-astra": {
-          "agentRuntime": { "id": "openclaw" },
-          "params": { "thinking": "max" }
-        }
-      }
-    }
-  }
-}
-```
-
-This fragment assumes a compatible provider catalog and authentication. It only sets the ordinary defaults. If each profile should use the same model and effort, check its own `model` and `thinkingDefault` as well. Select Persistent explicitly in the [conversation](../docs/13-delivery-and-control-surface.md) where it is needed.
+Check that your provider account can use the selected model and effort. The catalog lists available choices. Only a selection or an override makes one active. When upgrading an existing workspace, check individual agents, stored sessions and scheduled tasks for explicit choices that take precedence.
 
 ### What the sample configures
 
@@ -41,13 +22,13 @@ This fragment assumes a compatible provider catalog and authentication. It only 
 | Workers | Four concurrent main runs and eight subagents. The default worker timeout is zero. Tool timeouts and stalled-work recovery still apply. |
 | Media | `imageModel` selects image understanding. `mediaModels.image` selects generation. |
 | Bootstrap | The loader allows 180,000 characters per file and 400,000 total. Inspect the actual compiled prompt to measure context use. |
-| Compaction | Preserve identifiers, 48,000 recent tokens and six recent turns. Summary effort is set separately to `low`. Routine notifications are silent. |
+| Compaction | Keep 48,000 recent tokens and enable the memory flush. Routine notifications are silent. |
 | Retrieval | Local embeddings with no remote fallback. [Configure the embedding service](#local-memory-setup) before testing recall. |
 | Sessions | Direct messages use per-channel peer scope. Group, thread and Discord idle renewal is seven days. Thread bindings have separate 24-hour idle and 168-hour age limits. |
 
 ## Background model and existing overrides
 
-- Heartbeat has its own `model` and `thinking`. Dreaming selects a model and an effort for each execution phase. Active memory has separate settings.
+- Dreaming uses its configured model across phases unless a phase selects another model. Active memory has separate model and effort settings. Review migrated heartbeat tasks under automations.
 - A saved agent task may specify its own model or effort. Command jobs run without model inference. Inspect the saved definition and an actual invocation.
 - A profile merge leaves existing settings outside the patch intact. For fast mode, `/fast status` shows the resolved policy and `/fast default` clears the stored session choice.
 - Compare the selected and accepted model, effort and response length on the channel you care about. Include a resumed session and one background task. See [evaluation](../docs/22-evaluation-and-future-work.md).
@@ -102,15 +83,13 @@ its parent is deleted. Review and name any other reported array removal explicit
 
 Review per-agent `thinkingDefault`, model parameters, stored-session and per-task
 overrides through their native owners during an authorized migration; changing
-defaults alone does not rewrite them. Preserve deliberate `/think ultra`
-orchestration and active task ownership. Use `/think default` to restore inherited
+defaults alone does not rewrite them. Preserve deliberate Ultra or Persistent selections and active task ownership. Use `/think default` to restore inherited
 reasoning only where intended.
 
 Preserve deliberately selected `payload.model` and `payload.thinking` on existing
 operator-owned `agentTurn` jobs; changing defaults does not rewrite payloads.
 Keep job IDs, enablement, schedules, prompts, budgets and delivery settings.
-System-owned skill-review, heartbeat and inference declarations retain their
-native ownership and inheritance. Where that owner exposes execution-session
+Monitoring instructions migrated from heartbeat settings now belong to automation jobs. Check their saved schedule, target session and delivery route. Keep skill-review and inference settings with their native owners. Where an owner exposes execution-session
 preferences, use supported `sessions.patch` on its exact
 `agent:<agent-id>:cron:<job-id>` key instead of rewriting a projected payload;
 verify intended disabled state remains unchanged. Inspect command implementations

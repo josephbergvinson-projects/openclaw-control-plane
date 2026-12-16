@@ -1,3 +1,555 @@
+diff --git a/extensions/codex/src/app-server/event-projector-media.ts b/extensions/codex/src/app-server/event-projector-media.ts
+index f9d86c6f5bd5d06c82343a2cfcf80fbfe74c62ba..ea7861e9a3e2414a86c7bef8fca1ea7256f5981b 100644
+--- a/extensions/codex/src/app-server/event-projector-media.ts
++++ b/extensions/codex/src/app-server/event-projector-media.ts
+@@ -5,59 +5,30 @@ import {
+ } from "openclaw/plugin-sdk/agent-harness-runtime";
+ import type { AgentHarnessToolResultTelemetry } from "openclaw/plugin-sdk/agent-harness-tool-runtime";
+ import type { RemoteWorkspaceFileReader } from "openclaw/plugin-sdk/file-access-runtime";
+-import {
+-  generatedImageAssetFromBase64,
+-  parseImageDataUrl,
+-} from "openclaw/plugin-sdk/image-generation";
+-import { sanitizeInlineImageDataUrl } from "openclaw/plugin-sdk/inline-image-data-url-runtime";
++import { generatedImageAssetFromBase64 } from "openclaw/plugin-sdk/image-generation";
+ import { resolveGeneratedMediaMaxBytes } from "openclaw/plugin-sdk/media-generation-runtime";
+ import { estimateBase64DecodedBytes } from "openclaw/plugin-sdk/media-runtime";
+ import {
+   normalizeMediaReferenceForComparison,
+   saveMediaBuffer,
+ } from "openclaw/plugin-sdk/media-store";
+-import { isRecord, readStringField as readString } from "openclaw/plugin-sdk/string-coerce-runtime";
++import { readStringField as readString } from "openclaw/plugin-sdk/string-coerce-runtime";
+ import type { CodexThreadItem, JsonObject } from "./protocol.js";
+ 
+ const GENERATED_IMAGE_MEDIA_SUBDIR = "tool-image-generation";
+-const TOOL_OUTPUT_IMAGE_MEDIA_SUBDIR = "tool-output-images";
+-const MAX_TOOL_OUTPUT_IMAGES = 8;
+-
+-type PreparedToolOutputImage = {
+-  itemId: string;
+-  outputIds: readonly string[];
+-  base64: string;
+-  mimeType: string;
+-};
+-
+ type GeneratedImageResult = {
+   itemId: string;
+   result: string;
+-  mimeType?: string;
+   revisedPrompt?: string;
+-  source: "native" | "raw" | "tool-output";
++  source: "native" | "raw";
+ };
+ 
+ export class CodexGeneratedMediaProjection {
+   private readonly itemIds = new Set<string>();
+   private generatedMediaObserved = false;
+-  private readonly mediaByItemId = new Map<
+-    string,
+-    { mediaUrl?: string; savedPath?: string; generated?: boolean }
+-  >();
++  private readonly mediaByItemId = new Map<string, { mediaUrl?: string; savedPath?: string }>();
+   private readonly gatewayMaterializedItemIds = new Set<string>();
+   private readonly pendingMaterializationsByItemId = new Map<string, Promise<void>>();
+-  private readonly observedToolOutputImageIds = new Set<string>();
+-  private readonly byteBudgetedToolOutputImageIds = new Set<string>();
+-  private readonly hostDynamicToolCallIds = new Set<string>();
+-  private readonly nativeImageViewPathById = new Map<string, string>();
+-  private readonly toolOutputImageItemIdsByOutputId = new Map<string, Set<string>>();
+-  private readonly pendingFunctionToolOutputs = new Map<
+-    string,
+-    { outputIds: readonly string[]; images: PreparedToolOutputImage[] }
+-  >();
+-  private toolOutputImageBytes = 0;
+-
+   constructor(
+     private readonly config: EmbeddedRunAttemptParams["config"],
+     private readonly remote?: {
+@@ -72,41 +43,7 @@ export class CodexGeneratedMediaProjection {
+     return this.generatedMediaObserved;
+   }
+ 
+-  async recordItemIdentity(item: CodexThreadItem | undefined): Promise<void> {
+-    if (!item?.id) {
+-      return;
+-    }
+-    if (item.type === "dynamicToolCall") {
+-      this.hostDynamicToolCallIds.add(item.id);
+-      for (const [outputId, pending] of this.pendingFunctionToolOutputs) {
+-        if (pending.outputIds.includes(item.id)) {
+-          this.pendingFunctionToolOutputs.delete(outputId);
+-        }
+-      }
+-      return;
+-    }
+-    if (item.type !== "imageView") {
+-      return;
+-    }
+-    const sourcePath = readString(item, "path")?.trim();
+-    if (!sourcePath) {
+-      return;
+-    }
+-    this.nativeImageViewPathById.set(item.id, sourcePath);
+-    for (const itemId of this.toolOutputImageItemIdsByOutputId.get(item.id) ?? []) {
+-      this.mediaByItemId.set(itemId, { ...this.mediaByItemId.get(itemId), savedPath: sourcePath });
+-    }
+-    for (const [outputId, pending] of this.pendingFunctionToolOutputs) {
+-      if (!pending.outputIds.includes(item.id)) {
+-        continue;
+-      }
+-      this.pendingFunctionToolOutputs.delete(outputId);
+-      await this.materializePreparedToolOutputImages(pending.images, sourcePath);
+-    }
+-  }
+-
+   async recordNative(item: CodexThreadItem | undefined): Promise<void> {
+-    await this.recordItemIdentity(item);
+     if (item?.type !== "imageGeneration") {
+       return;
+     }
+@@ -165,54 +102,13 @@ export class CodexGeneratedMediaProjection {
+       }
+       const existing = this.mediaByItemId.get(item.id);
+       if (!existing?.mediaUrl) {
+-        this.mediaByItemId.set(item.id, { ...existing, mediaUrl: savedPath, generated: true });
++        this.mediaByItemId.set(item.id, { ...existing, mediaUrl: savedPath });
+       }
+     }
+   }
+ 
+   async recordRaw(item: JsonObject): Promise<void> {
+     const type = readString(item, "type");
+-    if (type === "custom_tool_call_output") {
+-      const outputIds = readRawToolOutputIds(item);
+-      if (outputIds.some((id) => this.hostDynamicToolCallIds.has(id))) {
+-        return;
+-      }
+-      await this.materializePreparedToolOutputImages(
+-        this.prepareRawToolOutputImages(item, outputIds),
+-      );
+-      return;
+-    }
+-    if (type === "function_call_output") {
+-      const outputIds = readRawToolOutputIds(item);
+-      // Function outputs also carry OpenClaw dynamic-tool results. Only a
+-      // correlated Codex-native imageView may promote its model input into a
+-      // reply attachment; unknown and explicitly host-owned calls
+-      // fail closed so media.outbound=false cannot be bypassed.
+-      if (outputIds.some((id) => this.hostDynamicToolCallIds.has(id))) {
+-        return;
+-      }
+-      const outputId = outputIds[0];
+-      if (!outputId || this.pendingFunctionToolOutputs.has(outputId)) {
+-        return;
+-      }
+-      const images = this.prepareRawToolOutputImages(item, outputIds);
+-      if (images.length === 0) {
+-        return;
+-      }
+-      const sourcePath = outputIds
+-        .map((id) => this.nativeImageViewPathById.get(id))
+-        .find((candidate): candidate is string => Boolean(candidate));
+-      if (sourcePath) {
+-        await this.materializePreparedToolOutputImages(images, sourcePath);
+-      } else {
+-        // Prepared bytes have already passed the same projection-wide count
+-        // and decoded-byte budgets as immediately materialized images. Keep
+-        // them only until a matching native imageView or host dynamic call
+-        // establishes ownership for this turn.
+-        this.pendingFunctionToolOutputs.set(outputId, { outputIds, images });
+-      }
+-      return;
+-    }
+     if (type !== "image_generation_call") {
+       return;
+     }
+@@ -230,114 +126,6 @@ export class CodexGeneratedMediaProjection {
+     });
+   }
+ 
+-  private prepareRawToolOutputImages(
+-    item: JsonObject,
+-    outputIds: readonly string[],
+-  ): PreparedToolOutputImage[] {
+-    if (!Array.isArray(item.output)) {
+-      return [];
+-    }
+-    const outputId = outputIds[0];
+-    if (!outputId) {
+-      return [];
+-    }
+-    const images: PreparedToolOutputImage[] = [];
+-    const maxBytes = resolveGeneratedMediaMaxBytes(this.config, "image");
+-    for (const [index, content] of item.output.entries()) {
+-      if (!isRecord(content) || content.type !== "input_image") {
+-        continue;
+-      }
+-      const itemId = `${outputId}:input-image:${index}`;
+-      for (const identity of outputIds) {
+-        const itemIds = this.toolOutputImageItemIdsByOutputId.get(identity) ?? new Set<string>();
+-        itemIds.add(itemId);
+-        this.toolOutputImageItemIdsByOutputId.set(identity, itemIds);
+-      }
+-      if (
+-        !this.observedToolOutputImageIds.has(itemId) &&
+-        this.observedToolOutputImageIds.size >= MAX_TOOL_OUTPUT_IMAGES
+-      ) {
+-        embeddedAgentLog.warn("codex app-server tool output image count exceeds limit", {
+-          outputId,
+-          maxImages: MAX_TOOL_OUTPUT_IMAGES,
+-        });
+-        return images;
+-      }
+-      this.observedToolOutputImageIds.add(itemId);
+-      const imageUrl = readString(content, "image_url");
+-      if (!imageUrl?.toLowerCase().startsWith("data:")) {
+-        continue;
+-      }
+-      const commaIndex = imageUrl.indexOf(",");
+-      if (commaIndex < 0) {
+-        continue;
+-      }
+-      const estimatedDecodedBytes = estimateBase64DecodedBytes(imageUrl.slice(commaIndex + 1));
+-      if (estimatedDecodedBytes > maxBytes) {
+-        embeddedAgentLog.warn("codex app-server tool output image exceeds media limit", {
+-          itemId,
+-          estimatedDecodedBytes,
+-          maxBytes,
+-        });
+-        continue;
+-      }
+-      const sanitized = sanitizeInlineImageDataUrl(imageUrl);
+-      const parsed = sanitized ? parseImageDataUrl(sanitized) : undefined;
+-      if (!parsed) {
+-        continue;
+-      }
+-      const decodedBytes = estimateBase64DecodedBytes(parsed.base64);
+-      if (!this.byteBudgetedToolOutputImageIds.has(itemId)) {
+-        if (this.toolOutputImageBytes + decodedBytes > maxBytes) {
+-          embeddedAgentLog.warn(
+-            "codex app-server tool output images exceed aggregate media limit",
+-            {
+-              itemId,
+-              aggregateDecodedBytes: this.toolOutputImageBytes,
+-              decodedBytes,
+-              maxBytes,
+-            },
+-          );
+-          continue;
+-        }
+-        this.toolOutputImageBytes += decodedBytes;
+-        this.byteBudgetedToolOutputImageIds.add(itemId);
+-      }
+-      images.push({
+-        itemId,
+-        outputIds,
+-        base64: parsed.base64,
+-        mimeType: parsed.mimeType,
+-      });
+-    }
+-    return images;
+-  }
+-
+-  private async materializePreparedToolOutputImages(
+-    images: readonly PreparedToolOutputImage[],
+-    knownSourcePath?: string,
+-  ): Promise<void> {
+-    for (const image of images) {
+-      const sourcePath =
+-        knownSourcePath ??
+-        image.outputIds
+-          .map((identity) => this.nativeImageViewPathById.get(identity))
+-          .find((candidate): candidate is string => Boolean(candidate));
+-      if (sourcePath) {
+-        this.mediaByItemId.set(image.itemId, {
+-          ...this.mediaByItemId.get(image.itemId),
+-          savedPath: sourcePath,
+-        });
+-      }
+-      await this.recordImage({
+-        itemId: image.itemId,
+-        result: image.base64,
+-        mimeType: image.mimeType,
+-        source: "tool-output",
+-      });
+-    }
+-  }
+-
+   private async recordImage(params: GeneratedImageResult): Promise<void> {
+     this.itemIds.add(params.itemId);
+     if (this.gatewayMaterializedItemIds.has(params.itemId)) {
+@@ -368,9 +156,7 @@ export class CodexGeneratedMediaProjection {
+     const estimatedDecodedBytes = estimateBase64DecodedBytes(params.result);
+     if (estimatedDecodedBytes > maxBytes) {
+       embeddedAgentLog.warn(
+-        params.source === "tool-output"
+-          ? "codex app-server tool output image exceeds media limit"
+-          : `codex app-server ${params.source} image generation result exceeds media limit`,
++        `codex app-server ${params.source} image generation result exceeds media limit`,
+         {
+           itemId: params.itemId,
+           estimatedDecodedBytes,
+@@ -382,11 +168,9 @@ export class CodexGeneratedMediaProjection {
+     const asset = generatedImageAssetFromBase64({
+       base64: params.result,
+       index: this.itemIds.size,
+-      mimeType: params.mimeType,
+       revisedPrompt: params.revisedPrompt,
+-      fileNamePrefix:
+-        params.source === "tool-output" ? "codex-tool-output-image" : "codex-image-generation",
+-      sniffMimeType: params.mimeType === undefined,
++      fileNamePrefix: "codex-image-generation",
++      sniffMimeType: true,
+     });
+     if (!asset) {
+       return;
+@@ -395,9 +179,7 @@ export class CodexGeneratedMediaProjection {
+       const saved = await saveMediaBuffer(
+         asset.buffer,
+         asset.mimeType,
+-        params.source === "tool-output"
+-          ? TOOL_OUTPUT_IMAGE_MEDIA_SUBDIR
+-          : GENERATED_IMAGE_MEDIA_SUBDIR,
++        GENERATED_IMAGE_MEDIA_SUBDIR,
+         maxBytes,
+         asset.fileName,
+       );
+@@ -407,13 +189,10 @@ export class CodexGeneratedMediaProjection {
+       this.mediaByItemId.set(params.itemId, {
+         ...this.mediaByItemId.get(params.itemId),
+         mediaUrl: saved.path,
+-        generated: params.source !== "tool-output",
+       });
+     } catch (error) {
+       embeddedAgentLog.warn(
+-        params.source === "tool-output"
+-          ? "codex app-server tool output image save failed"
+-          : `codex app-server ${params.source} image generation result save failed`,
++        `codex app-server ${params.source} image generation result save failed`,
+         {
+           itemId: params.itemId,
+           error,
+@@ -423,8 +202,6 @@ export class CodexGeneratedMediaProjection {
+   }
+ 
+   projectDelivery(params: {
+-    silentReply: boolean;
+-    finalSourceReplyDelivered?: true;
+     toolMediaUrls?: string[];
+     messagingToolSentMediaUrls: string[];
+     messagingToolSentTargets: MessagingToolSend[];
+@@ -432,13 +209,13 @@ export class CodexGeneratedMediaProjection {
+       AgentHarnessToolResultTelemetry["confirmedMediaDeliveries"]
+     >;
+   }) {
+-    const pendingMedia = new Map<string, boolean>();
++    const pendingMedia = new Set<string>();
+     const projectedUrlBySource = new Map<string, string>();
+-    for (const { mediaUrl, savedPath, generated } of this.mediaByItemId.values()) {
++    for (const { mediaUrl, savedPath } of this.mediaByItemId.values()) {
+       if (!mediaUrl) {
+         continue;
+       }
+-      pendingMedia.set(mediaUrl, generated === true);
++      pendingMedia.add(mediaUrl);
+       projectedUrlBySource.set(normalizeMediaReferenceForComparison(mediaUrl), mediaUrl);
+       if (savedPath) {
+         projectedUrlBySource.set(normalizeMediaReferenceForComparison(savedPath), mediaUrl);
+@@ -466,26 +243,12 @@ export class CodexGeneratedMediaProjection {
+       }
+     }
+     const mediaUrls = new Set(params.toolMediaUrls?.map((url) => url.trim()).filter(Boolean) ?? []);
+-    const generatedUrls: string[] = [];
+-    const inspectedUrls: string[] = [];
+-    for (const [mediaUrl, generated] of pendingMedia) {
+-      // A screenshot can accompany an ordinary reply, not one the message tool already sent
+-      // or a silent reply: the model only looked at it.
+-      if (!generated && (params.finalSourceReplyDelivered || params.silentReply)) {
+-        continue;
+-      }
+-      if (!generated && !mediaUrls.has(mediaUrl)) {
+-        inspectedUrls.push(mediaUrl);
+-      }
++    for (const mediaUrl of pendingMedia) {
+       mediaUrls.add(mediaUrl);
+-      if (generated) {
+-        generatedUrls.push(mediaUrl);
+-      }
+     }
+     return {
+       toolMediaUrls: mediaUrls.size > 0 ? [...mediaUrls] : params.toolMediaUrls,
+-      ...(inspectedUrls.length ? { inspectedImageUrls: inspectedUrls } : {}),
+-      hostOwnedToolMediaUrls: generatedUrls.length > 0 ? generatedUrls : undefined,
++      hostOwnedToolMediaUrls: pendingMedia.size > 0 ? [...pendingMedia] : undefined,
+       messagingToolSentMediaUrls: [...sentMediaUrls],
+       messagingToolSentTargets: params.messagingToolSentTargets.map((target) => {
+         const aliases = projectedUrlsByTarget.get(target);
+@@ -496,9 +259,3 @@ export class CodexGeneratedMediaProjection {
+     };
+   }
+ }
+-
+-function readRawToolOutputIds(item: JsonObject): string[] {
+-  return [readString(item, "id"), readString(item, "call_id")].filter(
+-    (value, index, values): value is string => Boolean(value) && values.indexOf(value) === index,
+-  );
+-}
+diff --git a/extensions/codex/src/app-server/event-projector-result.ts b/extensions/codex/src/app-server/event-projector-result.ts
+index b80ae281887d978ce65006c894a1d4065f8bf9d6..2578e0a497b2b555fe5d13fbc20f699db8938fad 100644
+--- a/extensions/codex/src/app-server/event-projector-result.ts
++++ b/extensions/codex/src/app-server/event-projector-result.ts
+@@ -423,10 +423,7 @@ export abstract class CodexTurnProjection {
+       Boolean(toolTelemetry.successfulCronAdds || toolTelemetry.acceptedSessionSpawns?.length) ||
+       this.generatedMediaProjection.hasGeneratedMedia() ||
+       this.toolProgressProjection.hasPotentialSideEffects;
+-    const mediaDelivery = this.generatedMediaProjection.projectDelivery({
+-      ...toolTelemetry,
+-      silentReply: preparedTerminalReply.terminalReply.disposition === "silent",
+-    });
++    const mediaDelivery = this.generatedMediaProjection.projectDelivery(toolTelemetry);
+     const sentMediaUrls = new Set(
+       mediaDelivery.messagingToolSentMediaUrls.map((url) => url.trim()),
+     );
+diff --git a/extensions/codex/src/app-server/event-projector.media.test.ts b/extensions/codex/src/app-server/event-projector.media.test.ts
+index 321f416c52e7bdb41c8fbeb2e38309cc19ecb5bc..98020b1865fbab186fb7c7892ae878de2aa59048 100644
+--- a/extensions/codex/src/app-server/event-projector.media.test.ts
++++ b/extensions/codex/src/app-server/event-projector.media.test.ts
+@@ -47,10 +47,6 @@ function nativeImage(id: string, result?: string, savedPath?: string) {
+   };
+ }
+ const codexImage = (id: string) => nativeImage(id, tinyPngBase64, `${codexImages}/${id}.png`);
+-const readImages = (urls: string[] = []) =>
+-  Promise.all(
+-    urls.map(async (url) => ({ url, base64: (await fs.readFile(url)).toString("base64") })),
+-  );
+ function rawImage(id: string, result = tinyPngBase64) {
+   return { type: "image_generation_call", id, status: "completed", result };
+ }
+@@ -273,6 +269,44 @@ describe("CodexAppServerEventProjector media projection", () => {
+     },
+   );
+ 
++  it("keeps the desktop frames from a code-mode call out of an ordinary final reply", async () => {
++    const { projector, events } = await createProjection();
++    await events.raw({
++      type: "custom_tool_call_output",
++      call_id: "outer-exec",
++      output: Array.from({ length: 8 }, () => ({
++        type: "input_image",
++        image_url: `data:image/png;base64,${SECOND_PNG_BASE64}`,
++      })),
++    });
++    await projector.handleNotification(assistantEvent("final", "The report opens on both Macs."));
++    await events.complete();
++    const result = events.result();
++    expect(result.assistantTexts).toContain("The report opens on both Macs.");
++    expect(result.toolMediaUrls ?? []).toEqual([]);
++    expect(result.hostOwnedToolMediaUrls).toBeUndefined();
++    expect(result.replayMetadata?.hadPotentialSideEffects).toBe(false);
++  });
++
++  it("keeps generated images and explicit media when tools also return previews", async () => {
++    const { projector, events } = await createProjection();
++    await events.raw({
++      type: "custom_tool_call_output",
++      call_id: "inspect-reference",
++      output: [{ type: "input_image", image_url: `data:image/png;base64,${SECOND_PNG_BASE64}` }],
++    });
++    await events.completed(codexImage("generated-card"));
++    await projector.handleNotification(assistantEvent("final", "Here are the report and card."));
++    await events.complete();
++    const generated = await expectImage(events);
++    const result = events.result({
++      ...buildEmptyToolTelemetry(),
++      toolMediaUrls: ["/tmp/report.pdf"],
++    });
++    expect(result.toolMediaUrls).toEqual(["/tmp/report.pdf", generated]);
++    expect(result.hostOwnedToolMediaUrls).toEqual([generated]);
++  });
++
+   it("drops inspected screenshots from silent replies but keeps generated images", async () => {
+     const { projector, events } = await createProjection();
+     await events.raw({
+@@ -292,7 +326,7 @@ describe("CodexAppServerEventProjector media projection", () => {
+     expect(afterFinal.hostOwnedToolMediaUrls).toEqual(generated);
+   });
+ 
+-  it("preserves screenshot media and route-specific identity after sending first to chat-source", async () => {
++  it("keeps a deliberate attachment scoped to its target after inspecting two files", async () => {
+     const { events, bridge, execute, sources } = await createRemoteMediaDelivery(async () =>
+       messageResult({
+         messageDelivery: { ...receipt(), primaryPlatformMessageId: "sent-media-1" },
+@@ -308,33 +342,29 @@ describe("CodexAppServerEventProjector media projection", () => {
+     const result = events.result(bridge.telemetry);
+ 
+     expect(result.hostOwnedToolMediaUrls).toBeUndefined();
+-    const screenshots = await readImages(result.toolMediaUrls);
+-    const first = screenshots.find((image) => image.base64 === tinyPngBase64);
+-    const second = screenshots.find((image) => image.base64 === SECOND_PNG_BASE64);
+-    expect(screenshots.map(({ base64 }) => base64).toSorted()).toEqual(
+-      [tinyPngBase64, SECOND_PNG_BASE64].toSorted(),
+-    );
++    expect(result.toolMediaUrls ?? []).toEqual([]);
+     expect(result.messagingToolSentTargets).toEqual([
+       expect.objectContaining({
+         provider: "telegram",
+         to: "chat-source",
+-        mediaUrls: expect.arrayContaining([stagedPath, first?.url]),
++        mediaUrls: [stagedPath],
+       }),
+     ]);
+-    expect(result.messagingToolSentMediaUrls).toEqual(
+-      result.messagingToolSentTargets?.[0]?.mediaUrls,
+-    );
+-    expect(result.messagingToolSentMediaUrls).not.toContain(second?.url);
++    expect(result.messagingToolSentMediaUrls).toEqual([stagedPath]);
++    if (typeof stagedPath !== "string") {
++      throw new Error("Missing staged attachment");
++    }
++    await expect(fs.readFile(stagedPath)).resolves.toEqual(Buffer.from(tinyPngBase64, "base64"));
+   });
+ 
+   it.each([
+-    { presentation: "file-url", final: false, remaining: [SECOND_PNG_BASE64] },
+-    { presentation: "error", final: false, remaining: [tinyPngBase64, SECOND_PNG_BASE64] },
+-    { presentation: "file-url", final: true, remaining: [] },
+-    { presentation: "error", final: true, remaining: [] },
++    { presentation: "file-url", final: false },
++    { presentation: "error", final: false },
++    { presentation: "file-url", final: true },
++    { presentation: "error", final: true },
+   ])(
+     "preserves the processed internal UI attachment: $presentation, final=$final",
+-    async ({ presentation, final, remaining }) => {
++    async ({ presentation, final }) => {
+       installCodexToolResultMiddleware((event) => {
+         if (presentation === "error") {
+           return { ...event.result, details: { status: "error" } };
+@@ -370,8 +400,7 @@ describe("CodexAppServerEventProjector media projection", () => {
+       expect(result.messagingToolSentMediaUrls).toEqual([]);
+       expect(result.messagingToolSentTexts).toEqual([]);
+       expect(result.hostOwnedToolMediaUrls).toBeUndefined();
+-      const remainingImages = (await readImages(result.toolMediaUrls)).map((image) => image.base64);
+-      expect(remainingImages.toSorted()).toEqual(remaining.toSorted());
++      expect(result.toolMediaUrls ?? []).toEqual([]);
+     },
+   );
+ 
+diff --git a/extensions/codex/src/app-server/event-projector.ts b/extensions/codex/src/app-server/event-projector.ts
+index 2376eca757004f44829eed4c0db1e53722dce224..6255dd41fd90200f7ac540782a515edf5d3f9638 100644
+--- a/extensions/codex/src/app-server/event-projector.ts
++++ b/extensions/codex/src/app-server/event-projector.ts
+@@ -414,9 +414,6 @@ export class CodexAppServerEventProjector extends CodexTurnProjection {
+ 
+   private async handleItemStarted(params: JsonObject): Promise<void> {
+     const item = readItem(params.item);
+-    await this.settlement.project("media_projection", () =>
+-      this.generatedMediaProjection.recordItemIdentity(item),
+-    );
+     if (this.projectionClosed) {
+       return;
+     }
 diff --git a/extensions/codex/src/app-server/thread-profile-generation.test.ts b/extensions/codex/src/app-server/thread-profile-generation.test.ts
 index b92c32eff8a455e45ecf78d1ee1b10947ff48e99..1c2232acd4011d0d7d3550c056a2d6001b759d3d 100644
 --- a/extensions/codex/src/app-server/thread-profile-generation.test.ts

@@ -55,7 +55,7 @@ A successful memory query during index maintenance can return usable results. In
 
 ## Compaction and recovery
 
-The [example profile](../config/openclaw.preferences.json) sets `keepRecentTokens` to 48,000 and `recentTurnsPreserve` to six. It enables the memory flush and sets `forceFlushTranscriptBytes` to `8mb`. These are example settings. Context availability also depends on the selected model, tool results and prompt size.
+The [example profile](../config/openclaw.preferences.json) sets `keepRecentTokens` to 48,000. It enables the memory flush and sets `forceFlushTranscriptBytes` to `8mb`. These are example settings. Context availability also depends on the selected model, tool results and prompt size.
 
 A memory flush writes durable facts. Compaction reduces active history. Index maintenance updates retrieval. Diagnose the operation actually in progress before treating a “saving memory” indicator as a stalled turn.
 

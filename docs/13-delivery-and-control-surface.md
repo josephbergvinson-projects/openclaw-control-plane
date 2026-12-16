@@ -31,7 +31,7 @@ A command acknowledgment can be private to the invoking user. When reconstructin
 
 ## Progress and final answers
 
-Use progress for a material finding, a real delay or a decision that changes the outcome. Repeated promises to continue provide little information. Edit the existing progress message when the channel supports it and keep a single clear final result.
+For a quick question, answer directly. For longer work, acknowledge the request once. Edit that message when you have a finding, a decision or a meaningful delay to report. Post the result separately so the reader can see a new reply. The last progress update stays in the conversation.
 
 For one plain update at a time, merge these fields into `channels.discord.streaming`. Keep any other streaming settings you use.
 
@@ -42,19 +42,24 @@ For one plain update at a time, merge these fields into `channels.discord.stream
     "commentary": true,
     "label": false,
     "maxLines": 1,
+    "maxLineChars": 560,
     "toolProgress": false,
     "narration": false
   }
 }
 ```
 
-`label` controls the icons supplied by the host. `maxLines` controls how many updates remain visible together. If an answer sounds repetitive, compare the provider instructions with the transcript. If only Discord shows a prefix or stale text, check each edit to the preview.
+With these settings, assistant commentary updates one plain message. A text-only `message` checkpoint with `final: false` can update the same message while the original Discord request is active. The channel checks the account, conversation and source message before editing. A new request gets its own acknowledgement. Files, other destinations and final answers keep their own delivery paths.
+
+To check a turn, compare the Discord message IDs. The acknowledgement and each edit share an ID. The final has a new ID. If only Discord shows an icon, file count or checklist, inspect the progress renderer before changing the assistant's instructions.
 
 The final answer has its own message limits. The formatter keeps links intact and moves a heading with its first list item to a new post when they fit there. A short code block needs at least three lines for its opening marker, content and closing marker. If the caption uses up the space, the block can follow in a separate post. Check the actual post boundaries, including line endings, when debugging a broken link or an empty code block.
 
 In Discord, once the assistant directly edits a message, automatic progress updates and cleanup leave that message alone. While the assistant waits for a worker, its visible acknowledgment gives the user a place to reply `Stop`. Only text the channel has already displayed can be kept this way. The worker’s private instructions stay out of chat.
 
-Include the qualification that would change the reader's conclusion. If a collection was screened automatically and only some items received a full review, state both counts. Keep source links and supporting details in the deliverable. An image collected for inspection stays private unless the requested result includes sharing it.
+Include the qualification that would change the reader's conclusion. If a collection was screened automatically and only some items received a full review, state both counts. Keep source links and supporting details in the deliverable.
+
+A desktop screenshot or a file preview is an observation. Viewing it leaves the reply unchanged. To share a requested screenshot, attach the selected file to the intended message. Generated images still travel with the answer.
 
 ## Scheduled reports
 

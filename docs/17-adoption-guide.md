@@ -61,7 +61,7 @@ Review the preference patch before applying it. Arrays replace existing arrays, 
 "$node_executable" "$source_checkout/openclaw.mjs" config validate --json
 ```
 
-Check the model and effort on an ordinary request. Heartbeat, scheduled tasks, workers and saved sessions can have their own [settings](../config/README.md#child-model-and-effort).
+Read back the installed defaults with `config get agents.defaults.model.primary` and `config get agents.defaults.thinkingDefault`. Check the accepted model and effort on an ordinary request too. Saved sessions, scheduled tasks and [workers](../config/README.md#child-model-and-effort) can override the defaults. On upgrades, check migrated monitoring jobs under [automations](12-scheduling-and-background-work.md).
 
 ### Configure and check local memory
 
