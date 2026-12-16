@@ -937,7 +937,8 @@ def test_human_report_keeps_diagnostics_private(tmp_path, monkeypatch, capsys):
     write_plist(tmp_path / f"{label}.plist", launch_agent(label))
     assert guard.main(["--report"]) == 0
     captured = capsys.readouterr()
-    assert "integrity check passed" in captured.out
+    assert captured.out.startswith("**Mac services** · OK · ")
+    assert captured.out.splitlines()[1] == "The managed service passed validation."
     assert '"healthy": true' in captured.err
     assert "{" not in captured.out
 

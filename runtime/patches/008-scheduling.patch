@@ -11,11 +11,110 @@ index d304ef50bd9e681c51181f92fd579c19615b5355..3d2557275e188e9450ef4e0ba4e8310e
    /** Diagnostics settle through the captured receipt owner, never delivery authority. */
    recordWithheld?: (outcome: {
      runId: string;
+diff --git a/src/cron/delivery.failure-notify.test.ts b/src/cron/delivery.failure-notify.test.ts
+index b7c42c05d25c7ec4c71339a3b81b70c8743a148a..17ca90e2fdb124edd637b716b2980bb243c67134 100644
+--- a/src/cron/delivery.failure-notify.test.ts
++++ b/src/cron/delivery.failure-notify.test.ts
+@@ -113,6 +113,48 @@ describe("sendCronAnnouncePayloadStrict", () => {
+     );
+   });
+ 
++  it("keeps a scheduled report readable in the transcript and marks only the Discord delivery", async () => {
++    const text = "**Storage** · OK · Tue 15 Dec\nBoth volumes are healthy.";
++    const inspectionUrl = "https://control.example/automations?run=123";
++    const linked = text + "\n[Inspect run](" + inspectionUrl + ")";
++    const result = await send({
++      target: { channel: "discord", to: "channel:123456" },
++      payload: { text },
++      inspectionUrl,
++    });
++    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledExactlyOnceWith(
++      expect.objectContaining({
++        payloads: [{ text: linked, channelData: { discord: { cronReport: true } } }],
++      }),
++      capturedQueueContext,
++      undefined,
++    );
++    expect(result).toMatchObject({ status: "sent", payloads: [{ text: linked }] });
++  });
++
++  it.each([
++    { channel: "telegram", payload: { text: "**Storage** · OK · Tue 15 Dec\nDone." } },
++    { channel: "discord", payload: { text: "Nothing changed." } },
++    {
++      channel: "discord",
++      payload: { text: "**Storage** · OK · Tue 15 Dec\nDone.", mediaUrl: "https://example.test/a" },
++    },
++    {
++      channel: "discord",
++      payload: {
++        text: "**Storage** · OK · Tue 15 Dec\nDone.",
++        channelData: { discord: { literalText: true } },
++      },
++    },
++  ])("preserves unrelated or structured $channel output", async ({ channel, payload }) => {
++    await send({ target: { channel, to: "123456" }, payload });
++    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
++      expect.objectContaining({ payloads: [payload] }),
++      capturedQueueContext,
++      undefined,
++    );
++  });
++
+   it.each(["telegram", "discord", "signal"])(
+     "formats the inspection link for %s",
+     async (channel) => {
+diff --git a/src/cron/delivery.ts b/src/cron/delivery.ts
+index 97bba08782f3e6d12ed82ad41eda8bdc5823551a..375879bc7c8302d8abfca3e06b81a202d646ed14 100644
+--- a/src/cron/delivery.ts
++++ b/src/cron/delivery.ts
+@@ -1,5 +1,5 @@
+ /** Channel notifications share outbound's durable send and conversation-write owner. */
+-import type { ReplyPayload } from "../auto-reply/reply-payload.js";
++import { copyReplyPayloadMetadata, type ReplyPayload } from "../auto-reply/reply-payload.js";
+ import type { NormalizeReplySkipReason } from "../auto-reply/reply/normalize-reply-skip-reason.js";
+ import { createMessageReceiptFromOutboundResults } from "../channels/message/receipt.js";
+ import { createChannelReplyTransform } from "../channels/message/reply-transform.js";
+@@ -172,11 +172,33 @@ export async function sendCronAnnouncePayloadStrict(params: {
+         ttsAuto: params.tts.auto,
+       })
+     : normalized.payload;
+-  const payloads = appendCronRunInspectionLink(
++  let payloads = appendCronRunInspectionLink(
+     prepared.filter((payload) => hasReplyPayloadContent(payload, { trimText: true })),
+     params.inspectionUrl,
+     channelId,
+   );
++  // Keep the same plain report in the run log, transcript, and durable queue.
++  // Only a single text report opts into channel rendering, never ordinary replies.
++  const [report] = payloads;
++  if (
++    channelId === "discord" &&
++    payloads.length === 1 &&
++    report?.text?.startsWith("**") &&
++    report.text.includes("** · ") &&
++    !report.channelData &&
++    !report.mediaUrl &&
++    !report.mediaUrls?.length &&
++    !report.interactive &&
++    !report.presentation &&
++    !report.isError
++  ) {
++    payloads = [
++      copyReplyPayloadMetadata(report, {
++        ...report,
++        channelData: { discord: { cronReport: true } },
++      }),
++    ];
++  }
+   if (payloads.length === 0) {
+     return { status: "suppressed", reason: "empty_after_tts" };
+   }
 diff --git a/src/cron/execution-context-admission.ts b/src/cron/execution-context-admission.ts
-index c7ed229e901b66ab4dbaa6b3ec20edf0a3e9f077..0caa0f36446b9550cc685fe03c5f1fd0b6c438a4 100644
+index e9ea702f4c79ff39c670d83b2977fdcb9545a1d7..a69ef1553c35b237256bd437f8852700323749c8 100644
 --- a/src/cron/execution-context-admission.ts
 +++ b/src/cron/execution-context-admission.ts
-@@ -334,7 +334,7 @@ export async function admitScheduledOccurrence(
+@@ -338,7 +338,7 @@ export async function admitScheduledOccurrence(
        let unbind = () => {};
        return {
          result,
@@ -24,7 +123,7 @@ index c7ed229e901b66ab4dbaa6b3ec20edf0a3e9f077..0caa0f36446b9550cc685fe03c5f1fd0
            if (result.status !== "ready") {
              return;
            }
-@@ -353,6 +353,7 @@ export async function admitScheduledOccurrence(
+@@ -357,6 +357,7 @@ export async function admitScheduledOccurrence(
              ...(requesterCeiling ? { requesterCeiling } : {}),
              assertCurrent,
              ...(result.facts.authority.owner ? { assertOwnerCurrent: assertCurrent } : {}),
@@ -95,7 +194,7 @@ index 2ca6ce2f4f4ddf191a0bc11f2b449382e739d0c1..c2af0ce8ea7479e72697190899668ecc
 +  expect(context.toolPolicy).toMatchObject({ allow: ["read"], policy: ACCOUNT_POLICY });
 +});
 diff --git a/src/cron/execution-context.ts b/src/cron/execution-context.ts
-index 823a7c4f1b4dfd55bc22abe6fc995dce5525fd9a..729d8f92b217b7079608d1690c85f967a06d4c79 100644
+index 50b171723cb223e5535e3797583344a8d7765bde..61fb2758e2cebda70786392e3de7011360deea3d 100644
 --- a/src/cron/execution-context.ts
 +++ b/src/cron/execution-context.ts
 @@ -435,11 +435,13 @@ export function buildScheduledExecutionContext(
@@ -117,13 +216,11 @@ index 823a7c4f1b4dfd55bc22abe6fc995dce5525fd9a..729d8f92b217b7079608d1690c85f967
      owner: job.owner,
    });
 diff --git a/src/cron/isolated-agent/run-admission.ts b/src/cron/isolated-agent/run-admission.ts
-index 1ecf590407b58871f7244f4775eae2e26f632477..5d73e561dffafd480f65e2a1422c574eb767e816 100644
+index eb0f9e4a6de6142e6b593df3d90dac7f3b6fd055..d94153075341cd6e2654959edf968334dc22476a 100644
 --- a/src/cron/isolated-agent/run-admission.ts
 +++ b/src/cron/isolated-agent/run-admission.ts
-@@ -1,8 +1,76 @@
- import type { CyberAccessProgram } from "../../../packages/gateway-protocol/src/schema/sessions-row.js";
+@@ -1,6 +1,74 @@
  import { AgentHarnessPreflightError } from "../../agents/harness/errors.js";
- import { resolveCyberAccessProgramForProvider } from "../../agents/model-catalog-access-programs.js";
 +import { resolveOwnerPermissionMode } from "../../agents/owner-permission-default.js";
  import { resolvePreparedSandboxRuntimeStatus } from "../../agents/sandbox/runtime-status.js";
 +import { intersectSessionPermissionModes } from "../../agents/session-permission-mode.js";
@@ -198,10 +295,10 @@ index 1ecf590407b58871f7244f4775eae2e26f632477..5d73e561dffafd480f65e2a1422c574e
  // A CLI child in its parent's workspace runs native tools no tool check sees, so
  // its process also ends when the parent resets.
 diff --git a/src/cron/isolated-agent/run-prompt-executor.ts b/src/cron/isolated-agent/run-prompt-executor.ts
-index 43069604efc04e93e22ae5160247cb87bed05556..eea6ef3feb01c08d298efcc0c60fb55b01b73b2a 100644
+index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e73b30fe51 100644
 --- a/src/cron/isolated-agent/run-prompt-executor.ts
 +++ b/src/cron/isolated-agent/run-prompt-executor.ts
-@@ -52,6 +52,7 @@ import {
+@@ -55,6 +55,7 @@ import {
    assertCronRuntimeAuthorityCandidate,
    resolveCliChildAbortSignal,
    resolveCronSandboxPlacement,
@@ -209,7 +306,7 @@ index 43069604efc04e93e22ae5160247cb87bed05556..eea6ef3feb01c08d298efcc0c60fb55b
    type CronSandboxPlacement,
  } from "./run-admission.js";
  import {
-@@ -192,6 +193,7 @@ export function createCronPromptExecutor(
+@@ -201,6 +202,7 @@ export function createCronPromptExecutor(
        toolsAllow: params.agentPayload?.toolsAllow,
        operatorAuthority: params.operatorAuthority,
      });
@@ -217,7 +314,7 @@ index 43069604efc04e93e22ae5160247cb87bed05556..eea6ef3feb01c08d298efcc0c60fb55b
      const cronAdmission = prepareCronRunAdmission({
        storeAdmission: params.preRunSessionPersisted ? params.cronSession : undefined,
        scheduledExecution,
-@@ -208,7 +210,7 @@ export function createCronPromptExecutor(
+@@ -217,7 +219,7 @@ export function createCronPromptExecutor(
        sessionId: params.cronSession.sessionEntry.sessionId,
        sessionKey: params.runSessionKey,
        jobId: params.job.id,
@@ -226,9 +323,9 @@ index 43069604efc04e93e22ae5160247cb87bed05556..eea6ef3feb01c08d298efcc0c60fb55b
        toolsAllow: params.agentPayload?.toolsAllow,
        scheduledToolPolicy,
        executionIdentity: params.executionIdentity,
-@@ -413,6 +415,11 @@ export function createCronPromptExecutor(
-           agentId: params.agentId,
+@@ -429,6 +431,11 @@ export function createCronPromptExecutor(
            sessionEntry: params.cronSession.sessionEntry,
+           sessionModel: speedModel,
          });
 +        const permissionMode = resolveCurrentCronPermissionMode(
 +          params,
@@ -238,7 +335,7 @@ index 43069604efc04e93e22ae5160247cb87bed05556..eea6ef3feb01c08d298efcc0c60fb55b
          // Snapshot mutable session and transcript facts only when the runtime is invoked.
          const buildCommonRunParams = () =>
            ({
-@@ -429,6 +436,7 @@ export function createCronPromptExecutor(
+@@ -445,6 +452,7 @@ export function createCronPromptExecutor(
              // Embedded, Codex and CLI candidates share this one sender bit for the run;
              // the CLI loopback reads the same decision from the run's context.
              ...cronAdmission.scheduledSender,
@@ -246,7 +343,7 @@ index 43069604efc04e93e22ae5160247cb87bed05556..eea6ef3feb01c08d298efcc0c60fb55b
              messageActionTurnCapability: cronAdmission.messageActionTurnCapability,
              config: params.cfgWithAgentDefaults,
              prompt: promptText,
-@@ -543,7 +551,9 @@ export function createCronPromptExecutor(
+@@ -560,7 +568,9 @@ export function createCronPromptExecutor(
                  const candidateResult = await runCliAgent({
                    ...buildCommonRunParams(),
                    diagnosticOwner,
@@ -783,10 +880,10 @@ index a7c4137e182e89d84844c38519551980f4a6f303..4ace97d449da8b294580a49c5635b34b
    release: () => void;
  }>;
 diff --git a/src/cron/service/agent-watchdog.ts b/src/cron/service/agent-watchdog.ts
-index fa0ba3fecc3f8d04243f3b32235384615cb77dbb..7eba176b76b5e43407a6f6a25d8fa11adf0dfe8a 100644
+index 376e44eddaac9b0db8200700f9cd667381ebbfbf..113189a49c0d0e282d93b57afff3abae12bc5eaf 100644
 --- a/src/cron/service/agent-watchdog.ts
 +++ b/src/cron/service/agent-watchdog.ts
-@@ -149,6 +149,14 @@ export function createCronAgentWatchdog(params: {
+@@ -186,6 +186,14 @@ export function createCronAgentWatchdog(params: {
          startSetupTimeout();
        }
      },
@@ -1769,10 +1866,10 @@ index b385cb6b5611327627dc1e90eb45d8ef080b238f..9950b57618d58f87fb4e544ba2b1a40d
        next.argv = patch.argv;
      }
 diff --git a/src/cron/service/state.ts b/src/cron/service/state.ts
-index 0afec182a406b36fbbb3ea4af2415fe6ce3c6216..1c27b739e94dc35b2e3cb277512457d6425e092f 100644
+index e1790abbf168abff2c74bd07443bbc45082551af..fbf213ebbd085e91f6ce1a3ef84b984431ca3367 100644
 --- a/src/cron/service/state.ts
 +++ b/src/cron/service/state.ts
-@@ -303,6 +303,12 @@ export type CronServiceDeps = {
+@@ -304,6 +304,12 @@ export type CronServiceDeps = {
      job: CronStoredJob;
      abortSignal?: AbortSignal;
    }) => Promise<CronRunOutcome & CronRunDeliveryResult>;
@@ -1798,7 +1895,7 @@ index 06435f133920f288116ca5c99e7838f621a12a0c..7b015f7248b66d22d016da296c7060d3
    onConditionFired?: (wait: ConditionFiredWait) => Promise<ConditionFiredRunSlot>;
    providerRunSlot?: CronProviderRunSlot;
 diff --git a/src/cron/service/timer-execution.ts b/src/cron/service/timer-execution.ts
-index d068e6ff80b41a1eeea95590bb054059442da580..3d9ffad1839877a245ccebf537eff67a48aefb2f 100644
+index 61c9ab6b7953edadb5d4f4706803ca01b4a89514..78ca12e6aac43fcf83bc9af86b1d9b623b4c724d 100644
 --- a/src/cron/service/timer-execution.ts
 +++ b/src/cron/service/timer-execution.ts
 @@ -1,5 +1,6 @@
@@ -1896,10 +1993,10 @@ index d068e6ff80b41a1eeea95590bb054059442da580..3d9ffad1839877a245ccebf537eff67a
        deliverySuppressionReason: res.deliverySuppressionReason,
        deliveryState: res.deliveryState,
 diff --git a/src/cron/service/timer-job-runner.ts b/src/cron/service/timer-job-runner.ts
-index 361e0444ff83f2fb59710ae5300fd344fae77089..61d188daa54279541e475386ea8ec3583a03d7ca 100644
+index 0519c6163f04c7d7455a8d517f1ec5b7c05f4801..8565be4e9dce835291a22dbf93d57eb4587f3e91 100644
 --- a/src/cron/service/timer-job-runner.ts
 +++ b/src/cron/service/timer-job-runner.ts
-@@ -390,7 +390,12 @@ async function executeJobCoreWithTimeoutUnfinalized(
+@@ -399,7 +399,12 @@ async function executeJobCoreWithTimeoutUnfinalized(
          untimedExecution = { ...untimedExecution, ...info };
        }
      };
@@ -1912,7 +2009,7 @@ index 361e0444ff83f2fb59710ae5300fd344fae77089..61d188daa54279541e475386ea8ec358
        if (info?.waiting === false) {
          watchdog?.noteLaneAdmitted();
          return;
-@@ -398,6 +403,8 @@ async function executeJobCoreWithTimeoutUnfinalized(
+@@ -407,6 +412,8 @@ async function executeJobCoreWithTimeoutUnfinalized(
        watchdog?.noteLaneWait();
      };
      const noteRunnerStarted = (info?: CronAgentExecutionStarted) => {
@@ -1921,7 +2018,7 @@ index 361e0444ff83f2fb59710ae5300fd344fae77089..61d188daa54279541e475386ea8ec358
        if (info?.provider) {
          opts?.onProviderAttempt?.(info.provider);
        }
-@@ -429,6 +436,7 @@ async function executeJobCoreWithTimeoutUnfinalized(
+@@ -438,6 +445,7 @@ async function executeJobCoreWithTimeoutUnfinalized(
              }
            : undefined,
        assertRunCurrent,
@@ -1930,10 +2027,10 @@ index 361e0444ff83f2fb59710ae5300fd344fae77089..61d188daa54279541e475386ea8ec358
        providerRunSlot: providerRunSlot && {
          tryStart: providerRunSlot.tryStart,
 diff --git a/src/cron/service/timer-outcomes.regression.test.ts b/src/cron/service/timer-outcomes.regression.test.ts
-index 03379baaf81b8577ad3b7af6125e73ac39b33fca..929402441e282fa4deb132324b9ffb0358d1f6c3 100644
+index 94edd94c52612df439331feee8c62fc9bcacde53..b65f4f1b3add4f5dab89bd415213d8bfe08f8689 100644
 --- a/src/cron/service/timer-outcomes.regression.test.ts
 +++ b/src/cron/service/timer-outcomes.regression.test.ts
-@@ -898,3 +898,35 @@ it("tells an unrouted one-shot's agent session that its run ended without an acc
+@@ -930,3 +930,35 @@ it("tells an unrouted one-shot's agent session that its run ended without an acc
      "This one-time run has ended; sign in, then run it again.",
    );
  });
@@ -1970,10 +2067,10 @@ index 03379baaf81b8577ad3b7af6125e73ac39b33fca..929402441e282fa4deb132324b9ffb03
 +  },
 +);
 diff --git a/src/cron/service/timer-outcomes.ts b/src/cron/service/timer-outcomes.ts
-index d9d7ae73d9af1c2efbd2d2220d371eb6763d1316..2d09685525cf97de3d06f288918481817746183f 100644
+index 80b3e79240cbcb8f3a497498a76f9ab539f83636..d456b38dddf43957d6e261645402d54facb31f7c 100644
 --- a/src/cron/service/timer-outcomes.ts
 +++ b/src/cron/service/timer-outcomes.ts
-@@ -105,6 +105,19 @@ export function applyJobResult(
+@@ -109,6 +109,19 @@ export function applyJobResult(
        candidate,
        deferredNotifications: opts.deferredNotifications,
      });
@@ -1993,7 +2090,7 @@ index d9d7ae73d9af1c2efbd2d2220d371eb6763d1316..2d09685525cf97de3d06f28891848181
    const previousScheduleState = {
      enabled: job.enabled,
      nextRunAtMs: job.state.nextRunAtMs,
-@@ -376,13 +389,7 @@ export function applyJobResult(
+@@ -386,13 +399,7 @@ export function applyJobResult(
          job.enabled = false;
          job.state.nextRunAtMs = undefined;
        } else if (result.status === "error") {
@@ -2008,7 +2105,7 @@ index d9d7ae73d9af1c2efbd2d2220d371eb6763d1316..2d09685525cf97de3d06f28891848181
          if (retryDecision.retryable && retryDecision.backoffMs !== undefined) {
            const backoffAtMs = result.endedAt + retryDecision.backoffMs;
            if (scheduleNextRun(Math.max(backoffAtMs, retryFloorMs)) !== undefined) {
-@@ -467,13 +474,7 @@ export function applyJobResult(
+@@ -477,13 +484,7 @@ export function applyJobResult(
          job.state.forcePreservedNextRunAtMs = preservedNextRunAtMs;
        }
      } else if (result.status === "error" && isJobEnabled(job)) {
@@ -2024,7 +2121,7 @@ index d9d7ae73d9af1c2efbd2d2220d371eb6763d1316..2d09685525cf97de3d06f28891848181
        // retry itself or an earlier natural slot, so a provider outage holds notifications.
        // A provider reset moves the quick retry to it, holding no alert once past this backoff.
 diff --git a/src/cron/service/timer.timeout-watchdog.test.ts b/src/cron/service/timer.timeout-watchdog.test.ts
-index ffd91d4354ba5af6d08a34d8895bfc6bc92307ed..3d84b6877bd4d62ddc0f65b0af9e2359f29b8524 100644
+index 3855254a6fab195174f1e2a6c7f0f67fdafb3c88..79abdc61ef59ffe92c9a482b36ed6686f5a5a949 100644
 --- a/src/cron/service/timer.timeout-watchdog.test.ts
 +++ b/src/cron/service/timer.timeout-watchdog.test.ts
 @@ -12,8 +12,10 @@ import {
@@ -2134,7 +2231,7 @@ index ffd91d4354ba5af6d08a34d8895bfc6bc92307ed..3d84b6877bd4d62ddc0f65b0af9e2359
  it.each([false, true])(
    "bounds session adoption without charging lane wait to the payload (lane wait: %s)",
    async (waiting) => {
-@@ -487,9 +578,8 @@ it.each(["finite", "unlimited", "trigger evaluating"] as const)(
+@@ -510,9 +601,8 @@ it.each(["finite", "unlimited", "trigger evaluating"] as const)(
          await timer;
          expect(runSessionEvent).not.toHaveBeenCalled();
        }
@@ -2407,7 +2504,7 @@ index 5ba042eebe58d190e5726d551ec4eeb371314e6e..0f3ab0b96d7b79953b296290fb99c2fd
    /** Unique per evaluation: the runtime is never shared with another run. */
    sessionId: string;
 diff --git a/src/cron/trigger-script.test.ts b/src/cron/trigger-script.test.ts
-index 9a429d40b123f8ec40fc4fba4c262e654869cf7a..e0a5111870ac283e838842158f74ef74cf2b5b2f 100644
+index 7ace621e7110205e14e55f6d3767fa4ffd783d1c..08fcac0089f3f584813f4bb24e78175fd8385bf0 100644
 --- a/src/cron/trigger-script.test.ts
 +++ b/src/cron/trigger-script.test.ts
 @@ -10,6 +10,9 @@ import { runCodeModeScriptHeadless, type CodeModeHeadlessResult } from "../agent

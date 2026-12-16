@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+
+try:
+    from .scheduled_report import ATTENTION, OK, scheduled_report
+except ImportError:
+    from scheduled_report import ATTENTION, OK, scheduled_report
+
 try:
     from .operator_contract import load_operator_contract
 except ImportError:
@@ -601,7 +607,7 @@ def main() -> int:
             drift_errors=list(drift_errors),
         )
     except OSError:
-        print('Workspace check failed: its local diagnostic report could not be saved. Source edits and task work were preserved.')
+        print(scheduled_report('Workspace', 'The workspace check could not save its diagnostic report.', status=ATTENTION))
         return 1
 
     if failed:
@@ -613,13 +619,12 @@ def main() -> int:
             problems.append('automatic cache cleanup could not complete')
         if drift_errors:
             problems.append('source-state checking or generated-file cleanup failed')
-        print(f'Workspace check failed: {"; ".join(problems)}. Source edits and task work were preserved; details were saved locally.')
+        print(scheduled_report('Workspace', 'The check could not finish because ' + ' and '.join(problems) + '.', status=ATTENTION))
         return 1
-    if review_message:
-        print(review_message)
+    lines = [review_message] if review_message else []
     if cleanup.attention:
         location_word = 'location' if len(cleanup.attention) == 1 else 'locations'
-        print(f'Workspace check could not inspect {len(cleanup.attention)} {location_word}; those paths were left untouched.')
+        lines.append(f'The check could not inspect {len(cleanup.attention)} {location_word}.')
     if cleanup.removed or reconciled_paths:
         removed = []
         if cleanup.removed:
@@ -628,9 +633,9 @@ def main() -> int:
         if reconciled_paths:
             file_word = 'file' if len(reconciled_paths) == 1 else 'files'
             removed.append(f'{len(reconciled_paths)} generated {file_word}')
-        print(f'Workspace cleanup removed {" and ".join(removed)}. Source edits, saved memory and task work were preserved.')
-    elif not attention:
-        print('OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.')
+        lines.append(f'Removed {" and ".join(removed)}.')
+    print(scheduled_report('Workspace', ' '.join(lines) or 'All managed workspaces passed their checks.',
+                           status=ATTENTION if attention else OK))
     return 0
 
 

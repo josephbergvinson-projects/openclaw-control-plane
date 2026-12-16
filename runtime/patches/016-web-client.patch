@@ -1,3 +1,103 @@
+diff --git a/ui/src/app/sw-refresh.test.ts b/ui/src/app/sw-refresh.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1318ac2c75ed7b75c60c4bd4c7491729636060c
+--- /dev/null
++++ b/ui/src/app/sw-refresh.test.ts
+@@ -0,0 +1,52 @@
++/* @vitest-environment jsdom */
++
++import { afterEach, expect, it, vi } from "vitest";
++import { refreshControlUiServiceWorker, retireControlUiServiceWorker } from "./sw-refresh.ts";
++
++const sw = new URL("https://dashboard.test/app/sw.js");
++const scope = new URL(".", sw).href;
++
++afterEach(() => {
++  document.documentElement.classList.remove("openclaw-native-macos");
++  vi.unstubAllGlobals();
++});
++
++it("retires the prior build's dashboard worker even with build query parameters", async () => {
++  const unregister = vi.fn();
++  const getRegistration = vi.fn().mockResolvedValue({
++    active: { scriptURL: sw.href + "?v=old" },
++    scope,
++    unregister,
++  });
++  await retireControlUiServiceWorker({ getRegistration } as unknown as ServiceWorkerContainer, sw);
++  expect(getRegistration).toHaveBeenCalledWith(sw.href);
++  expect(unregister).toHaveBeenCalledTimes(1);
++});
++
++it.each([
++  { scope: sw.origin + "/" },
++  { active: null },
++  { active: { scriptURL: sw.origin + "/different.js" } },
++  { waiting: { scriptURL: "https://other.test/app/sw.js" } },
++  { installing: { scriptURL: sw.origin + "/app/another-worker.js" } },
++  { pushManager: { getSubscription: async () => ({ endpoint: "https://push.test" }) } },
++])("preserves other workers and existing push subscriptions (%#)", async (overrides) => {
++  const unregister = vi.fn();
++  const getRegistration = vi.fn().mockResolvedValue({
++    active: { scriptURL: sw.href },
++    scope,
++    unregister,
++    ...overrides,
++  });
++  await retireControlUiServiceWorker({ getRegistration } as unknown as ServiceWorkerContainer, sw);
++  expect(unregister).not.toHaveBeenCalled();
++});
++
++it("leaves the native Mac dashboard off the worker refresh path after wake", async () => {
++  document.documentElement.classList.add("openclaw-native-macos");
++  vi.stubGlobal("__OPENCLAW_NATIVE_WEB_CHROME__", true);
++  const getRegistration = vi.fn();
++  vi.stubGlobal("navigator", { serviceWorker: { getRegistration } });
++  await expect(refreshControlUiServiceWorker()).resolves.toBe(false);
++  expect(getRegistration).not.toHaveBeenCalled();
++});
+diff --git a/ui/src/app/sw-refresh.ts b/ui/src/app/sw-refresh.ts
+index 99e6bf3c476806792384d68a6dd977201bd00ef1..5f5d99852850d422db9fbfd42c2104b2874e3501 100644
+--- a/ui/src/app/sw-refresh.ts
++++ b/ui/src/app/sw-refresh.ts
+@@ -1,7 +1,37 @@
++import { isNativeMacWebChromeHost } from "./native-web-chrome.ts";
+ import { retryControlUiImport } from "./stale-chunk-reload.ts";
+ 
+ export function refreshControlUiServiceWorker(): Promise<boolean> {
++  if (isNativeMacWebChromeHost()) {
++    return Promise.resolve(false);
++  }
+   return retryControlUiImport(() => import("./sw-refresh.runtime.ts")).then((module) =>
+     module.refreshControlUiServiceWorker(),
+   );
+ }
++
++// A previous build may control the app even after it stops registering sw.js.
++// Never unregister a parent scope, a different app, or an active push subscription.
++export async function retireControlUiServiceWorker(container: ServiceWorkerContainer, script: URL) {
++  const registration = await container.getRegistration(script.href);
++  if (!registration || registration.scope !== new URL(".", script).href) {
++    return;
++  }
++  if (await registration.pushManager?.getSubscription()) {
++    return;
++  }
++  const workers = [registration.installing, registration.waiting, registration.active];
++  if (
++    !workers.some(Boolean) ||
++    workers.some((worker) => {
++      if (!worker) {
++        return false;
++      }
++      const url = new URL(worker.scriptURL);
++      return url.origin !== script.origin || url.pathname !== script.pathname;
++    })
++  ) {
++    return;
++  }
++  await registration.unregister();
++}
 diff --git a/ui/src/components/app-sidebar-agent-menu-scroll.browser.test.ts b/ui/src/components/app-sidebar-agent-menu-scroll.browser.test.ts
 index 6a41c06728b9a0e05a568694a3fee88d306f0f94..ff0c1981e003ad775c2b96ec2852b5087e669ac6 100644
 --- a/ui/src/components/app-sidebar-agent-menu-scroll.browser.test.ts
@@ -198,6 +298,60 @@ index 43be79565ba87ec03d378b2cd8373b5ca82906b3..3dc84060b892a9729f48f857fc7de600
    expect(actions.map((action) => action.getAttribute("aria-label"))).toEqual([
      "Share Scout",
      "Scout settings",
+diff --git a/ui/src/components/app-sidebar-session-tree.test.ts b/ui/src/components/app-sidebar-session-tree.test.ts
+index 28183c2d6612bb90c343977aa25352360df404be..e167319d3bff0bff3e10d7e62eb0da4b7245954a 100644
+--- a/ui/src/components/app-sidebar-session-tree.test.ts
++++ b/ui/src/components/app-sidebar-session-tree.test.ts
+@@ -1,5 +1,6 @@
+ import { expect, it } from "vitest";
+ import type { GatewaySessionRow } from "../api/types.ts";
++import { sessionRowAttention } from "../lib/session-attention.ts";
+ import { compareSessionRowsByUpdatedAt } from "../lib/sessions/navigation.ts";
+ import { runningRow } from "../test-helpers/app-sidebar-session-narration.ts";
+ import { projectSessionTree } from "./app-sidebar-session-tree.ts";
+@@ -47,6 +48,42 @@ function project(
+   });
+ }
+ 
++it.each(["failed", "timeout"] as const)(
++  "uses the same %s notice in the row and its agent header",
++  (status) => {
++    const summary = (fields: Partial<GatewaySessionRow>) => {
++      const row = makeRow(conversationKey, {
++        status,
++        endedAt: 10,
++        updatedAt: 20,
++        lastRunError: "Request failed",
++        ...fields,
++      });
++      return summarizeTeamSessionSlots(
++        [{ ...present(row), attention: sessionRowAttention(row) }],
++        true,
++      );
++    };
++    for (const fields of [
++      { lastReadAt: 10 },
++      { lastReadAt: 15 },
++      { suppressErrorNotice: true },
++      { archived: true },
++    ]) {
++      expect(summary(fields)).toEqual({
++        attention: { kind: "none" },
++        active: 0,
++        queued: 0,
++        unread: 0,
++      });
++    }
++    expect(summary({ lastReadAt: 9 }).attention).toMatchObject({
++      kind: "error",
++      sourceSessionKey: conversationKey,
++    });
++  },
++);
++
+ it("reattaches a persistent session through hidden runs and reveals its visible ancestor", () => {
+   const parent = makeRow(homeKey, { childSessions: [workerKey] });
+   const run = makeRow(workerKey, {
 diff --git a/ui/src/components/solid/menu-form-controls.ts b/ui/src/components/solid/menu-form-controls.ts
 index 3f075970bd502ecd34a449b061e028ca860677bb..15e53d983c0b03e502cd4adf42f59829eafcd88c 100644
 --- a/ui/src/components/solid/menu-form-controls.ts
@@ -259,6 +413,60 @@ index 38449b9f08b1701492f08524ff0c81cc2e940691..3471d329731a2bad2589e3bee6b622d9
          !control.matches(':disabled, [aria-disabled="true"]') &&
          !control.closest("[inert]") &&
          control.checkVisibility({ checkVisibilityCSS: true }),
+diff --git a/ui/src/components/solid/session-presentation.tsx b/ui/src/components/solid/session-presentation.tsx
+index 86fe1e85a42032fa38b61f06cffc2e1b6d4c6042..d8a91a70021f10abeb2e26e3d76bcea15d157f52 100644
+--- a/ui/src/components/solid/session-presentation.tsx
++++ b/ui/src/components/solid/session-presentation.tsx
+@@ -283,6 +283,7 @@ export function summarizeTeamSessionSlots(
+   rows: readonly SidebarRecentSession[],
+   includeChildren: boolean,
+ ) {
++  // The resolved attention already accounts for read, archived and suppressed failures.
+   const attention = summarizeSidebarSessionAttention(
+     rows.flatMap((row) =>
+       includeChildren
+@@ -296,16 +297,14 @@ export function summarizeTeamSessionSlots(
+   let active = 0;
+   let queued = 0;
+   let unread = 0;
+-  let failed = false;
+   for (const row of rows) {
+     const children = includeChildren ? row : row.subagentSummary;
+     const visuallyActive = row.isRunVisuallyActive ?? row.hasActiveRun;
+     active += Number(childShowsParentWorking(row)) + (children?.runningChildCount ?? 0);
+     queued += Number(visuallyActive && row.status === "queued") + (children?.queuedChildCount ?? 0);
+     unread += Number(row.unread) + (children?.unreadChildCount ?? 0);
+-    failed ||= row.status === "failed" || row.status === "timeout";
+   }
+-  return { attention, active, queued, unread, failed };
++  return { attention, active, queued, unread };
+ }
+ 
+ export type TeamSessionSlotsProps = {
+@@ -322,7 +321,6 @@ export function TeamSessionSlots(props: TeamSessionSlotsProps) {
+   const hasState = createMemo(
+     () =>
+       summary().attention.kind !== "none" ||
+-      summary().failed ||
+       Boolean(props.groupConflicts) ||
+       (!props.statusOnly && summary().active > 0),
+   );
+@@ -363,15 +361,6 @@ export function TeamSessionSlots(props: TeamSessionSlotsProps) {
+               <Match when={summary().attention.kind !== "none"}>
+                 <SessionAttentionIcon attention={summary().attention} size={12} />
+               </Match>
+-              <Match when={summary().failed}>
+-                <span
+-                  class="sidebar-session-team-state__failure"
+-                  role="img"
+-                  aria-label={t("sessionsView.statusFailed")}
+-                >
+-                  {sessionIcon("alertTriangle")}
+-                </span>
+-              </Match>
+               <Match when={props.groupConflicts}>
+                 <span
+                   role="img"
 diff --git a/ui/src/e2e/sidebar-interactions.e2e.test.ts b/ui/src/e2e/sidebar-interactions.e2e.test.ts
 index ee57edb3493b4936f48b4e3f1096dce23feea659..d1d1600cb04ac7e66ab94f0f0f2a53a1cd7c8bd1 100644
 --- a/ui/src/e2e/sidebar-interactions.e2e.test.ts
@@ -310,7 +518,7 @@ index ee57edb3493b4936f48b4e3f1096dce23feea659..d1d1600cb04ac7e66ab94f0f0f2a53a1
          expect(await duplicateNames.count()).toBe(2);
          expect(await duplicateNames.locator(".agent-select__option-description").count()).toBe(0);
 diff --git a/ui/src/i18n/locales/en-chat-composer.ts b/ui/src/i18n/locales/en-chat-composer.ts
-index cc433bbf5dea84b6d4ca6132d52628cfaad5d281..2a0749538d11f428aab7329899bbce28afadfd04 100644
+index 0356ef0ce827f6cc3e70a8754d2ccbe56df88920..0ce1208c67748e7725d7758061e4b984905ffc22 100644
 --- a/ui/src/i18n/locales/en-chat-composer.ts
 +++ b/ui/src/i18n/locales/en-chat-composer.ts
 @@ -9,6 +9,7 @@ const catalog = {
@@ -322,7 +530,7 @@ index cc433bbf5dea84b6d4ca6132d52628cfaad5d281..2a0749538d11f428aab7329899bbce28
        workspaceRemoved: "This conversation’s workspace was removed.",
        predictionHint: "Tab to complete",
 diff --git a/ui/src/lib/chat/outbox-store-codec.ts b/ui/src/lib/chat/outbox-store-codec.ts
-index c7c76ea5fdfd432784c9d7f25771f796651174c5..4668bba79ce66d4a13702fd8952a5e35ab414486 100644
+index d46aa38260d4220887c5de73ebeffd0917ddf090..aa629158e89035c2044f5216d47cd48f81172726 100644
 --- a/ui/src/lib/chat/outbox-store-codec.ts
 +++ b/ui/src/lib/chat/outbox-store-codec.ts
 @@ -75,6 +75,7 @@ export function sameQueuedDeliveryVersion(left: ChatQueueItem, right: ChatQueueI
@@ -333,10 +541,10 @@ index c7c76ea5fdfd432784c9d7f25771f796651174c5..4668bba79ce66d4a13702fd8952a5e35
      left.agentId === right.agentId &&
      left.sessionKey === right.sessionKey &&
      left.orderKey === right.orderKey &&
-@@ -204,9 +205,9 @@ export function normalizeStoredQueueItem(entry: unknown): ChatQueueItem | null {
-       return null;
+@@ -218,9 +219,9 @@ export function normalizeStoredQueueItem(entry: unknown): ChatQueueItem | null {
+       }
+       item.intent.expectedCompletedGoal = { id: expected.id, updatedAt: expected.updatedAt };
      }
-     item.intent = { kind: intent.kind, version: intent.version, issuedAtMs: intent.issuedAtMs };
 -    if (entry.expectedLeafEntryId === null || typeof entry.expectedLeafEntryId === "string") {
 -      item.expectedLeafEntryId = entry.expectedLeafEntryId;
 -    }
@@ -373,10 +581,10 @@ index 0f289540797a5c0c3cf036344166305943668f9b..1e009a98d84db18011f083017d311a1e
    const job = makeJob({
      schedule: { kind: "every", everyMs: 30_000 },
 diff --git a/ui/src/lib/cron/index.ts b/ui/src/lib/cron/index.ts
-index 094f5a55ae4dd382961447383af7342aba7efb07..8c506e8144bc46e82c3325750b636cfd01605171 100644
+index bfc0f7369af9ce81a51ff16990644505926c4245..1a0f2e1fd262c280ee6b3783abc016d8c8cbd0c5 100644
 --- a/ui/src/lib/cron/index.ts
 +++ b/ui/src/lib/cron/index.ts
-@@ -300,7 +300,7 @@ export async function addCronJob(state: CronState): Promise<CronSaveResult> {
+@@ -330,7 +330,7 @@ export async function addCronJob(state: CronState): Promise<CronSaveResult> {
        ? editingJob?.trigger?.script === triggerScript &&
          (editingJob.trigger.once === true) === form.triggerOnce
          ? undefined
@@ -385,6 +593,57 @@ index 094f5a55ae4dd382961447383af7342aba7efb07..8c506e8144bc46e82c3325750b636cfd
        : editingJob?.trigger
          ? null
          : undefined;
+diff --git a/ui/src/main.runtime.ts b/ui/src/main.runtime.ts
+index 29475ca378dceac286e99d88b579a906666a1678..497ac2af7c371fa9212d6ae47342b76bad7cf894 100644
+--- a/ui/src/main.runtime.ts
++++ b/ui/src/main.runtime.ts
+@@ -3,13 +3,14 @@ import type { prepareApplicationStartup } from "./app/bootstrap-connection.ts";
+ import { bootstrapApplication } from "./app/bootstrap.ts";
+ import type { EarlyApplicationGateway } from "./app/early-gateway.ts";
+ import { reportPendingForegroundActivity } from "./app/foreground-activity.ts";
++import { isNativeMacWebChromeHost } from "./app/native-web-chrome.ts";
+ import { inferControlUiPublicAssetPath } from "./app/public-assets.ts";
+ import { hasEmbedderTransport, isRemoteControlUiIngress } from "./app/remote-ingress.ts";
+ import {
+   installMissingStylesheetRecovery,
+   installStaleChunkReloadListener,
+ } from "./app/stale-chunk-reload.ts";
+-import { refreshControlUiServiceWorker } from "./app/sw-refresh.ts";
++import { refreshControlUiServiceWorker, retireControlUiServiceWorker } from "./app/sw-refresh.ts";
+ import { CONTROL_UI_BUILD_INFO, controlUiWorkerActivationRetires } from "./build-info.ts";
+ import { isIosBrowserPlatform } from "./lib/browser-platform.ts";
+ import { installKeyboardHints } from "./lib/keyboard-hints.ts";
+@@ -69,8 +70,19 @@ export async function startControlUi(
+   }
+ 
+   const ownsServiceWorker = !isRemoteControlUiIngress() && !hasEmbedderTransport();
+-  if (isProd && ownsServiceWorker && "serviceWorker" in navigator) {
+-    const swUrl = new URL(inferControlUiPublicAssetPath("sw.js"), window.location.origin);
++  if (!ownsServiceWorker || !("serviceWorker" in navigator)) {
++    return;
++  }
++  const swUrl = new URL(inferControlUiPublicAssetPath("sw.js"), window.location.origin);
++  if (isNativeMacWebChromeHost()) {
++    // WebKit can terminate the worker while it owns the main navigation, stranding
++    // the app on its load-error page. Let the native dashboard load from the Gateway.
++    void retireControlUiServiceWorker(navigator.serviceWorker, swUrl).catch((error: unknown) => {
++      console.warn("OpenClaw could not retire the dashboard service worker.", error);
++    });
++    return;
++  }
++  if (isProd) {
+     swUrl.searchParams.set("v", currentControlUiBuildId);
+     if (document.documentElement.dataset.openclawProxySessionEntry === "true") {
+       swUrl.searchParams.set("session-entry", "1");
+@@ -103,7 +115,7 @@ export async function startControlUi(
+       .catch((error: unknown) => {
+         console.warn("OpenClaw service worker registration failed.", error);
+       });
+-  } else if (!isProd && ownsServiceWorker && "serviceWorker" in navigator) {
++  } else {
+     // Unregister any leftover dev SW to avoid stale cache issues.
+     void navigator.serviceWorker.getRegistrations().then((registrations) => {
+       for (const r of registrations) {
 diff --git a/ui/src/pages/chat/chat-created-automation-receipts.node.test.ts b/ui/src/pages/chat/chat-created-automation-receipts.node.test.ts
 index 9057aa80e2065e0cc35f5119318a565398618149..2d195befc5169178dec11e2561d93f81b7fddb69 100644
 --- a/ui/src/pages/chat/chat-created-automation-receipts.node.test.ts
@@ -441,7 +700,7 @@ index 2d0137a8163345ff0cca8561ab5ac597953ab427..14671dca6b044b5905efcea83f98a666
        if (!slot) {
          return;
 diff --git a/ui/src/pages/chat/chat-gateway.test.ts b/ui/src/pages/chat/chat-gateway.test.ts
-index 8f144c5222068ccb29ee2626c99ca0ee4e8c386b..24975ef6ab950b388e1e869340402cfc8ca11be5 100644
+index ff81889b8d67ff105c22926145c242a9c0f38d72..e77d7f4643bdd584b2925b56be08e5053fa8c28d 100644
 --- a/ui/src/pages/chat/chat-gateway.test.ts
 +++ b/ui/src/pages/chat/chat-gateway.test.ts
 @@ -610,6 +610,8 @@ describe("handleChatGatewayEvent", () => {
@@ -502,10 +761,10 @@ index 10d930c45f9cc2027880894d5a2b4ebc501baad8..f1162a3df19c0f1cceb36d3cc15706bb
    ["waiting_for_model", "First result.", "slot"],
    ["waiting_for_state", "", undefined],
 diff --git a/ui/src/pages/chat/chat-history.ts b/ui/src/pages/chat/chat-history.ts
-index ac7b2cda4650b9a48b676d49c88bbe3dad9fcebd..72252a563e90e8035b7eebb0d9a532cb1172916c 100644
+index ff397113bbdc53da9087a94bf70a8b6db4b21cfc..971e4aeb833cd033254db85d59c0375e2dae772b 100644
 --- a/ui/src/pages/chat/chat-history.ts
 +++ b/ui/src/pages/chat/chat-history.ts
-@@ -265,6 +265,7 @@ export type ChatEventPayload = {
+@@ -271,6 +271,7 @@ export type ChatEventPayload = {
    agentId?: string;
    state: "status" | "delta" | "final" | "aborted" | "error";
    phase?: ChatRunStartupPhase;
@@ -514,7 +773,7 @@ index ac7b2cda4650b9a48b676d49c88bbe3dad9fcebd..72252a563e90e8035b7eebb0d9a532cb
    retry?: NonNullable<Extract<ChatEvent, { state: "status" }>["retry"]>;
    message?: unknown;
 diff --git a/ui/src/pages/chat/chat-model-restriction-recovery.test.ts b/ui/src/pages/chat/chat-model-restriction-recovery.test.ts
-index be117ed7a37d83debe414dd619b3562c0f0a7621..33e9f5bc4c156b15d62e30285e259b096de2d6a5 100644
+index 520246499c700f9e1221eb3e92fb40405f09291a..8bc8912f5197e9952b1fbd081bd4ac9cb419d180 100644
 --- a/ui/src/pages/chat/chat-model-restriction-recovery.test.ts
 +++ b/ui/src/pages/chat/chat-model-restriction-recovery.test.ts
 @@ -11,7 +11,12 @@ import { sessionMutationGatewayHello } from "../../test-helpers/gateway-methods.
@@ -531,7 +790,7 @@ index be117ed7a37d83debe414dd619b3562c0f0a7621..33e9f5bc4c156b15d62e30285e259b09
  import { handleSendChat } from "./chat-send-submit.ts";
  import { retireChatModelSelectionOwnership, switchChatModel } from "./chat-session.ts";
  import { getPendingChatPickerPatch, patchChatSessionSettings } from "./chat-settings-patches.ts";
-@@ -387,7 +392,7 @@ it("retries a first turn using remembered consent without repinning its model",
+@@ -417,7 +422,7 @@ it("retries a first turn using remembered consent without repinning its model",
    expectNoPatchFields(host, "agentRuntime", "model", "nativeRuntimeConsent");
  });
  
@@ -540,7 +799,7 @@ index be117ed7a37d83debe414dd619b3562c0f0a7621..33e9f5bc4c156b15d62e30285e259b09
    "retries the confirmed input once with %s",
    async (scenario) => {
      const { host } = fixture({
-@@ -395,15 +400,28 @@ it.each(["repeated refusal", "newer draft", "unbound session"] as const)(
+@@ -425,15 +430,28 @@ it.each(["repeated refusal", "newer draft", "unbound session"] as const)(
        repeatRefusal: scenario === "repeated refusal",
        unbound: scenario === "unbound session",
      });
@@ -624,10 +883,10 @@ index b91d673d629035ba6c44a12e5f02ad665f79d42a..c9fd27bfcb4c6e364fce2d8246bf9203
        return t("chat.startupStatus.waitingForModelSlot");
      }
 diff --git a/ui/src/pages/chat/chat-send-actions.ts b/ui/src/pages/chat/chat-send-actions.ts
-index 2fbda5a0f0e9f669262b6e780aea7d01095c9a71..50e37f7d1f3c489270fd761080dbc1b17b7cb20e 100644
+index db65a5c10440bc982eed83a2a7dfae8842dce25c..6b2bd38f3359a555e9e99ba70ce79ffd339351b3 100644
 --- a/ui/src/pages/chat/chat-send-actions.ts
 +++ b/ui/src/pages/chat/chat-send-actions.ts
-@@ -70,6 +70,7 @@ const resetRetryState = (
+@@ -72,6 +72,7 @@ const resetRetryState = (
      sendRequestStartedAtMs: attempted ? entry.sendRequestStartedAtMs : undefined,
      sendRunId: renewAdmission ? generateUUID() : entry.sendRunId,
      sessionId: renewAdmission ? undefined : (entry.sessionId ?? reviewedSessionId),
@@ -759,6 +1018,21 @@ index 281a26c0854b56c772f461014f84aa4d88092e68..00a2a5d4c5926d83572641ad854cd924
      expect(retried.idempotencyKey).not.toBe(original.sendRunId);
      await waitForFast(() => expect(host.chatQueue).toEqual([]));
    });
+diff --git a/ui/src/styles/layout.css b/ui/src/styles/layout.css
+index f91fca0a4eecad81bccdc1419cf676c44f1872fc..9eb229ff77a89b4981fcf621a5bc0f54021f12c6 100644
+--- a/ui/src/styles/layout.css
++++ b/ui/src/styles/layout.css
+@@ -2191,10 +2191,6 @@ div.shell.shell--onboarding {
+   outline: none;
+ }
+ 
+-.sidebar-session-team-state__failure {
+-  color: var(--danger);
+-}
+-
+ .sidebar-recent-session--active .sidebar-recent-session__name,
+ .sidebar-recent-session--selected .sidebar-recent-session__name,
+ .sidebar-recent-session--active .sidebar-recent-session__rename-input,
 diff --git a/ui/src/styles/sidebar-menus.css b/ui/src/styles/sidebar-menus.css
 index ffa511f9806ef597aa0f31d9b3aac602b5aef4b9..0ea1931b0d638a5d704115b8432fededc18c5ae6 100644
 --- a/ui/src/styles/sidebar-menus.css

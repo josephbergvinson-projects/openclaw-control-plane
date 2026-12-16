@@ -173,10 +173,7 @@ def company_alpha_engineering_config() -> dict:
     return config
 
 
-SECURITY_ONLY_OUTCOME = (
-    'The operational checks passed, but the audit remains failed pending security review. '
-    'Message delivery was not tested.'
-)
+SECURITY_ONLY_OUTCOME = 'The operational checks passed.'
 
 GATEWAY_STATUS_OK = '''
 Runtime: running (pid 93460, state active)
@@ -228,7 +225,9 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
 
     def assert_public_prose(self, output: str) -> None:
         self.assertTrue(output.strip())
-        self.assertEqual(len(output.strip().splitlines()), 1)
+        header, body = output.strip().splitlines()
+        self.assertRegex(header, r'^\*\*(Daily|Weekly) health\*\* · (OK|Attention) · .+ · Status at \d\d:\d\d$')
+        self.assertTrue(body)
         for forbidden in (
             'STATUS |',
             'OPENCLAW_HEALTH_AUDIT_',
@@ -249,7 +248,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
              mock.patch.object(cron, 'run', side_effect=cli), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cron.main([]), 1)
         self.assertIn('The gateway and Discord are reachable. Unavailable: whatsapp.', output.getvalue())
-        self.assertNotIn('health audit passed', output.getvalue())
+        self.assertNotIn(' · OK · ', output.getvalue())
 
     def test_terminal_account_logout_surfaces_with_green_gateway_readiness(self):
         active = {'configured': True, 'enabled': True, 'linked': True, 'lifecycle': 'ready'}
@@ -296,11 +295,8 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
 
         output = buf.getvalue().strip()
         self.assertEqual(rc, 0)
-        self.assertEqual(
-            output,
-            "OpenClaw's daily health audit passed. The gateway and Discord are reachable, "
-            'the security audit found no new unapproved issues, and the native runtime and harness checks completed cleanly.',
-        )
+        self.assertTrue(output.startswith('**Daily health** · OK · '))
+        self.assertEqual(output.splitlines()[1], 'The gateway, Discord, runtime, security and Google access checks passed.')
         self.assert_public_prose(output)
         self.assertNotIn('WARN Insecure', output)
 
@@ -341,7 +337,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
 
         output = buf.getvalue().strip()
         self.assertEqual(rc, 0)
-        self.assertIn("OpenClaw's weekly deep health audit passed", output)
+        self.assertTrue(output.startswith('**Weekly health** · OK · '))
         self.assert_public_prose(output)
 
     def test_unaccepted_security_findings_alert(self):
@@ -365,7 +361,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
 
         output = buf.getvalue().strip()
         self.assertEqual(rc, 1)
-        self.assertIn("OpenClaw's daily health audit needs attention", output)
+        self.assertTrue(output.startswith('**Daily health** · Attention · '))
         self.assertIn('security audit found issues requiring review', output)
         self.assertNotIn('gateway.public_bind', output)
         self.assert_public_prose(output)
@@ -403,11 +399,11 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
                             (['--weekly'] if weekly else []) + (['--maintenance'] if maintenance else [])
                         )
                     output = buf.getvalue().strip()
-                    audit_name = 'weekly deep health audit' if weekly else 'daily health audit'
+                    self.assertTrue(output.startswith(('**Weekly health**' if weekly else '**Daily health**') + ' · Attention · '))
                     self.assertEqual(rc, 1)
                     self.assertEqual(
-                        output,
-                        f"OpenClaw's {audit_name} needs attention: the security audit found issues requiring review: "
+                        output.splitlines()[1],
+                        "Review required because the security audit found issues requiring review: "
                         'broad member access in allowlisted Discord groups (warning). ' + SECURITY_ONLY_OUTCOME,
                     )
                     self.assert_public_prose(output)
@@ -430,7 +426,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
 
         output = buf.getvalue().strip()
         self.assertEqual(rc, 0)
-        self.assertIn("OpenClaw's daily health audit passed", output)
+        self.assertTrue(output.startswith('**Daily health** · OK · '))
         self.assertNotIn('flow_pruned', output)
         self.assertNotIn('retained_history', output)
 
@@ -557,7 +553,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
 
         output = buf.getvalue().strip()
         self.assertEqual(rc, 1)
-        self.assertIn('could not run because the local OpenClaw command was unavailable', output)
+        self.assertIn('The local OpenClaw command was unavailable.', output)
         self.assertNotIn('/Users/', output)
         self.assert_public_prose(output)
 
@@ -573,8 +569,8 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
             ' '.join(cron.NATIVE_RUN_HEALTH_ARGS): (0, NATIVE_RUN_HEALTH_INFORMATIONAL),
         }
         cases = [
-            ('accepted security and native informational finding', None, None, 0, 'health audit passed'),
-            ('accepted rendered fallback', 'security audit --json', (1, 'private diagnostic'), 0, 'health audit passed'),
+            ('accepted security and native informational finding', None, None, 0, ' · OK · '),
+            ('accepted rendered fallback', 'security audit --json', (1, 'private diagnostic'), 0, ' · OK · '),
             ('Google account failure', None, None, 1, 'Google exact-account refresh rejected'),
             ('gateway failure', 'gateway status', (7, 'private diagnostic'), 1, 'gateway RPC check failed'),
             ('runtime timeout', 'status --deep --json', (124, 'private diagnostic'), 1, 'full runtime and Discord check did not complete'),
@@ -582,7 +578,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
             ('deep audit failure', 'security audit --deep --json', (7, 'private diagnostic'), 1, 'deep security check did not complete'),
             ('intentional shared sessions', 'security audit --json',
              (0, security_audit_json([CROSS_AGENT_SESSIONS] + ACCEPTED_FIVE)),
-             0, 'health audit passed'),
+             0, ' · OK · '),
             ('model tier warning', 'security audit --json',
              (0, security_audit_json([
                  ('models.weak_tier', 'warn', 'private diagnostic /Users/private-model'),
@@ -673,7 +669,7 @@ class OpenClawHealthAuditCronTests(unittest.TestCase):
                             self.assertNotIn('before relying on scheduled delivery', proc.stdout)
                         else:
                             self.assertNotIn(SECURITY_ONLY_OUTCOME, proc.stdout)
-                            self.assertIn('No healthy result was recorded', proc.stdout)
+                            self.assertIn('The audit failed because', proc.stdout)
                     self.assertEqual(proc.stderr, '')
                     receipt_paths = list(receipts.glob('*.json'))
                     self.assertEqual(len(receipt_paths), 1)
@@ -800,7 +796,7 @@ class ScopedCompanyAlphaAcceptanceTests(unittest.TestCase):
                 self.assertEqual(rc, 1 if changed_deep else 0)
                 self.assertEqual(reads, list(config) * (4 if weekly else 2))
                 self.assertNotIn(COMPANY_DETAIL, output.getvalue())
-                self.assertIn('needs attention' if changed_deep else 'health audit passed', output.getvalue())
+                self.assertIn(' · Attention · ' if changed_deep else ' · OK · ', output.getvalue())
 
     def verify(self, config=None, audit=None):
         config = company_alpha_config() if config is None else config
@@ -1134,7 +1130,7 @@ class SecurityFailurePresentationTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 message = cron.public_failure_message(**(arguments | changes))
                 self.assertIn(problem, message)
-                self.assertIn('No healthy result was recorded', message)
+                self.assertIn('The audit failed because', message)
                 self.assertNotIn('operational checks passed', message)
                 self.assertNotIn('private diagnostic', message)
 
@@ -1741,16 +1737,17 @@ def test_headroom_attention_keeps_daily_and_weekly_health_audits_failed():
                 with redirect_stdout(buf):
                     rc = cron.main((['--weekly'] if weekly else []) + ['--maintenance'])
             output = buf.getvalue().strip()
-            audit_name = 'weekly deep health audit' if weekly else 'daily health audit'
+            heading = '**Weekly health**' if weekly else '**Daily health**'
             if headroom_status == 'error':
                 assert rc == 1
-                assert output == (
-                    f"OpenClaw's {audit_name} needs attention: storage headroom needs attention. "
+                assert output.startswith(f'{heading} · Attention · ')
+                assert output.splitlines()[1] == (
+                    'Storage headroom needs attention. '
                     'Runtime and native run health checks passed.'
                 )
             else:
                 assert rc == 0
-                assert output.startswith(f"OpenClaw's {audit_name} passed.")
+                assert output.startswith(f'{heading} · OK · ')
                 assert 'needs attention' not in output
             assert 'private diagnostic' not in output
             assert 'fixture-secret' not in output

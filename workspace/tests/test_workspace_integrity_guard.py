@@ -50,7 +50,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             surfaces = (guard.SurfaceSpec('control-plane', root, ()),)
             rc, output = self.run_main(surfaces)
             self.assertEqual(rc, 0)
-            self.assertEqual(output, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.'])
+            self.assertEqual(output, ['All managed workspaces passed their checks.'])
 
     def test_failed_check_cannot_exit_success(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,7 +58,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             surfaces = (guard.SurfaceSpec('control-plane', root, ('missing-required',)),)
             rc, output = self.run_main(surfaces)
             self.assertEqual(rc, 1)
-            self.assertIn('failed', ' '.join(output).lower())
+            self.assertIn('required paths are missing in control-plane', ' '.join(output).lower())
             self.assertNotIn('artifact_id', ' '.join(output))
 
     def create_surface(self, root: Path, required: tuple[str, ...]) -> None:
@@ -89,7 +89,11 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
                 with mock.patch.object(guard, 'ARTIFACT_ROOT', root / 'artifacts' / 'workspace_integrity'):
                     with redirect_stdout(buf):
                         rc = guard.main()
-        return rc, buf.getvalue().strip().splitlines()
+        heading, *body = buf.getvalue().strip().splitlines()
+        self.assertRegex(heading, r'^\*\*Workspace\*\* · (OK|Attention) · .+ · Status at \d\d:\d\d$')
+        if rc:
+            self.assertIn(' · Attention · ', heading)
+        return rc, body
 
     def test_success_records_all_surface_slugs_privately(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,7 +110,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             rc, output = self.run_main(surfaces)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(output, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.'])
+            self.assertEqual(output, ['All managed workspaces passed their checks.'])
             artifact_path = self.artifact_path(surfaces[0].root, output)
             self.assertTrue(artifact_path.exists())
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
@@ -145,12 +149,12 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertFalse(residue.exists())
-            self.assertIn('removed 1 disposable cache folder.', output[0])
+            self.assertIn('Removed 1 disposable cache folder.', output[0])
             artifact_path = self.artifact_path(root, output)
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
             self.assertEqual(payload['cleanup']['safe_generated_residue_removed'], ['tests/__pycache__'])
             second_rc, second_output = self.run_main(surfaces)
-            self.assertEqual((second_rc, second_output), (0, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.']))
+            self.assertEqual((second_rc, second_output), (0, ['All managed workspaces passed their checks.']))
 
     def test_virtualenv_cache_is_not_cleaned(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,7 +169,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertTrue(residue.exists())
-            self.assertEqual(output, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.'])
+            self.assertEqual(output, ['All managed workspaces passed their checks.'])
 
     def test_artifact_tree_and_symlink_alias_are_preserved_without_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,7 +190,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertTrue(residue.exists())
-            self.assertEqual(output, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.'])
+            self.assertEqual(output, ['All managed workspaces passed their checks.'])
             artifact_path = self.artifact_path(root, output)
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
             self.assertEqual(payload['cleanup']['safe_generated_residue_removed'], [])
@@ -207,7 +211,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertTrue(outside_residue.exists())
-            self.assertEqual(output, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.'])
+            self.assertEqual(output, ['All managed workspaces passed their checks.'])
             artifact_path = self.artifact_path(root, output)
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
             self.assertEqual(payload['cleanup']['safe_generated_residue_removed'], [])
@@ -265,7 +269,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertTrue(residue.exists())
-            self.assertEqual(output, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.'])
+            self.assertEqual(output, ['All managed workspaces passed their checks.'])
             artifact_path = self.artifact_path(root, output)
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
             self.assertEqual(payload['cleanup']['safe_generated_residue_removed'], [])
@@ -289,7 +293,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
                 rc, output = self.run_main(surfaces)
 
             self.assertEqual(rc, 0)
-            self.assertIn('could not inspect 1 location;', output[0])
+            self.assertIn('could not inspect 1 location.', output[0])
             artifact_path = self.artifact_path(root, output)
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
             self.assertEqual(payload['cleanup']['safe_generated_residue_attention'], ['bad-child:scan_error:OSError'])
@@ -328,7 +332,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             self.assertFalse(residue.exists())
             self.assertTrue(keeper.exists())
             self.assertEqual(dreams.read_bytes(), dreams_bytes)
-            self.assertIn('removed 1 generated file.', output[0])
+            self.assertIn('Removed 1 generated file.', output[0])
             self.assertNotIn('review', output[0])
             artifact_path = self.artifact_path(root, output)
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
@@ -405,7 +409,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             rc, output = self.run_main(surfaces)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(output, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.'])
+            self.assertEqual(output, ['All managed workspaces passed their checks.'])
             artifact_path = self.artifact_path(root, output)
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
             self.assertEqual(payload['result'], 'success')
@@ -435,7 +439,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             self.assertEqual(git_status.call_args.args[0].resolve(), root.resolve())
 
             self.assertEqual(rc, 0)
-            self.assertEqual(output, ['OpenClaw workspace cleanup passed. No disposable residue needed removal; source edits, saved memory and task work were preserved.'])
+            self.assertEqual(output, ['All managed workspaces passed their checks.'])
             artifact_path = self.artifact_path(root, output)
             payload = json.loads(artifact_path.read_text(encoding='utf-8'))
             self.assertEqual(payload['result'], 'success')
@@ -452,7 +456,7 @@ class WorkspaceIntegrityGuardTests(unittest.TestCase):
             with mock.patch.object(guard, 'write_artifacts', side_effect=OSError('private diagnostic')):
                 rc, output = self.run_main(surfaces)
             self.assertEqual(rc, 1)
-            self.assertIn('could not be saved', output[0])
+            self.assertIn('could not save', output[0])
             self.assertNotIn('private diagnostic', output[0])
 
     def test_git_status_failure_cannot_become_clean_or_operator_drift(self):

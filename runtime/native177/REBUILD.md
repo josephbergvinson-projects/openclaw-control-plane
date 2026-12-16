@@ -1,17 +1,17 @@
 # Rebuild the Darwin ARM64 Codex runtime
 
-The platform package uses Codex `rust-v0.177.3` with the adjacent source patch. It retains the stock launcher interface, ripgrep and native voice resources. Catalog backfill commits batches atomically, keeps readable sessions available during a source error, and retries the incomplete scan after access returns. The native transport preserves the original input across tool turns.
+The platform package uses Codex `rust-v0.177.4` with the adjacent source patch. It retains the stock launcher interface, ripgrep and native voice resources. Catalog backfill commits batches atomically, keeps readable sessions available during a source error, and retries the incomplete scan after access returns. The native transport preserves the original input across tool turns.
 
 ## Source
 
-Start with the [Codex repository](https://github.com/openai/codex) at commit `58a34cdec07973026e933ce8ee6d436df11d22b9`. Apply `native177-source.patch` to the index of that checkout. The expected Git tree is `cfbe63b86f4ea309e07f35c4eb2e4fdd787a2926`. The patch, Cargo lockfile and upstream notices have SHA-256 digests in `source-inputs.json`.
+Start with the [Codex repository](https://github.com/openai/codex) at commit `50c90d2e9294930c2a5ee77eb106498f1e2a096e`. Apply `native177-source.patch` to the index of that checkout. The expected Git tree is `cfbe63b86f4ea309e07f35c4eb2e4fdd787a2926`. The patch, Cargo lockfile and upstream notices have SHA-256 digests in `source-inputs.json`.
 
 ```sh
 git apply --index "$PACKET/native177-source.patch"
 git write-tree
 ```
 
-The native build uses commit `781f3f9a45c30a7410fbad3ce749ec7dc3767dcb`. The maintained source patch includes the updated test fixtures and resolved Cargo lockfile.
+The native build uses commit `5ab29981e25e104d73d1575c30397919a38905c7`. The maintained source patch includes the updated test fixtures and resolved Cargo lockfile.
 
 ## Build and package
 
@@ -29,12 +29,12 @@ CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo build --locked --offline \
 
 The producer uses the upstream release profile, including optimization level 3, ThinLTO, four codegen units and line tables.
 
-Set `STOCK` to `vendor/aarch64-apple-darwin` from the official npm package `@openai/codex@0.177.3-darwin-arm64`. Set `OUT` to an empty output directory. `selected-resources.json` records the stock ripgrep executable digest and the source identities for native resource notices.
+Set `STOCK` to `vendor/aarch64-apple-darwin` from the official npm package `@openai/codex@0.177.4-darwin-arm64`. Set `OUT` to an empty output directory. `selected-resources.json` records the stock ripgrep executable digest and the source identities for native resource notices.
 
 ```sh
 cd "$CODEX_REPO_ROOT"
 target=aarch64-apple-darwin
-version=0.177.3-openclaw.catalog.20261212.1
+version=0.177.4-openclaw.catalog.20261215.1
 bins="$CARGO_TARGET_DIR/$target/release"
 vendor="$OUT/vendor/$target"
 mkdir -p "$OUT/vendor"

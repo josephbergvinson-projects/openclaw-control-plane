@@ -56,6 +56,21 @@ In Discord, once the assistant directly edits a message, automatic progress upda
 
 Include the qualification that would change the reader's conclusion. If a collection was screened automatically and only some items received a full review, state both counts. Keep source links and supporting details in the deliverable. An image collected for inspection stays private unless the requested result includes sharing it.
 
+## Scheduled reports
+
+Use the [report helper](../workspace/scripts/scheduled_report.py) for a scheduled check. The scheduler keeps the text in its run history. The Discord adapter turns a single structured report into one card, keeps the inspection link and disables mentions. Other destinations can read the same text.
+
+| Result | Notification | What the reader needs |
+| --- | --- | --- |
+| OK | Quiet green | The outcome and any relevant figures |
+| Back to normal | Quiet green | What recovered and the check that confirmed it |
+| Attention | Amber | The problem and its effect |
+| Action needed | Red | One specific **Next** step for the operator |
+
+Keep the area in the title and the time in the footer. For example, a storage check can show each volume’s measured change in a separate field. A failed measurement calls for attention. A missing drive that someone must reconnect calls for action.
+
+Use the job’s delivery destination for its normal report. To give scheduler failure notices the same format, set `env.vars.OPENCLAW_DISCORD_INCIDENT_CHANNEL` to the incident destination in `channel:<id>` form. This setting styles notices already routed there. It leaves routing unchanged. Keep release notes in the changelog and follow-ups in the conversation where the work began.
+
 ## Reconnect without duplicating work
 
 If a conversation keeps spinning, check `sessions.list` for `hasActiveSubagentRun` and inspect the child sessions. A child waiting for a result keeps its parent active. If restart recovery discarded its result, the old yield stays in history. Check for a newer run or active descendants before retrying the request.

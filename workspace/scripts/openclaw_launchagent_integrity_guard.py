@@ -18,6 +18,12 @@ non-PersonalData templates on disk, without changing loaded services.
 """
 
 from __future__ import annotations
+
+try:
+    from .scheduled_report import ATTENTION, RECOVERED, scheduled_report
+except ImportError:
+    from scheduled_report import ATTENTION, RECOVERED, scheduled_report
+
 try:
     from .operator_contract import load_operator_contract
 except ImportError:
@@ -551,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr if args.report else sys.stdout,
         )
         if args.report:
-            print("Automation integrity check failed: the LaunchAgents folder is missing; scheduled Mac maintenance is not protected across login.")
+            print(scheduled_report("Mac services", "The LaunchAgents folder is missing. Scheduled maintenance may stop after login.", status=ATTENTION))
         noun = "plist" if len(missing) == 1 else "plists"
         sys.stderr.write(
             "LAUNCHAGENT_INTEGRITY_FAIL: LaunchAgents directory is missing; "
@@ -598,11 +604,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         if findings:
             names = ", ".join(name.removesuffix(".plist") for name in sorted(findings)[:3])
-            print(f"Automation integrity check needs repair: {len(findings)} service definitions failed validation ({names}). Existing running jobs were preserved.")
+            print(scheduled_report("Mac services", f"{len(findings)} of {checked} service definitions failed validation ({names}).", status=ATTENTION))
         elif repaired:
-            print(f"Automation integrity check repaired {len(repaired)} maintenance definition(s) and validated all {checked} installed services. Loaded service settings were preserved.")
+            count = len(repaired)
+            noun = "definition" if count == 1 else "definitions"
+            print(scheduled_report("Mac services", f"Repaired {count} maintenance {noun}. All {checked} service definitions now pass validation.", status=RECOVERED))
         else:
-            print(f"Automation integrity check passed: all {checked} managed Mac service definitions are valid and their executables are available.")
+            print(scheduled_report("Mac services", "The managed service passed validation." if checked == 1 else f"All {checked} managed services passed validation."))
     if findings:
         _write_failure_summary(
             checked=checked,

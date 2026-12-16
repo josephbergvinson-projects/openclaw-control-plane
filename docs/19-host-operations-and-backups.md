@@ -21,6 +21,8 @@ The [storage cleaner](../workspace/scripts/openclaw_storage_prune.py) selects kn
 
 An effective pass checks both the internal disk and external volumes, clears eligible items and measures again. If a volume remains low, inspect whole superseded build and test directories. Check active consumers, unique edits and rollback dependencies before widening the selection. [Scheduling](12-scheduling-and-background-work.md) covers delivery of one useful report.
 
+Keep the disk check and its follow-up in one scheduled run. Measure each volume, prune known disposable outputs, run a deeper pass if a volume is below the configured target and measure both volumes again. Use the final measurements in [one report](13-delivery-and-control-surface.md#scheduled-reports). If a volume disappears during the run, report that measurement as unavailable and avoid creating a directory under the missing mount.
+
 ## Inspect a container engine
 
 For a machine with an OrbStack context, these commands identify the selected engine and its objects.

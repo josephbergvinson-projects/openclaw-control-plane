@@ -25,7 +25,7 @@ TESTS = [
     'test_backblaze_installation_hold.py', 'test_backblaze_personal_trial.py',
     'test_backblaze_internal_package.py', 'test_backblaze_watchdog_scheduler.py',
     'test_backblaze_portable_publication.py', 'test_trello_inspect.py', 'test_cron_python_entrypoint.py',
-    'test_gateway_autoheal_cron.py', 'test_maintenance_retention_reporting.py',
+    'test_scheduled_report.py', 'test_gateway_autoheal_cron.py', 'test_maintenance_retention_reporting.py',
     'test_node_compile_cache.py', 'test_openclaw_archive_v3_retention.py',
     'test_openclaw_backup_reporting.py', 'test_openclaw_backup_retention_cleanup.py',
     'test_openclaw_cli_common.py', 'test_openclaw_daily_backup_cron.py',

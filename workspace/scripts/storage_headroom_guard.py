@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Check both disks and optionally run the bounded storage cleanup on pressure."""
 from __future__ import annotations
+
+try:
+    from .scheduled_report import ATTENTION, OK, RECOVERED, scheduled_report
+except ImportError:
+    from scheduled_report import ATTENTION, OK, RECOVERED, scheduled_report
+
 try:
     from .operator_contract import load_operator_contract
 except ImportError:
@@ -140,21 +146,36 @@ def main(argv: list[str] | None = None) -> int:
                'marker': 'STORAGE_HEADROOM_OK' if status == 'ok' else 'STORAGE_HEADROOM_FAIL',
                'action': action, 'filesystems': after, 'before_filesystems': before, 'cleanup': cleanup,
                'system_swap': swap}
-    parts = []
+    fields = []
     for key, name in (('internal_root', 'Internal'), ('workspace', 'Workspace')):
-        disk = after[key]
-        parts.append(f'{name} {disk["gib"]["free"]:.1f} GiB free ({disk["level"]})'
-                     if disk['level'] != 'unavailable' else f'{name} unavailable')
-    message = f'Storage {"healthy" if status == "ok" else "needs attention"}: ' + '; '.join(parts) + '.'
+        disk, start = after[key], before[key]
+        value = 'Unavailable'
+        if disk['level'] != 'unavailable':
+            value = f'{disk["gib"]["free"]:.1f} GiB free'
+            if disk['level'] != 'ok':
+                value += f' ({disk["level"]})'
+            if cleanup and start['level'] != 'unavailable':
+                change = disk['gib']['free'] - start['gib']['free']
+                value += f' ({change:+.1f} GiB during cleanup)'
+        fields.append((name, value))
+    outcome = OK if status == 'ok' else ATTENTION
+    message = 'Both disks are above their free space thresholds.'
+    if level == 'unavailable':
+        message = 'The storage check could not measure both disks.'
+    elif level != 'ok':
+        message = 'More space is needed.'
     if cleanup:
-        message += (' Safe cleanup completed.' if cleanup['status'] == 'ok' else ' Safe cleanup needs attention.')
-    if status != 'ok':
-        message += ' More space is needed.' if level not in ('ok', 'unavailable') else ' Check the disk or cleanup failure.'
+        if cleanup['status'] != 'ok':
+            message = 'Cleanup could not finish. ' + message
+        elif status == 'ok':
+            outcome = RECOVERED
+            message = 'Cleanup restored the free space target on both disks.'
     if (after['internal_root']['level'] not in ('ok', 'unavailable')
             and swap['available'] and swap['used_bytes'] >= 4 * 1024**3):
         message += f' Memory spillover uses {bytes_to_gib(swap["used_bytes"]):.1f} GiB of disk; reduce concurrent heavy work.'
     payload['summary'] = message
     # If the external drive is missing, avoid writing into a shadow mount.
+    message = scheduled_report('Storage', message, status=outcome, fields=tuple(fields), at=now)
     if after['workspace']['level'] != 'unavailable':
         try:
             ARTIFACT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -164,7 +185,8 @@ def main(argv: list[str] | None = None) -> int:
             openclaw_storage_prune.write_text_receipt(ARTIFACT_ROOT / 'latest.txt', message + '\n')
         except OSError:
             status = 'attention'
-            message += ' The storage check could not save its receipt.'
+            message = scheduled_report('Storage', 'The check could not save its record.',
+                                       status=ATTENTION, fields=tuple(fields), at=now)
     print(message)
     return 0 if status == 'ok' else 1
 
