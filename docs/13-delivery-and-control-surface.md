@@ -69,7 +69,9 @@ Use the [report helper](../workspace/scripts/scheduled_report.py) for a schedule
 
 Keep the area in the title and the time in the footer. For example, a storage check can show each volume’s measured change in a separate field. A failed measurement calls for attention. A missing drive that someone must reconnect calls for action.
 
-Use the job’s delivery destination for its normal report. To give scheduler failure notices the same format, set `env.vars.OPENCLAW_DISCORD_INCIDENT_CHANNEL` to the incident destination in `channel:<id>` form. This setting styles notices already routed there. It leaves routing unchanged. Keep release notes in the changelog and follow-ups in the conversation where the work began.
+Use the job’s delivery destination for its normal report. For a Discord incident card, set the job’s `failureAlert` to an explicit announcement with `mode` set to `announce`, `channel` set to `discord` and `to` set to `channel:<id>`. The scheduler captures that choice when it queues the notice. It applies the card only when the resolved destination matches. An inherited route, direct message or webhook keeps its usual presentation.
+
+Keep release notes in the changelog and follow-ups in the conversation where the work began.
 
 ## Reconnect without duplicating work
 

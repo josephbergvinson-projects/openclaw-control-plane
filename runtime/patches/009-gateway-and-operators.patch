@@ -130,7 +130,7 @@ index 38f317ffc1da44cbbf76dde19e270f74cd3cb451..20561cd8faf2223bb075998289990ba3
        });
  
 diff --git a/src/commands/doctor-auth.shared-health.test.ts b/src/commands/doctor-auth.shared-health.test.ts
-index eb31e3106a0a8fcaff20cce73512629db3504710..c7a0f34c6cb100b4a040b9945fad5c3b7e024ab4 100644
+index eb31e3106a0a8fcaff20cce73512629db3504710..43758571068b0144ed9b9d62995846156d7090d4 100644
 --- a/src/commands/doctor-auth.shared-health.test.ts
 +++ b/src/commands/doctor-auth.shared-health.test.ts
 @@ -3,6 +3,7 @@ import { createOAuthRefreshCredential as oauth } from "../agents/auth-profiles/c
@@ -141,7 +141,7 @@ index eb31e3106a0a8fcaff20cce73512629db3504710..c7a0f34c6cb100b4a040b9945fad5c3b
    resolveAuthProfileDatabasePath,
    writePersistedAuthProfileStateRaw,
    writePersistedAuthProfileStoreRaw,
-@@ -78,6 +79,53 @@ const inspect = (cfg: OpenClawConfig, repair = false) =>
+@@ -78,6 +79,67 @@ const inspect = (cfg: OpenClawConfig, repair = false) =>
    });
  
  describe("Doctor shared auth health", () => {
@@ -157,9 +157,10 @@ index eb31e3106a0a8fcaff20cce73512629db3504710..c7a0f34c6cb100b4a040b9945fad5c3b
 +        const now = Date.now();
 +        const original = oauth({
 +          provider: "diagnostic-provider",
-+          expires: now + scenario.remainingMs,
++          expires: now - 60_000,
++          refreshExpiresAt: now + scenario.remainingMs,
 +        });
-+        const renewed = { ...original, expires: now + 7 * 86_400_000 };
++        const renewed = oauth({ provider: original.provider, expires: now + 3_600_000 });
 +        profiles({ [profileId]: original });
 +        const before = readPersistedAuthProfileStoreRaw();
 +        refreshProfile.mockImplementationOnce(async () => {
@@ -190,6 +191,19 @@ index eb31e3106a0a8fcaff20cce73512629db3504710..c7a0f34c6cb100b4a040b9945fad5c3b
 +    } finally {
 +      vi.unstubAllEnvs();
 +    }
++  });
++
++  it("leaves a renewable shared login alone when only the access token has expired", async () => {
++    await withFleet(async (_state, cfg) => {
++      profiles({
++        [profileId]: oauth({ provider: "diagnostic-provider", expires: Date.now() - 60_000 }),
++      });
++      const before = readPersistedAuthProfileStoreRaw();
++
++      expect(await inspect(cfg, true)).toEqual([]);
++      expect(refreshProfile).not.toHaveBeenCalled();
++      expect(readPersistedAuthProfileStoreRaw()).toEqual(before);
++    });
 +  });
 +
    it("keeps inherited-profile recovery guidance local without duplicating shared expiry", async () => {
@@ -1252,32 +1266,47 @@ index 3500f44a33ad7fcfcf9da4abfda0f6ccc0eedec6..f418e47620866e00561cff171b429c1b
 +  expect(h.inFlight("client-compact").events?.at(-1)?.data).toEqual({ phase: "preparing_context" });
 +});
 diff --git a/src/gateway/server-cron-notifications.test.ts b/src/gateway/server-cron-notifications.test.ts
-index 5c79f8f717a3fcc89059c20cd0c7feb05348f6db..410c52f832a2194375a138a28e563527ec65b16e 100644
+index 5c79f8f717a3fcc89059c20cd0c7feb05348f6db..4f1aa19a9030fcf4eb7c033301369756ed39210e 100644
 --- a/src/gateway/server-cron-notifications.test.ts
 +++ b/src/gateway/server-cron-notifications.test.ts
-@@ -696,6 +696,42 @@ describe("dispatchGatewayCronFinishedNotifications", () => {
+@@ -11,6 +11,7 @@ import {
+   CRON_QUEUED_JOB_RESCHEDULED,
+ } from "../cron/execution-error-constants.js";
+ import type * as deliveryTarget from "../cron/isolated-agent/delivery-target.js";
++import { cronNotificationJob } from "../cron/service/notification-intents.js";
+ import type { CronJob } from "../cron/types.js";
+ import type { GuardedFetchOptions } from "../infra/net/fetch-guard.js";
+ import {
+@@ -696,6 +697,49 @@ describe("dispatchGatewayCronFinishedNotifications", () => {
      });
    });
  
 +  it.each([
-+    ["discord", "channel:12345", true],
-+    ["discord", "12345", true],
-+    ["discord", "channel:123456", false],
-+    ["discord", "user:12345", false],
-+    ["telegram", "channel:12345", false],
++    ["discord", "channel:12345", "announce", true],
++    ["discord", "12345", "announce", true],
++    ["discord", "channel:123456", "announce", false],
++    ["discord", "user:12345", "announce", false],
++    ["telegram", "channel:12345", "announce", false],
++    ["discord", "channel:12345", undefined, false],
 +  ] as const)(
-+    "scopes incident headings to the resolved report channel (%s %s)",
-+    async (channel, to, report) => {
++    "scopes incident headings to an explicit resolved announcement (%s %s %s)",
++    async (channel, to, mode, report) => {
++      const job = makeCronJob({
++        delivery: { mode: "announce", channel, to: "channel:ops" },
++        failureAlert: { mode, channel: "discord", to: "channel:12345" },
++      });
++      const notice = cronNotificationJob(job);
++      // A pending notice must not inherit a later edit to the job.
++      if (job.failureAlert) {
++        job.failureAlert.to = "channel:123456";
++      }
 +      await sendGatewayCronFailureAlert({
 +        runAtMs,
 +        resolveCronAgent: () => ({
 +          agentId: "main",
-+          cfg: {
-+            agents: { defaults: { userTimezone: "Europe/London" } },
-+            env: { vars: { OPENCLAW_DISCORD_INCIDENT_CHANNEL: "channel:12345" } },
-+          },
++          cfg: { agents: { defaults: { userTimezone: "Europe/London" } } },
 +        }),
-+        job: announceJob(channel),
++        job: notice,
 +        payload: { text: "Mirror failed", presentation: structuredClone(presentation) },
 +        channel,
 +        to,
@@ -1299,21 +1328,25 @@ index 5c79f8f717a3fcc89059c20cd0c7feb05348f6db..410c52f832a2194375a138a28e563527
      const gateway = {
        publicOrigin: "https://gateway.example",
 diff --git a/src/gateway/server-cron-notifications.ts b/src/gateway/server-cron-notifications.ts
-index e142e44d3f18c92012ca3a56a942f69baa8b9f58..1b344adb916798331d18009db3b420681a0444b6 100644
+index e142e44d3f18c92012ca3a56a942f69baa8b9f58..4730aeea69556f0a03ad603ac1c8e33be5f602a9 100644
 --- a/src/gateway/server-cron-notifications.ts
 +++ b/src/gateway/server-cron-notifications.ts
-@@ -235,6 +235,44 @@ function resolveCronCompletionWebhook(delivery: CronJob["delivery"]): string | u
+@@ -235,6 +235,48 @@ function resolveCronCompletionWebhook(delivery: CronJob["delivery"]): string | u
    return normalizeHttpWebhookUrl(delivery?.completionDestination?.to) ?? undefined;
  }
  
 +function incidentAlertText(
 +  config: OpenClawConfig,
++  alert: CronJob["failureAlert"],
 +  target: { channel: string; to: string },
 +  message: string,
 +  runAtMs?: number,
 +): string | undefined {
-+  // The destination opts into the report style. Keep unrelated routes and webhooks intact.
-+  const incident = config.env?.vars?.OPENCLAW_DISCORD_INCIDENT_CHANNEL?.trim();
++  // Style only an explicit channel announcement that reached its declared destination.
++  const incident =
++    alert && alert.mode === "announce" && alert.channel === "discord"
++      ? alert.to?.trim()
++      : undefined;
 +  if (
 +    !incident ||
 +    !/^channel:\d+$/u.test(incident) ||
@@ -1347,7 +1380,7 @@ index e142e44d3f18c92012ca3a56a942f69baa8b9f58..1b344adb916798331d18009db3b42068
  function appendCronFailureAlertDetails(
    message: string,
    runAtMs: number | undefined,
-@@ -562,7 +600,16 @@ async function sendGatewayCronFailureAlertUnderAdmission(
+@@ -562,7 +604,17 @@ async function sendGatewayCronFailureAlertUnderAdmission(
            jobId: params.job.id,
            target: resolved,
            transcriptRoute: resolved.sessionRoute,
@@ -1357,6 +1390,7 @@ index e142e44d3f18c92012ca3a56a942f69baa8b9f58..1b344adb916798331d18009db3b42068
 +            text:
 +              incidentAlertText(
 +                runtimeConfig,
++                params.job.failureAlert,
 +                resolved,
 +                params.payload.text ?? "",
 +                params.runAtMs,
