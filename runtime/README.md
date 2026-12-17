@@ -1,15 +1,15 @@
 # Reconstruct OpenClaw
 
-The [manifest](manifest.json) pins the upstream [OpenClaw v2026.12.12 tag](https://github.com/openclaw/openclaw/releases/tag/v2026.12.12), toolchain, ordered [source patches](patches/) and expected Git trees. The same manifest drives the command line, the [hosted checks](https://github.com/josephbergvinson-projects/openclaw-control-plane/blob/main/.github/workflows/verify-reference.yml) and the installed reference. For another release, use its [original revision](../docs/history/README.md).
+The [manifest](manifest.json) pins the upstream [OpenClaw v2026.12.13 tag](https://github.com/openclaw/openclaw/releases/tag/v2026.12.13), toolchain, ordered [source patches](patches/) and expected Git trees. The same manifest drives the command line, the [hosted checks](https://github.com/josephbergvinson-projects/openclaw-control-plane/blob/main/.github/workflows/verify-reference.yml) and the installed reference. For another release, use its [original revision](../docs/history/README.md).
 
 Use Git and Python 3.12 or later. Start in the root of this control plane repository. Keep the paths below in the same shell.
 
 ## Check the source
 
 ```sh
-source_checkout="$PWD/../openclaw-2026.12.12"
+source_checkout="$PWD/../openclaw-2026.12.13"
 python3 -B scripts/runtime_ci_config.py
-git clone --depth 1 --branch v2026.12.12 https://github.com/openclaw/openclaw.git "$source_checkout"
+git clone --depth 1 --branch v2026.12.13 https://github.com/openclaw/openclaw.git "$source_checkout"
 python3 -B scripts/reconstruct_runtime.py "$source_checkout"
 ```
 
@@ -56,7 +56,7 @@ Use the Node.js and pnpm versions printed by `runtime_ci_config.py`. Review the 
 cd "$source_checkout"
 git diff --cached --stat
 git write-tree
-git switch -c local/openclaw-2026.12.12
+git switch -c local/openclaw-2026.12.13
 git commit -m "Build the reviewed OpenClaw reference"
 source_commit=$(git rev-parse HEAD)
 node --version

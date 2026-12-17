@@ -98,6 +98,16 @@ When following a member between rooms, check that the old connection stopped rec
 
 A missing profile detail can have a different cause. Voice loads trusted context for the speaker and room. An authorized agent can check a relevant source on demand even when it was left out of the initial prompt. Check the audience before speaking the result.
 
-For a desktop interaction, use a fresh observation of the target window. Keep subsequent input with the provider that owns that window. If a click closes it before acknowledgment, inspect the resulting state before clicking again. A disconnected device's last reported version is useful inventory information. A live operation requires a current connection.
+## Keep desktop work on the intended Mac
+
+When several Macs are connected, the device named in the task takes priority. Otherwise, use the workspace’s designated desktop. Check that the device is online and that it offers the actions needed for the task. A recent connection or a familiar app name alone cannot tell you which display to use.
+
+Check the running apps on that Mac before launching another copy. Use a fresh observation of the target window and keep input with the provider that owns it. If a click closes the window before acknowledgment, inspect the resulting state before clicking again.
+
+A supported sign-in is part of the task. When a native prompt appears, bring the intended window forward and use the enrolled credential for the account the prompt names. A Mac login can authorize a local step in a service sign-in. The service account and the Mac login have different credentials.
+
+For an administrator prompt, check that the requested change belongs to the task. The Mac verifies that Apple’s SecurityAgent owns the form and that the selected username matches the enrolled local account. The app name in the prompt only describes who requested the change.
+
+The [computer tool](../templates/TOOLS.example.md) passes an opaque, single-use reference to the Mac. The companion verifies the prompt owner, account and secure field locally. If it needs to move focus to that field, it checks the form again before entry. After submission, verify that the requested service or device is usable. A successful field write alone cannot establish that.
 
 [Session context](08-memory-and-context.md) · [Runtime source map](20-runtime-source-changes.md) · [Verification](15-evidence-audit-and-verification.md)

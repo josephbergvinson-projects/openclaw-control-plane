@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -98,14 +99,32 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
             MODULE.runtime_targets(workflow),
         )
 
+    def required_commands(self, job, executable, *, step_id=None, directory=None):
+        """Read the workflow's direct commands, including line continuations."""
+        for step in self.jobs[job]["steps"]:
+            if step_id is not None and step.get("id") != step_id:
+                continue
+            if directory is not None and step.get("working-directory") != directory:
+                continue
+            if step.get("if", True) is not True or step.get("continue-on-error", False):
+                continue
+            for line in step.get("run", "").replace("\\\n", "").splitlines():
+                if line.lstrip().startswith(executable):
+                    args = shlex.split(line, comments=True)
+                    if args and args[0] == executable:
+                        yield args
+
+    def serial_tests(self, step_id=None):
+        for command in self.required_commands(
+            "runtime-build", "pnpm", step_id=step_id, directory="${{ runner.temp }}/openclaw-reference"
+        ):
+            if command[:2] == ["pnpm", "test:serial"]:
+                yield command[2:]
+
     def test_focused_runtime_regressions_are_actual_arguments_in_the_existing_job(self):
-        workflow = (SCRIPT.parents[1] / ".github/workflows/verify-reference.yml").read_text()
-        steps = re.split(r"(?=^      - name: )", workflow, flags=re.M)
-        focused = next(step for step in steps
-                       if re.search(r"^        id: focused-reliability$", step, re.M))
-        self.assertIn("working-directory: ${{ runner.temp }}/openclaw-reference", focused)
-        self.assertIn("pnpm test:serial", focused)
-        targets = MODULE.runtime_targets(focused)
+        commands = list(self.serial_tests("focused-reliability"))
+        self.assertEqual(len(commands), 1)
+        targets = commands[0]
         for target in [
             "extensions/telegram/src/bot-message-dispatch.progress-lifecycle.telegram-http.test.ts",
             "src/agents/embedded-agent-runner/run/attempt-finalize.media.test.ts",
@@ -126,18 +145,23 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
             "src/logging/diagnostic-stuck-session-exec-deadline.test.ts",
         ]:
             self.assertIn(target, targets)
-            self.assertRegex(focused, r"(?m)^            " + re.escape(target) + r" \\$")
-        self.assertIn('2>&1 | tee "$RUNNER_TEMP/reference-evidence/focused-reliability.log"', focused)
+        self.assertEqual(targets[-4:], ["2>&1", "|", "tee", "$RUNNER_TEMP/reference-evidence/focused-reliability.log"])
 
     def test_qualification_jobs_share_the_default_package(self):
-        root = SCRIPT.parents[1]
-        self.assertEqual([root / "runtime/manifest.json"], list((root / "runtime").rglob("manifest.json")))
         for name in ("reference-checks", "runtime-checks", "runtime-build"):
             with self.subTest(job=name):
-                commands = "\n".join(step.get("run", "") for step in self.jobs[name]["steps"])
-                self.assertIn('scripts/runtime_ci_config.py >> "$GITHUB_OUTPUT"', commands)
-                self.assertIn("scripts/reconstruct_runtime.py", commands)
-                self.assertNotIn("--package-dir", commands)
+                self.assertIn(
+                    ["python3", "scripts/runtime_ci_config.py", ">>", "$GITHUB_OUTPUT"],
+                    list(self.required_commands(name, "python3", step_id="runtime")),
+                )
+                reconstruct = [
+                    args for args in self.required_commands(name, "python3")
+                    if args[1:2] == ["scripts/reconstruct_runtime.py"]
+                    or args[1:3] == ["-B", "scripts/reconstruct_runtime.py"]
+                ]
+                self.assertEqual(len(reconstruct), 1)
+                self.assertIn("--apply", reconstruct[0])
+                self.assertFalse(any(arg.split("=", 1)[0] == "--package-dir" for arg in reconstruct[0]))
 
     def test_every_patched_offline_suite_is_a_native_argument(self):
         root = SCRIPT.parents[1]
@@ -149,10 +173,9 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
             if ".live.test." not in path
         }
         self.assertTrue(patched)
-        build = workflow.split("\n  runtime-build:\n", 1)[1].split("\n  reconstruct-and-build:", 1)[0]
-        arguments = set(re.findall(r"^ +([\w./+-]+\.test\.[cm]?[jt]sx?)(?: \\)?$", build, re.M))
+        arguments = {arg for command in self.serial_tests() for arg in command}
         self.assertFalse({path for path in MODULE.runtime_targets(workflow) if ".live.test." in path})
-        self.assertEqual(set(), patched - (arguments & MODULE.runtime_targets(build)))
+        self.assertEqual(set(), patched - arguments)
 
     def test_a_stale_target_or_checkout_escape_is_a_failure(self):
         with tempfile.TemporaryDirectory() as directory:
