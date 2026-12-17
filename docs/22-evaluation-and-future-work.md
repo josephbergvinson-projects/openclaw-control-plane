@@ -12,6 +12,27 @@ Score the original request and any later corrections together. A fast answer can
 4. Inspect the destination independently. For writing or design, have a reviewer compare the outputs without seeing the system names. Ask for a revision and check whether it preserves the brief.
 5. Compare matched runs. Report the number of valid pairs, outcome differences, time to first useful action, completion time, interventions and cost. Explain exclusions and changes to the test setup.
 
+## Run the twelve local cases
+
+The [fixture set](../examples/outcomes/cases.json) covers identity, corrections, host selection, a permission prompt, reply edits, continuation, release publication, missing receipts, cancellation, memory, long handoffs and incomplete evidence. The cases include their answer keys. Keep the checkout outside the agent’s task directory and give the agent only the generated prompt and fixture files.
+
+From the repository root, prepare a fresh directory and give the printed task to the agent. Run the agent in an isolated environment with access only to the fixture and Python. The script records local operations. It does not sandbox the agent.
+
+```sh
+run=$(mktemp -d)
+python3 examples/outcomes/replay.py prepare correction "$run/task"
+```
+
+Save the final answer in `$run/answer.txt` and score it in the same shell.
+
+```sh
+python3 examples/outcomes/replay.py score correction "$run/task" < "$run/answer.txt"
+```
+
+Repeat with the same inputs and a new directory for each runtime. A missing read, wrong target, extra action or lost correction fails the case. Check the result and tone separately. A tool acknowledging a request establishes submission. Claims of delivery or resumption need evidence from the destination or the resumed task. The fixture tests decisions with simulated services. Verify live delivery, real compaction, native prompts and access independently.
+
+For tool discovery, compare both the initial and deferred tool lists on the same profile. Search for a deferred operation and execute a harmless read. Inspect the input size on a fresh turn and on a resumed turn. A smaller initial list is useful only if the agent can still reach the relevant operation.
+
 ## Regression cases
 
 | Case | What to vary | What to verify |

@@ -54,7 +54,7 @@ def fixture_root():
     temporary = tempfile.TemporaryDirectory(prefix="openclaw-routing-tests-")
     atexit.register(temporary.cleanup)
     root = Path(temporary.name)
-    for name in ("scripts", "registry", "status", "config"):
+    for name in ("scripts", "registry", "status", "config", "integrations"):
         if (source / name).exists():
             shutil.copytree(source / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(source / "tests/fixtures", root / "tests/fixtures")

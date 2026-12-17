@@ -425,58 +425,11 @@ index 81d197a30d4b9aa8ea2f0ca72068eccdaa23546c..6006795182133b2aa5d4e63f0fe696e5
  };
  type ResponsesPromptObserver = (observation: ResponsesPromptObservation) => void;
  
-diff --git a/packages/ai/src/transports/openai-responses-effort-observation.ts b/packages/ai/src/transports/openai-responses-effort-observation.ts
-new file mode 100644
-index 0000000000000000000000000000000000000000..a88235d0f00fdc2cec971dddb8386e9cc1496e13
---- /dev/null
-+++ b/packages/ai/src/transports/openai-responses-effort-observation.ts
-@@ -0,0 +1,41 @@
-+import { isRecord } from "@openclaw/normalization-core/record-coerce";
-+import type { OpenAIReasoningEffort } from "../providers/openai-reasoning-effort.js";
-+
-+const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-+type ObservedEffort = OpenAIReasoningEffort | "absent" | "unrecognized" | null;
-+
-+/** Exact wire values only. No normalization of provider/custom onPayload text. */
-+function observeReasoningEffort(reasoning: unknown): ObservedEffort {
-+  const value: unknown = isRecord(reasoning) ? reasoning.effort : reasoning;
-+  if (value === undefined) {
-+    return "absent";
-+  }
-+  if (value === null) {
-+    return null;
-+  }
-+  return (isRecord(reasoning) && EFFORTS.find((effort) => effort === value)) || "unrecognized";
-+}
-+
-+/** Only controls in this create count as sent; don't infer effort from a cached prefix. */
-+export function observeSentReasoningEffort(
-+  request: unknown,
-+  inherited?: ObservedEffort,
-+): ObservedEffort {
-+  if (!isRecord(request)) {
-+    return "unrecognized";
-+  }
-+  if (Array.isArray(request.input)) {
-+    for (let i = request.input.length - 1; i >= 0; i--) {
-+      const item: unknown = request.input[i];
-+      if (
-+        isRecord(item) &&
-+        item.type === "configuration_update" &&
-+        (item.reasoning === null ||
-+          (isRecord(item.reasoning) && item.reasoning.effort !== undefined))
-+      ) {
-+        return observeReasoningEffort(item.reasoning);
-+      }
-+    }
-+  }
-+  return inherited === undefined ? observeReasoningEffort(request.reasoning) : inherited;
-+}
 diff --git a/packages/ai/src/transports/openai-responses-prompt-observer-internal.ts b/packages/ai/src/transports/openai-responses-prompt-observer-internal.ts
-index eb040f65623a9e5889badd1d850fcb1818a035f7..e04054a1e420f0e8828f38fe99c2773f8447070e 100644
+index eb040f65623a9e5889badd1d850fcb1818a035f7..0fc8508ea87492787da1d09a01e8adf21589034b 100644
 --- a/packages/ai/src/transports/openai-responses-prompt-observer-internal.ts
 +++ b/packages/ai/src/transports/openai-responses-prompt-observer-internal.ts
-@@ -1,14 +1,34 @@
+@@ -1,14 +1,50 @@
  import type { Context } from "@openclaw/llm-core";
 +import { isRecord } from "@openclaw/normalization-core/record-coerce";
  import type { EasyInputMessage } from "openai/resources/responses/responses.js";
@@ -486,7 +439,6 @@ index eb040f65623a9e5889badd1d850fcb1818a035f7..e04054a1e420f0e8828f38fe99c2773f
    responsesPromptObserver,
    type ResponsesPromptObservation,
  } from "./openai-responses-contracts.js";
-+import { observeSentReasoningEffort } from "./openai-responses-effort-observation.js";
  
 -type ResponsesPromptRequest = { instructions?: unknown; input?: unknown };
 +type ResponsesPromptRequest = {
@@ -498,6 +450,23 @@ index eb040f65623a9e5889badd1d850fcb1818a035f7..e04054a1e420f0e8828f38fe99c2773f
 +};
  type ResponsesPromptMetadata = Pick<ResponsesPromptObservation, "egress" | "payloadVariant">;
  
++// Observe the last explicit effort on this request, including a reset. Never infer
++// controls from a prior request or retain provider-supplied text.
++const wireEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
++function readObservedEffort(request: ResponsesPromptRequest) {
++  const update: unknown = Array.isArray(request.input)
++    ? request.input.findLast(
++        (item: unknown) =>
++          isRecord(item) &&
++          item.type === "configuration_update" &&
++          (item.reasoning === null ||
++            (isRecord(item.reasoning) && item.reasoning.effort !== undefined)),
++      )
++    : undefined;
++  const reasoning = isRecord(update) ? update.reasoning : request.reasoning;
++  return isRecord(reasoning) ? wireEfforts.find((value) => value === reasoning.effort) : undefined;
++}
++
 +function readObservedRequestModel(value: unknown): string | undefined {
 +  if (
 +    typeof value !== "string" ||
@@ -512,22 +481,20 @@ index eb040f65623a9e5889badd1d850fcb1818a035f7..e04054a1e420f0e8828f38fe99c2773f
  function readFinalResponsesPrompt(
    request: ResponsesPromptRequest,
  ): [ResponsesPromptObservation["promptSource"], string] {
-@@ -45,6 +65,8 @@ export function createResponsesPromptEgressObserver(options: object | undefined,
+@@ -45,6 +81,7 @@ export function createResponsesPromptEgressObserver(options: object | undefined,
    const expectedPrompt = prepared.instructions;
    return (request: ResponsesPromptRequest, metadata: ResponsesPromptMetadata) => {
      const [promptSource, observedPrompt] = readFinalResponsesPrompt(request);
-+    const effort = observeSentReasoningEffort(request);
 +    const verbosity = isRecord(request.text) ? request.text.verbosity : undefined;
      observer({
        ...metadata,
        promptSource,
-@@ -54,6 +76,13 @@ export function createResponsesPromptEgressObserver(options: object | undefined,
+@@ -54,6 +91,12 @@ export function createResponsesPromptEgressObserver(options: object | undefined,
          promptSource !== "missing" &&
          (observedPrompt === expectedPrompt ||
            observedPrompt === prepared.relocation?.remainingPrompt),
 +      requestModel: readObservedRequestModel(request.model),
-+      reasoningEffort:
-+        effort === "absent" || effort === "unrecognized" || effort === null ? undefined : effort,
++      reasoningEffort: readObservedEffort(request),
 +      textVerbosity:
 +        verbosity === "low" || verbosity === "medium" || verbosity === "high"
 +          ? verbosity
@@ -537,10 +504,10 @@ index eb040f65623a9e5889badd1d850fcb1818a035f7..e04054a1e420f0e8828f38fe99c2773f
  }
 diff --git a/packages/ai/src/transports/openai-responses-prompt-observer.metadata.test.ts b/packages/ai/src/transports/openai-responses-prompt-observer.metadata.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..c593ec362cc7c2e1e1bda63ffc2318be1394513c
+index 0000000000000000000000000000000000000000..8fd21856808c4cf210b6254ff261f2162a60c117
 --- /dev/null
 +++ b/packages/ai/src/transports/openai-responses-prompt-observer.metadata.test.ts
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,97 @@
 +import { afterEach, describe, expect, it } from "vitest";
 +import { configureAiTransportHost, getAiTransportHost } from "../host.js";
 +import {
@@ -599,6 +566,19 @@ index 0000000000000000000000000000000000000000..c593ec362cc7c2e1e1bda63ffc2318be
 +    expect(result?.reasoningEffort).toBe("high");
 +    expect(result?.textVerbosity).toBeUndefined();
 +    expect(JSON.stringify(result)).not.toContain("PRIVATE-TEXT");
++  });
++
++  it("does not report a prior effort after a reset, including on a cached prefix", () => {
++    expect(
++      observe({
++        reasoning: { effort: "max" },
++        input: [
++          { type: "configuration_update", reasoning: { effort: "xhigh" } },
++          { type: "configuration_update", reasoning: null },
++          { type: "configuration_update", text: { verbosity: "low" } },
++        ],
++      })?.reasoningEffort,
++    ).toBeUndefined();
 +  });
 +
 +  it.each([undefined, null, "medium", {}, { verbosity: 0 }])(
@@ -1997,6 +1977,68 @@ index e86d03fc99ff017566ae219a6c5d4f352a221c6e..d4ba7a4f1bae346506aae13b013fbf05
 +  registerSecretValueForRedaction,
 +  redactRegisteredSecretValues,
 +} from "../logging/secret-redaction-registry.js";
+diff --git a/src/plugin-sdk/codex-mcp-projection.ts b/src/plugin-sdk/codex-mcp-projection.ts
+index 5b1649cd5b36b59d5c2a3c11e3613a67cc0456a9..6306bcb98e0967ecd376a5b0239de2e716df6727 100644
+--- a/src/plugin-sdk/codex-mcp-projection.ts
++++ b/src/plugin-sdk/codex-mcp-projection.ts
+@@ -1,6 +1,7 @@
+ // Private MCP configuration and App bridge operations for the bundled Codex plugin.
+ // Workspace preparation and MCP metadata remain separate from live run resources.
+ import { isAgentToolExecutionAvailable } from "../agents/agent-tool-availability.js";
++import type { HookContext } from "../agents/agent-tools.before-tool-call.js";
+ import { pinExecToolTarget } from "../agents/exec-tool-target-pinning.js";
+ import type { AgentHarnessHostCapabilities } from "../agents/harness/host-capability-types.js";
+ import {
+@@ -28,6 +29,49 @@ export {
+ export type CodexScheduledToolProjectionFactory = AgentHarnessScheduledToolProjectionFactory;
+ export type CodexTtsProvenanceTransfer = AgentHarnessTtsProvenanceTransfer;
+ 
++/** Use host discovery when configured MCP tools have no native search. */
++export async function prepareCodexMcpSearch(
++  tools: AnyAgentTool[],
++  hookContext: HookContext,
++  abortSignal: AbortSignal,
++) {
++  const search = await import("../agents/tool-search.js");
++  const { config, agentId, runId, sessionId, sessionKey } = hookContext;
++  const toolSearchConfig = search.resolveToolSearchConfig(config);
++  if (!toolSearchConfig.enabled || toolSearchConfig.mode !== "tools") {
++    return;
++  }
++  const catalogRef = search.createToolSearchCatalogRef();
++  const controls = search.createToolSearchTools({
++    config,
++    agentId,
++    runId,
++    sessionId,
++    sessionKey,
++    abortSignal,
++    catalogRef,
++    toolSearchConfig,
++  });
++  const surface = search.applyToolSearchCatalog({
++    config,
++    tools: [...controls, ...tools],
++    catalogRef,
++    toolSearchConfig,
++    toolHookContext: hookContext,
++  });
++  const dispose = async () => search.clearToolSearchCatalog({ catalogRef });
++  if (!surface.compacted) {
++    await dispose();
++    return;
++  }
++  const direct = new Set(surface.tools.map((tool) => tool.name));
++  return {
++    tools: surface.tools,
++    deferred: tools.filter((tool) => !direct.has(tool.name)),
++    dispose,
++  };
++}
++
+ // Native mode pins shell_tool after managed-policy preflight; the pinned registry has no disabled shells.
+ // A shell-disabled custom model invalidates read/exec inference; Codex exposes no shell_type fact.
+ // Write, patch, and process remain unobserved model/sandbox capabilities and are never inferred.
 diff --git a/src/plugin-sdk/message-tool-delivery-hints.ts b/src/plugin-sdk/message-tool-delivery-hints.ts
 index 3daf33d2732011b388eabdedf451d87e0bcb647e..5599dbc7e68eb374e1c30f8c0d770a8659e310c0 100644
 --- a/src/plugin-sdk/message-tool-delivery-hints.ts

@@ -1,3 +1,41 @@
+diff --git a/extensions/codex/src/app-server/attempt-context.ts b/extensions/codex/src/app-server/attempt-context.ts
+index 788333a481d42dfcef49281249e73bdd183384a5..ce9491dd5d32459bd4ea560bdbd4a4725e84fcd7 100644
+--- a/extensions/codex/src/app-server/attempt-context.ts
++++ b/extensions/codex/src/app-server/attempt-context.ts
+@@ -54,7 +54,7 @@ type CodexToolReportEntry = CodexSystemPromptReport["tools"]["entries"][number];
+ const deferredSchemaChars = new WeakMap<object, number | null>();
+ 
+ function measureDeferredSchemaChars(
+-  schema: CodexDynamicToolFunctionSpec["inputSchema"],
++  schema: CodexDynamicToolFunctionSpec["inputSchema"] | AnyAgentTool["parameters"],
+ ): number | null {
+   if (schema === null || typeof schema !== "object") {
+     return JSON.stringify(schema).length;
+@@ -159,6 +159,7 @@ export function buildCodexSystemPromptReport(params: {
+   skillsPrompt: string;
+   tools: CodexDynamicToolSpec[];
+   sourceTools?: readonly AnyAgentTool[];
++  deferredMcp?: readonly AnyAgentTool[];
+   /** What Codex recorded after the turn; absent before the first turn or off-host. */
+   nativeModelContext?: CodexNativeModelContext;
+ }): CodexSystemPromptReport {
+@@ -179,6 +180,16 @@ export function buildCodexSystemPromptReport(params: {
+         schemaChars: measureDeferredSchemaChars(tool.inputSchema),
+       };
+     });
++  for (const tool of params.deferredMcp ?? []) {
++    const { source, sourceName, mcp } = classifyAgentToolSource(tool);
++    deferredEntries.push({
++      name: tool.name,
++      source,
++      sourceName,
++      serverName: mcp?.serverName,
++      schemaChars: measureDeferredSchemaChars(tool.parameters),
++    });
++  }
+   const schemaChars = toolEntries.reduce((sum, tool) => sum + tool.schemaChars, 0);
+   const skillsPrompt = params.skillsPrompt.trim();
+   const bootstrapMaxChars = params.attempt.config?.agents?.defaults?.bootstrapMaxChars;
 diff --git a/extensions/codex/src/app-server/event-projector-media.ts b/extensions/codex/src/app-server/event-projector-media.ts
 index f9d86c6f5bd5d06c82343a2cfcf80fbfe74c62ba..ea7861e9a3e2414a86c7bef8fca1ea7256f5981b 100644
 --- a/extensions/codex/src/app-server/event-projector-media.ts
@@ -550,6 +588,238 @@ index 2376eca757004f44829eed4c0db1e53722dce224..6255dd41fd90200f7ac540782a515edf
      if (this.projectionClosed) {
        return;
      }
+diff --git a/extensions/codex/src/app-server/run-attempt-prompt.ts b/extensions/codex/src/app-server/run-attempt-prompt.ts
+index cddfbfdfe353c316a74fdd51b72e76cb46e1c5c5..50e32ebca30cf6f949a2730dbcb4396eef252776 100644
+--- a/extensions/codex/src/app-server/run-attempt-prompt.ts
++++ b/extensions/codex/src/app-server/run-attempt-prompt.ts
+@@ -681,6 +681,7 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
+       skillsPrompt: skillsInstructions ? (params.skillsSnapshot?.prompt ?? "") : "",
+       tools: toolBridge.availableSpecs,
+       sourceTools: toolBridge.availableTools,
++      deferredMcp: attemptTools.deferredMcp,
+       nativeModelContext,
+     });
+   const systemPromptReport = buildSystemPromptReport();
+diff --git a/extensions/codex/src/app-server/run-attempt-tool-setup.ts b/extensions/codex/src/app-server/run-attempt-tool-setup.ts
+index f288515ff48a58b1124121e78f3ce8c48949ef03..2638fe1abe5748ab12887c669e08500fc8ee7ad5 100644
+--- a/extensions/codex/src/app-server/run-attempt-tool-setup.ts
++++ b/extensions/codex/src/app-server/run-attempt-tool-setup.ts
+@@ -7,6 +7,7 @@ import {
+ } from "openclaw/plugin-sdk/agent-harness-runtime";
+ import {
+   captureFinalCodexCronCreatorToolAllowlist,
++  prepareCodexMcpSearch,
+   formatMcpCodexApprovalRemedy,
+   materializeStaticMcpToolsForHarnessRun,
+ } from "openclaw/plugin-sdk/codex-mcp-projection";
+@@ -25,7 +26,11 @@ import {
+   shouldWarnCodexDynamicToolBuildStageSummary,
+ } from "./dynamic-tool-build.js";
+ import { resolveGatewayOnlySkillDirs } from "./dynamic-tool-content.js";
+-import { resolveCodexDynamicToolsLoadingForRuntime } from "./dynamic-tool-profile.js";
++import {
++  normalizeCodexDynamicToolName,
++  resolveCodexDynamicToolsLoading,
++  resolveCodexDynamicToolsLoadingForRuntime,
++} from "./dynamic-tool-profile.js";
+ import {
+   createCodexDynamicToolBridge,
+   projectCodexExecutableDynamicTools,
+@@ -491,21 +496,6 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+               ...(configuredMcp?.tools.map((tool) => tool.name) ?? []),
+             ],
+           });
+-    // Restricted dynamic-tool profiles (private QA, exclusion lists) gate scoped
+-    // MCP tools exactly like every other dynamic tool. Filter both lists with the
+-    // same rule so execution and advertised specs stay name-aligned.
+-    const scopedExecutable = filterCodexDynamicTools(
+-      [...(configuredMcp?.tools ?? []), ...(scopedMcpTools?.tools ?? [])],
+-      pluginConfig,
+-    );
+-    const scopedAdvertised = filterCodexDynamicTools(
+-      [...(configuredMcp?.tools ?? []), ...(scopedMcpTools?.advertisedTools ?? [])],
+-      pluginConfig,
+-    );
+-    const toolsWithScopedMcp =
+-      scopedExecutable.length > 0 ? [...tools, ...scopedExecutable] : tools;
+-    const registeredWithScopedMcp =
+-      scopedAdvertised.length > 0 ? [...registeredTools, ...scopedAdvertised] : registeredTools;
+     const hookContext = {
+       agentId: sessionAgentId,
+       config: params.config,
+@@ -545,6 +535,50 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+         ? { turnSourceThreadId: params.currentThreadTs }
+         : {}),
+     };
++    // Transient MCP has no native search, regardless of which account signed in.
++    // Defer only this turn's admitted static tools. Requester MCP stays separate.
++    const configured = filterCodexDynamicTools(configuredMcp?.tools ?? [], pluginConfig);
++    const functionToolsOnly = isCodexResponsesOAuth(connection.startupPreparedAuth);
++    const inherited =
++      nativeSpecs &&
++      new Set(flattenCodexDynamicToolFunctions(nativeSpecs).map((tool) => tool.name));
++    const useSearch =
++      configuredMcpSurface === "transient" &&
++      configured.length > 0 &&
++      params.config?.tools?.toolSearch &&
++      resolveCodexDynamicToolsLoading(pluginConfig) === "searchable" &&
++      !params.config?.tools?.gatewayPolicy &&
++      (!params.toolsAllow || params.toolsAllow.includes("*")) &&
++      ["tool_search", "tool_describe", "dispatch_action"].every(
++        (name) =>
++          (!inherited || inherited.has(name)) &&
++          !reservedToolNames.includes(name) &&
++          !pluginConfig.codexDynamicToolsExclude?.some(
++            (tool) => normalizeCodexDynamicToolName(tool) === name,
++          ),
++      );
++    const mcpSearch = useSearch
++      ? await prepareCodexMcpSearch(
++          projectCodexExecutableDynamicTools({ tools: configured, hookContext }).availableTools,
++          hookContext,
++          runAbortController.signal,
++        )
++      : undefined;
++    if (mcpSearch) {
++      runCleanups.push(mcpSearch.dispose);
++    }
++    const visible = mcpSearch?.tools ?? configured;
++    const deferredMcp = mcpSearch?.deferred ?? [];
++    const toolsWithScopedMcp = [
++      ...tools,
++      ...visible,
++      ...filterCodexDynamicTools(scopedMcpTools?.tools ?? [], pluginConfig),
++    ];
++    const registeredWithScopedMcp = [
++      ...registeredTools,
++      ...visible,
++      ...filterCodexDynamicTools(scopedMcpTools?.advertisedTools ?? [], pluginConfig),
++    ];
+     const endpoints = pluginConfig.appServer?.directToolEndpoints;
+     let directToolEndpoint = false;
+     if (
+@@ -552,7 +586,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+       nativeToolSurfaceEnabled &&
+       !connection.appServer.codeModeOnly &&
+       !connection.usesSupervisionConnection &&
+-      !isCodexResponsesOAuth(connection.startupPreparedAuth) &&
++      !functionToolsOnly &&
+       !flattenCodexDynamicToolFunctions(nativeSpecs).some((tool) => tool.deferLoading)
+     ) {
+       const { modelProvider } = await resolveCodexAppServerThreadModelSelection({
+@@ -625,9 +659,9 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+         nativeSpecs !== undefined && !hasCodexNativeToolCatalog(mutable.startupBinding),
+       signal: runAbortController.signal,
+       computerContextEpoch,
+-      functionToolsOnly: isCodexResponsesOAuth(connection.startupPreparedAuth),
++      functionToolsOnly,
+       loading:
+-        directToolEndpoint || isCodexResponsesOAuth(connection.startupPreparedAuth)
++        directToolEndpoint || functionToolsOnly
+           ? "direct"
+           : resolveCodexDynamicToolsLoadingForRuntime(pluginConfig, effectiveRuntimeModelId, {
+               connectionClass: connection.appServer.connectionClass,
+@@ -644,7 +678,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+       await captureFinalCodexCronCreatorToolAllowlist(
+         cronCreatorToolAllowlist,
+         cronCreatorToolAllowlistCaptureRef,
+-        toolBridge.availableTools,
++        [...toolBridge.availableTools, ...deferredMcp],
+         { nativeToolSurfaceEnabled },
+       );
+       if (
+@@ -725,7 +759,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+           await captureFinalCodexCronCreatorToolAllowlist(
+             authorityTools,
+             captureRef,
+-            [...toolBridge.availableTools, ...configuredTools],
++            [...toolBridge.availableTools, ...deferredMcp, ...configuredTools],
+             { nativeToolSurfaceEnabled },
+           );
+           if (!captureRef.value) {
+@@ -744,6 +778,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
+     }
+     return {
+       tools: toolsWithScopedMcp,
++      deferredMcp,
+       requireExplicitMessageTarget,
+       configuredMcp,
+       disposeTools,
+diff --git a/extensions/codex/src/app-server/run-attempt.configured-mcp.test.ts b/extensions/codex/src/app-server/run-attempt.configured-mcp.test.ts
+index bf8366faf69db5cfb5ed94c5f0dd54d3a93c663f..39d2600b140ae35e0d449eedffa75feec900fd33 100644
+--- a/extensions/codex/src/app-server/run-attempt.configured-mcp.test.ts
++++ b/extensions/codex/src/app-server/run-attempt.configured-mcp.test.ts
+@@ -10,6 +10,7 @@ import * as attemptContext from "./attempt-context.js";
+ import { createCronAuthorityCapabilityFixture } from "./codex-app-server.test-fixtures.js";
+ import * as dynamicTools from "./dynamic-tools.js";
+ import { flattenCodexDynamicToolFunctions, type CodexDynamicToolSpec } from "./protocol.js";
++import * as oauth from "./responses-oauth.js";
+ import {
+   assistantMessage,
+   createParams,
+@@ -438,10 +439,62 @@ describe("runCodexAppServerAttempt configured MCP ownership", () => {
+     },
+   );
+ 
++  it.each([false, true])(
++    "keeps transient MCP discoverable without sending every schema (host OAuth %s)",
++    async (hostOAuth) => {
++      const params = createMcpParams();
++      using prepared = vi.spyOn(oauth, "isCodexResponsesOAuth");
++      if (hostOAuth) {
++        prepared.mockReturnValue(true);
++      }
++      params.oneShotCliRun = true;
++      mcpMocks.requesterCollisionTool = true;
++      params.config = { ...params.config, tools: { toolSearch: { enabled: true, mode: "tools" } } };
++      const { harness, finish } = await startMcpAttempt(params);
++      try {
++        const start = harness.requests.find((r) => r.method === "thread/start")?.params as {
++          dynamicTools: CodexDynamicToolSpec[];
++        };
++        const names = flattenCodexDynamicToolFunctions(start.dynamicTools).map((t) => t.name);
++        expect(names).not.toContain("fake__show");
++        expect(names).toContain("fake__show_2");
++        expect(names).toEqual(
++          expect.arrayContaining(["tool_search", "tool_describe", "dispatch_action"]),
++        );
++        const invoke = (tool: string, args: object) =>
++          harness.handleServerRequest({
++            id: "request-" + tool,
++            method: "item/tool/call",
++            params: {
++              threadId: "thread-1",
++              turnId: "turn-1",
++              callId: "call-" + tool,
++              namespace: null,
++              tool,
++              arguments: args,
++            },
++          });
++        const result = await invoke("tool_search", { query: "fake__show" });
++        expect(JSON.stringify(result)).toContain("fake__show");
++        expect(JSON.stringify(result)).not.toContain("fake__app_only");
++        expect(JSON.stringify(result)).not.toContain("fake__show_2");
++        const call = await invoke("dispatch_action", { id: "fake__show", args: {} });
++        expect(call).toMatchObject({ success: true });
++        expect(JSON.stringify(call)).toContain("initial-result");
++        expect(mcpMocks.staticToolExecutes[0]).toHaveBeenCalledOnce();
++      } finally {
++        await finish();
++      }
++      expect(mcpMocks.captureCalls[0]!.storedNames).toContain("fake__show");
++      expectMcpDisposed();
++    },
++  );
++
+   it("keeps configured and requester MCP unique when the native surface is unavailable", async () => {
+     const params = createMcpParams();
+     params.config!.mcp!.servers!.fake!.codex = { defaultToolsApprovalMode: "auto" };
+     params.toolsAllow = ["cron", "fake__show"];
++    params.config!.tools = { toolSearch: { enabled: true, mode: "tools" } };
+     mcpMocks.requesterCollisionTool = true;
+     const requestApproval = vi.fn(async (request: { isMcpToolApprovalActive?: () => boolean }) => {
+       expect(request.isMcpToolApprovalActive?.()).toBe(true);
 diff --git a/extensions/codex/src/app-server/thread-profile-generation.test.ts b/extensions/codex/src/app-server/thread-profile-generation.test.ts
 index b92c32eff8a455e45ecf78d1ee1b10947ff48e99..1c2232acd4011d0d7d3550c056a2d6001b759d3d 100644
 --- a/extensions/codex/src/app-server/thread-profile-generation.test.ts

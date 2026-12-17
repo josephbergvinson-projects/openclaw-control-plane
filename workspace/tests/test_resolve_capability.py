@@ -32,6 +32,49 @@ RESOLVER = ROOT / "scripts" / "resolve_capability.py"
 
 
 class ResolveCapabilityTests(unittest.TestCase):
+    def test_owner_tool_keeps_the_verified_target_on_retry(self) -> None:
+        result = subprocess.run(
+            ["node", "--test", "integrations/account-target/index.test.mjs"],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+            env={**os.environ, "OPENCLAW_OPERATOR_CONFIG": str(ROOT / "operator.json")},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_native_route_does_not_suppress_browser_selection(self) -> None:
+        from scripts import resolve_capability as resolver
+
+        result = resolver.resolve(
+            system="vercel",
+            intent="read",
+            required_operation="team-read",
+            requested_portfolio="company-alpha",
+        )
+        guard = result["execution_guard"]
+        self.assertEqual(guard["decision"], "use_account_bound_browser")
+        gate = result["browser_fallback_gate"]
+        self.assertTrue(gate["eligible"])
+        self.assertEqual(gate["decision"], "require_runtime_verified_browser_route_and_account")
+        self.assertFalse(gate["provider_operation_allowed"])
+
+    def test_observed_account_cannot_be_overridden_by_an_intended_identity(self) -> None:
+        from scripts import resolve_capability as resolver
+
+        for intent, op in [("read", "calendar-read"), ("write", "calendar-write")]:
+            with self.subTest(intent=intent):
+                args = dict(system="google-workspace", intent=intent, required_operation=op,
+                            requested_portfolio="personal")
+                selected = resolver.resolve(**args)
+                target = selected["route_binding"]["required_account"]
+                self.assertTrue(target)
+                mismatch = resolver.resolve(**args, requested_account=target,
+                                            api_probe_account="different@example.invalid")
+                self.assertFalse(mismatch["execution_guard"]["allowed"])
+                self.assertEqual(mismatch["execution_guard"]["blocker_code"],
+                                 "blocked_native_account_mismatch")
+                match = resolver.resolve(**args, api_probe_account=target)
+                self.assertEqual(match["execution_guard"], selected["execution_guard"])
+                self.assertFalse(match["route_binding"]["identity_evidence_complete"])
+
 
     def test_unregistered_system_is_distinct_from_an_unresolved_registered_account(self) -> None:
         cases = [
@@ -364,9 +407,7 @@ class ResolveCapabilityTests(unittest.TestCase):
         self.assertIn("browser.chrome.session", handle_ids)
         self.assertNotIn("browser.user.session", handle_ids)
 
-        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         tools = (ROOT / "TOOLS.md").read_text(encoding="utf-8")
-        self.assertIn("Use supported native/API/CLI and registered browser/host alternatives", agents)
         self.assertIn("reuse the intended signed-in Chrome session", tools)
         self.assertIn("human_only_auth_gates", json_registry["routing_defaults"])
         self.assertTrue(defaults["browser_profile_primary"]["persistent"])

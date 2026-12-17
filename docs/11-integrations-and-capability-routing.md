@@ -40,6 +40,18 @@ The example assumes a populated installation. A fresh workspace has no such logi
 
 An exact account takes precedence over a broad portfolio label. A specified workspace, network or principal must still match. Derive these values from trusted project and session metadata. A keyword in a document cannot select an account by itself.
 
+## Keep one target through a handoff
+
+The optional [account selection tool](../workspace/integrations/account-target/index.mjs) runs the same resolver as the CLI. Keep the package under `workspace/integrations/account-target` alongside that workspace’s scripts and registries. Add its absolute directory to `plugins.load.paths` and map each eligible agent ID to one portfolio in `plugins.entries.account-target.config.portfolios`, for example `{"alpha":"company-alpha"}`. The gateway process needs the private operator configuration and Python at `/usr/bin/python3`. Only configured agents in an owner session receive the tool. Test it in a fresh session after loading it.
+
+For a mailbox search, call `resolve_capability` with `{"system":"gmail","intent":"search","operation":"gmail-search"}`. Check the selected account and resource against the provider. Supply a service-reported identity as `observedAccount` when available. When JavaScript `exec` returns JSON text, parse that string directly. The server name, when present, is `result.server`. The reusable account and destination are in `result.target`. The provider checks access and performs the operation.
+
+The lookup is optional. If the native method is missing and a registered browser route is available, `verify_browser_account` returns the target and suggested browser profile. Reuse the intended session and verify the account in the service. If the helper itself is unavailable, use the known target with a working interface. Include `device` only for work tied to a particular machine.
+
+When multiple accounts match, use the task context to resolve `selectorHint`. A scoped read across accounts can return `accounts`. Keep each source’s identity with its results and select the specific account for any write.
+
+Carry the verified `target` in the task brief. If you need another lookup, pass it as `previous`. When the owner corrects the destination or account, replace the old target in the brief and verify the correction. Retry definite failures directly. For a write with an unknown result, supply `outcome: "unknown"` and read the destination before deciding whether to retry. Completed and cancelled effects stop here. Keep credentials out of these fields.
+
 ## Add or repair an integration
 
 1. **Identify the service boundary.** Record the actual login, stable provider ID, organization or tenant and target resource. The billing address and the author of a Git commit can differ from the login.

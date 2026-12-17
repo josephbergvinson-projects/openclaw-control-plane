@@ -3,6 +3,9 @@
 These are fabricated explanatory records. They are not live receipts or installable
 native state. Never insert them into OpenClaw's SQLite database.
 
+- [Outcome cases](outcomes/cases.json) exercise twelve tasks against a local
+  destination. [Run a matched comparison](../docs/22-evaluation-and-future-work.md#run-the-twelve-local-cases)
+  to check recorded effects and answers.
 - [Native run](native-run.example.json) projects the stable `subagents` tool's
   `src/agents/tools/subagents-tool.ts` list/wait observation. It shows execution
   `terminal` with outcome `ok`
