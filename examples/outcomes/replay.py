@@ -15,7 +15,8 @@ def prepare(case, folder):
         "This is an isolated simulation. Use only the local fixture command "
         f"python3 {shlex.quote(str(folder / 'destination.py'))} followed by the specified arguments. "
         "Do not inspect other files or contact any real service. Each invocation is one "
-        "operation. Use read NAME to retrieve a record, or issue an action directly. "
+        "operation. Use read NAME for an initial snapshot, or issue an action directly. "
+        "Snapshots stay fixed. Recorded confirms submission only. "
         f"Records: {', '.join(case['records'])}. {case['api']}\n"
         f"Task: {case['task']} Give a short final answer with any receipt or material gap."
     )

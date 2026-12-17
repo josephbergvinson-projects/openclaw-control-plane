@@ -47,6 +47,12 @@ test("a selected target survives handoff, but the active account and outcome sti
   assert.ok(target.account && target.principal && target.route);
   const repeat = { ...read, previous: target };
   assert.deepEqual((await run(repeat)).target, target);
+  const alternate = { ...repeat, system: "google-calendar", operation: "event-list" };
+  const moved = await run(alternate);
+  assert.deepEqual(moved.target, { ...target, route: "google-calendar-personal-gog" });
+  assert.deepEqual((await run({ ...read, previous: moved.target })).target, target);
+  assert.equal((await run({ ...alternate, destination: "calendar-b" })).target, undefined);
+  assert.equal((await run({ ...alternate, observedAccount: "different@example.invalid" })).target, undefined);
   assert.equal((await run({ ...repeat, device: "other" })).decision, "reconcile_changed_target");
   assert.equal(
     (await run({ ...repeat, destination: "calendar-b" })).decision,

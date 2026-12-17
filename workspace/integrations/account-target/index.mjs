@@ -111,12 +111,15 @@ function selection(portfolio, input, result) {
     destination: input.destination ?? prior?.destination,
   };
   for (const name of ["workspace", "network"]) {
-    const options = lane[name + "_ids"] ?? [];
+    const ids = lane[name + "_ids"] ?? [];
+    // Older registries also accept the method's route ID as a workspace selector.
+    const options = name === "workspace" && ids.length > 1 ? ids.filter((id) => id !== lane.route_id) : ids;
     const value = result[name] || (options.length === 1 ? options[0] : undefined);
     if (!value && options.length > 1) return { decision: "select_" + name, options };
     if (value) target[name] = value;
   }
-  if (prior && Object.keys(binding).some((key) => prior[key] !== target[key])) {
+  // The transport can change while the account and destination stay the same.
+  if (prior && Object.keys(binding).some((key) => key !== "route" && prior[key] !== target[key])) {
     return { decision: "reconcile_changed_target" };
   }
   if (browser) {

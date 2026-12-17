@@ -5535,7 +5535,7 @@ def resolve(
                 routing_defaults.get("adaptive_navigation_required", True)
             ),
             "browser_secret_entry": routing_defaults.get(
-                "browser_secret_entry", "opaque_secret_broker_only"
+                "browser_secret_entry", "saved_login_or_secure_account_bound_entry"
             ),
             "agent_handled_auth_steps": routing_defaults.get(
                 "agent_handled_auth_steps", []

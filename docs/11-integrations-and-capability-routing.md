@@ -19,7 +19,7 @@ flowchart TB
 
 The same task can use several methods without changing its project. In the [preview workflow](07-worked-example.md#investigate-a-regression-and-verify-a-preview), the issue comes from Linear through MCP, the fix lives in a project checkout and the deployment belongs to a Vercel team. A working GitHub login says little about access to the other two.
 
-Start with the connected native tool when it supports the operation. An API, CLI or authenticated browser can supply another method on the same route. For a desktop action, check the paired device and current observation. Carry the account, resource and audience through any change of method.
+Start with the service’s connected MCP tool when it supports the operation. If that tool is unavailable or lacks the operation, use an API, CLI or authenticated browser. For a desktop action, check the paired device and current observation. Carry the account, resource and audience through any change of method.
 
 [Inspect the example routes locally](07-worked-example.md#inspect-the-routes-locally) to see which actions the registry declares for two teams using the same provider.
 
@@ -50,7 +50,9 @@ The lookup is optional. If the native method is missing and a registered browser
 
 When multiple accounts match, use the task context to resolve `selectorHint`. A scoped read across accounts can return `accounts`. Keep each source’s identity with its results and select the specific account for any write.
 
-Carry the verified `target` in the task brief. If you need another lookup, pass it as `previous`. When the owner corrects the destination or account, replace the old target in the brief and verify the correction. Retry definite failures directly. For a write with an unknown result, supply `outcome: "unknown"` and read the destination before deciding whether to retry. Completed and cancelled effects stop here. Keep credentials out of these fields.
+Carry the verified `target` in the task brief. If you need another lookup, pass it as `previous`. For example, a switch from CLI to browser can change `target.route` while keeping the same account, workspace and deployment. When the owner corrects the destination or account, replace the old target in the brief and verify the correction. Retry definite failures directly. For a write with an unknown result, supply `outcome: "unknown"` and read the destination before deciding whether to retry. Completed and cancelled effects stop here. Keep credentials out of these fields.
+
+In Codex Code Mode, a text-only tool failure can return an object with `isError: true`. Check that flag before parsing the result. A tool can return useful text explaining why a service is unavailable. Confirm the requested outcome in the service before reporting success.
 
 ## Add or repair an integration
 

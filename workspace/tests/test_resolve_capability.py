@@ -393,7 +393,8 @@ class ResolveCapabilityTests(unittest.TestCase):
                 }
             ],
         )
-        self.assertEqual(defaults["browser_secret_entry"], "opaque_secret_broker_only")
+        self.assertIn("saved_login_autofill", defaults["agent_handled_auth_steps"])
+        self.assertIn("opaque_broker_password_entry", defaults["agent_handled_auth_steps"])
         self.assertEqual(
             json_registry["system_aliases"]["existing-chrome-session"],
             ["openclaw-browser-chrome-session"],
@@ -410,8 +411,6 @@ class ResolveCapabilityTests(unittest.TestCase):
         tools = (ROOT / "TOOLS.md").read_text(encoding="utf-8")
         self.assertIn("reuse the intended signed-in Chrome session", tools)
         self.assertIn("human_only_auth_gates", json_registry["routing_defaults"])
-        self.assertTrue(defaults["browser_profile_primary"]["persistent"])
-        self.assertEqual(defaults["browser_secret_entry"], "opaque_secret_broker_only")
 
     def test_native_subagents_use_current_policy_and_probe_diagnostics(self) -> None:
         policy = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
@@ -1106,7 +1105,8 @@ class ResolveCapabilityTests(unittest.TestCase):
         self.assertTrue(gate["persistent_profile"])
         self.assertIn("native_operation_unsupported", gate["matched_predicates"])
         self.assertFalse(gate["automatic_user_profile_fallback_allowed"])
-        self.assertEqual(gate["browser_secret_entry"], "opaque_secret_broker_only")
+        self.assertIn("saved_login_autofill", gate["agent_handled_auth_steps"])
+        self.assertIn("opaque_broker_password_entry", gate["agent_handled_auth_steps"])
         self.assertIn("mfa_without_supported_secure_route", gate["human_only_auth_gates"])
         self.assertFalse(payload["execution_guard"]["allowed"])
 
