@@ -85,6 +85,8 @@ For a form, check the observed browser origin and field in `extensions/browser/s
 
 | Operation | Owner |
 | --- | --- |
+| Missing sign-in actions | Compare the active computer tool with the declaration in `extensions/codex/src/app-server/dynamic-tools.ts`. The test in `dynamic-tools.test.ts` checks that a running session can discover secure entry. |
+| A task continues after the user selects Stop | Trace the required action from `src/agents/tools/ask-user-tool.ts` to the owning attempt in `src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts`. Test ordinary choices and cancellation separately. |
 | Driver session recovery | `extensions/cua-computer/src/driver-session-recovery.ts` |
 | macOS window and screen actions | `apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift` and `apps/macos/Sources/OpenClaw/ComputerScreenActionExecutor.swift` |
 | Paired command format | `apps/shared/OpenClawKit/Sources/OpenClawKit/ComputerCommands.swift` |

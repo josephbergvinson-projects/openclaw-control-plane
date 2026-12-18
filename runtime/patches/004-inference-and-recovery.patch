@@ -71,6 +71,113 @@ index 2c5d70a3d5179b007a509f9e87ed49f0d9fa51ba..aaf3a0113785c06c7972d98ff91a3595
  it("allows a server tool handler to await a nested client request", async () => {
    const harness = createHarness();
    const content = "authoritative remote attachment";
+diff --git a/extensions/codex/src/app-server/dynamic-tool-build.ts b/extensions/codex/src/app-server/dynamic-tool-build.ts
+index bdf653563ab2d347155ff1043970927dc58eb6da..8fd954e035481bde1a5800f63187a281bcbfb1db 100644
+--- a/extensions/codex/src/app-server/dynamic-tool-build.ts
++++ b/extensions/codex/src/app-server/dynamic-tool-build.ts
+@@ -263,6 +263,7 @@ export async function buildDynamicTools(
+       computerContextEpoch: input.computerContextEpoch,
+       oneShotCliRun: params.oneShotCliRun,
+       registerRunCleanup: input.registerRunCleanup,
++      onRequiredActionStop: params.onAttemptAbort,
+       requireExplicitMessageTarget:
+         params.requireExplicitMessageTarget ?? isSubagentSessionKey(params.sessionKey),
+       disableMessageTool: input.ignoreDisableMessageTool ? false : params.disableMessageTool,
+diff --git a/extensions/codex/src/app-server/dynamic-tools.test.ts b/extensions/codex/src/app-server/dynamic-tools.test.ts
+index 1ae339eae27f129264fc1fa98b88c806084da7f0..a0ee78ec2d43dcae73c3c850ae9a1492e8936aa2 100644
+--- a/extensions/codex/src/app-server/dynamic-tools.test.ts
++++ b/extensions/codex/src/app-server/dynamic-tools.test.ts
+@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
+ import { mkdir, readFile, writeFile } from "node:fs/promises";
+ import path from "node:path";
+ import type { AgentToolResult } from "openclaw/plugin-sdk/agent-core";
+-import { createOpenClawCodingTools, type AnyAgentTool } from "openclaw/plugin-sdk/agent-harness";
++import {
++  createOpenClawCodingTools,
++  createOpenClawCodingToolsAsync,
++  type AnyAgentTool,
++} from "openclaw/plugin-sdk/agent-harness";
+ import {
+   embeddedAgentLog,
+   getPluginToolMeta,
+@@ -12,6 +16,7 @@ import {
+   buildContractReplyPayloads,
+   createContractToolTerminalObserver,
+   createOwnerBackedContractTool,
++  gateAgentToolExecution,
+ } from "openclaw/plugin-sdk/agent-runtime-test-contracts";
+ import type { ChannelThreadingToolContext } from "openclaw/plugin-sdk/channel-contract";
+ import type { DecisionOutcome } from "openclaw/plugin-sdk/decisions";
+@@ -514,6 +519,43 @@ describe("createCodexDynamicToolBridge", () => {
+     ]);
+   });
+ 
++  it("advertises the active computer contract without giving the listing a cleanup owner", async () => {
++    const workspaceDir = tempDirs.make("codex-computer-");
++    const desktop = async (owned: boolean) => {
++      const tools = await createOpenClawCodingToolsAsync({
++        agentId: "main",
++        sessionKey: "agent:main:desktop",
++        workspaceDir,
++        config: { tools: { allow: ["computer"] } },
++        pairedNodeComputerUse: {
++          actions: ["list_windows", "credential_prompts", "type_secret"],
++        },
++        registerRunCleanup: owned ? vi.fn() : undefined,
++      });
++      return tools.filter((tool) => tool.name === "computer");
++    };
++    const registeredTools = await desktop(false);
++    const active = await desktop(true);
++    const bridge = createBridge(active, { registeredTools });
++    expect(registeredTools[0]?.parameters).not.toHaveProperty("properties.promptRef");
++    expect(bridge.specs).toEqual(bridge.availableSpecs);
++    expect(flattenSpecsWithNamespace(bridge.specs)[0]).toMatchObject({
++      name: "computer",
++      description: expect.stringContaining("credential_prompts"),
++      inputSchema: {
++        properties: {
++          action: { enum: expect.arrayContaining(["credential_prompts", "type_secret"]) },
++          alias: expect.anything(),
++          promptRef: expect.anything(),
++        },
++      },
++    });
++    const refused = active.map((tool) => gateAgentToolExecution(tool, "Unavailable this turn"));
++    expect(createBridge(refused, { registeredTools }).specs).toEqual(
++      createBridge([], { registeredTools }).specs,
++    );
++  });
++
+   it("can register a durable tool schema while denying execution for the current turn", async () => {
+     const unavailableToolName = "unavailable_task";
+     const unavailableExecute = vi.fn(async () => textToolResult("unavailable tool recorded"));
+diff --git a/extensions/codex/src/app-server/dynamic-tools.ts b/extensions/codex/src/app-server/dynamic-tools.ts
+index e67a0441fed2dedfad6d7bce28352248703862f7..e492be5b351d07b6be5389cc92eac9c8ea610be9 100644
+--- a/extensions/codex/src/app-server/dynamic-tools.ts
++++ b/extensions/codex/src/app-server/dynamic-tools.ts
+@@ -217,9 +217,18 @@ export function createCodexDynamicToolBridge(params: {
+   );
+   const registeredSpecTools = (params.registeredTools ? registeredProjection.tools : availableTools)
+     .filter((entry) => !quarantinedAvailableToolNames.has(entry.name))
+-    .map((entry) =>
+-      finalized.preparedNames.has(entry.name) ? (toolMap.get(entry.name) ?? entry) : entry,
+-    );
++    .map((entry) => {
++      // The registration pass has no cleanup owner, so it omits run-owned computer actions.
++      const active = toolMap.get(entry.name);
++      if (
++        active &&
++        (finalized.preparedNames.has(entry.name) ||
++          (entry.name === "computer" && isCodexDynamicToolCallable(active.tool)))
++      ) {
++        return active;
++      }
++      return entry;
++    });
+   const registeredToolNames =
+     inheritedNames ?? new Set(registeredSpecTools.map((entry) => entry.name));
+   const quarantinedTools = dedupeQuarantinedDynamicTools([
 diff --git a/extensions/codex/src/app-server/event-projector-media.ts b/extensions/codex/src/app-server/event-projector-media.ts
 index f9d86c6f5bd5d06c82343a2cfcf80fbfe74c62ba..ea7861e9a3e2414a86c7bef8fca1ea7256f5981b 100644
 --- a/extensions/codex/src/app-server/event-projector-media.ts
@@ -2156,7 +2263,7 @@ index 297968af17e8f1fdfe3ac16e79624dc65037032c..222104144682d19328f9b9638ff71663
      return retry();
    }
 diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
-index 268495065be5e9c63911983f6448b34176a79738..3438c7c5716df53c8b4ec4460bf84f0185b11bc8 100644
+index 268495065be5e9c63911983f6448b34176a79738..a6e8e1166514c7a3206bb98212922734bf2fca4a 100644
 --- a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
 +++ b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
 @@ -389,6 +389,7 @@ export async function prepareEmbeddedAttemptToolBase(params: {
@@ -2177,7 +2284,15 @@ index 268495065be5e9c63911983f6448b34176a79738..3438c7c5716df53c8b4ec4460bf84f01
          deferToolAbortWrapping: true,
          skillLibraryAuthoring: attempt.skillLibraryAuthoring,
          modelCompat: extractModelCompat(attempt.model),
-@@ -539,6 +543,9 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+@@ -472,6 +476,7 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+         computerContextEpoch,
+         skillInstructionDeliveryCache,
+         registerRunCleanup: (cleanup) => generationCleanups.push(cleanup),
++        onRequiredActionStop: attempt.onAttemptAbort,
+         inboundEventKind: attempt.currentInboundEventKind,
+         inputProvenance: attempt.inputProvenance,
+         disableMessageTool: attempt.disableMessageTool,
+@@ -539,6 +544,9 @@ export async function prepareEmbeddedAttemptToolBase(params: {
      return toolsRaw;
    };
    let toolAbortController = new AbortController();
@@ -2187,7 +2302,7 @@ index 268495065be5e9c63911983f6448b34176a79738..3438c7c5716df53c8b4ec4460bf84f01
    let toolAbortSignal = AbortSignal.any([
      params.runAbortController.signal,
      toolAbortController.signal,
-@@ -547,6 +554,9 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+@@ -547,6 +555,9 @@ export async function prepareEmbeddedAttemptToolBase(params: {
      ...(attempt.permissionChange?.baseExecOverrides ?? attempt.execOverrides),
    };
    const releaseTools = async (reason: string) => {
@@ -2197,7 +2312,7 @@ index 268495065be5e9c63911983f6448b34176a79738..3438c7c5716df53c8b4ec4460bf84f01
      toolAbortController.abort();
      // Retained cancellation signals must not keep this run's lazy stack frames alive.
      materializeErrorStack(toolAbortController.signal.reason);
-@@ -559,7 +569,11 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+@@ -559,7 +570,11 @@ export async function prepareEmbeddedAttemptToolBase(params: {
  
    // Until preparation returns, the attempt cannot own these registered resources.
    try {
@@ -2210,7 +2325,7 @@ index 268495065be5e9c63911983f6448b34176a79738..3438c7c5716df53c8b4ec4460bf84f01
      return {
        bindRunAbortDeadline: (source: () => number | undefined) => {
          getRunAbortDeadlineAtMs = source;
-@@ -574,12 +588,14 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+@@ -574,12 +589,14 @@ export async function prepareEmbeddedAttemptToolBase(params: {
        ) => {
          // Revoke prepared calls before resolving approval waiters; their old
          // signal must already be closed when an allowed decision wakes them.
@@ -2225,7 +2340,7 @@ index 268495065be5e9c63911983f6448b34176a79738..3438c7c5716df53c8b4ec4460bf84f01
          toolAbortSignal = AbortSignal.any([
            params.runAbortController.signal,
            toolAbortController.signal,
-@@ -596,7 +612,11 @@ export async function prepareEmbeddedAttemptToolBase(params: {
+@@ -596,7 +613,11 @@ export async function prepareEmbeddedAttemptToolBase(params: {
            sandboxAvailable: params.setup.sandbox?.enabled === true,
            execOverrides: attempt.execOverrides,
          });
