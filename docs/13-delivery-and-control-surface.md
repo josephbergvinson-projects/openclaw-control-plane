@@ -110,4 +110,6 @@ For an administrator prompt, check that the requested change belongs to the task
 
 The [computer tool](../templates/TOOLS.example.md) passes an opaque, single-use reference to the Mac. The companion verifies the prompt owner, account and secure field locally. If it needs to move focus to that field, it checks the form again before entry. After submission, verify that the requested service or device is usable. A successful field write alone cannot establish that.
 
+A password prompt alone is no reason to interrupt the user. Check which sign-in actions the current session can perform. If the next step really needs a person, such as touching a hardware key, ask once and wait. When the user chooses **Ready to recheck**, inspect the result before continuing. **Stop this task** cancels the attempt that asked for help, even if its tool stopped waiting for a reply.
+
 [Session context](08-memory-and-context.md) · [Runtime source map](20-runtime-source-changes.md) · [Verification](15-evidence-audit-and-verification.md)
