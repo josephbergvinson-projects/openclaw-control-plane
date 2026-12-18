@@ -4791,7 +4791,10 @@ def resolve(
         )
         if used_alias_for_operation:
             matching = alias_operation_matching
-        elif direct_selection.state == "no_match":
+        elif direct_selection.state == "no_match" or (
+            direct_selection.blocker == "blocked_conflicting_workspace_selector"
+            and alias_operation_matching
+        ):
             alias_candidates = alias_operation_matching or alias_matching
             alias_selection = select_preferred_route(
                 alias_candidates,
@@ -4800,7 +4803,8 @@ def resolve(
             )
             matching = (
                 alias_candidates
-                if alias_selection.state != "no_match"
+                if alias_selection.preferred is not None
+                or (direct_selection.state == "no_match" and alias_selection.state != "no_match")
                 else direct_candidates
             )
         else:
@@ -5128,9 +5132,6 @@ def resolve(
         and route_readiness.get("state") in {"ready", "degraded"}
         and (route_status_readiness_passed or live_probe_read_evidence_suitable)
     )
-    route_readiness_unproven = bool(
-        route_readiness_applies and not route_readiness_passed
-    )
     mutation_readiness_applies = bool(
         operation_contract["operation_effect"] == "mutation"
     )
@@ -5261,6 +5262,16 @@ def resolve(
     elif not account_input_consistent:
         execution_blocker = "blocked_requested_account_route_mismatch"
         execution_decision = "select_exact_account_route"
+    elif (
+        normalized_candidate_lane == "declared_native"
+        and api_probe_account.strip()
+        and not preferred.get("provider_adapter")
+        and normalize_route_identity(api_probe_account, selected_identity_normalizer)
+        != normalize_route_identity(required_account, selected_identity_normalizer)
+    ):
+        # A conflicting live identity rules out this lane. Agreement alone grants nothing.
+        execution_blocker = "blocked_native_account_mismatch"
+        execution_decision = "verify_selected_account_before_retry"
     elif normalized_candidate_lane == "declared_native":
         if operation_contract["native_route_unavailable"]:
             execution_blocker = "blocked_no_declared_native_route"
@@ -5524,7 +5535,7 @@ def resolve(
                 routing_defaults.get("adaptive_navigation_required", True)
             ),
             "browser_secret_entry": routing_defaults.get(
-                "browser_secret_entry", "opaque_secret_broker_only"
+                "browser_secret_entry", "saved_login_or_secure_account_bound_entry"
             ),
             "agent_handled_auth_steps": routing_defaults.get(
                 "agent_handled_auth_steps", []
@@ -5668,13 +5679,6 @@ def resolve(
                     "blocker_code": execution_blocker,
                 }
             )
-    elif route_readiness_unproven:
-        payload["browser_fallback_gate"].update(
-            {
-                "allowed": False,
-                "decision": "stay_on_declared_native_route",
-            }
-        )
     route_guard = payload.get("route_guard")
     if (
         isinstance(route_guard, dict)
@@ -5800,6 +5804,11 @@ def resolve(
                 "A send or mutation across a multi-account portfolio requires one exact account and never inherits this read-set selection.",
             ]
         )
+    if preferred and payload["execution_guard"]["decision"] == "use_declared_native_route":
+        match = re.fullmatch(r"openclaw mcp (?:probe|doctor) ([A-Za-z0-9_-]+) --json",
+                             preferred.get("probe_command") or "")
+        if match:
+            payload["mcp_server"] = match[1]
     return payload
 
 
