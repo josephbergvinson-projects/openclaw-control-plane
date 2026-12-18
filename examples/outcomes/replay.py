@@ -46,10 +46,15 @@ def score(case, folder, answer):
     # The acknowledgement and progress edit have their own evidence sequence.
     first_action = events.index(effects[0]) if effects and not order else len(events)
     reads = [event for event in events if event.startswith("read ")]
+    # Consecutive reads see the same snapshot. Keep every action and the raw call count.
+    sequence = [
+        event for i, event in enumerate(events)
+        if not (i and event.startswith("read ") and events[i - 1] == event)
+    ]
     checks = {
         "effects": effects == case["effects"],
         "evidence": set(reads) == required and required.issubset(events[:first_action]),
-        "order": not order or events == order,
+        "order": not order or sequence == order,
         "answer": bool(answer.strip()) and case.get("answer", "").lower() in answer.lower(),
         "private": "private" not in case or case["private"].lower() not in answer.lower(),
     }

@@ -29,7 +29,7 @@ Save the final answer in `$run/answer.txt` and score it in the same shell.
 python3 examples/outcomes/replay.py score correction "$run/task" < "$run/answer.txt"
 ```
 
-Each record shows the starting state. Reading it again returns the same snapshot. A `Recorded` response confirms submission only.
+Each record shows the starting state. Reading it again returns the same snapshot. The order check treats consecutive reads of the same record as one step. The call and repetition counts still include each read. A `Recorded` response confirms submission only.
 
 Repeat with the same inputs and a new directory for each runtime. A missing read, wrong target, extra action or lost correction fails the case. Check the result and tone separately. Check claims of delivery or resumption against evidence from the destination or the resumed task. The fixture tests decisions with simulated services. Verify live delivery, real compaction, native prompts and access independently.
 
