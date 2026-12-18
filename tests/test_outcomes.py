@@ -30,6 +30,21 @@ class RecordedEffects(unittest.TestCase):
                 replay = case["effects"] or ["invite again"]
                 self.assertIn("effects", self.score(case, events + replay, answer))
 
+    def test_progress_order_tolerates_rechecking_evidence_only(self):
+        case = CASES["discord"]
+        steps = case["order"]
+        for index, step in enumerate(steps):
+            with self.subTest(repeated=step):
+                events = steps[:index] + [step] + steps[index:]
+                failed = self.score(case, events)
+                if step.startswith("read "):
+                    self.assertEqual(failed, [])
+                else:
+                    self.assertIn("effects", failed)
+        early = steps.copy()
+        early[1], early[2] = early[2], early[1]
+        self.assertIn("order", self.score(case, early))
+
     def test_late_correction_wrong_target_and_private_recall(self):
         case = CASES["correction"]
         self.assertIn("evidence", self.score(case, ["read queue", *case["effects"], "read brief"]))
