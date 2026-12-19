@@ -104,6 +104,8 @@ When several Macs are connected, the device named in the task takes priority. Ot
 
 Check the running apps on that Mac before launching another copy. Use a fresh observation of the target window and keep input with the provider that owns it. If a click closes the window before acknowledgment, inspect the resulting state before clicking again.
 
+For files, start with the app’s open command or Launch Services. If any step stalls, inspect the full display through `computer` on the same Mac. An app’s window list can omit a system dialog. Check who requested access, which resource it covers and whether the task calls for it. After handling the dialog, inspect the result in the app. A command can time out while the original action completes.
+
 A supported sign-in is part of the task. For a browser form, use a matching saved login or secure entry bound to the site and account. When a native prompt appears, bring the intended window forward and use the enrolled credential for the account the prompt names. A Mac login can authorize a local step in a service sign-in. The service account and the Mac login have different credentials.
 
 For an administrator prompt, check that the requested change belongs to the task. The Mac verifies that Apple’s SecurityAgent owns the form and that the selected username matches the enrolled local account. The app name in the prompt only describes who requested the change.
