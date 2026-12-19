@@ -1,8 +1,43 @@
 diff --git a/extensions/cua-computer/src/commands.test.ts b/extensions/cua-computer/src/commands.test.ts
-index cc93f3d10b857825fa8d3177ea6ffdc4b62801fc..67a895fc80a4cdf4982fac8f8eb28b036c1592e4 100644
+index cc93f3d10b857825fa8d3177ea6ffdc4b62801fc..aa8df509cd31b89a6e36701b18cbef069c9c687d 100644
 --- a/extensions/cua-computer/src/commands.test.ts
 +++ b/extensions/cua-computer/src/commands.test.ts
-@@ -149,6 +149,11 @@ describe("cua-computer provider", () => {
+@@ -1,4 +1,7 @@
+-import { registerComputerUseProvider } from "openclaw/plugin-sdk/computer-use";
++import {
++  COMPUTER_USE_V2_ACTION_NAMES,
++  registerComputerUseProvider,
++} from "openclaw/plugin-sdk/computer-use";
+ import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+ import { resizeToJpeg } from "openclaw/plugin-sdk/media-runtime";
+ import type { OpenClawPluginNodeHostCommand } from "openclaw/plugin-sdk/plugin-entry";
+@@ -65,7 +68,10 @@ function windowDriver(handle: (name: string) => CuaToolResult = () => cuaToolRes
+       return cuaToolResult(fixtures.listWindows);
+     }
+     if (name === "get_window_state") {
+-      const elements = args.tree_format === "elements" ? fixtures.windowState.elements : undefined;
++      const elements =
++        args.tree_format === "elements" || args.tree_format === "both"
++          ? fixtures.windowState.elements
++          : undefined;
+       const image = args.include_screenshot !== false;
+       return cuaToolResult({ ...fixtures.windowState, elements }, { image });
+     }
+@@ -127,6 +133,7 @@ describe("cua-computer provider", () => {
+     const passive = createTestProvider(session, "darwin", endpoint);
+     expect(passive.isAvailable()).toBe(true);
+     const declared = passive.capabilities();
++    expect(COMPUTER_USE_V2_ACTION_NAMES).not.toContain("run_steps");
+     expect(declared.features).toEqual({
+       recording: true,
+       agentCursor: false,
+@@ -144,11 +151,17 @@ describe("cua-computer provider", () => {
+           "get_window_state",
+           "browser_download",
+           "replay_trajectory",
++          "run_steps",
+           "invoke_menu",
+         ]),
        );
        expect(actions).not.toContain("hold_key");
        expect(actions).not.toContain("wait");
@@ -14,7 +49,129 @@ index cc93f3d10b857825fa8d3177ea6ffdc4b62801fc..67a895fc80a4cdf4982fac8f8eb28b03
        expect(actions.includes("left_mouse_down")).toBe(platform === "linux");
        expect(actions.includes("left_mouse_up")).toBe(platform === "linux");
      }
-@@ -413,6 +418,19 @@ describe("cua-computer provider", () => {
+@@ -282,6 +295,121 @@ describe("cua-computer provider", () => {
+     });
+   });
+ 
++  it("stops before typing after a click even when the driver reports success", async () => {
++    const { session, callTool } = windowDriver(() =>
++      cuaToolResult({ ok: true, executed: 2, observation: { state: fixtures.windowState } }),
++    );
++    const computer = await execution(session);
++    const { windowRef, observationId, elementRef } = await windowTarget(computer);
++    const batch = await computer.read<WindowObservation>("run_steps", {
++      windowRef,
++      observationId,
++      steps: [
++        { click: elementRef },
++        { click: elementRef },
++        { type: "private", elementRef },
++        { click: elementRef },
++      ],
++    });
++    expectLastTool(
++      callTool,
++      "run_steps",
++      expect.objectContaining({
++        steps: [{ click: elementToken }, { click: elementToken }],
++      }),
++    );
++    expect(batch).toMatchObject({
++      ok: false,
++      details: { executed: 2, failedStep: 3, code: "unverified_focus" },
++    });
++    expect(batch.observation.observationId).not.toBe(observationId);
++  });
++
++  it("keeps batches on the observed window and reports partial input without leaking native refs", async () => {
++    const { session, callTool } = windowDriver(() =>
++      cuaToolResult(
++        {
++          ok: false,
++          executed: 2,
++          failed_step: 1,
++          steps: [
++            { ok: true },
++            { ok: false, code: "background_unavailable", message: "native-element-token-7" },
++          ],
++          observation: {
++            state: {
++              ...fixtures.windowState,
++              tree_markdown: '- AXStaticText = "42"\n- [7] AXTextField (Body)',
++            },
++          },
++        },
++        { isError: true, text: "native-element-token-7" },
++      ),
++    );
++    const computer = await execution(session);
++    const { windowRef, observationId, elementRef } = await windowTarget(computer);
++    const plan = {
++      windowRef,
++      observationId,
++      steps: [{ type: " a ", elementRef }, { click: elementRef }, { click: elementRef }],
++    };
++    await expect(
++      computer.send("run_steps", {
++        ...plan,
++        steps: [
++          { type: " a ", elementRef },
++          { click: elementRef, pid: 99 },
++        ],
++      }),
++    ).rejects.toThrow("COMPUTER_INVALID_REQUEST");
++    expect(callTool).toHaveBeenCalledTimes(2);
++    await expect(
++      computer.send("run_steps", {
++        ...plan,
++        steps: [{ type: "early", elementRef }, { click: "Body" }],
++      }),
++    ).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    expect(callTool).toHaveBeenCalledTimes(2);
++    const batch = await computer.read("run_steps", plan);
++    expectLastTool(callTool, "run_steps", {
++      ...nativeWindow,
++      steps: [
++        { type_text: { text: " a ", ...elementToken } },
++        { click: elementToken },
++        { click: elementToken },
++      ],
++      observe: { include_screenshot: false, tree_format: "both", since: null },
++    });
++    expect(batch).toMatchObject({
++      ok: false,
++      details: {
++        executed: 2,
++        failedStep: 2,
++        code: "background_unavailable",
++        recovery: expect.stringContaining("foreground"),
++        displayText: '- AXStaticText = "42"',
++      },
++    });
++    expect(JSON.stringify(batch)).not.toContain("native-element-token-7");
++    await expect(computer.send("run_steps", plan)).rejects.toThrow("COMPUTER_STALE_OBSERVATION");
++    const next = await computer.observe(windowRef);
++    callTool.mockResolvedValueOnce(
++      cuaToolResult(
++        { code: "background_unavailable" },
++        { isError: true, errorCode: "background_unavailable", text: "private receipt" },
++      ),
++    );
++    await expect(
++      computer.send("run_steps", {
++        windowRef,
++        observationId: next.observation.observationId,
++        steps: [{ type: "text", elementRef: next.observation.elements[0]!.elementRef }],
++      }),
++    ).rejects.toThrow(
++      /^COMPUTER_REFUSED_background_unavailable: Check the window, then use a single foreground action if needed\.$/,
++    );
++  });
++
+   it("never moves the desktop pointer using window-relative coordinates", async () => {
+     const { native, computer } = await windowExecution("win32");
+     const target = await observedWindowTarget(computer);
+@@ -413,6 +541,19 @@ describe("cua-computer provider", () => {
      },
    );
  
@@ -34,7 +191,7 @@ index cc93f3d10b857825fa8d3177ea6ffdc4b62801fc..67a895fc80a4cdf4982fac8f8eb28b03
    it("rejects model-supplied app paths and commands before driver dispatch", async () => {
      const { session, callTool } = driver();
      const computer = await execution(session, "darwin");
-@@ -727,6 +745,39 @@ async function windowExecution(platform: NodeJS.Platform) {
+@@ -727,6 +868,39 @@ async function windowExecution(platform: NodeJS.Platform) {
    return { native, computer };
  }
  
@@ -74,7 +231,7 @@ index cc93f3d10b857825fa8d3177ea6ffdc4b62801fc..67a895fc80a4cdf4982fac8f8eb28b03
  describe("cua-computer platform modifiers", () => {
    it.each([
      {
-@@ -920,6 +971,31 @@ describe("execution authority preflight", () => {
+@@ -920,6 +1094,31 @@ describe("execution authority preflight", () => {
      await closing;
      expect(typeText).not.toHaveBeenCalled();
    });
@@ -206,7 +363,7 @@ index eb4a833f89a27efc2fd9e17f7f7da2fe3ecd81f6..f75888ae36cfe624bf8fba71c7b8a179
    }
    async click(
 diff --git a/extensions/cua-computer/src/driver-result.ts b/extensions/cua-computer/src/driver-result.ts
-index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0fbb193502 100644
+index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..0f00caf9af638237cd747e42e3d3619bf6014732 100644
 --- a/extensions/cua-computer/src/driver-result.ts
 +++ b/extensions/cua-computer/src/driver-result.ts
 @@ -7,6 +7,7 @@ import { canonicalizeBase64 } from "openclaw/plugin-sdk/media-runtime";
@@ -217,7 +374,7 @@ index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0f
  import {
    adoptGeneration,
    invalidateBrowserReferences,
-@@ -88,11 +89,21 @@ const MAX_BROWSER_ELEMENTS = 2_000;
+@@ -88,13 +89,25 @@ const MAX_BROWSER_ELEMENTS = 2_000;
  const PARTIAL_EFFECT = 1 as import("@trycua/cua-driver").ActionEffect;
  const VALUE_READBACK_EVIDENCE = 0 as import("@trycua/cua-driver").ActionEvidenceKind;
  
@@ -228,7 +385,8 @@ index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0f
 +]);
 +
  export function platformActions(platform: NodeJS.Platform): ComputerUseV2ActionName[] {
-   return COMPUTER_USE_V2_ACTION_NAMES.filter(
+-  return COMPUTER_USE_V2_ACTION_NAMES.filter(
++  const actions: ComputerUseV2ActionName[] = COMPUTER_USE_V2_ACTION_NAMES.filter(
      (action) =>
        action !== "hold_key" &&
        action !== "wait" &&
@@ -238,8 +396,12 @@ index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0f
 +      !NATIVE_WINDOW_INPUTS.has(action) &&
        (platform === "linux" || (action !== "left_mouse_down" && action !== "left_mouse_up")),
    );
++  actions.push("run_steps");
++  return actions;
  }
-@@ -178,10 +189,23 @@ function driverActionDetails(result: CuaToolResult): Record<string, unknown> | u
+ 
+ function boundedItems<T>(items: T[]): { items: T[]; truncated: number } {
+@@ -178,10 +191,23 @@ function driverActionDetails(result: CuaToolResult): Record<string, unknown> | u
    return Object.values(details).some((value) => value !== undefined) ? details : undefined;
  }
  
@@ -264,7 +426,7 @@ index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0f
    const effect = driverEffect(result);
    const escalation = driverEscalation(result);
    const driverDetails = driverActionDetails(result);
-@@ -199,19 +223,39 @@ export async function callWindowTool(
+@@ -199,19 +225,51 @@ export async function callWindowTool(
    name: string,
    args: Record<string, unknown>,
    signal?: AbortSignal,
@@ -272,9 +434,10 @@ index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0f
 +): Promise<WindowToolResult> {
    const callGeneration = driver.generation;
    const stateWasCurrent = state.generation === callGeneration;
-   const result = await driver.callTool(name, args, signal);
+-  const result = await driver.callTool(name, args, signal);
 -  if (stateWasCurrent && driver.generation !== callGeneration) {
 -    adoptGeneration(state, driver.generation);
++  const result: CuaToolResult = await driver.callTool(name, args, signal);
 +  const settledGeneration = driver.generation;
 +  adoptGeneration(state, settledGeneration);
 +  if (
@@ -285,11 +448,23 @@ index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0f
      throw new Error("COMPUTER_STALE_OBSERVATION: computer driver generation changed during action");
    }
 -  adoptGeneration(state, driver.generation);
++  if (
++    name === "run_steps" &&
++    result.isError &&
++    (result.structuredContent || result.structuredJson) &&
++    typeof projectedToolDetails(result, name).failed_step === "number"
++  ) {
++    return result;
++  }
    // The SDK also puts successful diagnostic codes in errorCode.
 -  const refusalCode =
 +  let refusalCode =
      (result.isError ? result.errorCode : undefined) ?? structuredRefusalCode(result);
    if (result.isError || refusalCode) {
++    if (name === "run_steps") {
++      const { code, recovery } = stepFailure(refusalCode);
++      throw new Error(`COMPUTER_REFUSED_${code}: ${recovery}`);
++    }
 +    // A button can dismiss its window before AXPress acknowledges delivery.
 +    // Return the uncertainty to the normal post-action observer without retrying.
 +    if (
@@ -309,6 +484,92 @@ index 87dc4adfced8c42c8d250f84b4c29f08aa64b153..24def588b57f92dece4fb9b07362ac0f
      if (
        refusalCode &&
        [
+@@ -396,6 +454,15 @@ export function windowObservation(
+   });
+   const details: Record<string, unknown> = {
+     coordinateSpace: "image-pixels",
++    ...(typeof structured.tree_markdown === "string"
++      ? {
++          displayText: structured.tree_markdown
++            .split("\n")
++            .filter((row) => /^\s*- (?!\[)/.test(row))
++            .join("\n")
++            .slice(0, 8192),
++        }
++      : {}),
+     ...(typeof structured.total_element_count === "number"
+       ? { totalElementCount: structured.total_element_count }
+       : {}),
+@@ -429,6 +496,69 @@ export function windowObservation(
+   };
+ }
+ 
++function stepFailure(code: unknown) {
++  switch (code) {
++    case "unverified_focus":
++      return {
++        code,
++        recovery: "Typing stopped after a click. Check the new view and target the intended field.",
++      };
++    case "background_unavailable":
++    case "background_occluded":
++    case "off_space_or_ax_unresolved":
++      return { code, recovery: "Check the window, then use a single foreground action if needed." };
++    case "no_focused_text_input":
++      return { code, recovery: "Focus a text field before typing." };
++    case "type_text_incomplete":
++      return { code, recovery: "Read the text field and enter only the missing text." };
++    case "desktop_locked":
++      return { code, recovery: "Ask the user to unlock the desktop before continuing." };
++    case "not_found":
++    case "ambiguous":
++    case "not_addressable":
++    case "stale_element_token":
++    case "element_outside_target_window":
++      return {
++        code,
++        recovery: "Read the window again and choose a current element or pixel target.",
++      };
++    default:
++      return { code: "step_failed", recovery: "Check the window before continuing." };
++  }
++}
++
++export function windowStepsResult(
++  result: CuaToolResult,
++  state: CuaFrameState,
++  windowRef: string,
++  window: { pid: number; windowId: number },
++  stoppedAt: number,
++): ComputerActResult {
++  const batch = projectedToolDetails(result, "run_steps");
++  const ran = !result.isError && batch.ok === true;
++  const failed = ran ? stoppedAt : batch.failed_step;
++  const code = ran
++    ? "unverified_focus"
++    : Array.isArray(batch.steps) && typeof failed === "number"
++      ? asOptionalRecord(batch.steps[failed])?.code
++      : batch.code;
++  const receipt =
++    typeof failed === "number" && failed >= 0
++      ? { failedStep: failed + 1, ...stepFailure(code) }
++      : {};
++  const observed = asOptionalRecord(asOptionalRecord(batch.observation)?.state);
++  const view =
++    observed?.pid === window.pid && observed.window_id === window.windowId
++      ? windowObservation({ ...result, structuredContent: observed, images: [] }, state, windowRef)
++      : undefined;
++  return {
++    ...view,
++    ok: ran && stoppedAt < 0,
++    effect: "unverifiable",
++    details: { ...view?.details, executed: batch.executed, ...receipt },
++  };
++}
++
+ export function browserBinding(
+   result: CuaToolResult,
+   state: CuaFrameState,
 diff --git a/extensions/cua-computer/src/driver-session-recovery.ts b/extensions/cua-computer/src/driver-session-recovery.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..f0891c630d2204a057219ba787b4dbf49b6dc14d
@@ -1009,6 +1270,94 @@ index efcf69345a7cfe540253ee6f7bfbf2dad9343222..4d941a19947b6d2ef4012250cd389466
          return JSON.stringify({
            ok: true,
            details: projectRecordingState(native, resource.handle),
+diff --git a/extensions/cua-computer/src/window-actions.ts b/extensions/cua-computer/src/window-actions.ts
+index 58ce9ea5b5e88a21d686610e0b81ea0c6603f0dd..5296c5498ac2a19b5a53c52c4878a464325f4fec 100644
+--- a/extensions/cua-computer/src/window-actions.ts
++++ b/extensions/cua-computer/src/window-actions.ts
+@@ -23,6 +23,7 @@ import {
+   projectProcesses,
+   projectWindows,
+   windowObservation,
++  windowStepsResult,
+ } from "./driver-result.js";
+ import type { CuaExecutionState } from "./execution-state.js";
+ import {
+@@ -464,6 +465,32 @@ export async function handleWindowAct(
+         details: projectedToolDetails(result, "get_cursor_position"),
+       });
+     }
++    case "run_steps": {
++      const { ref, target } = requireWindowTarget(driver, state, input);
++      resolveObservation(state, input.observationId!, ref);
++      const steps = input.steps!.map((step) => {
++        const elementRef = "click" in step ? step.click : step.elementRef;
++        const targetArgs = elementArgs(state, { ...input, elementRef }, ref);
++        return "click" in step
++          ? { click: targetArgs }
++          : { type_text: { text: step.type, ...targetArgs } };
++      });
++      const stoppedAt = steps.findIndex((step, i) => step.type_text && steps[i - 1]?.click);
++      state.observation = undefined;
++      const result = await callWindowTool(
++        driver,
++        state,
++        "run_steps",
++        {
++          pid: target.pid,
++          window_id: target.windowId,
++          steps: stoppedAt < 0 ? steps : steps.slice(0, stoppedAt),
++          observe: { include_screenshot: false, tree_format: "both", since: null },
++        },
++        signal,
++      );
++      return JSON.stringify(windowStepsResult(result, state, ref, target, stoppedAt));
++    }
+     case "get_window_state": {
+       verifyGeneration(state, driver.generation);
+       const window = resolveWindowRef(state, input.windowRef!);
+@@ -474,7 +501,7 @@ export async function handleWindowAct(
+         {
+           pid: window.pid,
+           window_id: window.windowId,
+-          tree_format: "elements",
++          tree_format: input.includeScreenshot === false ? "both" : "elements",
+           include_screenshot: input.includeScreenshot ?? true,
+           max_elements: input.maxElements ?? 2_000,
+           ...(input.depth !== undefined ? { max_depth: Math.max(1, input.depth) } : {}),
+diff --git a/src/node-host/computer-command.ts b/src/node-host/computer-command.ts
+index 67dcb7525571e5b24de9fdb279f0219f2705bd86..cdb0684899fd94ecd86202ef32b6024508f3d980 100644
+--- a/src/node-host/computer-command.ts
++++ b/src/node-host/computer-command.ts
+@@ -1,3 +1,7 @@
++import {
++  computerUseForGateway,
++  GATEWAY_SERVER_CAPS,
++} from "../../packages/gateway-protocol/src/frame-guards.js";
+ import {
+   COMPUTER_CONTRACT_MISMATCH,
+   parseComputerActResult,
+@@ -13,6 +17,7 @@ export type NodeWorkerComputer = {
+ export async function invokeNodeWorkerComputerCommand(params: {
+   paramsJSON?: string | null;
+   computer: NodeWorkerComputer;
++  serverCapabilities?: ReadonlySet<string>;
+   invoke(command: string, paramsJSON: string): Promise<string | null>;
+ }): Promise<string> {
+   const input = parseNodeWorkerComputerInput(params.paramsJSON);
+@@ -21,7 +26,12 @@ export async function invokeNodeWorkerComputerCommand(params: {
+     throw new Error("COMPUTER_DRIVER_UNAVAILABLE: worker computer provider is unavailable");
+   }
+   if (input.operation === "capabilities") {
+-    return JSON.stringify(capabilities);
++    return JSON.stringify(
++      computerUseForGateway(
++        capabilities,
++        params.serverCapabilities?.has(GATEWAY_SERVER_CAPS.COMPUTER_RUN_STEPS) === true,
++      ),
++    );
+   }
+   if (
+     input.operation !== "close" &&
 diff --git a/src/node-host/connection.ts b/src/node-host/connection.ts
 index d4510ddfed4324b4a51bc21998434520064951f0..55171861f5fe1f66691581c49f20bb9a33cfd495 100644
 --- a/src/node-host/connection.ts
@@ -1034,6 +1383,18 @@ index d4510ddfed4324b4a51bc21998434520064951f0..55171861f5fe1f66691581c49f20bb9a
        };
        if (disconnectCleanup) {
          disconnectCleanup = disconnectCleanup.catch((error: unknown) => {
+diff --git a/src/node-host/invoke.ts b/src/node-host/invoke.ts
+index 894f032ee72aa9af8ae34a8b4758bbe6ed3d55a8..81440f72068e5c83d0e6d6228b785902259a3c6b 100644
+--- a/src/node-host/invoke.ts
++++ b/src/node-host/invoke.ts
+@@ -519,6 +519,7 @@ export async function handleInvoke(
+             ? await invokeNodeWorkerComputerCommand({
+                 paramsJSON: frame.paramsJSON,
+                 computer: runtime.workerComputer!,
++                serverCapabilities: invocationClient.serverCapabilities,
+                 invoke: (innerCommand, paramsJSON) =>
+                   invokePlugin(innerCommand, paramsJSON, undefined, invokeContext),
+               })
 diff --git a/src/node-host/local-gateway-auth.test.ts b/src/node-host/local-gateway-auth.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..9ec0936fcc457d397fce413c967d2d903058517d
@@ -1571,6 +1932,54 @@ index 8306820c0cdeab1f3b1aeefbd2a23f94f3729ee9..781007355f69a22a37e6ce68a6157530
  }
  
  export function captureNodeWorkerManagedIdentityTransport(
+diff --git a/src/node-host/runtime.computer.test.ts b/src/node-host/runtime.computer.test.ts
+index 26773393b336cf063a211ea64897dd9ae1cca43d..e7c00288dc3e17fd639e6fd50a63f42da3e890ce 100644
+--- a/src/node-host/runtime.computer.test.ts
++++ b/src/node-host/runtime.computer.test.ts
+@@ -29,7 +29,7 @@ const otherExecutionId = "223e4567-e89b-42d3-a456-426614174000";
+ const descriptor: ComputerUseCapabilityDescriptor = {
+   contractVersion: 2,
+   provider: { id: "fixture", label: "Fixture", generation: "generation-1" },
+-  actions: ["screenshot", "type"],
++  actions: ["screenshot", "type", "run_steps"],
+   targets: ["screen"],
+   deliveryModes: ["foreground"],
+   observations: ["image"],
+@@ -79,7 +79,11 @@ async function startComputer(ephemeral = true, prepare?: () => Promise<void>) {
+     requests.push(args);
+     return {};
+   }
+-  const runtime = prepared.start({ client: { request }, onManifestChanged: vi.fn() });
++  const serverCapabilities = new Set<string>();
++  const runtime = prepared.start({
++    client: { request, serverCapabilities },
++    onManifestChanged: vi.fn(),
++  });
+   let invokeId = 0;
+   const invoke = async (input: unknown, command = NODE_WORKER_DESKTOP_COMPUTER_COMMAND) => {
+     const id = `invoke-${++invokeId}`;
+@@ -97,6 +101,7 @@ async function startComputer(ephemeral = true, prepare?: () => Promise<void>) {
+   };
+   return {
+     prepared,
++    serverCapabilities,
+     runtime,
+     invoke,
+     snapshot,
+@@ -274,6 +279,13 @@ describe("private worker computer runtime", () => {
+         expect(host.prepared.manifest.commands).not.toContain(NODE_WORKER_DESKTOP_COMPUTER_COMMAND);
+         const privateResult = await host.invoke({ operation: "capabilities" });
+         expect(privateResult.ok).toBe(ephemeral);
++        if (ephemeral) {
++          expect(privateResult.payload.actions).toEqual(["screenshot", "type"]);
++          host.serverCapabilities.add("computer-run-steps");
++          expect((await host.invoke({ operation: "capabilities" })).payload.actions).toEqual(
++            descriptor.actions,
++          );
++        }
+         const publicResult = await host.invoke({ executionId }, "screen.snapshot");
+         expect(publicResult.ok).toBe(!ephemeral);
+         expect(host.snapshot).toHaveBeenCalledTimes(ephemeral ? 0 : 1);
 diff --git a/src/node-host/worker-runtime.test.ts b/src/node-host/worker-runtime.test.ts
 index dd2612109e72721dab9ed90b70acdb55d256793b..db98af9ba6d9c48b4928ceb4c273309566323cb3 100644
 --- a/src/node-host/worker-runtime.test.ts

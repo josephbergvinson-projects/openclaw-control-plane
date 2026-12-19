@@ -65,6 +65,8 @@ An agent may need to summarize a long investigation after it has already updated
 
 On a retry from a compacted transcript, the runtime can move to another eligible model account if the unavailable profile matches the active account, provider and model, and the runtime selected the account automatically. An explicit account pin stays in force. A limit on a different summary model does not displace the foreground account. These decisions leave the [service route](11-integrations-and-capability-routing.md) for the document intact.
 
+A warm OpenAI Responses summary can reuse the conversation prefix. It uses the summary’s reasoning setting. The next task request keeps its own effort. If the account catalog changes before a continuation request goes out, the runner can refresh its view of the accounts and resume using the saved tool results. A refresh keeps the remaining retry budget.
+
 Compaction has its own retry path. If the summary hits a usage limit, the runtime rechecks the remaining eligible accounts for that model before retrying. A user-selected account stays pinned. The summary and the account usage record are separate writes. If only the usage record fails, the runtime keeps the completed summary and logs a warning. Check the session checkpoint before replaying work.
 
 If a required summary cannot finish, preserve the pending transcript and surface the limit. On resumption, check the document for the earlier edit before attempting to write again. The [source map](20-runtime-source-changes.md#context-accounts-and-sources) points to separate tests for switching accounts and preserving an unfinished request.

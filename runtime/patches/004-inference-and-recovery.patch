@@ -1729,6 +1729,39 @@ index 8c0a0a3f5004103e5c918ac9ad7092105a748e23..b2931be6f45269b960eaf314141a9788
          }
        }
      }
+diff --git a/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts b/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
+index 6be14ca400d603b27eb89cc754fa0ff5c119f939..0af5317bb19bacf7c5aeba04ff304fa22a88521c 100644
+--- a/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
++++ b/src/agents/embedded-agent-runner/plugin-runtime-refresh.ts
+@@ -28,6 +28,7 @@ import {
+ } from "./run/attempt-delivery-state.js";
+ import type { normalizeEmbeddedRunAttempt } from "./run/attempt-normalization.js";
+ import type { RunEmbeddedAgentParamsWithSessionFile } from "./run/internal-params.js";
++import { createProviderRetryState } from "./run/retry-budget.js";
+ import {
+   normalizeEmbeddedRunAttemptResult,
+   resolveSuccessfulToolNames,
+@@ -165,10 +166,11 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+     options: {
+       continueFromTranscript: boolean;
+       includeToolFailureInstruction?: boolean;
++      prompt?: string;
+     },
+   ): EmbeddedAgentRunResult {
+     supersededRuntimeRetries += 1;
+-    const basePrompt = continuationPrompt("reload");
++    const basePrompt = options.prompt ?? continuationPrompt("reload");
+     return buildContinuation(input, assertActive, isTurnTainted, {
+       continueFromTranscript: options.continueFromTranscript,
+       prompt: options.includeToolFailureInstruction
+@@ -182,6 +184,7 @@ export function createEmbeddedAgentPluginRuntimeRefresh(
+       closeGeneration();
+       return refresh.run(run);
+     },
++    providerRetries: createProviderRetryState(),
+     get supersededRuntimeRetries() {
+       return supersededRuntimeRetries;
+     },
 diff --git a/src/agents/embedded-agent-runner/result-fallback-classifier.ts b/src/agents/embedded-agent-runner/result-fallback-classifier.ts
 index 082f4b68bb579f0c93c705fab17112fe3f20afa6..113bbeb57a5356bfe8d4759e7996da69852344e7 100644
 --- a/src/agents/embedded-agent-runner/result-fallback-classifier.ts
@@ -1755,6 +1788,52 @@ index 32e76a907642c8f47296762ed3027944a2d430fe..335185fab797d36ac288a959d076b777
        | "role_ordering"
        | "image_size"
        | "retry_limit"
+diff --git a/src/agents/embedded-agent-runner/run-loop.ts b/src/agents/embedded-agent-runner/run-loop.ts
+index 74f2151c6524e6362d1a5b72c049bf84822ce27b..ceb1b84e599cf9689933600a4d636617cd332ca2 100644
+--- a/src/agents/embedded-agent-runner/run-loop.ts
++++ b/src/agents/embedded-agent-runner/run-loop.ts
+@@ -205,6 +205,7 @@ export async function runPreparedEmbeddedLoop(
+     params.sessionPersistence !== "detached" &&
+     !(params.sessionManager && !params.sessionManager.getSessionTarget());
+   const failoverRetryController = createEmbeddedRunFailoverRetryController({
++    retryState: refresh.providerRetries,
+     runInput: admittedRunInput,
+     preparedRuntime,
+     getSessionId: () => sessionPromptState.sessionId,
+@@ -400,14 +401,13 @@ export async function runPreparedEmbeddedLoop(
+         providerReview.failure(error);
+         if (
+           error instanceof PreparedModelRuntimeSupersededBeforeRequestError &&
+-          runRetryBudget.attemptsDispatched === 1 &&
+           transcriptContinuation === undefined &&
+           params.pluginRuntimeRefreshContinuation !== true &&
+           refresh.supersededRuntimeRetries < MAX_PREPARED_RUNTIME_SUPERSEDED_RETRIES
+         ) {
+           input.laneController.throwIfAborted();
+           log.warn(
+-            `prepared model runtime publication superseded before the first request; refreshing runtime generation ` +
++            `prepared model runtime publication superseded before the attempt request; refreshing runtime generation ` +
+               `(${refresh.supersededRuntimeRetries + 1}/${MAX_PREPARED_RUNTIME_SUPERSEDED_RETRIES}) ` +
+               `runId=${params.runId} sessionId=${params.sessionId}`,
+           );
+@@ -422,7 +422,16 @@ export async function runPreparedEmbeddedLoop(
+               },
+               assertAdmittedActive,
+               turnTaintState.isTainted,
+-              { continueFromTranscript: false },
++              {
++                continueFromTranscript:
++                  runRetryBudget.attemptsDispatched > 1 &&
++                  sessionPromptState.activePrompt.persisted &&
++                  params.modelRun !== true &&
++                  params.promptMode !== "none",
++                includeToolFailureInstruction:
++                  sessionPromptState.activePrompt.includeToolFailureInstruction,
++                prompt: sessionPromptState.activePrompt.override,
++              },
+             ),
+           );
+         }
 diff --git a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
 index 259b3198f2fc2c516fbc1b59d2f4fbdae0bae28b..a126143b729362b647e2870fce327afd27615ead 100644
 --- a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.ts
@@ -2690,6 +2769,315 @@ index 0000000000000000000000000000000000000000..25390d93ba519abfe9e587d24faa3325
 +    ).toBeUndefined();
 +  });
 +});
+diff --git a/src/agents/embedded-agent-runner/run/failover-retry-controller.test-support.ts b/src/agents/embedded-agent-runner/run/failover-retry-controller.test-support.ts
+index 24920128b37aff8dfd760a9e30053560e4fa16dc..a518ec2d752168b45d04e01a3ac889d72fd06372 100644
+--- a/src/agents/embedded-agent-runner/run/failover-retry-controller.test-support.ts
++++ b/src/agents/embedded-agent-runner/run/failover-retry-controller.test-support.ts
+@@ -8,11 +8,13 @@ export function createRetryController({
+   runParams = {},
+   runtime = {},
+   fallbackConfigured = false,
++  retryState,
+ }: {
+   agentDir?: string;
+   runParams?: Partial<RetryRunParams>;
+   runtime?: Partial<Input["preparedRuntime"]>;
+   fallbackConfigured?: boolean;
++  retryState?: Input["retryState"];
+ } = {}) {
+   const params: RetryRunParams = {
+     runId: "run:retry-test",
+@@ -24,6 +26,7 @@ export function createRetryController({
+     ...runParams,
+   };
+   return createEmbeddedRunFailoverRetryController({
++    retryState,
+     runInput: {
+       runParams: params,
+       globalLane: "test",
+diff --git a/src/agents/embedded-agent-runner/run/failover-retry-controller.test.ts b/src/agents/embedded-agent-runner/run/failover-retry-controller.test.ts
+index 37b4b68eaac8ac8f28cbcccead5b6ea6bb63e53e..1c75aada36353477717ca6a3ee51cdeeee6a47b7 100644
+--- a/src/agents/embedded-agent-runner/run/failover-retry-controller.test.ts
++++ b/src/agents/embedded-agent-runner/run/failover-retry-controller.test.ts
+@@ -23,6 +23,7 @@ import {
+   createRetryController,
+   type RetryRunParams,
+ } from "./failover-retry-controller.test-support.js";
++import { createProviderRetryState } from "./retry-budget.js";
+ 
+ const { sleepWithAbort: sleep } = mocks;
+ 
+@@ -323,6 +324,24 @@ it("waits for the provider floor before exhausting recovery and rotating credent
+   expect(advance).toHaveBeenCalledTimes(1);
+ });
+ 
++it("drops the shared TPM deadline but not the spent retry when a refresh removes fallback", async () => {
++  const advanceTime = clock();
++  const retryState = createProviderRetryState();
++  controller = createRetryController({ retryState, fallbackConfigured: true });
++  await checkRetry({
++    reason: "rate_limit",
++    message: "429 Rate limit reached in organization org-example on tokens per min (TPM).",
++  });
++  const deadline = controller.sharedTpmRetryDeadline;
++  expect(deadline).toBeDefined();
++  advanceTime(16_000);
++  const retained = createRetryController({ retryState, fallbackConfigured: true });
++  expect(retained.sharedTpmRetryDeadline).toBe(deadline);
++  const removed = createRetryController({ retryState, fallbackConfigured: false });
++  expect(removed.sharedTpmRetryDeadline).toBeUndefined();
++  expect(removed.transientRetryCount).toBe(1);
++});
++
+ it.each([-90_000, 0, 90_000])(
+   "bounds shared TPM recovery across a %sms wall-clock step by retries and elapsed waiting",
+   async (wallStepMs) => {
+diff --git a/src/agents/embedded-agent-runner/run/failover-retry-controller.ts b/src/agents/embedded-agent-runner/run/failover-retry-controller.ts
+index 39fe2d0da8bd614321c4542aea350165de7ab72c..b1a38906ef95c2001407077f956947356aa1576f 100644
+--- a/src/agents/embedded-agent-runner/run/failover-retry-controller.ts
++++ b/src/agents/embedded-agent-runner/run/failover-retry-controller.ts
+@@ -29,6 +29,7 @@ import { log } from "../logger.js";
+ import type { TraceAttempt } from "../types.js";
+ import { resolveAuthProfileFailureReason } from "./auth-profile-failure-policy.js";
+ import type { PreparedEmbeddedRunInput } from "./execution-context.js";
++import { createProviderRetryState, type ProviderRetryState } from "./retry-budget.js";
+ import type { prepareEmbeddedRunRuntime } from "./runtime.js";
+ import type { EmbeddedRunAttemptResult } from "./types.js";
+ 
+@@ -99,6 +100,7 @@ type RateLimitAuthProfileContext = {
+ };
+ 
+ export function createEmbeddedRunFailoverRetryController(input: {
++  retryState?: ProviderRetryState;
+   runInput: Pick<
+     PreparedEmbeddedRunInput,
+     "runParams" | "globalLane" | "agentDir" | "fallbackConfigured" | "startedAtMs"
+@@ -126,19 +128,14 @@ export function createEmbeddedRunFailoverRetryController(input: {
+   const advanceAttemptAuthProfile = preparedRuntime.advanceAttemptAuthProfile;
+   let attemptedAuth: ReturnType<PreparedRuntime["getApiKeyInfo"]> = null;
+   let rateLimitProfileRotations = 0;
+-  let transientRetryCount = 0;
+-  let outputLimitRetryCount = 0;
+-  let rateLimitSeen = false;
+-  let sharedTpmFallback = false;
++  const retries = input.retryState ?? createProviderRetryState();
++  const hasFallback = fallbackConfigured && params.isFinalFallbackAttempt !== true;
++  if (!hasFallback) {
++    retries.sharedTpmFallback = false;
++  }
+   let transientRetryBudget: number | undefined;
+   let providerRequestTimeoutExplicit = false;
+   let rateLimitRetriesExhausted: number | undefined;
+-  // Consecutive outages count failed-request time as well as backoff while a fallback
+-  // can take over. A completed successful model response ends the outage and
+-  // replenishes its retry budget.
+-  let transientRetryWindowStartMs: number | null = null;
+-  // When the last retry wait ended; the attempt since then has its own timeout.
+-  let transientRetryResumedAtMs: number | null = null;
+ 
+   const resolveProfileFailureReason = (
+     failoverReason: FailoverReason | null,
+@@ -217,7 +214,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
+   const advanceRateLimitAuthProfile = async (context: RateLimitAuthProfileContext) => {
+     // The shared organization/model bucket also constrains this profile's peers.
+     // A replay-safe model fallback avoids spending another same-model budget there.
+-    if (sharedTpmFallback) {
++    if (retries.sharedTpmFallback) {
+       return false;
+     }
+     if (rateLimitProfileRotations >= MAX_RATE_LIMIT_PROFILE_ROTATIONS && fallbackConfigured) {
+@@ -251,14 +248,14 @@ export function createEmbeddedRunFailoverRetryController(input: {
+   return {
+     overloadProfileRotationLimit: MAX_OVERLOAD_PROFILE_ROTATIONS,
+     get transientRetryCount() {
+-      return transientRetryCount;
++      return retries.transientRetryCount;
+     },
+     get rateLimitRetriesExhausted() {
+       return rateLimitRetriesExhausted;
+     },
+     get sharedTpmRetryDeadline() {
+-      return sharedTpmFallback && transientRetryWindowStartMs !== null
+-        ? transientRetryWindowStartMs + SHARED_TPM_FALLBACK_RETRY_TIME_MS
++      return retries.sharedTpmFallback && retries.transientRetryWindowStartMs !== null
++        ? retries.transientRetryWindowStartMs + SHARED_TPM_FALLBACK_RETRY_TIME_MS
+         : undefined;
+     },
+     observeAttempt: (
+@@ -274,11 +271,11 @@ export function createEmbeddedRunFailoverRetryController(input: {
+       providerRequestTimeoutExplicit = attempt.providerRequestTimeoutExplicit === true;
+       rateLimitRetriesExhausted = undefined;
+       if (attempt.hasSuccessfulModelResponse) {
+-        transientRetryCount = 0;
+-        rateLimitSeen = false;
+-        sharedTpmFallback = false;
+-        transientRetryWindowStartMs = null;
+-        transientRetryResumedAtMs = null;
++        retries.transientRetryCount = 0;
++        retries.rateLimitSeen = false;
++        retries.sharedTpmFallback = false;
++        retries.transientRetryWindowStartMs = null;
++        retries.transientRetryResumedAtMs = null;
+       }
+     },
+     advanceAuthProfile: (reason: FailoverReason | null, context: RateLimitAuthProfileContext) => {
+@@ -369,7 +366,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
+             type: "mark",
+             name: "model.retry.decision",
+             runId: params.runId,
+-            attributes: { decision, reason, retryCount: transientRetryCount },
++            attributes: { decision, reason, retryCount: retries.transientRetryCount },
+           },
+           { config: params.config },
+         );
+@@ -396,12 +393,11 @@ export function createEmbeddedRunFailoverRetryController(input: {
+         return false;
+       }
+       const rateLimit = retry.reason === "rate_limit";
+-      sharedTpmFallback =
++      retries.sharedTpmFallback =
+         rateLimit &&
+-        fallbackConfigured &&
+-        params.isFinalFallbackAttempt !== true &&
++        hasFallback &&
+         retry.failoverEligible !== false &&
+-        (sharedTpmFallback || hasOrganizationTpmRateLimitEvidence(retry.message));
++        (retries.sharedTpmFallback || hasOrganizationTpmRateLimitEvidence(retry.message));
+       if (rateLimit && hasLongWindowRateLimitEvidence(retry.message)) {
+         recordDecision("rejected", "long_window_rate_limit");
+         return false;
+@@ -419,7 +415,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
+         retry.maxRetryDelayMs > 0
+           ? retry.maxRetryDelayMs
+           : undefined;
+-      const retryWaitMs = retry.retryDelaysMs?.[transientRetryCount] ?? retry.retryAfterMs;
++      const retryWaitMs = retry.retryDelaysMs?.[retries.transientRetryCount] ?? retry.retryAfterMs;
+       if (
+         rateLimit &&
+         retryDelayCapMs !== undefined &&
+@@ -432,17 +428,18 @@ export function createEmbeddedRunFailoverRetryController(input: {
+         );
+         return false;
+       }
+-      rateLimitSeen ||= rateLimit;
+-      const retryCount = transientRetryCount;
++      retries.rateLimitSeen ||= rateLimit;
++      const retryCount = retries.transientRetryCount;
+       const retryBudget = Math.min(
+         transientRetryBudget ?? (rateLimit ? MAX_RATE_LIMIT_ATTEMPTS - 1 : MAX_TRANSIENT_RETRIES),
+-        rateLimitSeen ? MAX_RATE_LIMIT_ATTEMPTS - 1 : Infinity,
+-        sharedTpmFallback ? SHARED_TPM_FALLBACK_MAX_RETRIES : Infinity,
++        retries.rateLimitSeen ? MAX_RATE_LIMIT_ATTEMPTS - 1 : Infinity,
++        retries.sharedTpmFallback ? SHARED_TPM_FALLBACK_MAX_RETRIES : Infinity,
+         retry.retryDelaysMs?.length ?? Infinity,
+       );
+       if (
+         retryCount >= retryBudget ||
+-        (retry.reason === "output_limit" && outputLimitRetryCount >= MAX_OUTPUT_LIMIT_RETRIES)
++        (retry.reason === "output_limit" &&
++          retries.outputLimitRetryCount >= MAX_OUTPUT_LIMIT_RETRIES)
+       ) {
+         if (rateLimit) {
+           rateLimitRetriesExhausted = retryBudget === 0 ? 0 : retryCount;
+@@ -458,28 +455,25 @@ export function createEmbeddedRunFailoverRetryController(input: {
+         return false;
+       }
+       const nowMs = monotonicNow();
+-      const noFallbackAvailable =
+-        !fallbackConfigured ||
+-        params.isFinalFallbackAttempt === true ||
+-        retry.failoverEligible === false;
++      const noFallbackAvailable = !hasFallback || retry.failoverEligible === false;
+       if (
+         noFallbackAvailable &&
+-        transientRetryWindowStartMs !== null &&
+-        transientRetryResumedAtMs !== null
++        retries.transientRetryWindowStartMs !== null &&
++        retries.transientRetryResumedAtMs !== null
+       ) {
+         // The window bounds time-to-failover. With nothing to fail over to, a stalled
+         // attempt already spent its own timeout and must cost one retry, not the window.
+-        transientRetryWindowStartMs += nowMs - transientRetryResumedAtMs;
++        retries.transientRetryWindowStartMs += nowMs - retries.transientRetryResumedAtMs;
+       }
+-      transientRetryResumedAtMs = nowMs;
++      retries.transientRetryResumedAtMs = nowMs;
+       // The window opens with the failing request that starts the outage; a refused call
+       // leaves none behind (it is committed below only when this retry proceeds).
+-      const retryWindowStartMs = transientRetryWindowStartMs ?? nowMs;
++      const retryWindowStartMs = retries.transientRetryWindowStartMs ?? nowMs;
+       // Reaching an output ceiling can take minutes of useful generation.
+       // Keep its count budget and timeout controls without the outage time window.
+       const windowed =
+         retry.retryDelaysMs !== undefined ||
+-        !((rateLimit && !sharedTpmFallback) || retry.reason === "output_limit");
++        !((rateLimit && !retries.sharedTpmFallback) || retry.reason === "output_limit");
+       const statedWaitWithinCap =
+         retry.retryAfterMs !== undefined &&
+         Number.isFinite(retry.retryAfterMs) &&
+@@ -496,7 +490,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
+         retryAfterMs: retry.retryAfterMs,
+         retryDelaysMs: retry.retryDelaysMs,
+         rateLimit,
+-        maxElapsedMs: sharedTpmFallback ? SHARED_TPM_FALLBACK_RETRY_TIME_MS : undefined,
++        maxElapsedMs: retries.sharedTpmFallback ? SHARED_TPM_FALLBACK_RETRY_TIME_MS : undefined,
+         elapsedMs: windowed && !honorStatedWait ? nowMs - retryWindowStartMs : undefined,
+       });
+       // Count the initial request too. A retry already in flight keeps its own
+@@ -515,7 +509,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
+       if (delayMs === undefined || delayMs >= remainingRetryMs) {
+         recordDecision("rejected", "retry_delay_unavailable");
+         // Explain why recovery stopped before the count limit; replay safety still gates fallback.
+-        const maxWindowMs = sharedTpmFallback
++        const maxWindowMs = retries.sharedTpmFallback
+           ? SHARED_TPM_FALLBACK_RETRY_TIME_MS
+           : MAX_TRANSIENT_RETRY_TIME_MS;
+         const windowRemainingMs = maxWindowMs - (nowMs - retryWindowStartMs);
+@@ -536,12 +530,12 @@ export function createEmbeddedRunFailoverRetryController(input: {
+                 ? `provider-stated wait of ${Math.ceil(retry.retryAfterMs / 1000)}s exceeds the retry window`
+                 : "window elapsed";
+         log.warn(
+-          `transient retry ${cause} for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)} after ${transientRetryCount}/${retryBudget} retries; stopping same-model retries`,
++          `transient retry ${cause} for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)} after ${retries.transientRetryCount}/${retryBudget} retries; stopping same-model retries`,
+         );
+         return false;
+       }
+       if (retry.reason !== "output_limit" && !honorStatedWait) {
+-        transientRetryWindowStartMs = retryWindowStartMs;
++        retries.transientRetryWindowStartMs = retryWindowStartMs;
+       }
+       if (rateLimit) {
+         try {
+@@ -558,7 +552,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
+       }
+       params.abortSignal?.throwIfAborted();
+       const outputLimit = retry.reason === "output_limit";
+-      const attempt = (outputLimit ? outputLimitRetryCount : retryCount) + 1;
++      const attempt = (outputLimit ? retries.outputLimitRetryCount : retryCount) + 1;
+       const maxRetries = outputLimit
+         ? Math.min(retryBudget, MAX_OUTPUT_LIMIT_RETRIES)
+         : retryBudget;
+@@ -608,15 +602,15 @@ export function createEmbeddedRunFailoverRetryController(input: {
+         }
+         closeRetryWait?.(completed);
+       }
+-      if (honorStatedWait && transientRetryWindowStartMs !== null) {
++      if (honorStatedWait && retries.transientRetryWindowStartMs !== null) {
+         // Exclude honored provider-stated sleep time from the 90s unstated-outage window.
+-        transientRetryWindowStartMs += Math.max(0, monotonicNow() - sleepStartMs);
++        retries.transientRetryWindowStartMs += Math.max(0, monotonicNow() - sleepStartMs);
+       }
+-      transientRetryResumedAtMs = monotonicNow();
++      retries.transientRetryResumedAtMs = monotonicNow();
+       recordDecision("accepted", "backoff_completed");
+-      transientRetryCount += 1;
++      retries.transientRetryCount += 1;
+       if (retry.reason === "output_limit") {
+-        outputLimitRetryCount += 1;
++        retries.outputLimitRetryCount += 1;
+       }
+       return true;
+     },
 diff --git a/src/agents/embedded-agent-runner/run/overflow-context-recovery.test-support.ts b/src/agents/embedded-agent-runner/run/overflow-context-recovery.test-support.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..ad5bc68a78ad28d2e2c97defe222ef72f0d2ff5e
@@ -2994,10 +3382,10 @@ index 8245813c3927467c2525ebf242d8acc39238decc..750db13447cdc2f244c8711dddbfaed2
    log.warn(`auto-compaction failed for ${provider}/${model}: ${failedReason}`);
    // A benign skip leaves the provider overflow as the accurate cause.
 diff --git a/src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts b/src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts
-index f019871e5fe283047589e559df464b67e63be450..8fa146b431cdca6f53f5664f2ab68b547645d26c 100644
+index f019871e5fe283047589e559df464b67e63be450..4c9b55c76a3eccd0f19ec17948f5f09efad81f2e 100644
 --- a/src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts
 +++ b/src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts
-@@ -1,6 +1,11 @@
+@@ -1,11 +1,18 @@
  import path from "node:path";
  import { zstdDecompressSync } from "node:zlib";
 -import type { Model, ProviderReplayState, StreamFn } from "@openclaw/llm-core";
@@ -3010,17 +3398,68 @@ index f019871e5fe283047589e559df464b67e63be450..8fa146b431cdca6f53f5664f2ab68b54
  import { expectDefined } from "@openclaw/normalization-core/expect";
  import { Type } from "typebox";
  import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-@@ -289,6 +294,9 @@ const isSummaryRequest = (payload: Payload) =>
+ import { configureAiTransportHost, getAiTransportHost } from "../../../../packages/ai/src/host.js";
+ import { streamSimpleAnthropic } from "../../../../packages/ai/src/providers/anthropic.js";
++import { streamSimpleOpenAICodexResponses } from "../../../../packages/ai/src/providers/openai-chatgpt-responses.js";
++import { createJwt } from "../../../../packages/ai/src/providers/openai-chatgpt-responses.test-helpers.js";
+ import { createOpenAIResponsesTransportStreamFn } from "../../../../packages/ai/src/transports/openai-responses-client.js";
+ import { upsertSessionEntryCore } from "../../../config/sessions/session-accessor.js";
+ import { rewritePreparedTranscriptMessageAtAnchor } from "../../../config/sessions/session-message-rewrite.js";
+@@ -272,7 +279,13 @@ beforeEach(() => {
+       .join("");
+     return new Response(body, { headers: { "content-type": "text/event-stream" } });
+   };
+-  configureAiTransportHost({ ...initialHost, buildModelFetch: () => captureFetch });
++  configureAiTransportHost({
++    ...initialHost,
++    buildModelFetch: () => captureFetch,
++    requiresManagedTransport: (routeModel, scope) =>
++      routeModel.api === "openai-chatgpt-responses" ||
++      initialHost.requiresManagedTransport(routeModel, scope),
++  });
+ });
+ afterEach(() => {
+   configureAiTransportHost(initialHost);
+@@ -289,6 +302,10 @@ const isSummaryRequest = (payload: Payload) =>
  async function fixture(
    options: {
      boundary?: boolean;
++    taskEffort?: "high" | "max";
 +    onSummaryAuthFailure?: Parameters<
 +      typeof createRequestBoundaryCompaction
 +    >[0]["onSummaryAuthFailure"];
      toolSafe?: boolean;
      engineRequest?: Parameters<typeof createRequestBoundaryCompaction>[0]["engineRequest"];
      compactBeforeRequest?: (
-@@ -375,6 +383,7 @@ async function fixture(
+@@ -317,10 +334,12 @@ async function fixture(
+   }
+   const { session } = await createTestSession({
+     model: activeModel,
++    resolveCompactionThinkingLevel: options.taskEffort ? () => "low" : undefined,
+     extension: options.extension,
+     sessionManager,
+     systemPrompt,
+     settingsManager: SettingsManager.inMemory({
++      defaultThinkingLevel: options.taskEffort,
+       compaction: { enabled: true, reserveTokens: 2_000, keepRecentTokens: 500 },
+       retry: { enabled: false },
+     }),
+@@ -349,7 +368,13 @@ async function fixture(
+           apiKey: "sk-test",
+           cacheRetention: "short",
+         })
+-      : openAIStream(requestModel, context, { ...streamOptions, apiKey: "sk-test" });
++      : requestModel.api === "openai-chatgpt-responses"
++        ? streamSimpleOpenAICodexResponses(
++            requestModel as Model<"openai-chatgpt-responses">,
++            context,
++            { ...streamOptions, apiKey: createJwt(), transport: "sse" },
++          )
++        : openAIStream(requestModel, context, { ...streamOptions, apiKey: "sk-test" });
+   session.agent.streamFn = providerStream;
+   const events: AgentSessionEvent[] = [];
+   session.subscribe((event) => {
+@@ -375,6 +400,7 @@ async function fixture(
            assertActive: () => {},
            withTranscriptWrite,
            onCompacted,
@@ -3028,7 +3467,7 @@ index f019871e5fe283047589e559df464b67e63be450..8fa146b431cdca6f53f5664f2ab68b54
            hookContext: {
              sessionId: session.sessionId,
              sessionKey: "agent:main:main",
-@@ -700,6 +709,33 @@ describe("warm text compaction at the request boundary", () => {
+@@ -700,6 +726,33 @@ describe("warm text compaction at the request boundary", () => {
      },
    );
  
@@ -3062,12 +3501,39 @@ index f019871e5fe283047589e559df464b67e63be450..8fa146b431cdca6f53f5664f2ab68b54
    it("continues without compacting when warm and cold both fail", async () => {
      replies = ["length", "done", "done"];
      const f = await fixture();
+@@ -1899,6 +1952,24 @@ describe("stored provider compaction checkpoints", () => {
+     contextWindow: 32_000,
+     maxTokens: 512,
+   } satisfies Model<"openai-responses">;
++  it.each([
++    ["openai-responses", "high"],
++    ["openai-chatgpt-responses", "max"],
++  ] as const)(
++    "uses the checkpoint effort for warm %s summaries and preserves task effort",
++    async (api, taskEffort) => {
++      const task = { ...openAIModel, api, id: "gpt-6.3-astra", reasoning: true };
++      const f = await fixture({ model: task, taskEffort });
++      replies = ["summary", "done"];
++      await f.submit();
++      expect(completedCompactions(f.events)).toHaveLength(1);
++      expect(requests).toHaveLength(1);
++      expect(requests[0]?.reasoning).toMatchObject({ effort: "low" });
++      await f.submit("Continue.");
++      expect(requests.at(-1)?.reasoning).toMatchObject({ effort: taskEffort });
++    },
++  );
++
+   const route = (activeModel: Model) => ({
+     v: 1 as const,
+     provider: activeModel.provider,
 diff --git a/src/agents/embedded-agent-runner/run/request-boundary-compaction.ts b/src/agents/embedded-agent-runner/run/request-boundary-compaction.ts
-index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..52e17aa0985acff5fee1fabee0883b56a58203b8 100644
+index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..7070f2e9be5c9650a8d5a53a646bbfbd161c7ce0 100644
 --- a/src/agents/embedded-agent-runner/run/request-boundary-compaction.ts
 +++ b/src/agents/embedded-agent-runner/run/request-boundary-compaction.ts
-@@ -2,6 +2,10 @@ import { isToolChoiceCacheNeutral, resolveCompactionThreshold } from "@openclaw/
- import { resolveCompletionTokenReservation } from "@openclaw/ai/transports";
+@@ -1,7 +1,11 @@
+ import { isToolChoiceCacheNeutral, resolveCompactionThreshold } from "@openclaw/ai/internal/shared";
+-import { resolveCompletionTokenReservation } from "@openclaw/ai/transports";
++import { isOpenAIResponsesApi, resolveCompletionTokenReservation } from "@openclaw/ai/transports";
  import { hasRuntimeContextMarker, type Context, type Model } from "@openclaw/llm-core";
  import { estimateStringTokenPressure } from "@openclaw/normalization-core/cjk-chars";
 +import {
@@ -3116,6 +3582,51 @@ index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..52e17aa0985acff5fee1fabee0883b56
        assertActive();
        if (!compacted) {
          return;
+@@ -450,7 +469,7 @@ export function createRequestBoundaryCompaction(params: {
+     await compact(
+       overWindow
+         ? undefined
+-        : async (instructions, signal, onProgress) => {
++        : async (instructions, signal, onProgress, reasoning) => {
+             // The provider admits input plus the requested output. A warm request that
+             // cannot carry both fails here, and the cold variant serves the summary.
+             if (
+@@ -481,6 +500,7 @@ export function createRequestBoundaryCompaction(params: {
+                 },
+                 {
+                   ...summaryOptions,
++                  ...(isOpenAIResponsesApi(model.api) && model.reasoning ? { reasoning } : {}),
+                   signal: requestOptions.signal
+                     ? AbortSignal.any([signal, requestOptions.signal])
+                     : signal,
+diff --git a/src/agents/embedded-agent-runner/run/retry-budget.ts b/src/agents/embedded-agent-runner/run/retry-budget.ts
+index 12c22f2b38fa05bc84526e25a25566f49bbcfeb1..c0ff12a705df6ea30f87858e3118ac8956fbb7c6 100644
+--- a/src/agents/embedded-agent-runner/run/retry-budget.ts
++++ b/src/agents/embedded-agent-runner/run/retry-budget.ts
+@@ -30,3 +30,23 @@ export function recordRunRetry(budget: RunRetryBudget, kind: RunRetryKind): void
+     budget.attemptsCounted = Math.max(0, budget.attemptsCounted - 1);
+   }
+ }
++
++export type ProviderRetryState = {
++  transientRetryCount: number;
++  outputLimitRetryCount: number;
++  rateLimitSeen: boolean;
++  sharedTpmFallback: boolean;
++  transientRetryWindowStartMs: number | null;
++  transientRetryResumedAtMs: number | null;
++};
++
++export function createProviderRetryState(): ProviderRetryState {
++  return {
++    transientRetryCount: 0,
++    outputLimitRetryCount: 0,
++    rateLimitSeen: false,
++    sharedTpmFallback: false,
++    transientRetryWindowStartMs: null,
++    transientRetryResumedAtMs: null,
++  };
++}
 diff --git a/src/agents/embedded-agent-runner/run/runtime-preparation.ts b/src/agents/embedded-agent-runner/run/runtime-preparation.ts
 index 15b23a2a04c3eb8d8b8d1c73d70e86a79739aa34..32757fa8e5d63aa92287ee6cbacce89f79f757f0 100644
 --- a/src/agents/embedded-agent-runner/run/runtime-preparation.ts

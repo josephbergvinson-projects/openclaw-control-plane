@@ -72,6 +72,8 @@ To verify a change, run the tests for the behavior you touched.
 | A task loses scope after compaction | `src/agents/sessions/compaction/checkpoint.ts` | `src/agents/sessions/compaction/checkpoint.test.ts` |
 | A retry after compaction uses an unexpected account | `src/agents/embedded-agent-runner/run/attempt-recovery.ts` | `src/agents/embedded-agent-runner/run/attempt-recovery.test.ts` compares automatic selection, an explicit pin and mismatched accounts, models or providers. |
 | A usage limit interrupts a summary | `src/agents/embedded-agent-runner/compact.ts` and `src/agents/embedded-agent-runner/run/auth-controller.ts` | `src/agents/embedded-agent-runner/run/compaction-usage-limit.test.ts` |
+| A summary takes the task’s reasoning effort | `src/agents/sessions/agent-session-compaction.ts` | `src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts` checks both outgoing requests. |
+| An account refresh interrupts a continuation | `src/agents/embedded-agent-runner/run-loop.ts` | `src/agents/embedded-agent-runner.superseded-preparation.test.ts` checks that the request and completed tool work survive. |
 | An account update fails during compaction | `src/agents/embedded-agent-runner/direct-compaction.ts` | `src/agents/embedded-agent-runner/compact.auth-fallback.test.ts` checks that a failed usage write preserves a completed summary, the next eligible account or the original limit on a pinned account. |
 | A local index is rebuilding | `extensions/memory-core/src/memory/manager-search-orchestration.ts` | `extensions/memory-core/src/memory/manager-search-upgrade.test.ts` |
 | An existing memory database starts slowly | `packages/memory-host-sdk/src/host/memory-schema.ts` | `packages/memory-host-sdk/src/host/memory-schema-admission.test.ts` |
@@ -88,6 +90,7 @@ For a form, check the observed browser origin and field in `extensions/browser/s
 | Missing sign-in actions | Compare the active computer tool with the declaration in `extensions/codex/src/app-server/dynamic-tools.ts`. The test in `dynamic-tools.test.ts` checks that a running session can discover secure entry. |
 | A task continues after the user selects Stop | Trace the required action from `src/agents/tools/ask-user-tool.ts` to the owning attempt in `src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts`. Test ordinary choices and cancellation separately. |
 | A Mac command times out before it starts | Check the policy read and commit in `apps/macos/Sources/OpenClaw/NativeExecPolicyOwner.swift`. The bundled CLI drops the inherited Node compile cache to avoid a second launch. `BoundedProcess.swift` runs helpers at user-initiated priority within the caller’s deadline. |
+| A form takes one model request per field | Check the selected host’s capabilities in `src/agents/tools/computer-tool-node.ts` and the window batch in `extensions/cua-computer/src/window-actions.ts`. |
 | Driver session recovery | `extensions/cua-computer/src/driver-session-recovery.ts` |
 | macOS window and screen actions | `apps/macos/Sources/OpenClaw/ComputerWindowActionExecutor.swift` and `apps/macos/Sources/OpenClaw/ComputerScreenActionExecutor.swift` |
 | Paired command format | `apps/shared/OpenClawKit/Sources/OpenClawKit/ComputerCommands.swift` |
