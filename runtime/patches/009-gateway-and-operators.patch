@@ -683,6 +683,62 @@ index a75b91e014349ed86b984c61540750a6815342fb..171aedc23eff2fbd55277c188337a710
                    // Sessionless runs intentionally have no abort-map owner. Their
                    // prepared admission retains authority until agentCommand closes it.
                    if (prepared.activeRunAbort.registered) {
+diff --git a/src/gateway/config-reload-plan.ts b/src/gateway/config-reload-plan.ts
+index d6c5087b3c7f1c86c099369efadb27cdcb236890..ba976331bc5d40fa1fc26c51daf17d34c2ee86da 100644
+--- a/src/gateway/config-reload-plan.ts
++++ b/src/gateway/config-reload-plan.ts
+@@ -540,7 +540,7 @@ export function resolveConfigReloadMetadata(path: string): Pick<ReloadRule, "kin
+   return { kind: matchRule(path)?.kind ?? "restart" };
+ }
+ 
+-function isPluginInstallTimestampPath(path: string): boolean {
++export function isPluginInstallTimestampPath(path: string): boolean {
+   // Legacy compatibility only: new plugin install metadata lives in the
+   // managed plugin index, but old config writes may still touch this path.
+   return PLUGIN_INSTALL_TIMESTAMP_PATH.test(path);
+diff --git a/src/gateway/config-reload-recovery.ts b/src/gateway/config-reload-recovery.ts
+index 2de2ebe3fdfea2bc7ea4a750ad61f34e2c3210cd..4f04124141bd290d556a2c76f88451703369947a 100644
+--- a/src/gateway/config-reload-recovery.ts
++++ b/src/gateway/config-reload-recovery.ts
+@@ -3,7 +3,7 @@ import { collectConfiguredModelRefs } from "@openclaw/model-catalog-core/configu
+ import { resolveChannelConfigActivationFacts } from "../config/channel-config-activation.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { diffConfigPaths } from "./config-diff.js";
+-import type { GatewayReloadPlan } from "./config-reload-plan.js";
++import { isPluginInstallTimestampPath, type GatewayReloadPlan } from "./config-reload-plan.js";
+ 
+ export function shouldRefreshContextWindowCache(plan: GatewayReloadPlan): boolean {
+   return (
+@@ -44,8 +44,9 @@ export function doesReloadAffectProviderAuth(
+ ): boolean {
+   return (
+     doesReloadAffectPluginCapabilities(plan, previousConfig, nextConfig) ||
+-    plan.changedPaths.some(isProviderAuthRelevantReloadPath) ||
+-    diffConfigPaths(previousConfig, nextConfig).some(isProviderAuthRelevantReloadPath) ||
++    resolveModelRuntimeReloadPaths(plan, previousConfig, nextConfig).some(
++      isProviderAuthRelevantReloadPath,
++    ) ||
+     !isDeepStrictEqual(
+       collectConfiguredModelRefs(previousConfig),
+       collectConfiguredModelRefs(nextConfig),
+@@ -53,6 +54,17 @@ export function doesReloadAffectProviderAuth(
+   );
+ }
+ 
++export function resolveModelRuntimeReloadPaths(
++  plan: GatewayReloadPlan,
++  previousConfig: OpenClawConfig,
++  nextConfig: OpenClawConfig,
++): string[] {
++  const noopTimestamps = new Set(plan.noopPaths.filter(isPluginInstallTimestampPath));
++  return [...plan.changedPaths, ...diffConfigPaths(previousConfig, nextConfig)].filter(
++    (path) => !noopTimestamps.has(path),
++  );
++}
++
+ const PROVIDER_AUTH_RELEVANT_CONFIG_ROOTS = new Set([
+   "auth",
+   "env",
 diff --git a/src/gateway/in-process-session-run.ts b/src/gateway/in-process-session-run.ts
 index 3fee4a943b3b682deea954c4723436e8db47c595..2a209eee65b87760d2d4989d25afaa2d6a687cfd 100644
 --- a/src/gateway/in-process-session-run.ts
@@ -2270,11 +2326,56 @@ index 34c3fc46b4182a32ac2f196b8dd772557e9472d5..f7dc62e0c7d08706fa2f25907943b8aa
      isInternalTextSlashCommandTurn: commandSource === "text",
      queuedFollowupOwnerKey,
      pluginBoundMediaPromise,
+diff --git a/src/gateway/server-methods/computer.test.ts b/src/gateway/server-methods/computer.test.ts
+index 2c373febe5c2472a4084dc106fcc7849fb588e04..b0fa0667f021fa073c56d4865ea4090c130ad3d2 100644
+--- a/src/gateway/server-methods/computer.test.ts
++++ b/src/gateway/server-methods/computer.test.ts
+@@ -4,6 +4,7 @@ import { ErrorCodes } from "../../../packages/gateway-protocol/src/index.js";
+ import { createDeferredCore } from "../../shared/deferred.js";
+ import type { AgentRuntimeIdentity } from "../agent-runtime-identity-token.js";
+ import type { GatewayComputerService } from "../desktop/computer-service.js";
++import { computerCapabilities } from "../desktop/computer.test-support.js";
+ import { authorizeOperatorScopesForMethod } from "../method-scopes.js";
+ import { createRemoteControlUiIngressTestContext } from "../remote-control-ui.test-support.js";
+ import { gatewayConnect } from "../server/client-fixtures.test-support.js";
+@@ -126,6 +127,25 @@ describe("Gateway computer RPC", () => {
+     expect(owners[0]).toBe(owners[1]);
+     expect(sideEffect).toHaveBeenCalledOnce();
+   });
++  it("keeps the status action list readable by older clients", async () => {
++    const computerUse = computerCapabilities({ id: "test", label: "Desktop", generation: "test" }, [
++      "type",
++      "run_steps",
++    ]);
++    const service = {
++      status: async () => ({ configured: true, available: true, computerUse }),
++      invoke: vi.fn(),
++    };
++    const client = createClient();
++    expect((await invoke("computer.status", {}, service, { client }))?.[1]).toMatchObject({
++      computerUse: { actions: ["type"] },
++    });
++    const current = { ...client, connect: { ...client.connect, caps: ["computer-run-steps"] } };
++    expect((await invoke("computer.status", {}, service, { client: current }))?.[1]).toMatchObject({
++      computerUse: { actions: ["type", "run_steps"] },
++    });
++  });
++
+   it("separates readable capability discovery from computer input authority", () => {
+     expect([
+       authorizeOperatorScopesForMethod("computer.status", ["operator.read"]),
 diff --git a/src/gateway/server-methods/computer.ts b/src/gateway/server-methods/computer.ts
-index 8169ebe69267af5da91142dff84f4207028d3883..5ae1b989fde2c23c28e48a166329d586e2f7bd8f 100644
+index 8169ebe69267af5da91142dff84f4207028d3883..5714382677d19acac75a9c9372742457fa9a96d9 100644
 --- a/src/gateway/server-methods/computer.ts
 +++ b/src/gateway/server-methods/computer.ts
-@@ -4,6 +4,7 @@ import {
+@@ -1,9 +1,14 @@
++import {
++  computerUseForGateway,
++  GATEWAY_SERVER_CAPS,
++} from "../../../packages/gateway-protocol/src/frame-guards.js";
+ import {
+   ErrorCodes,
+   errorShape,
    validateComputerInvokeParams,
    validateComputerStatusParams,
  } from "../../../packages/gateway-protocol/src/index.js";
@@ -2282,7 +2383,28 @@ index 8169ebe69267af5da91142dff84f4207028d3883..5ae1b989fde2c23c28e48a166329d586
  import { computerRunOwner } from "../desktop/computer-owner.js";
  import { hasCurrentPersonalGatewaySource } from "./gateway-personal-caller.js";
  import { respondUnavailableOnThrow } from "./response.js";
-@@ -85,6 +86,14 @@ export const computerHandlers: GatewayRequestHandlers = {
+@@ -77,7 +82,19 @@ export const computerHandlers: GatewayRequestHandlers = {
+         ? await context.gatewayComputerService.status(params)
+         : { available: false, configured: false };
+       caller.assertCurrent();
+-      respond(true, result);
++      const client = options.client;
++      const supportsSteps =
++        client?.internal?.syntheticClient === true ||
++        client?.connect.caps?.includes(GATEWAY_SERVER_CAPS.COMPUTER_RUN_STEPS) === true;
++      respond(
++        true,
++        result.computerUse
++          ? {
++              ...result,
++              computerUse: computerUseForGateway(result.computerUse, supportsSteps),
++            }
++          : result,
++      );
+     });
+   },
+   "computer.invoke": async (options) => {
+@@ -85,6 +102,14 @@ export const computerHandlers: GatewayRequestHandlers = {
      if (!assertValidParams(params, validateComputerInvokeParams, "computer.invoke", respond)) {
        return;
      }
@@ -2850,6 +2972,92 @@ index d840fe47a14c36a9b56b0a8b593ab7dad069a663..660376556d266d8c6f3654a628996526
    deps: CliDeps;
    /** Host-bound plugin ingress; the transport owns its shared hook dispatch queue. */
    dispatchHookAgentTurn?: (
+diff --git a/src/gateway/server-reload-model-runtime-scope.test.ts b/src/gateway/server-reload-model-runtime-scope.test.ts
+index bab2169886050a996943cbe58f09f35769073521..955138b7ff76ca06eaebd156228dc213f547a5e8 100644
+--- a/src/gateway/server-reload-model-runtime-scope.test.ts
++++ b/src/gateway/server-reload-model-runtime-scope.test.ts
+@@ -88,6 +88,54 @@ it("keeps pending recovery scoped when a successor reverts the agent edit", () =
+   expect(successor).toMatchObject({ required: true, agentIds: new Set() });
+ });
+ 
++it.each(["installedAt", "resolvedAt", "acceptedSurfaceAt"] as const)(
++  "does not refresh model runtime for verboseDefault and an install %s update",
++  (timestamp) => {
++    const previous: OpenClawConfig = {
++      agents: { defaults: { verboseDefault: "off" } },
++      plugins: {
++        installs: { "example.plugin": { source: "npm", [timestamp]: "2026-12-10T00:00:00Z" } },
++      },
++    };
++    const next = structuredClone(previous);
++    next.agents!.defaults!.verboseDefault = "on";
++    next.plugins!.installs!["example.plugin"]![timestamp] = "2026-12-11T00:00:00Z";
++    const plan = buildGatewayReloadPlan(diffConfigPaths(previous, next));
++
++    expect(plan.noopPaths).toContain(`plugins.installs.example.plugin.${timestamp}`);
++    expect(doesReloadAffectProviderAuth(plan, previous, next)).toBe(false);
++    expect(createGatewayModelRuntimeReload().prepare(plan, previous, next)).toMatchObject({
++      required: false,
++      agentIds: new Set(),
++    });
++  },
++);
++
++it("keeps a model edit scoped when plugin install timestamps change alongside it", () => {
++  const previous: OpenClawConfig = {
++    ...agentConfig(),
++    plugins: { installs: { example: { source: "npm", resolvedAt: "2026-12-10T00:00:00Z" } } },
++  };
++  const next = structuredClone(previous);
++  next.agents!.entries!.other!.model = "openai/gpt-5.5";
++  next.plugins!.installs!.example!.resolvedAt = "2026-12-11T00:00:00Z";
++  const plan = buildGatewayReloadPlan(diffConfigPaths(previous, next));
++
++  expect(createGatewayModelRuntimeReload().prepare(plan, previous, next)).toMatchObject({
++    required: true,
++    agentIds: new Set(["other"]),
++  });
++});
++
++it("still refreshes model runtime for auth changes classified as reload no-ops", () => {
++  const previous: OpenClawConfig = { auth: { order: { openai: ["openai:first"] } } };
++  const next: OpenClawConfig = { auth: { order: { openai: ["openai:second"] } } };
++  const plan = buildGatewayReloadPlan(diffConfigPaths(previous, next));
++  plan.noopPaths.push(...plan.changedPaths);
++
++  expect(doesReloadAffectProviderAuth(plan, previous, next)).toBe(true);
++});
++
+ it.each(["plugin replacement", "channel activation"] as const)(
+   "retains a full scope for %s alongside an agent edit",
+   (change) => {
+diff --git a/src/gateway/server-reload-model-runtime-scope.ts b/src/gateway/server-reload-model-runtime-scope.ts
+index 04233c7670688cc625b2a821efcecaecedb0e9b7..3884e0f410be48c4c04180ab459b29817352f8e8 100644
+--- a/src/gateway/server-reload-model-runtime-scope.ts
++++ b/src/gateway/server-reload-model-runtime-scope.ts
+@@ -8,12 +8,12 @@ import { projectConfigOntoRuntimeSourceSnapshot } from "../config/io.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
+ import { normalizeAgentId } from "../routing/session-key.js";
+-import { diffConfigPaths } from "./config-diff.js";
+ import type { GatewayReloadPlan } from "./config-reload-plan.js";
+ import {
+   doesReloadAffectPluginCapabilities,
+   doesReloadAffectProviderAuth,
+   isProviderAuthRelevantReloadPath,
++  resolveModelRuntimeReloadPaths,
+   shouldRefreshContextWindowCache,
+ } from "./config-reload-recovery.js";
+ 
+@@ -78,7 +78,7 @@ export function createGatewayModelRuntimeReload() {
+         baseline.config,
+         nextConfig,
+       );
+-      const changedPaths = [...plan.changedPaths, ...diffConfigPaths(baseline.config, nextConfig)];
++      const changedPaths = resolveModelRuntimeReloadPaths(plan, baseline.config, nextConfig);
+       const retainNativeInventory =
+         !pluginCapabilitiesChanged &&
+         isModelAliasOnlyReload(changedPaths, baseline.config, nextConfig);
 diff --git a/src/gateway/server-request-context.ts b/src/gateway/server-request-context.ts
 index 636bc5fd4c9e335a1512157b7e86ab26fc1d2cdb..c63c198c1b713a48330e007f5ba76c01dc187a55 100644
 --- a/src/gateway/server-request-context.ts
@@ -2999,8 +3207,42 @@ index 5ba242f51ff73ff5759222e4821608a86d2e3f28..d62d608f094af20eb7e3c0eafb065bd8
              timeoutSeconds: 0,
              message: CLAIM,
            });
+diff --git a/src/gateway/server/connection.test.ts b/src/gateway/server/connection.test.ts
+index 1732760e7d2ebf2524a2ed63cc8d959856bce7ed..01553f170285d010816041eb62b606d195d5b468 100644
+--- a/src/gateway/server/connection.test.ts
++++ b/src/gateway/server/connection.test.ts
+@@ -81,7 +81,12 @@ it("publishes capabilities and retires a non-WebSocket transport before session
+   try {
+     expect(JSON.parse(String(socket.send.mock.calls[0]?.[0]))).toMatchObject({
+       event: "connect.challenge",
+-      payload: { capabilities: [GATEWAY_SERVER_CAPS.MODEL_CATALOG_SNAPSHOT] },
++      payload: {
++        capabilities: [
++          GATEWAY_SERVER_CAPS.COMPUTER_RUN_STEPS,
++          GATEWAY_SERVER_CAPS.MODEL_CATALOG_SNAPSHOT,
++        ],
++      },
+     });
+     expect([...clients]).toEqual([client]);
+     expect(client.connectionSignal?.aborted).toBe(false);
+diff --git a/src/gateway/server/connection.ts b/src/gateway/server/connection.ts
+index 719f4071bc614926cb182d6379a18b6e17fee81d..3c9b5dc2ac4d03227e4c7f290fa0ec02ba43f953 100644
+--- a/src/gateway/server/connection.ts
++++ b/src/gateway/server/connection.ts
+@@ -334,7 +334,10 @@ export function attachGatewayConnection(params: AttachGatewayConnectionParams) {
+       payload: {
+         nonce: connectNonce,
+         ts: Date.now(),
+-        capabilities: [GATEWAY_SERVER_CAPS.MODEL_CATALOG_SNAPSHOT],
++        capabilities: [
++          GATEWAY_SERVER_CAPS.COMPUTER_RUN_STEPS,
++          GATEWAY_SERVER_CAPS.MODEL_CATALOG_SNAPSHOT,
++        ],
+       },
+     });
+   }
 diff --git a/src/gateway/server/ws-connection/connect-hello.ts b/src/gateway/server/ws-connection/connect-hello.ts
-index 30936854149438030ed5999da73577a836b98c7b..333314802f26f775cf4f9a64720be0d363d16bc7 100644
+index 30936854149438030ed5999da73577a836b98c7b..eb2cfb2d57396edfc42716831090181a2b6e0682 100644
 --- a/src/gateway/server/ws-connection/connect-hello.ts
 +++ b/src/gateway/server/ws-connection/connect-hello.ts
 @@ -13,10 +13,7 @@ import {
@@ -3023,7 +3265,15 @@ index 30936854149438030ed5999da73577a836b98c7b..333314802f26f775cf4f9a64720be0d3
  import { scheduleNodeConnectionNotification } from "../../node-connection-notifications.js";
  import { resolveOpenClawIdClawOrigin } from "../../openclaw-id/claw-origin.js";
  import {
-@@ -544,36 +542,29 @@ export async function sendGatewayHello(
+@@ -262,6 +260,7 @@ export async function sendGatewayHello(
+         GATEWAY_SERVER_CAPS.WORKTREES_GC_OWNER,
+         GATEWAY_SERVER_CAPS.WORKTREES_RECOVER_REMOVAL_OWNER,
+         GATEWAY_SERVER_CAPS.WORKTREES_RETIRE_SNAPSHOT_OWNER,
++        GATEWAY_SERVER_CAPS.COMPUTER_RUN_STEPS,
+         GATEWAY_SERVER_CAPS.MODEL_CATALOG_SNAPSHOT,
+         GATEWAY_SERVER_CAPS.NODE_WORKER_DEVICE_FOLDERS,
+         ...(context.configSnapshot.mcp?.apps?.enabled ? [NODE_MCP_ELICITATION_CAPABILITY] : []),
+@@ -544,36 +543,29 @@ export async function sendGatewayHello(
    if (role === "node") {
      const requestContext = buildRequestContext();
      const nodeId = connectParams.device?.id ?? connectParams.client.id;
@@ -3375,6 +3625,35 @@ index 8087ac6d2d4339a526ce32064c55519d0e1d4f4c..6078dc50331a65ab8166b41141f15605
    it("preserves bounded native close causes in the worker RPC error", async () => {
      const h = createHarness();
      const service = createWorkerComputerService(h.options);
+diff --git a/src/gateway/worker-environments/worker-desktop-launch-plan.ts b/src/gateway/worker-environments/worker-desktop-launch-plan.ts
+index 9062764c80e7fe699aef398d0be480deb5373884..5f3fece5e75cb5cbd18809015b721b1bf5cd1e0e 100644
+--- a/src/gateway/worker-environments/worker-desktop-launch-plan.ts
++++ b/src/gateway/worker-environments/worker-desktop-launch-plan.ts
+@@ -1,3 +1,7 @@
++import {
++  computerUseForGateway,
++  GATEWAY_SERVER_CAPS,
++} from "../../../packages/gateway-protocol/src/frame-guards.js";
+ import { WORKER_COMPUTER_PROTOCOL_FEATURE } from "../../../packages/gateway-protocol/src/schema/worker-computer.js";
+ import type { AnyAgentTool } from "../../agents/agent-tools.types.js";
+ import type { SessionPlacementTurnParams } from "../../agents/session-placement-admission.js";
+@@ -26,7 +30,15 @@ export async function prepareWorkerDesktopLaunchPlan(params: {
+       config: params.turn.config,
+       onlyPluginIds: ["browser"],
+     }).includes("browser");
+-  const computer = preparedComputer?.descriptor;
++  const computer = preparedComputer
++    ? {
++        ...preparedComputer.descriptor,
++        computerUse: computerUseForGateway(
++          preparedComputer.descriptor.computerUse,
++          params.protocolFeatures.includes(GATEWAY_SERVER_CAPS.COMPUTER_RUN_STEPS),
++        ),
++      }
++    : undefined;
+   const browser = browserAvailable
+     ? {
+         cdpUrl: `http://127.0.0.1:${browserApp.cdpPort}`,
 diff --git a/src/gateway/worker-environments/worker-turn-computer-rpc.ts b/src/gateway/worker-environments/worker-turn-computer-rpc.ts
 index f20d0a4a88832ef21fb6169d3a10fc17c3e113a7..6219ea48e6e3624876bbae53ea62c733bd6738d8 100644
 --- a/src/gateway/worker-environments/worker-turn-computer-rpc.ts
@@ -3400,3 +3679,51 @@ index f20d0a4a88832ef21fb6169d3a10fc17c3e113a7..6219ea48e6e3624876bbae53ea62c733
        const closing =
          request.command === "computer.act" &&
          Value.Check(NodeWorkerComputerCloseParamsSchema, commandParams);
+diff --git a/src/gateway/worker-environments/worker-turn-launcher-computer.test.ts b/src/gateway/worker-environments/worker-turn-launcher-computer.test.ts
+index 752519cc30947a3a69b1fe2f45f88bebebaae313..4e42d90739e46c3e7f2c0c5840ca224e74e2d3b7 100644
+--- a/src/gateway/worker-environments/worker-turn-launcher-computer.test.ts
++++ b/src/gateway/worker-environments/worker-turn-launcher-computer.test.ts
+@@ -167,32 +167,38 @@ describe("worker launch capabilities", () => {
+ 
+   it.each([
+     { missingFeature: undefined, modelHasVision: undefined, allowed: true },
+-    { missingFeature: undefined, modelHasVision: true, allowed: true },
++    { missingFeature: undefined, modelHasVision: true, allowed: true, steps: true },
+     { missingFeature: undefined, modelHasVision: false, allowed: false },
+     { missingFeature: WORKER_COMPUTER_PROTOCOL_FEATURE, modelHasVision: true, allowed: false },
+     { modelHasVision: true, supervisorAdmitsComputer: false, allowed: false },
+   ])(
+     "grants computer with negotiated features, supervisor vocabulary, and model vision (%j)",
+-    async ({ missingFeature, modelHasVision, supervisorAdmitsComputer = true, allowed }) => {
++    async ({ missingFeature, modelHasVision, supervisorAdmitsComputer = true, allowed, steps }) => {
+       await fx.seedActivePlacement();
+       const environment = fx.attachedEnvironment();
+       if (!missingFeature) {
+         environment.bootstrapReceipt!.protocolFeatures.push(WORKER_COMPUTER_PROTOCOL_FEATURE);
+       }
++      if (steps) {
++        environment.bootstrapReceipt!.protocolFeatures.push("computer-run-steps");
++      }
+       const computer = fx.computerDescriptor("worker-desktop");
++      const withSteps = fx.computerDescriptor("worker-desktop");
++      withSteps.computerUse.actions.push("run_steps");
+       const image = {
+         type: "image" as const,
+         data: createSolidPngBuffer(2, 2, { r: 255, g: 0, b: 0 }).toString("base64"),
+         mimeType: "image/png",
+       };
+-      const bind = vi.fn(() => ({ resolveNode: async () => computer, invoke: vi.fn() }));
++      const bind = vi.fn(() => ({ resolveNode: async () => withSteps, invoke: vi.fn() }));
+       const prepareComputer = vi.fn(async () => ({
+-        descriptor: computer,
++        descriptor: withSteps,
+         bind,
+         close: vi.fn(async () => {}),
+       }));
+       const launchTurn = vi.fn<NonNullable<WorkerTunnelHandle["launchTurn"]>>(async ({ plan }) => {
+-        expect(plan.assignment.computer).toEqual(allowed ? computer : undefined);
++        const expected = steps ? withSteps : computer;
++        expect(plan.assignment.computer).toEqual(allowed ? expected : undefined);
+         const prompt = plan.assignment.prompt;
+         const images = Array.isArray(prompt) ? prompt.filter((part) => part.type === "image") : [];
+         expect(images).toEqual(modelHasVision === true ? [image] : []);

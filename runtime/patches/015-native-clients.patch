@@ -6172,6 +6172,79 @@ index 84f515e47615b00cc03eabf1455618fc5581623f..db0a228e9c50a3d1104d0f1679f2efe9
          self.screenIndex = screenIndex
          self.refWidth = refWidth
          self.windowRef = windowRef
+diff --git a/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayChannel.swift b/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayChannel.swift
+index 07a91dab3bdb62c4cb467c509ecb2375caee0d63..3db0a7836e4977ca906c8f302a15eb3c3abed2a7 100644
+--- a/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayChannel.swift
++++ b/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayChannel.swift
+@@ -681,7 +681,6 @@ public actor GatewayChannelActor {
+             "role": ProtoAnyCodable(role),
+             "scopes": ProtoAnyCodable(scopes),
+         ]
+-        options.applyOptionalConnectParams(to: &params)
+         self.applyConnectAuth(
+             selectedAuth,
+             deviceId: identity?.deviceId,
+@@ -691,6 +690,7 @@ public actor GatewayChannelActor {
+             task: task, connectionGeneration: connectionGeneration)
+         try self.requireCurrentConnection(connectionGeneration)
+         self.connectFailureBackoff.receivedChallenge()
++        options.applyOptionalConnectParams(to: &params, challenge: connectChallenge)
+         let signedAtMs = connectChallenge.issuedAtMs
+         let connectNonce = connectChallenge.nonce
+         if let identity {
+diff --git a/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayConnectChallengeSupport.swift b/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayConnectChallengeSupport.swift
+index 14d154779d14481eeac36382543a8b3757722c0a..4a38c476b1dd6b174ae2071bde378cb67999bf17 100644
+--- a/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayConnectChallengeSupport.swift
++++ b/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayConnectChallengeSupport.swift
+@@ -5,6 +5,16 @@ struct GatewayConnectChallenge: Sendable, Equatable {
+     let nonce: String
+     let issuedAtMs: Int64
+ 
++    private var supportsWindowSteps = false
++
++    func computerUse(_ descriptor: AnyCodable) -> AnyCodable {
++        guard !self.supportsWindowSteps,
++              var value = descriptor.dictionaryValue,
++              let actions = value["actions"]?.arrayValue else { return descriptor }
++        value["actions"] = AnyCodable(actions.filter { $0.stringValue != "run_steps" })
++        return AnyCodable(value)
++    }
++
+     init(nonce: String, issuedAtMs: Int64) {
+         self.nonce = nonce
+         self.issuedAtMs = issuedAtMs
+@@ -19,6 +29,9 @@ struct GatewayConnectChallenge: Sendable, Equatable {
+               issuedAtMs >= 0
+         else { return nil }
+         self.init(nonce: trimmed, issuedAtMs: issuedAtMs)
++        self.supportsWindowSteps = payload?["capabilities"]?.arrayValue?.contains {
++            $0.stringValue == "computer-run-steps"
++        } == true
+     }
+ 
+     private static func integerMilliseconds(_ value: Any?) -> Int64? {
+diff --git a/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayConnectOptions.swift b/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayConnectOptions.swift
+index d2c6d472f07cbe5aebccb4503ac7a53462d6a5bc..23d49a5f9b5af2698df2b8aff72183642de9abf5 100644
+--- a/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayConnectOptions.swift
++++ b/apps/shared/OpenClawKit/Sources/OpenClawKit/GatewayConnectOptions.swift
+@@ -117,12 +117,15 @@ extension GatewayConnectOptions {
+     }
+ 
+     /// Additive connect-frame fields, sent only when this node declares them.
+-    func applyOptionalConnectParams(to params: inout [String: OpenClawProtocol.AnyCodable]) {
++    func applyOptionalConnectParams(
++        to params: inout [String: OpenClawProtocol.AnyCodable],
++        challenge: GatewayConnectChallenge)
++    {
+         if !self.commands.isEmpty {
+             params["commands"] = OpenClawProtocol.AnyCodable(self.commands)
+         }
+         if let computerUse = self.computerUse {
+-            params["computerUse"] = computerUse
++            params["computerUse"] = challenge.computerUse(computerUse)
+         }
+         if let pathEnv = self.pathEnv?.trimmedNonEmpty {
+             params["pathEnv"] = OpenClawProtocol.AnyCodable(pathEnv)
 diff --git a/apps/shared/OpenClawKit/Sources/OpenClawKit/NativeCredentialBinding.swift b/apps/shared/OpenClawKit/Sources/OpenClawKit/NativeCredentialBinding.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..bfe82cf62a493fa966ec830195cb9eee8b4fb119
@@ -6622,3 +6695,28 @@ index 7f978ed42dc53554526ffb7fbea250cc6c43031b..02be60d2fa914f39af92c01d9d93e4ed
          ]
  
          #expect(OpenClawComputerAction.allCases.map(\.rawValue) == frozenActionNames)
+diff --git a/apps/shared/OpenClawKit/Tests/OpenClawKitTests/GatewayConnectChallengeSupportTests.swift b/apps/shared/OpenClawKit/Tests/OpenClawKitTests/GatewayConnectChallengeSupportTests.swift
+index 07ba95693d9095513a696192877b181f475daf42..816d95ddf684734c1432080a7125281054d0f377 100644
+--- a/apps/shared/OpenClawKit/Tests/OpenClawKitTests/GatewayConnectChallengeSupportTests.swift
++++ b/apps/shared/OpenClawKit/Tests/OpenClawKitTests/GatewayConnectChallengeSupportTests.swift
+@@ -15,6 +15,20 @@ struct GatewayConnectChallengeSupportTests {
+             issuedAtMs: 1_700_000_000_123))
+     }
+ 
++    @Test(arguments: [false, true])
++    func `advertises window steps only to compatible gateways`(supported: Bool) throws {
++        let challenge = try #require(GatewayConnectChallenge(payload: [
++            "nonce": AnyCodable("node"),
++            "ts": AnyCodable(1234),
++            "capabilities": AnyCodable(supported ? ["computer-run-steps"] : []),
++        ]))
++        let descriptor = try JSONDecoder().decode(
++            AnyCodable.self,
++            from: Data(#"{"actions":["type","run_steps"]}"#.utf8))
++        let actions = challenge.computerUse(descriptor).dictionaryValue?["actions"]?.arrayValue
++        #expect(actions?.compactMap(\.stringValue) == (supported ? ["type", "run_steps"] : ["type"]))
++    }
++
+     @Test func `rejects malformed challenge`() {
+         let payloads: [[String: AnyCodable]] = [
+             ["nonce": AnyCodable("nonce-1"), "ts": AnyCodable("1700000000123")],

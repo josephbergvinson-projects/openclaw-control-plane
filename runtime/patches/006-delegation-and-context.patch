@@ -651,6 +651,316 @@ index 738bfdb0f7f2ce5d3810427ce0010e6f634dc34e..754cafed06ab4d42f1847e6c6bd3ba67
 -  );
 +  return commands.includes(COMPUTER_ACT_COMMAND) && commands.includes(SCREEN_SNAPSHOT_COMMAND);
  }
+diff --git a/src/agents/embedded-agent-runner.superseded-preparation.test.ts b/src/agents/embedded-agent-runner.superseded-preparation.test.ts
+index 1d746e0851f4e22c16bcbd7a5f54ac7411a5d6bc..bf27f38f9f212302537db5d89de502d57a8a0bb9 100644
+--- a/src/agents/embedded-agent-runner.superseded-preparation.test.ts
++++ b/src/agents/embedded-agent-runner.superseded-preparation.test.ts
+@@ -4,6 +4,7 @@ import { configureAiTransportHost, getAiTransportHost } from "@openclaw/ai";
+ import { cleanupSessionResources } from "@openclaw/ai/internal/runtime";
+ import { isRecord } from "@openclaw/normalization-core/record-coerce";
+ import { expect, it, vi } from "vitest";
++import { isCompactionSummaryRequest } from "../../test/helpers/compaction-summary-request.js";
+ import { setRuntimeConfigSnapshot } from "../config/io.js";
+ import { upsertSessionEntryCore } from "../config/sessions/session-accessor.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+@@ -19,6 +20,10 @@ import { cacheRunnerConfig, providerResponse } from "./embedded-agent-runner.wir
+ import { MAX_PREPARED_RUNTIME_SUPERSEDED_RETRIES } from "./embedded-agent-runner/run/superseded-runtime-recovery.js";
+ import { clearEmbeddedSessionPromptStates } from "./embedded-agent-runner/session-prompt-state.js";
+ import { refreshPreparedModelRuntimeSnapshots } from "./prepared-model-runtime.js";
++import { resetPreparedModelRuntimeSnapshotsForTest } from "./prepared-model-runtime.test-support.js";
++import { checkpointText } from "./sessions/compaction/checkpoint.test-support.js";
++import { SessionManager } from "./sessions/session-manager.js";
++import { makeAssistantMessageFixture } from "./test-helpers/assistant-message-fixtures.js";
+ import { writeTempPlugin } from "./test-helpers/temp-plugin-extension-fixtures.js";
+ 
+ const attemptPreparation = vi.hoisted(() => ({
+@@ -40,6 +45,7 @@ vi.mock("./embedded-agent-runner/skill-runtime.js", async (importOriginal) => {
+ 
+ const model = "gpt-5.5";
+ const profileId = "openai:default";
++const revisionInstruction = "Include the verification result in your answer.";
+ 
+ function configWithModelName(base: OpenClawConfig, name: string): OpenClawConfig {
+   const next = structuredClone(base);
+@@ -58,10 +64,20 @@ function configWithModelName(base: OpenClawConfig, name: string): OpenClawConfig
+ async function runWithPublicationDuringPreparation(params: {
+   republishEveryPreparation: boolean;
+   modelOnlyPrompt?: string;
+-  publishDuringInPlaceRetry?: boolean;
++  publishDuringInPlaceRetry?:
++    | "silent-error"
++    | "settled-tool"
++    | "compaction"
++    | "revision"
++    | "provider-error";
+ }) {
+   return await withOpenClawTestState({ label: "superseded-preparation" }, async (state) => {
+     await bindSessionMcpRuntimeTestScheduler();
++    if (params.publishDuringInPlaceRetry === "provider-error") {
++      await state.writeJson("agents/main/agent/settings.json", {
++        retry: { provider: { maxRetries: 1 } },
++      });
++    }
+     const sessionId = "superseded-preparation";
+     await upsertAuthProfileAsync({
+       profileId,
+@@ -74,6 +90,11 @@ async function runWithPublicationDuringPreparation(params: {
+       filename: "index.cjs",
+       manifest: { activation: { onStartup: true }, contracts: { tools: ["preparation_probe"] } },
+       body: `module.exports = { id: "preparation-proof", register(api) {
++        ${
++          params.publishDuringInPlaceRetry === "revision"
++            ? `api.on("before_agent_finalize", () => { if (!globalThis.openclawPreparationRevisionRuns) { globalThis.openclawPreparationRevisionRuns = 1; return { action: "revise", reason: ${JSON.stringify(revisionInstruction)} }; } });`
++            : ""
++        }
+         api.registerTool({ name: "preparation_probe", label: "Preparation probe", description: "Return a synthetic record.", parameters: { type: "object", properties: {} }, execute: async () => { globalThis.openclawPreparationProbeRuns = (globalThis.openclawPreparationProbeRuns ?? 0) + 1; return { content: [{ type: "text", text: "synthetic tool result" }] }; } });
+       }};`,
+     });
+@@ -90,6 +111,14 @@ async function runWithPublicationDuringPreparation(params: {
+       modelSettings: { params: { transport: "sse" } },
+       contextWindow: 131_072,
+     });
++    const compact = params.publishDuringInPlaceRetry === "compaction";
++    if (compact && config.agents?.defaults) {
++      config.models!.providers!.openai!.models[0]!.maxTokens = 8_192;
++      config.agents.defaults.compaction = {
++        keepRecentTokens: 2_000,
++        memoryFlush: { enabled: false },
++      };
++    }
+     delete config.models!.providers!.openai!.apiKey;
+     await state.writeConfig(config);
+     setRuntimeConfigSnapshot(config);
+@@ -105,10 +134,35 @@ async function runWithPublicationDuringPreparation(params: {
+       storePath: path.join(state.agentDir(), "openclaw-agent.sqlite"),
+     };
+     await upsertSessionEntryCore(target, { sessionId, updatedAt: 1 });
++    if (compact) {
++      const seed = await SessionManager.openAsync(target, state.workspaceDir);
++      for (let turn = 0; turn < 6; turn += 1) {
++        await seed.appendMessageAsync({
++          role: "user",
++          content: `Earlier question ${turn}. ${"Background detail. ".repeat(600)}`,
++          timestamp: Date.now() - 600_000 + turn * 1_000,
++        });
++        await seed.appendMessageAsync(
++          makeAssistantMessageFixture({
++            provider: "openai",
++            api: "openai-responses",
++            model,
++            content: [{ type: "text", text: `Earlier answer ${turn}.` }],
++            stopReason: "stop",
++            errorMessage: undefined,
++            timestamp: Date.now() - 600_000 + turn * 1_000 + 500,
++          }),
++        );
++      }
++    }
+     const host = getAiTransportHost();
+     const requests: Array<Record<string, unknown>> = [];
+-    const probe = globalThis as { openclawPreparationProbeRuns?: number };
++    const probe = globalThis as {
++      openclawPreparationProbeRuns?: number;
++      openclawPreparationRevisionRuns?: number;
++    };
+     probe.openclawPreparationProbeRuns = 0;
++    probe.openclawPreparationRevisionRuns = 0;
+     const publish = async (label: string) => {
+       const next = configWithModelName(config, `GPT publication ${label}`);
+       setRuntimeConfigSnapshot(next);
+@@ -125,8 +179,18 @@ async function runWithPublicationDuringPreparation(params: {
+         assert(isRecord(payload));
+         requests.push(payload);
+         const turn = requests.length;
+-        const retryScript = params.publishDuringInPlaceRetry === true;
+-        if (retryScript && turn === 2) {
++        if (compact && isCompactionSummaryRequest(JSON.stringify(payload))) {
++          return providerResponse({
++            api: "openai-responses",
++            model,
++            id: "checkpoint",
++            messageId: "summary",
++            text: checkpointText({ Goal: "Summarized earlier context." }),
++            calls: [],
++          }).response;
++        }
++        const retryScript = params.publishDuringInPlaceRetry === "settled-tool";
++        if ((retryScript && turn === 2) || params.publishDuringInPlaceRetry === "provider-error") {
+           // A retryable provider failure after the tool ran; the run loop retries in place.
+           return new Response(
+             JSON.stringify({ error: { message: "synthetic overload", type: "server_error" } }),
+@@ -134,13 +198,30 @@ async function runWithPublicationDuringPreparation(params: {
+           );
+         }
+         // Like a real model, the scripted one calls the tool again when its result is missing.
+-        const needsTool = retryScript && !JSON.stringify(payload).includes("function_call_output");
++        if (params.publishDuringInPlaceRetry === "silent-error" && turn === 1) {
++          return new Response(
++            `data: ${JSON.stringify({
++              type: "response.failed",
++              response: {
++                id: "response_1",
++                status: "failed",
++                output: [],
++                error: {},
++                usage: { input_tokens: 100, output_tokens: 0, total_tokens: 100 },
++              },
++            })}\n\ndata: [DONE]\n\n`,
++            { headers: { "content-type": "text/event-stream" } },
++          );
++        }
++        const needsTool =
++          (retryScript || compact) && !JSON.stringify(payload).includes("function_call_output");
+         return providerResponse({
+           api: "openai-responses",
+           model,
+           id: `response_${turn}`,
+           messageId: `msg_${turn}`,
+           text: "Children reported.",
++          inputTokens: compact && turn === 1 ? 124_000 : undefined,
+           calls: needsTool ? [{ id: `call_${turn}`, name: "preparation_probe" }] : [],
+         }).response;
+       },
+@@ -149,7 +230,7 @@ async function runWithPublicationDuringPreparation(params: {
+     let attemptBootstraps = 0;
+     attemptPreparation.beforeSkills = async () => {
+       attemptBootstraps += 1;
+-      if (params.publishDuringInPlaceRetry === true && attemptBootstraps === 2) {
++      if (params.publishDuringInPlaceRetry && attemptBootstraps === 2) {
+         await publish("during in-place retry");
+       }
+     };
+@@ -194,7 +275,7 @@ async function runWithPublicationDuringPreparation(params: {
+         onExecutionStarted: async () => {
+           preparations += 1;
+           if (
+-            params.publishDuringInPlaceRetry !== true &&
++            !params.publishDuringInPlaceRetry &&
+             (preparations === 1 || params.republishEveryPreparation)
+           ) {
+             await publish(String(preparations));
+@@ -218,6 +299,7 @@ async function runWithPublicationDuringPreparation(params: {
+       cleanupSessionResources(sessionId);
+       clearEmbeddedSessionPromptStates([sessionId]);
+       await clearActivePluginRegistry();
++      await resetPreparedModelRuntimeSnapshotsForTest();
+     }
+   });
+ }
+@@ -275,18 +357,82 @@ it("resends an unsent model-only prompt instead of continuing from the transcrip
+   expect(userTexts(requests[0]).filter((text) => text.includes(prompt))).toHaveLength(1);
+ }, 120_000);
+ 
+-it("leaves a superseded in-place retry on the existing path without replaying its tool", async () => {
++it("reprepares a superseded silent-error retry and completes without duplicating the user turn", async () => {
++  const { result, error, requests, preparations, attemptBootstraps, toolRuns } =
++    await runWithPublicationDuringPreparation({
++      republishEveryPreparation: false,
++      publishDuringInPlaceRetry: "silent-error",
++    });
++  expect(error).toBeUndefined();
++  expect(result?.meta.error).toBeUndefined();
++  expect(result?.payloads).toContainEqual(expect.objectContaining({ text: "Children reported." }));
++  expect(attemptBootstraps).toBe(3);
++  expect(toolRuns).toBe(0);
++  expect(requests).toHaveLength(2);
++  expect(preparations).toBe(2);
++  expect(userTexts(requests[1]).filter((text) => text.includes("Children finished."))).toHaveLength(
++    1,
++  );
++}, 120_000);
++
++it("reprepares a superseded in-place retry without replaying its settled tool", async () => {
+   const { result, error, requests, preparations, attemptBootstraps, toolRuns } =
+     await runWithPublicationDuringPreparation({
+       republishEveryPreparation: false,
+-      publishDuringInPlaceRetry: true,
++      publishDuringInPlaceRetry: "settled-tool",
++    });
++  expect(error).toBeUndefined();
++  expect(result?.meta.error).toBeUndefined();
++  expect(result?.payloads).toContainEqual(expect.objectContaining({ text: "Children reported." }));
++  expect(attemptBootstraps).toBe(3);
++  expect(toolRuns).toBe(1);
++  expect(requests).toHaveLength(3);
++  expect(preparations).toBe(2);
++}, 120_000);
++
++it("continues a committed mid-turn checkpoint without losing the request or repeating input after a catalog refresh", async () => {
++  const { result, error, requests, preparations, toolRuns } =
++    await runWithPublicationDuringPreparation({
++      republishEveryPreparation: false,
++      publishDuringInPlaceRetry: "compaction",
+     });
+-  expect(attemptBootstraps).toBe(2);
++  expect(error).toBeUndefined();
++  expect(requests.map((request) => isCompactionSummaryRequest(JSON.stringify(request)))).toEqual([
++    false,
++    true,
++    false,
++  ]);
++  expect(preparations).toBe(2);
++  expect(result?.meta.error).toBeUndefined();
++  expect(result?.payloads).toContainEqual(expect.objectContaining({ text: "Children reported." }));
++  expect(JSON.stringify(requests[2])).toContain("Summarized earlier context.");
++  expect(userTexts(requests[2]).filter((text) => text.includes("Children finished."))).toHaveLength(
++    1,
++  );
+   expect(toolRuns).toBe(1);
++}, 120_000);
++
++it("preserves a pending finalize revision across a retry preparation supersede", async () => {
++  const { result, error, requests, attemptBootstraps } = await runWithPublicationDuringPreparation({
++    republishEveryPreparation: false,
++    publishDuringInPlaceRetry: "revision",
++  });
++  expect(error).toBeUndefined();
++  expect(result?.meta.error).toBeUndefined();
++  expect(JSON.stringify(requests[1])).toContain(revisionInstruction);
++  expect(attemptBootstraps).toBe(3);
+   expect(requests).toHaveLength(2);
+-  expect(preparations).toBe(1);
+-  expect(result).toBeUndefined();
+-  expect(error).toMatchObject({
+-    message: expect.stringContaining("Selected account catalog changed"),
++  expect(userTexts(requests[1]).filter((text) => text.includes("Children finished."))).toHaveLength(
++    1,
++  );
++}, 120_000);
++
++it("keeps the one provider retry across a runtime refresh", async () => {
++  const { result, error, requests, preparations } = await runWithPublicationDuringPreparation({
++    republishEveryPreparation: false,
++    publishDuringInPlaceRetry: "provider-error",
+   });
++  expect(preparations).toBe(2);
++  expect(requests).toHaveLength(2);
++  expect(error ?? result?.meta.error).toBeDefined();
+ }, 120_000);
+diff --git a/src/agents/embedded-agent-runner.wire.test-support.ts b/src/agents/embedded-agent-runner.wire.test-support.ts
+index d1c4512233b3ba2be363013b42239a03e5209425..995c72e8d9157ab2d84a6323cc44774ebfa8254f 100644
+--- a/src/agents/embedded-agent-runner.wire.test-support.ts
++++ b/src/agents/embedded-agent-runner.wire.test-support.ts
+@@ -75,6 +75,7 @@ export function providerResponse(params: {
+   messageId: string;
+   text: string;
+   calls: ToolCall[];
++  inputTokens?: number;
+   cacheRead?: number;
+   completedToolStatus?: boolean;
+   completionModel?: boolean;
+@@ -86,9 +87,9 @@ export function providerResponse(params: {
+   const cached = (key: string) =>
+     cacheRead === undefined ? {} : { [key]: { cached_tokens: cacheRead } };
+   const usage = (input: string, outputTokens: string, details: string) => ({
+-    [input]: 1000,
++    [input]: params.inputTokens ?? 1000,
+     [outputTokens]: 2,
+-    total_tokens: 1002,
++    total_tokens: (params.inputTokens ?? 1000) + 2,
+     ...cached(details),
+   });
+   const message = (value: string) => ({
 diff --git a/src/agents/mcp-oauth-fetch.test.ts b/src/agents/mcp-oauth-fetch.test.ts
 index 375a8f7503e3fe6c14574c3973a696df03d23374..3b23055e03e99c251d8459966487c9e1d282aef0 100644
 --- a/src/agents/mcp-oauth-fetch.test.ts
@@ -2375,7 +2685,7 @@ index 0000000000000000000000000000000000000000..05c38b8d464f85ef61172243e0d99bab
 +  }
 +}
 diff --git a/src/agents/sessions/agent-session-compaction.ts b/src/agents/sessions/agent-session-compaction.ts
-index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..8982ab57089098277be8538cb63ec959c8e8fea9 100644
+index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..9c282dc26b95e67de56d176b85eb87b20346a2b0 100644
 --- a/src/agents/sessions/agent-session-compaction.ts
 +++ b/src/agents/sessions/agent-session-compaction.ts
 @@ -2,6 +2,7 @@ import { resolveCompletionTokenReservation } from "@openclaw/ai/transports";
@@ -2386,7 +2696,47 @@ index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..8982ab57089098277be8538cb63ec959
  import { resolveAgentReasoningOption } from "../../../packages/agent-core/src/reasoning.js";
  import type { AgentMessage } from "../../../packages/agent-core/src/types.js";
  import { captureSessionModelContextView } from "../../config/sessions/session-model-context-view.js";
-@@ -781,6 +782,9 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+@@ -61,7 +62,9 @@ import type { SettingsManager } from "./settings-manager.js";
+  * The warm checkpoint request: the session's next prepared request plus `instruction` as one
+  * appended user item. Resolves to the provider's reply, whatever its stop reason.
+  */
+-export type WarmCheckpointSummary = CheckpointRequest;
++export type WarmCheckpointSummary = (
++  ...args: [...Parameters<CheckpointRequest>, reasoning?: SimpleStreamOptions["reasoning"]]
++) => ReturnType<CheckpointRequest>;
+ 
+ const unselectedCheckpoint = {
+   status: "skipped",
+@@ -431,7 +434,16 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+                 { abortSignal: signal, deadlineAt },
+               ),
+         );
+-    const warmSummary = options.warmSummary && bound(options.warmSummary);
++    const summaryReasoning =
++      model.reasoning && compactionThinkingLevel
++        ? resolveAgentReasoningOption(model, compactionThinkingLevel)
++        : undefined;
++    const requestWarm = options.warmSummary;
++    const warmSummary =
++      requestWarm &&
++      bound((instruction, signal, onProgress) =>
++        requestWarm(instruction, signal, onProgress, summaryReasoning),
++      );
+     let compactionResult: CompactionResult | undefined;
+     let fromExtension = false;
+     if (this.currentExtensionRunner.hasHandlers("session_before_compact")) {
+@@ -499,8 +511,8 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+         headers: auth.headers,
+         maxTokens: compactionSummaryMaxTokens(model, options.settings.reserveTokens),
+       };
+-      if (model.reasoning && compactionThinkingLevel) {
+-        coldOptions.reasoning = resolveAgentReasoningOption(model, compactionThinkingLevel);
++      if (summaryReasoning !== undefined) {
++        coldOptions.reasoning = summaryReasoning;
+       }
+       compactionResult = await runCheckpointCompaction({
+         preparation,
+@@ -781,6 +793,9 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
          ...hooksHandled,
          outcome: { status: "failed", reason: `Auto-compaction failed: ${errorMessage}` },
        });
