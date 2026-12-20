@@ -68,6 +68,7 @@ To verify a change, run the tests for the behavior you touched.
 
 | Symptom | Inspect | Test |
 | --- | --- | --- |
+| A Mac home folder appears under a login name instead of Personal | `ui/src/lib/sessions/catalog-session-groups.ts` keeps the original directory as the group key. An explicit group takes priority. | `ui/src/lib/sessions/catalog-project-grouping.test.ts` |
 | A finished task still shows activity | `src/agents/subagents/registry/subagent-session-metrics.ts` and `src/gateway/session-utils-display.ts` | `src/gateway/session-utils.subagent.test.ts` |
 | A message sent during compaction arrives after the final answer | `src/sessions/session-controller.steer.ts`, `src/auto-reply/reply/agent-runner-steer-adoption.ts` and `src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts` | `src/auto-reply/reply/source-message-revision.test.ts` and `src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts` |
 | A summary loses a tool result after a large chat read | `src/agents/sessions/session-manager-hydration.ts` and `src/agents/sessions/agent-session-compaction.ts` | `src/agents/sessions/agent-session-compaction-bounded-view.test.ts` |
