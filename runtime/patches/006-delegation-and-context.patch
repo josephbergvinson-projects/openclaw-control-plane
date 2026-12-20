@@ -961,6 +961,68 @@ index d1c4512233b3ba2be363013b42239a03e5209425..995c72e8d9157ab2d84a6323cc44774e
      ...cached(details),
    });
    const message = (value: string) => ({
+diff --git a/src/agents/embedded-agent-subscribe.handlers.compaction.test.ts b/src/agents/embedded-agent-subscribe.handlers.compaction.test.ts
+index fb691f889780f798d7e75fa9d4e3662891333ab0..9e8b0e0dea6838e14a45d232bf3be7a983134a72 100644
+--- a/src/agents/embedded-agent-subscribe.handlers.compaction.test.ts
++++ b/src/agents/embedded-agent-subscribe.handlers.compaction.test.ts
+@@ -70,6 +70,24 @@ const usage = (messages: AgentMessage[]) =>
+   messages.filter((message) => message.role === "assistant").map((message) => message.usage);
+ 
+ describe("compaction handlers", () => {
++  it("records degraded summary quality on the completion log as well as the agent event", async () => {
++    const ctx = createCompactionContext([]);
++    const onAgentEvent = (ctx.params.onAgentEvent = vi.fn());
++    await handleCompactionEnd(ctx, endEvent({ ...completed, qualityDegraded: true }));
++    expect(onAgentEvent).toHaveBeenCalledWith({
++      stream: "compaction",
++      data: expect.objectContaining({ qualityDegraded: true }),
++    });
++    expect(ctx.log.info).toHaveBeenCalledWith(
++      expect.any(String),
++      expect.objectContaining({
++        event: "embedded_run_compaction_end",
++        completed: true,
++        qualityDegraded: true,
++      }),
++    );
++  });
++
+   const privateMarker = "private_compaction_payload";
+   const reason = `Provider unavailable: ${privateMarker.repeat(100)}`;
+   it.each([
+diff --git a/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts b/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
+index 4e3291220bb16e2b5107af0b2f8866436d291f53..022cf070525397cdd74077ed0fc2df6c3b494fb6 100644
+--- a/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
++++ b/src/agents/embedded-agent-subscribe.handlers.lifecycle.ts
+@@ -141,6 +141,10 @@ export function handleCompactionEnd(
+   ctx.state.compactionInFlight = false;
+   const completed = outcome.status === "completed";
+   const willRetry = completed && outcome.willRetry;
++  const quality = {
++    ...(completed && outcome.qualityDegraded ? { qualityDegraded: true as const } : {}),
++    ...(completed && outcome.summaryRefused ? { summaryRefused: true as const } : {}),
++  };
+   let recording: Promise<void> | undefined;
+   if (completed) {
+     ctx.incrementCompactionCount();
+@@ -159,6 +163,7 @@ export function handleCompactionEnd(
+       runId: ctx.params.runId,
+       reason,
+       completed: true,
++      ...quality,
+       willRetry,
+       compactionCount: observedCompactionCount,
+       consoleMessage: `embedded run ${kind} complete: runId=${ctx.params.runId} reason=${reason} compactionCount=${observedCompactionCount} willRetry=${willRetry}`,
+@@ -233,8 +238,7 @@ export function handleCompactionEnd(
+     completed,
+     willRetry,
+     outcome: outcome.status,
+-    ...(completed && outcome.qualityDegraded ? { qualityDegraded: true } : {}),
+-    ...(completed && outcome.summaryRefused ? { summaryRefused: true } : {}),
++    ...quality,
+     ...(outcomeReason ? { reason: outcomeReason } : {}),
+   });
+ 
 diff --git a/src/agents/mcp-oauth-fetch.test.ts b/src/agents/mcp-oauth-fetch.test.ts
 index 375a8f7503e3fe6c14574c3973a696df03d23374..3b23055e03e99c251d8459966487c9e1d282aef0 100644
 --- a/src/agents/mcp-oauth-fetch.test.ts
@@ -2684,8 +2746,138 @@ index 0000000000000000000000000000000000000000..05c38b8d464f85ef61172243e0d99bab
 +    throw error;
 +  }
 +}
+diff --git a/src/agents/sessions/agent-session-compaction-bounded-view.test.ts b/src/agents/sessions/agent-session-compaction-bounded-view.test.ts
+index eed4f08a56337e0d8888b3cb6f59ab7663b98b42..c30c5026867b933dc4419b606e9070cc94011232 100644
+--- a/src/agents/sessions/agent-session-compaction-bounded-view.test.ts
++++ b/src/agents/sessions/agent-session-compaction-bounded-view.test.ts
+@@ -1,7 +1,7 @@
+ import assert from "node:assert/strict";
+ import path from "node:path";
+ import type { Model } from "openclaw/plugin-sdk/llm";
+-import { afterEach, expect, it } from "vitest";
++import { afterEach, expect, it, vi } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+ import { makeUserMessage } from "../../../test/helpers/user-message.js";
+ import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.js";
+@@ -19,6 +19,7 @@ import {
+   streamMocks,
+   testModel,
+ } from "./agent-session-loop-correctness.test-support.js";
++import { agentSessionRunWarmCompaction } from "./agent-session-types.js";
+ import { checkpointText } from "./compaction/checkpoint.test-support.js";
+ import { sessionScope, withSessionState } from "./session-manager-fixtures.test-support.js";
+ import { SessionManager } from "./session-manager.js";
+@@ -55,6 +56,21 @@ async function seedSession(sessionId: string, withCheckpoint: boolean) {
+   if (withCheckpoint) {
+     const keptId = await turn("kept after the earlier checkpoint");
+     await writer.appendCompactionAsync("EARLIER-CHECKPOINT-MARKER", keptId, 9_000);
++    await writer.appendMessageAsync(
++      createAssistant(
++        testModel,
++        [{ type: "toolCall", id: "lookup", name: "read", arguments: { path: "request.txt" } }],
++        "toolUse",
++      ),
++    );
++    await writer.appendMessageAsync({
++      role: "toolResult",
++      toolCallId: "lookup",
++      toolName: "read",
++      isError: false,
++      timestamp: timestamp++,
++      content: [{ type: "text", text: "paired tool evidence" }],
++    });
+   }
+   for (let index = 0; index < 6; index++) {
+     await turn(`late turn ${index} ${"recent ".repeat(40)}`);
+@@ -66,8 +82,15 @@ async function compactBoundedView(sessionId: string, withCheckpoint: boolean) {
+   const { dir, scope } = await seedSession(sessionId, withCheckpoint);
+   const sessionManager = await SessionManager.openAsync(scope, dir, {
+     maxBytes: 64 * 1024,
+-    maxEvents: 8,
++    // Keep the result and the last six turns, cutting just after the tool call.
++    maxEvents: 13,
+   });
++  const initial = JSON.stringify(sessionManager.getBranch());
++  expect(initial).not.toContain("early turn 0");
++  if (withCheckpoint) {
++    expect(initial).toContain("paired tool evidence");
++    expect(initial).not.toContain("request.txt");
++  }
+   const requests: string[] = [];
+   streamMocks.streamSimple.mockImplementation((activeModel: Model, context) => {
+     requests.push(JSON.stringify(context.messages));
+@@ -79,7 +102,14 @@ async function compactBoundedView(sessionId: string, withCheckpoint: boolean) {
+     sessionManager,
+     settingsManager: createAutoCompactionSettings(),
+   });
+-  await session.compact();
++  if (withCheckpoint) {
++    const warm = vi.fn(async () => createAssistant(testModel, checkpointText()));
++    const result = await session[agentSessionRunWarmCompaction](warm, { timeoutMs: 10_000 });
++    expect(result).toBeDefined();
++    expect(warm).not.toHaveBeenCalled();
++  } else {
++    await session.compact();
++  }
+   const branch = sessionManager.getBranch();
+   const compaction = branch.findLast((entry) => entry.type === "compaction");
+   if (compaction?.type !== "compaction") {
+@@ -88,19 +118,48 @@ async function compactBoundedView(sessionId: string, withCheckpoint: boolean) {
+   return { branch, compaction, requests };
+ }
+ 
+-it("summarizes a bounded view on top of the earlier checkpoint it still holds", async () => {
++it("restores the complete retained window when the chat limit splits a tool pair", async () => {
+   const { branch, compaction, requests } = await compactBoundedView("bounded-with-boundary", true);
+ 
+-  expect(requests.some((request) => request.includes("EARLIER-CHECKPOINT-MARKER"))).toBe(true);
++  const prompt = requests.join("\n");
++  expect(prompt).toContain("EARLIER-CHECKPOINT-MARKER");
++  expect(prompt).toContain("kept after the earlier checkpoint");
++  expect(prompt).toContain("request.txt");
++  expect(prompt).toContain("paired tool evidence");
++  expect(prompt).not.toContain("early turn 0");
+   expect(branch.some((entry) => entry.id === compaction.firstKeptEntryId)).toBe(true);
+   expect(compaction.details).not.toHaveProperty("qualityDegraded");
+ });
+ 
+-it("marks a checkpoint degraded when the bounded view dropped history without a boundary", async () => {
+-  const { branch, compaction } = await compactBoundedView("bounded-without-boundary", false);
++it("recovers omitted turns before the first checkpoint from the active transcript", async () => {
++  const { branch, compaction, requests } = await compactBoundedView(
++    "bounded-without-boundary",
++    false,
++  );
+ 
+   expect(branch.some((entry) => entry.id === compaction.firstKeptEntryId)).toBe(true);
+-  expect(compaction.details).toMatchObject({ qualityDegraded: true });
++  expect(requests.join("\n")).toContain("early turn 0");
++  expect(compaction.details).not.toHaveProperty("qualityDegraded");
++});
++
++it("does not adopt a newer turn while restoring the compaction window", async () => {
++  const { dir, scope } = await seedSession("bounded-newer-turn", false);
++  const sessionManager = await SessionManager.openAsync(scope, dir, {
++    maxBytes: 64 * 1024,
++    maxEvents: 8,
++  });
++  const { session } = await createTestSession({
++    sessionManager,
++    settingsManager: createAutoCompactionSettings(),
++  });
++  const initial = sessionManager.getBranch();
++  const writer = await SessionManager.openAsync(scope, dir);
++  await writer.appendMessageAsync(makeUserMessage("newer turn", 100));
++  await expect(session.compact()).rejects.toThrow(
++    "Session manager changed during transcript hydration",
++  );
++  expect(sessionManager.getBranch()).toEqual(initial);
++  expect(streamMocks.streamSimple).not.toHaveBeenCalled();
+ });
+ 
+ it.each(["missing", "off-branch", "valid"] as const)(
 diff --git a/src/agents/sessions/agent-session-compaction.ts b/src/agents/sessions/agent-session-compaction.ts
-index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..9c282dc26b95e67de56d176b85eb87b20346a2b0 100644
+index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..2f65bd0de7c03337b4c25356923fb0942c50a0a2 100644
 --- a/src/agents/sessions/agent-session-compaction.ts
 +++ b/src/agents/sessions/agent-session-compaction.ts
 @@ -2,6 +2,7 @@ import { resolveCompletionTokenReservation } from "@openclaw/ai/transports";
@@ -2696,7 +2888,15 @@ index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..9c282dc26b95e67de56d176b85eb87b2
  import { resolveAgentReasoningOption } from "../../../packages/agent-core/src/reasoning.js";
  import type { AgentMessage } from "../../../packages/agent-core/src/types.js";
  import { captureSessionModelContextView } from "../../config/sessions/session-model-context-view.js";
-@@ -61,7 +62,9 @@ import type { SettingsManager } from "./settings-manager.js";
+@@ -53,6 +54,7 @@ import {
+ import { SAFETY_MARGIN, estimateCompactionHistoryTokens } from "./context-token-pressure.js";
+ import { generateSessionEntryId } from "./session-manager-id.js";
+ import type { CompactionEntry } from "./session-manager-types.js";
++import { sessionManagerPrepareCompaction } from "./session-manager-view-types.js";
+ import { withSessionManagerWrite } from "./session-manager-write-admission.js";
+ import { recordSessionModelUsage } from "./session-model-usage.js";
+ import type { SettingsManager } from "./settings-manager.js";
+@@ -61,7 +63,9 @@ import type { SettingsManager } from "./settings-manager.js";
   * The warm checkpoint request: the session's next prepared request plus `instruction` as one
   * appended user item. Resolves to the provider's reply, whatever its stop reason.
   */
@@ -2707,7 +2907,15 @@ index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..9c282dc26b95e67de56d176b85eb87b2
  
  const unselectedCheckpoint = {
    status: "skipped",
-@@ -431,7 +434,16 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+@@ -386,6 +390,7 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+       };
+     }
+ 
++    const restored = await this.sessionManager[sessionManagerPrepareCompaction](options.signal);
+     const pathEntries = this.sessionManager.getBranch();
+     const entryByMessage = new Map<AgentMessage, { id: string }>();
+     const prepared = prepareAgentCompactionWork(pathEntries, options, (entry, message) =>
+@@ -431,7 +436,17 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
                  { abortSignal: signal, deadlineAt },
                ),
          );
@@ -2716,7 +2924,8 @@ index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..9c282dc26b95e67de56d176b85eb87b2
 +      model.reasoning && compactionThinkingLevel
 +        ? resolveAgentReasoningOption(model, compactionThinkingLevel)
 +        : undefined;
-+    const requestWarm = options.warmSummary;
++    // A warm request reuses the shorter chat history and cannot summarize the restored entries.
++    const requestWarm = restored ? undefined : options.warmSummary;
 +    const warmSummary =
 +      requestWarm &&
 +      bound((instruction, signal, onProgress) =>
@@ -2725,7 +2934,7 @@ index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..9c282dc26b95e67de56d176b85eb87b2
      let compactionResult: CompactionResult | undefined;
      let fromExtension = false;
      if (this.currentExtensionRunner.hasHandlers("session_before_compact")) {
-@@ -499,8 +511,8 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+@@ -499,8 +514,8 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
          headers: auth.headers,
          maxTokens: compactionSummaryMaxTokens(model, options.settings.reserveTokens),
        };
@@ -2736,7 +2945,7 @@ index b0c60625ae07419b6b7de6ff6ab22b34ec0e471f..9c282dc26b95e67de56d176b85eb87b2
        }
        compactionResult = await runCheckpointCompaction({
          preparation,
-@@ -781,6 +793,9 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
+@@ -781,6 +796,9 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
          ...hooksHandled,
          outcome: { status: "failed", reason: `Auto-compaction failed: ${errorMessage}` },
        });
@@ -2848,6 +3057,135 @@ index 17c6bb195baacc866efa5961d672483d1556861c..8608784dce3d17b707c939da199238c9
    if (reply.stopReason !== "stop") {
      return {
        failure: `the reply ended with ${reply.stopReason}${reply.errorMessage ? `: ${reply.errorMessage}` : ""}`,
+diff --git a/src/agents/sessions/session-manager-core.ts b/src/agents/sessions/session-manager-core.ts
+index e2bb151f2b7969107de352e4b9a73ea47bf947d4..d11faec68e0d143ceeec69438d5b4a69fe4ef841 100644
+--- a/src/agents/sessions/session-manager-core.ts
++++ b/src/agents/sessions/session-manager-core.ts
+@@ -101,6 +101,7 @@ export class SessionManagerCore extends SessionManagerNavigation {
+   protected persistenceHeaderPending = false;
+   protected boundedContextLimits: SessionManagerBoundedContextLimits | undefined;
+   protected boundedContextIncomplete = false;
++  protected boundedContextTruncated = false;
+   protected persistedBoundaryCount: number | undefined;
+   protected persistedSuffixStartSeq: number | undefined;
+   protected transcriptMutationAt: number | null | undefined;
+@@ -201,6 +202,7 @@ export class SessionManagerCore extends SessionManagerNavigation {
+   ): void {
+     this.assertTranscriptViewAvailable();
+     this.transcriptVersion = version ?? bounded?.version;
++    this.boundedContextTruncated = bounded?.truncated ?? false;
+     this.cacheTtlProjectionPrefixes = undefined;
+     this.boundedFirstKeptById.clear();
+     this.boundedParentIds.clear();
+@@ -267,6 +269,7 @@ export class SessionManagerCore extends SessionManagerNavigation {
+       boundedParentIds: this.boundedParentIds,
+       cacheTtlProjectionPrefixes: this.cacheTtlProjectionPrefixes,
+       boundedContextIncomplete: this.boundedContextIncomplete,
++      boundedContextTruncated: this.boundedContextTruncated,
+       boundedContextLimits: this.boundedContextLimits,
+       persistedBoundaryCount: this.persistedBoundaryCount,
+       persistedSuffixStartSeq: this.persistedSuffixStartSeq,
+diff --git a/src/agents/sessions/session-manager-hydration.ts b/src/agents/sessions/session-manager-hydration.ts
+index 9269839d9e62087ea284b63cb4e7df4059942058..f7bb71ae8450f30644115ab912a91c53967f3fdf 100644
+--- a/src/agents/sessions/session-manager-hydration.ts
++++ b/src/agents/sessions/session-manager-hydration.ts
+@@ -27,7 +27,10 @@ import {
+ import { SessionEntryCommittedError } from "./session-manager-persistence-error.js";
+ import { consumeSessionManagerReload } from "./session-manager-reload.js";
+ import type { CompactionEntry } from "./session-manager-types.js";
+-import { sessionManagerReadPersistedCompaction } from "./session-manager-view-types.js";
++import {
++  sessionManagerPrepareCompaction,
++  sessionManagerReadPersistedCompaction,
++} from "./session-manager-view-types.js";
+ import type {
+   PreparedSessionTranscriptReload,
+   SessionManagerTranscriptCohort,
+@@ -125,6 +128,15 @@ export class SessionManagerHydration extends SessionManagerCore {
+     return { entry: event, messages };
+   }
+ 
++  /** A chat read can cut inside the tail retained by a checkpoint, even inside a tool pair. */
++  async [sessionManagerPrepareCompaction](signal: AbortSignal): Promise<boolean> {
++    this.assertTranscriptViewAvailable();
++    if (!this.boundedContextTruncated || !this.persistenceTarget || this.pendingDeliberateAppend) {
++      return false;
++    }
++    return this.hydrateSessionTarget(this.persistenceTarget, "compaction", signal);
++  }
++
+   /** Prepare off-thread and publish the entire view only while this manager is unchanged. */
+   async setSessionTargetAsync(
+     target: SessionTranscriptRuntimeTarget,
+@@ -135,7 +147,7 @@ export class SessionManagerHydration extends SessionManagerCore {
+ 
+   private async hydrateSessionTarget(
+     target: SessionTranscriptRuntimeTarget,
+-    mode: "retarget" | "reload" | "complete" | SessionManagerTranscriptCohort,
++    mode: "retarget" | "reload" | "complete" | "compaction" | SessionManagerTranscriptCohort,
+     signal?: AbortSignal,
+   ): Promise<boolean> {
+     const cohort = typeof mode === "object" ? mode : undefined;
+@@ -150,7 +162,12 @@ export class SessionManagerHydration extends SessionManagerCore {
+     const prior = recovery ? undefined : this.captureTranscriptView();
+     const hydration = prepareSessionManagerHydration(capturedTarget, {
+       caller: mode === "complete" ? "model-complete" : "model-reload",
+-      limits: mode === "complete" ? undefined : this.boundedContextLimits,
++      limits:
++        mode === "complete"
++          ? undefined
++          : mode === "compaction"
++            ? { compaction: true }
++            : this.boundedContextLimits,
+       signal,
+       manager: this,
+       retarget:
+@@ -173,6 +190,11 @@ export class SessionManagerHydration extends SessionManagerCore {
+       hydration.assertCurrent();
+       const current = prior && this.captureTranscriptView();
+       if (
++        (mode === "compaction" &&
++          !sameSessionTranscriptContextVersion(
++            prepared.snapshot.version,
++            this.transcriptVersion,
++          )) ||
+         revision !== this.hydrationRevision ||
+         this.transcriptViewFailure !== recovery ||
+         this.fileEntries.length !== entryCount ||
+diff --git a/src/agents/sessions/session-manager-navigation.test.ts b/src/agents/sessions/session-manager-navigation.test.ts
+index 423dfc5e312cd74c166bcc2e8943d47ecb5cbb5f..9643af3f7d6abe855ebe1223ff8b6d6e939e3490 100644
+--- a/src/agents/sessions/session-manager-navigation.test.ts
++++ b/src/agents/sessions/session-manager-navigation.test.ts
+@@ -33,6 +33,7 @@ it.each(["compaction", "reset"] as const)(
+     ];
+     const bounded: SessionManagerBoundedContext = {
+       activeLeafEntryId: "selected",
++      truncated: false,
+       version: { generation: "bounded", rawSeq: 5, updatedAt: 1 },
+       parents: new Map([
+         ["retained", null],
+diff --git a/src/agents/sessions/session-manager-view-types.ts b/src/agents/sessions/session-manager-view-types.ts
+index c845408d8dadc544265b6c3db4569005ae481dfc..5e46747094f39949957bcb4f08b2f06591f2f969 100644
+--- a/src/agents/sessions/session-manager-view-types.ts
++++ b/src/agents/sessions/session-manager-view-types.ts
+@@ -8,6 +8,9 @@ import type { SessionTranscriptTargetBinding } from "../../config/sessions/trans
+ export const sessionManagerReadTranscriptBranch = Symbol.for(
+   "openclaw.session-manager.read-transcript-branch",
+ );
++export const sessionManagerPrepareCompaction = Symbol.for(
++  "openclaw.session-manager.prepare-compaction",
++);
+ export const sessionManagerReadPersistedCompaction = Symbol.for(
+   "openclaw.session-manager.read-persisted-compaction",
+ );
+@@ -32,6 +35,7 @@ export type SessionManagerTranscriptCohort = {
+ export type SessionManagerBoundedView = Pick<
+   SessionTranscriptBoundedActiveContext,
+   | "activeLeafEntryId"
++  | "truncated"
+   | "version"
+   | "opaqueParents"
+   | "parents"
 diff --git a/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts b/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts
 index 36a968f87b0342551c5501c19e747c10f1c1b328..df587a1e2cb0a5022e8c0f6c90fb8e0a34beff27 100644
 --- a/src/agents/subagents/announce/subagent-announce-direct-delivery.test.ts
@@ -4571,6 +4909,19 @@ index 01b60b27dc595bc5ef2d8f734fedc6206496822e..cf180403e8c18a2d48bda36285b7c7b5
      describeRequiredHumanActionTool("ask_user"),
      "Ask exactly one question per call unless several answers must be submitted together; one single-select question uses native controls on supported messaging channels.",
      "Put every selectable choice in `options`, never only in the question text. Put the recommended option first and suffix its label with ` (Recommended)`.",
+diff --git a/src/context-engine/transcript-byte-limit.ts b/src/context-engine/transcript-byte-limit.ts
+index ecdb8ef3ee8d94c78e4de5e716996bb8c592809b..e29d1611406d26876592e7c19624f95a4c328e7c 100644
+--- a/src/context-engine/transcript-byte-limit.ts
++++ b/src/context-engine/transcript-byte-limit.ts
+@@ -2,7 +2,7 @@ import { parseNonNegativeByteSize } from "../config/byte-size.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ 
+ export const BOUNDED_CONTEXT_NOTICE =
+-  "⚠️ Continuing with bounded recent context. Older history outside that window is omitted for this turn; resend any earlier details needed for your request. Full history remains saved.";
++  "I’m working from recent messages for this turn. The full conversation remains in this session’s history.";
+ 
+ export function resolveMaxActiveTranscriptBytes(cfg?: OpenClawConfig): number | undefined {
+   const parsed = parseNonNegativeByteSize(
 diff --git a/src/system-agent/agent-turn.test.ts b/src/system-agent/agent-turn.test.ts
 index f454a5f8cfa4c95aae9164d9de24858e596e2325..dea9d4329d78228ffd0c75c4d64eb3bd75eb132a 100644
 --- a/src/system-agent/agent-turn.test.ts
