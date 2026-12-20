@@ -36,6 +36,10 @@ The installer places the detailed tool guide at `runbook/tools-reference.md`. Bo
 
 The reference runtime caps `USER.md` at 4,000 characters even when the general file budget is higher. Start a new session and compare a harmless preference near the end of the eligible file with the first compiled request. Do this before a memory search or subsequent turn can supply the fact. Check the file budget, total budget and actual profile before changing the prompt.
 
+The skill catalog has a separate budget. The [example profile](../config/openclaw.preferences.json) allows 24,000 characters for skill names, descriptions and locations. If the runtime reports shortened descriptions, check the catalog with the relevant project open and its devices connected. Both can add skills. Raising this limit only affects catalogs that need the extra space.
+
+If even a new session overflows on a short question, check the tool definitions in the first model request. The built-in setup helper should receive just its `openclaw` tool. Ordinary sessions can still discover tools from connected services.
+
 ## Maintain useful project context
 
 For each project, keep one entry page with the current environment, work in progress, operating decisions and links to the records that support them. Route implicit project work through the project binding and this page. A new session should be able to identify the correct environment even when a user describes a product without naming its repository.
