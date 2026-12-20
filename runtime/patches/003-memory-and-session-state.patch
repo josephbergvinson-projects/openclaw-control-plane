@@ -263,11 +263,44 @@ index ce248d53dd638620a8048263440e94bc3f9779e4..d7f1c8c4e51b01ebce33c09bd361611e
    it("reads published memory changes without database diagnostic queries", async () => {
      const cfg = keywordConfig();
      const manager = await indexedManager(cfg);
+diff --git a/src/sessions/session-controller.backend-contracts.ts b/src/sessions/session-controller.backend-contracts.ts
+index 92d97b079b393825d8192a9182de24a6482377ba..6bbe18a53fe1895a680cc18a8ebb0efee5bf8e6b 100644
+--- a/src/sessions/session-controller.backend-contracts.ts
++++ b/src/sessions/session-controller.backend-contracts.ts
+@@ -323,6 +323,8 @@ export type ReplyBackendHandle = {
+    * find embedded runs that are compacting during the main run phase.
+    */
+   isCompacting?: () => boolean;
++  /** Only while compacting. True once a committed checkpoint retires this exact attempt. */
++  waitForCompactionHandoff?: () => Promise<boolean> | undefined;
+ };
+ 
+ export type ReplyMessageInjectionResolution =
+diff --git a/src/sessions/session-controller.contracts.ts b/src/sessions/session-controller.contracts.ts
+index dee5dcf624028eb144bb768b2e5202c4ab55600a..1547bc7dd9e708a1dff8f29cf568a3ff7631bfd7 100644
+--- a/src/sessions/session-controller.contracts.ts
++++ b/src/sessions/session-controller.contracts.ts
+@@ -823,6 +823,7 @@ export type EmbeddedAgentQueueHandle = {
+   recoverStalledModelCall?: () => boolean;
+   isAbortable?: () => boolean;
+   isCompacting: () => boolean;
++  waitForCompactionHandoff?: ReplyBackendHandle["waitForCompactionHandoff"];
+   supportsTranscriptCommitWait?: boolean;
+   /** True only when queueMessage preserves images supplied in its options. */
+   supportsQueueMessageImages?: boolean;
 diff --git a/src/sessions/session-controller.steer.ts b/src/sessions/session-controller.steer.ts
-index 33d4fd29765d0f79af799f9e57fa2a4120ebe1d9..1480e026feed322abb8f8c3e5f54676d3c9059cf 100644
+index 33d4fd29765d0f79af799f9e57fa2a4120ebe1d9..88ebcb1f103ab2c617d65bb16b41931e9112db4e 100644
 --- a/src/sessions/session-controller.steer.ts
 +++ b/src/sessions/session-controller.steer.ts
-@@ -30,12 +30,18 @@ import {
+@@ -4,6 +4,7 @@ import {
+   admitFollowupRunLifecycle,
+   completeFollowupRunLifecycle,
+ } from "../auto-reply/reply/queue/lifecycle.js";
++import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
+ import { diagnosticLogger } from "../logging/diagnostic-runtime.js";
+ import type {
+   ReplySteerNowResult,
+@@ -30,12 +31,19 @@ import {
    captureReplyMessageInjectionTarget,
    finalizeReplyMessageInjectionAttempt,
  } from "./session-controller.message-injection.js";
@@ -275,6 +308,7 @@ index 33d4fd29765d0f79af799f9e57fa2a4120ebe1d9..1480e026feed322abb8f8c3e5f54676d
  import {
    getSessionControllerEntryForOperation,
    isCurrentSessionControllerOperation,
++  waitForReplyOperationBackend,
  } from "./session-controller.state.js";
  
 -type SessionControllerSteerParams = {
@@ -287,7 +321,7 @@ index 33d4fd29765d0f79af799f9e57fa2a4120ebe1d9..1480e026feed322abb8f8c3e5f54676d
    input: SessionControllerInput;
    target: ReplyMessageInjectionTarget;
    text: string;
-@@ -448,6 +454,9 @@ export async function submitSessionControllerSteer(
+@@ -448,6 +456,9 @@ export async function submitSessionControllerSteer(
      attempt,
      target,
      inboundAudio: params.options.inboundAudio,
@@ -297,7 +331,7 @@ index 33d4fd29765d0f79af799f9e57fa2a4120ebe1d9..1480e026feed322abb8f8c3e5f54676d
    });
    const { targetRunId } = finalization;
    if (finalization.status === "rejected") {
-@@ -469,19 +478,31 @@ export async function submitSessionControllerSteer(
+@@ -469,26 +480,55 @@ export async function submitSessionControllerSteer(
   * before the first await. The reservation never outlives the call: a refused steer is
   * retired, never queued as a later turn.
   */
@@ -308,6 +342,7 @@ index 33d4fd29765d0f79af799f9e57fa2a4120ebe1d9..1480e026feed322abb8f8c3e5f54676d
 -  abortOnUnconfirmedTranscript?: false;
 -}): Promise<SessionControllerSteerResult> {
 -  const { operation, ...steer } = params;
+-  const target = captureReplyMessageInjectionTarget(operation);
 +export async function steerSessionControllerOperation(
 +  params: SteerSourceLifecycle & {
 +    operation: ReplyOperation | undefined;
@@ -318,24 +353,53 @@ index 33d4fd29765d0f79af799f9e57fa2a4120ebe1d9..1480e026feed322abb8f8c3e5f54676d
 +  },
 +): Promise<SessionControllerSteerResult> {
 +  const { operation, useDispatchSource, ...steer } = params;
-   const target = captureReplyMessageInjectionTarget(operation);
++  let target = captureReplyMessageInjectionTarget(operation);
    if (!operation || !target) {
      const live = operation && isCurrentSessionControllerOperation(operation) && !operation.result;
      return { status: "rejected", reason: live ? "injection_unavailable" : "no_active_run" };
    }
    const owner = getSessionControllerEntryForOperation(operation);
-+  if (useDispatchSource) {
-+    // A separately delivered Discord message already holds its place in this
-+    // mailbox. A second reservation would wait on the caller that owns the first.
-+    const input = ownerContext.getStore()?.sourceInput;
-+    if (!input || input.mailbox.owner !== owner || owner.active !== operation) {
+-  const input = reserveSessionControllerSource(owner.id, {
+-    policy: { mode: "steer" },
+-    target: owner.target,
+-  });
++  // A channel dispatch already owns a reservation. Reserving twice would wait on itself.
++  const input = useDispatchSource
++    ? ownerContext.getStore()?.sourceInput
++    : reserveSessionControllerSource(owner.id, { policy: { mode: "steer" }, target: owner.target });
++  if (!input) {
++    return { status: "rejected", reason: "admission_declined" };
++  }
+   try {
++    if (input.mailbox.owner !== owner || owner.active !== operation) {
 +      return { status: "rejected", reason: "admission_declined" };
 +    }
-+    return await submitSessionControllerSteer({ ...steer, input, target });
-+  }
-   const input = reserveSessionControllerSource(owner.id, {
-     policy: { mode: "steer" },
-     target: owner.target,
++    // A human follow-up belongs to this operation through a checkpoint, before any delivery.
++    const handoff =
++      steer.options.isInboundUserMessage &&
++      owner.attachment?.backend?.handle.waitForCompactionHandoff?.();
++    if (handoff) {
++      const signal = AbortSignal.any([
++        input.abortSignal,
++        steer.options.abortSignal ?? operation.abortSignal,
++      ]);
++      if (await racePromiseWithAbortSignal(handoff, signal)) {
++        target = (await waitForReplyOperationBackend(operation, signal))
++          ? captureReplyMessageInjectionTarget(operation)
++          : undefined;
++        if (!target) {
++          return { status: "rejected", reason: "injection_unavailable" };
++        }
++      }
++    }
+     return await submitSessionControllerSteer({ ...steer, input, target });
+   } finally {
+-    retireSessionControllerInput(input);
++    if (!useDispatchSource) {
++      retireSessionControllerInput(input);
++    }
+   }
+ }
 diff --git a/src/sessions/session-controller.stop.ts b/src/sessions/session-controller.stop.ts
 index 811109c6c5c7f8224974d0cf8d4eaf33a6723c84..4feea3f28a2162f6537d80b0dd552e7e9dfbaed3 100644
 --- a/src/sessions/session-controller.stop.ts

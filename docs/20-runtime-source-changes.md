@@ -69,6 +69,7 @@ To verify a change, run the tests for the behavior you touched.
 | Symptom | Inspect | Test |
 | --- | --- | --- |
 | A finished task still shows activity | `src/agents/subagents/registry/subagent-session-metrics.ts` and `src/gateway/session-utils-display.ts` | `src/gateway/session-utils.subagent.test.ts` |
+| A message sent during compaction arrives after the final answer | `src/sessions/session-controller.steer.ts`, `src/auto-reply/reply/agent-runner-steer-adoption.ts` and `src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts` | `src/auto-reply/reply/source-message-revision.test.ts` and `src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts` |
 | A summary loses a tool result after a large chat read | `src/agents/sessions/session-manager-hydration.ts` and `src/agents/sessions/agent-session-compaction.ts` | `src/agents/sessions/agent-session-compaction-bounded-view.test.ts` |
 | A task loses scope after compaction | `src/agents/sessions/compaction/checkpoint.ts` | `src/agents/sessions/compaction/checkpoint.test.ts` |
 | A retry after compaction uses an unexpected account | `src/agents/embedded-agent-runner/run/attempt-recovery.ts` | `src/agents/embedded-agent-runner/run/attempt-recovery.test.ts` compares automatic selection, an explicit pin and mismatched accounts, models or providers. |
@@ -81,6 +82,8 @@ To verify a change, run the tests for the behavior you touched.
 | A page has visible information absent from the extract | `src/agents/tools/web-fetch-visibility.ts` and `src/web-fetch/content-extractors.runtime.ts` | `src/agents/tools/web-fetch-visibility.test.ts` and `src/web-fetch/content-extractors.runtime.test.ts` |
 
 A screenshot-heavy conversation can hit the chat byte limit midway through a tool exchange. Before summarizing a clipped view, the transcript worker reloads the active range from the last checkpoint, including the messages it retained. The ordinary chat read stays bounded.
+
+Both direct replies from the requester and queued messages keep their original place while a summary is in progress. When a checkpoint replaces the running attempt, the same task can accept the reply on the next attempt. If compaction skips the checkpoint, the current attempt can still accept it. Check that the resumed request includes the reply once and that it appears once in the conversation before the final answer.
 
 When investigating a summary, check `qualityDegraded` and `summaryRefused` on `embedded_run_compaction_end`. A completed write can still carry a warning. For an older run, check `details.qualityDegraded` on the saved compaction entry and compare the summary with the original transcript.
 

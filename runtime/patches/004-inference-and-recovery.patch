@@ -2341,6 +2341,99 @@ index 297968af17e8f1fdfe3ac16e79624dc65037032c..222104144682d19328f9b9638ff71663
      recordRecoveryDecision("accepted", "overflow_recovery");
      return retry();
    }
+diff --git a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.test-support.ts b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.test-support.ts
+index 1236c15030275ab7f0a3f3511f59f40e944adc11..fce06038dcb12ea619ee166c6c4e02171a8c3713 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.test-support.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.test-support.ts
+@@ -302,6 +302,7 @@ export function createCatalogSubscription() {
+       }
+     }),
+     isCompacting: vi.fn(() => false),
++    getCompactionCount: vi.fn(() => 0),
+   };
+ }
+ 
+diff --git a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.test.ts b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.test.ts
+index 8b99a10c117b53eda72b0753bb5d53e68eef1c18..0a723eb1c1a3c9a6cf2dfae59263f2abe550d30e 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.test.ts
+@@ -310,6 +310,41 @@ describe("prepareEmbeddedAttemptStream", () => {
+     prepared.subscription.unsubscribe();
+   });
+ 
++  it("waits for the compacted attempt to detach, but keeps steering on a skipped summary", async () => {
++    const runs = await vi.importActual<typeof import("../runs.js")>("../runs.js");
++    const wait = createDeferredCore();
++    let count = 0;
++    let compacting = false;
++    mocks.subscribe.mockReturnValue({
++      ...createCatalogSubscription(),
++      isCompacting: () => compacting,
++      waitForCompactionRetry: () => wait.promise,
++      getCompactionCount: () => count,
++    });
++    const { queueHandle, subscription } = prepareCatalogExecutor();
++    try {
++      expect(queueHandle.waitForCompactionHandoff?.()).toBeUndefined();
++      compacting = true;
++      const skipped = queueHandle.waitForCompactionHandoff?.();
++      wait.resolve();
++      await expect(skipped).resolves.toBe(false);
++      const committed = queueHandle.waitForCompactionHandoff?.();
++      count++;
++      compacting = false;
++      const completing = queueHandle.waitForCompactionHandoff?.();
++      const released = vi.fn();
++      void committed?.then(released);
++      void completing?.then(released);
++      await Promise.resolve();
++      expect(released).not.toHaveBeenCalled();
++      runs.detachActiveEmbeddedRun("session-output-schema", queueHandle);
++      await expect(committed).resolves.toBe(true);
++      await expect(completing).resolves.toBe(true);
++    } finally {
++      subscription.unsubscribe();
++    }
++  });
++
+   it("keeps exact stream owners current when physical stores share a session ID", async () => {
+     const sessionId = "shared-stream-session";
+     const runs = await vi.importActual<typeof import("../runs.js")>("../runs.js");
+diff --git a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts
+index 0b7565190b728d0f6d09098d703fe9afba9ce776..4017d32527c5e3aa72cede1fa1fc2e83cee65f08 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-stream-prepare.ts
+@@ -636,6 +636,30 @@ function prepareStream(
+     isAborted: () => input.getRunState().aborted,
+     isStopped: isRunStopped,
+     isCompacting: () => subscription.isCompacting(),
++    waitForCompactionHandoff: () => {
++      if (!registration) {
++        return undefined;
++      }
++      const { settlement } = registration;
++      // The summary event can precede backend detach while post-compaction hooks finish.
++      if (subscription.getCompactionCount() > 0) {
++        return settlement.promise.then(() => true);
++      }
++      if (!subscription.isCompacting()) {
++        return undefined;
++      }
++      return subscription.waitForCompactionRetry().then(
++        async () => {
++          if (subscription.getCompactionCount() === 0) {
++            return false;
++          }
++          // A boundary commit ends the attempt. Its exact settlement follows backend detach.
++          await settlement.promise;
++          return true;
++        },
++        () => false,
++      );
++    },
+     supportsTranscriptCommitWait: true,
+     supportsQueueMessageImages: true,
+     sourceReplyDeliveryMode: attempt.sourceReplyDeliveryMode,
 diff --git a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts b/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts
 index 268495065be5e9c63911983f6448b34176a79738..a6e8e1166514c7a3206bb98212922734bf2fca4a 100644
 --- a/src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts

@@ -1366,6 +1366,164 @@ index 1358f443f564ae4c24e02888f9e2f15d49c63225..98eb0e33b7de428bc79969ee78874cb1
            // Child spawns do not suppress a model-authored acknowledgment.
            hasVisibleMessageDelivery:
              successfulSourceReplyDelivery ||
+diff --git a/src/auto-reply/reply/agent-runner-steer-adoption.ts b/src/auto-reply/reply/agent-runner-steer-adoption.ts
+index 3afcfc3d3785a727c2c95eeef6c42fdbab38b9e0..6296de9d6837a57317a71c08690356bd262be8f4 100644
+--- a/src/auto-reply/reply/agent-runner-steer-adoption.ts
++++ b/src/auto-reply/reply/agent-runner-steer-adoption.ts
+@@ -7,6 +7,7 @@ import {
+ import { bindPreparedToolAuthority } from "../../agents/harness/tool-authority-preparation.js";
+ import { isIngressAdoptionLostError } from "../../channels/message/ingress-drain.js";
+ import { logVerbose } from "../../globals.js";
++import { racePromiseWithAbortSignal } from "../../infra/abort-signal.js";
+ import { formatErrorMessage } from "../../infra/errors.js";
+ import { diagnosticLogger } from "../../logging/diagnostic-runtime.js";
+ import type {
+@@ -233,6 +234,9 @@ export async function runActiveReplySteer(
+   let replayForbidden = false;
+   try {
+     assertReadCurrent();
++    // Reserve the original input until the checkpoint settles. No attempt has received it yet.
++    const compaction =
++      isInboundUserMessage && backendAtArrival?.handle.waitForCompactionHandoff?.();
+     const admission = await parked.admit();
+     if (admission === "cancelled") {
+       parked.consume();
+@@ -245,6 +249,9 @@ export async function runActiveReplySteer(
+     if (params.steeringIntent?.kind === "new-execution") {
+       return await fallback("execution-settings-changed");
+     }
++    const resumed =
++      compaction &&
++      (await racePromiseWithAbortSignal(compaction, resolveFollowupAbortSignal(followupRun)));
+     if (
+       !activeReplyOperation ||
+       !isCurrentOwner() ||
+@@ -257,9 +264,9 @@ export async function runActiveReplySteer(
+       return await fallback("reply-owner-ended");
+     }
+     const steerSessionId = activeReplyOperation.sessionId;
+-    if (!backendAtArrival) {
+-      // The exact operation survived startup; capture its first available backend
+-      // before policy preparation can yield or replace that attachment.
++    if (!backendAtArrival || resumed) {
++      // Startup and a committed checkpoint both require a fresh target on this same operation.
++      // Bound authority and delivery will be prepared against that target below.
+       injectionTarget = captureReplyMessageInjectionTarget(activeReplyOperation);
+     }
+     if (!injectionTarget) {
+diff --git a/src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts b/src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts
+index 151661a6d27c8f4ad54d136275eccc914736e9bd..f653d9a1cc20f87f2c2302865dbe510476084c97 100644
+--- a/src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts
++++ b/src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts
+@@ -5,6 +5,7 @@ import { createTestOperatorAuthority } from "../../agents/admitted-run-context.t
+ import { setRuntimeConfigSnapshot } from "../../config/runtime-snapshot.js";
+ import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { inputCancellation } from "../../sessions/session-controller.contracts.js";
+ import { getSessionControllerEntryForOperation } from "../../sessions/session-controller.state.js";
+ import * as controllerState from "../../sessions/session-controller.state.js";
+ import { readSessionControllerSteerNow } from "../../sessions/session-controller.steer.js";
+@@ -61,7 +62,7 @@ function preparedDelivery(
+   };
+ }
+ 
+-it("consumes human steering once after the same logical owner recovers its detached backend", async () => {
++async function expectSingleDelivery(state: string) {
+   await withOpenClawTestState({ scenario: "minimal" }, async () => {
+     const key = "agent:main:recovered-worker-steering";
+     const run = createQueueTestRun({
+@@ -75,7 +76,13 @@ it("consumes human steering once after the same logical owner recovers its detac
+     attachSteerBackend(operation, fingerprint, { runId: "old-attempt", queueMessage: oldQueue });
+     const oldBackend = getSessionControllerEntryForOperation(operation).attachment?.backend?.handle;
+     expect(oldBackend).toBeDefined();
+-    operation.detachBackend(oldBackend!);
++    const detached = createDeferred<boolean>();
++    const pending = vi.fn(() => detached.promise);
++    if (state === "compacting") {
++      Object.assign(oldBackend!, { waitForCompactionHandoff: pending });
++    } else {
++      operation.detachBackend(oldBackend!);
++    }
+     // Observe the real readiness call without replacing its result or authority.
+     const readiness = vi.spyOn(controllerState, "waitForReplyOperationBackend");
+     const followup = vi.fn(async () => {});
+@@ -97,6 +104,13 @@ it("consumes human steering once after the same logical owner recovers its detac
+       }),
+     );
+     try {
++      if (state === "compacting") {
++        await vi.waitFor(() => expect(run.controllerInput?.injection?.admitted).toBe(true));
++        expect(pending).toHaveBeenCalledOnce();
++        expect(oldQueue).not.toHaveBeenCalled();
++        operation.detachBackend(oldBackend!);
++        detached.resolve(true);
++      }
+       await vi.waitFor(() => expect(readiness).toHaveBeenCalledOnce());
+       expect(oldQueue).not.toHaveBeenCalled();
+       attachSteerBackend(operation, fingerprint, {
+@@ -113,12 +127,62 @@ it("consumes human steering once after the same logical owner recovers its detac
+       expect(run.controllerInput?.phase).toBe("consumed");
+       expect(followup).not.toHaveBeenCalled();
+     } finally {
++      detached.resolve(false);
+       readiness.mockRestore();
+       clearSessionQueues([key], "reset", getSessionControllerEntryForOperation(operation).target);
+       operation.complete();
+       await steering;
+     }
+   });
++}
++
++it.each(["detached", "compacting"])(
++  "delivers human steering once when the same operation recovers its %s backend",
++  expectSingleDelivery,
++);
++
++it.each(["skipped", "cancelled"])("keeps input ownership when compaction is %s", async (state) => {
++  await withOpenClawTestState({ scenario: "minimal" }, async () => {
++    const key = "agent:main:steering-checkpoint";
++    const run = createQueueTestRun({
++      prompt: "clarify the draft",
++      messageId: "draft-update",
++      originatingChannel: "discord",
++    });
++    Object.assign(run.run, { agentId: "main", sessionKey: key, senderIsOwner: true });
++    const { operation, fingerprint } = await prepareOperation(run);
++    const received: string[] = [];
++    attachSteerBackend(operation, fingerprint, preparedDelivery(received));
++    const owner = getSessionControllerEntryForOperation(operation);
++    const deferred = createDeferred<boolean>();
++    Object.assign(owner.attachment!.backend!.handle, {
++      waitForCompactionHandoff: () => deferred.promise,
++    });
++    const followup = vi.fn(async () => {});
++    const result = runActiveReplySteer(
++      createSteerParams(key, run, operation, { runFollowup: followup }),
++    );
++    try {
++      await vi.waitFor(() => expect(run.controllerInput?.injection?.admitted).toBe(true));
++      expect(received).toEqual([]);
++      if (state === "cancelled") {
++        const cancellation = new Error("Stopped");
++        run.controllerInput?.[inputCancellation].abort(cancellation);
++        await expect(result).rejects.toMatchObject({ name: "AbortError", cause: cancellation });
++        expect(run.controllerInput?.retirementRequested).toBe(true);
++        expect(received).toEqual([]);
++      } else {
++        deferred.resolve(false);
++        await expect(result).resolves.toBe("handled");
++        expect(received).toEqual([run.prompt]);
++      }
++      expect(followup).not.toHaveBeenCalled();
++    } finally {
++      deferred.resolve(false);
++      clearSessionQueues([key], "reset", owner.target);
++      operation.complete();
++    }
++  });
+ });
+ 
+ it("reports the wait of a steer the reply runner delivers", async () => {
 diff --git a/src/auto-reply/reply/agent-runner-utils.test.ts b/src/auto-reply/reply/agent-runner-utils.test.ts
 index 1b1b05970f25a0f2c235cfe9a01167665d89343c..0f97320a21b7edd11f77a9c957572eee38912784 100644
 --- a/src/auto-reply/reply/agent-runner-utils.test.ts
@@ -3410,17 +3568,19 @@ index eb7b72150e4de06d942126448b730ff1ba30a296..76dbc34b4b5b6bc5d523487105cfc324
      { label: "session-event-operation-stop", env: { OPENCLAW_TEST_FAST: "0" } },
 diff --git a/src/auto-reply/reply/source-message-revision.test.ts b/src/auto-reply/reply/source-message-revision.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..5731c6536696b9618b6c476ad509c216876c5b50
+index 0000000000000000000000000000000000000000..b069b124b7f7018c5f41d0f7f27969254cba5e42
 --- /dev/null
 +++ b/src/auto-reply/reply/source-message-revision.test.ts
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,371 @@
 +import { writeFile } from "node:fs/promises";
 +import path from "node:path";
++import { setImmediate as nextTask } from "node:timers/promises";
 +import { afterEach, describe, expect, it, vi } from "vitest";
 +import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 +import { VerifiedDiscordParticipant } from "../../channels/message-access/verified-discord-participant.js";
 +import type { GatewayRequestContext } from "../../gateway/server-methods/types.js";
 +import { withSessionControllerSource } from "../../sessions/session-controller.context.js";
++import { inputCancellation } from "../../sessions/session-controller.contracts.js";
 +import { getSessionControllerEntryForOperation } from "../../sessions/session-controller.identity.js";
 +import {
 +  reserveSessionControllerSource,
@@ -3567,6 +3727,54 @@ index 0000000000000000000000000000000000000000..5731c6536696b9618b6c476ad509c216
 +}
 +
 +describe("a separate message from an in-flight requester", () => {
++  it.each(["committed", "skipped", "cancelled"])(
++    "keeps the original reservation when a checkpoint is %s",
++    async (outcome) => {
++      const { receive, bindInput, received, operation } = await start();
++      const owner = getSessionControllerEntryForOperation(operation);
++      const reservation = reserveSessionControllerSource(owner.id, {
++        target: owner.target,
++        policy: { mode: "steer" },
++      });
++      cleanup.push(() => retireSessionControllerInput(reservation));
++      const backend = owner.attachment!.backend!.handle;
++      const next = { ...backend };
++      const handoff = Promise.withResolvers<boolean>();
++      backend.waitForCompactionHandoff = () => handoff.promise;
++      const onAdopted = vi.fn();
++      const pending = withSessionControllerSource(reservation, () =>
++        receive!({
++          ctx: bindInput("later"),
++          sourceTurnId: "discord:acct:room:later",
++          onRetained: vi.fn(),
++          onAdopted,
++          assertCurrent() {},
++        }),
++      );
++      await nextTask();
++      expect(received).toEqual([]);
++      if (outcome === "cancelled") {
++        reservation[inputCancellation].abort();
++        await expect(pending).rejects.toMatchObject({ name: "AbortError" });
++        handoff.resolve(true);
++        expect(onAdopted).not.toHaveBeenCalled();
++        expect(received).toEqual([]);
++        return;
++      }
++      if (outcome === "committed") {
++        operation.detachBackend(backend);
++        handoff.resolve(true);
++        await nextTask();
++        operation.attachBackend(next);
++      } else {
++        handoff.resolve(false);
++      }
++      await expect(pending).resolves.toBe("accepted");
++      expect(received.map((entry) => entry.prompt)).toEqual(["Just give the text here."]);
++      expect(onAdopted).toHaveBeenCalledOnce();
++    },
++  );
++
 +  it("commits the new turn identity and own text to the captured physical operation", async () => {
 +    const { receive, bindInput, received, operation } = await start();
 +    const onRetained = vi.fn();
