@@ -132,10 +132,10 @@ index e9ea702f4c79ff39c670d83b2977fdcb9545a1d7..a69ef1553c35b237256bd437f8852700
            const unbindContext = bindScheduledExecutionContext(admittedRun, context);
            unbind = () => {
 diff --git a/src/cron/execution-context-registry.ts b/src/cron/execution-context-registry.ts
-index 835582dbf3af21483262f3217d711a125bfc6a18..bc5541f61a0eb55750299655ca8abb674eba78e3 100644
+index 835582dbf3af21483262f3217d711a125bfc6a18..1a0fe1425d876458d1fab822fbbc74cd162fb561 100644
 --- a/src/cron/execution-context-registry.ts
 +++ b/src/cron/execution-context-registry.ts
-@@ -10,10 +10,31 @@ import type {
+@@ -10,10 +10,59 @@ import type {
    ScheduledExecutionContextResult,
    ScheduledExecutionFacts,
  } from "./execution-context.js";
@@ -147,17 +147,45 @@ index 835582dbf3af21483262f3217d711a125bfc6a18..bc5541f61a0eb55750299655ca8abb67
  
  const contextsByRun = new WeakMap<OperationalRunInstanceRef, ScheduledExecutionContext>();
  
++type WorkerCaller = Pick<ScheduledExecutionContext, "assertCurrent" | "mcpRequester">;
++const workerCallers = new WeakMap<OperationalRunInstanceRef, WorkerCaller>();
++
++export function captureScheduledWorkerBinding(parent: OperationalRunInstanceRef) {
++  const context = contextsByRun.get(parent);
++  if (context && (context.principal.kind === "ingress" || !context.toolPolicy.policy)) {
++    return undefined;
++  }
++  const source = context ?? workerCallers.get(parent);
++  if (!source) {
++    return undefined;
++  }
++  return (child: OperationalRunInstanceRef, assertChildCurrent: () => void) => {
++    workerCallers.set(child, {
++      mcpRequester: source.mcpRequester,
++      assertCurrent: () => {
++        assertChildCurrent();
++        source.assertCurrent();
++      },
++    });
++  };
++}
++
++export function readScheduledWorkerAssertion(run: OperationalRunInstanceRef | undefined) {
++  return run ? workerCallers.get(run)?.assertCurrent : undefined;
++}
++
 +/** The embedded runtime uses the creator's account, independently of delivery routing. */
 +export function readScheduledMcpRequester(
 +  run: OperationalRunInstanceRef,
 +): ScheduledMcpRequesterAuthority | undefined {
 +  const context = contextsByRun.get(run);
-+  const requester = context?.mcpRequester;
-+  if (context && requester && context.principal.kind !== "ingress") {
++  const source = context ?? workerCallers.get(run);
++  const requester = source?.mcpRequester;
++  if (source && requester && context?.principal.kind !== "ingress") {
 +    return {
 +      ...requester,
 +      assertSourceCurrent: () => {
-+        context.assertCurrent();
++        source.assertCurrent();
 +        requester.assertSourceCurrent();
 +      },
 +    };
@@ -355,17 +383,27 @@ index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e7
                    cleanupCliLiveSessionOnRunEnd: params.usesDetachedRunSession,
                    sessionFile: params.runSessionKey,
 diff --git a/src/cron/isolated-agent/run.account-policy.test.ts b/src/cron/isolated-agent/run.account-policy.test.ts
-index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..731b3ed3171f5668bb90d58035c9424c937ed70f 100644
+index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..9118ae08408f450531e1c0db4c1e3f46c1505cc9 100644
 --- a/src/cron/isolated-agent/run.account-policy.test.ts
 +++ b/src/cron/isolated-agent/run.account-policy.test.ts
-@@ -7,13 +7,17 @@ import {
+@@ -7,13 +7,27 @@ import {
    setupCronRegressionFixtures,
  } from "../../../test/helpers/cron/service-regression-fixtures.js";
  import "../../agents/test-helpers/fast-coding-tools.js";
 +import type { RunEmbeddedAgentParams } from "../../agents/embedded-agent-runner/run/params.js";
++import { resolveTranscriptsTool } from "../../agents/openclaw-tools.transcripts.js";
++import {
++  createOperationalRunInstanceRef,
++  type OperationalRunInstanceRef,
++} from "../../agents/operational-run-instance.js";
++import { buildSubagentLaunchRequest } from "../../agents/subagents/spawn/subagent-spawn-launch-request.js";
  import { setRuntimeConfigSnapshot } from "../../config/config.js";
 +import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
  import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import {
++  admitPreparedWorkerRead,
++  bindInProcessSessionRun,
++} from "../../gateway/in-process-session-run.js";
  import { createScheduledGatewayRunner } from "../../gateway/scheduled-run-gateway-context.js";
 +import { createDirectChatContext } from "../../gateway/server-chat.agent-events.test-helpers.js";
  import { withOperatorToolGatewayAuthority } from "../../gateway/server-plugin-in-process-dispatch.js";
@@ -376,7 +414,7 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..731b3ed3171f5668bb90d58035c9424c
  import {
    readCronRunHistoryPageForTests,
    readCronRunRecordsForTests,
-@@ -28,11 +32,13 @@ import { cronJobNeedsCreatorReauthorization } from "../tools-allow.js";
+@@ -28,11 +42,13 @@ import { cronJobNeedsCreatorReauthorization } from "../tools-allow.js";
  import type { CronEvent, CronStoredJob } from "../types.js";
  import {
    getChannelPluginMock,
@@ -390,7 +428,7 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..731b3ed3171f5668bb90d58035c9424c
    runEmbeddedAgentMock,
  } from "./run.test-harness.js";
  
-@@ -55,6 +61,222 @@ beforeEach(() => {
+@@ -55,6 +71,306 @@ beforeEach(() => {
  
  afterEach(() => vi.unstubAllEnvs());
  
@@ -426,6 +464,52 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..731b3ed3171f5668bb90d58035c9424c
 +  };
 +}
 +
++function handoff(
++  parent: OperationalRunInstanceRef,
++  key: string,
++  id: string,
++  inheritProfileTools = true,
++) {
++  const child = createOperationalRunInstanceRef(id);
++  const childSessionKey = `agent:research:subagent:${id}`;
++  const { preparedLaunch, childLaunch } = buildSubagentLaunchRequest({
++    inheritProfileTools,
++    completionMode: "announce",
++    spawnMode: "run",
++    message: "Read the status",
++    toolSpawnMetadata: {},
++    spawnedByKey: key,
++    childSessionKey,
++    childSession: { entry: { sessionId: id, lifecycleRevision: "rev-1" } },
++    parent: {
++      run: parent,
++      agentId: id === "first" ? "main" : "research",
++      targetAgentId: "research",
++      returnSessionKey: key,
++      completionTarget: "parent",
++    },
++    childIdem: id,
++    childSystemPrompt: "",
++    runTimeoutSeconds: 20,
++    lightContext: false,
++    swarmMaxConcurrent: 1,
++  });
++  const request = bindInProcessSessionRun(
++    childLaunch.request,
++    expectDefined(preparedLaunch, "worker launch"),
++  );
++  const controller = new AbortController();
++  const bind = (target: typeof request & { deliver?: boolean }, sessionId = id) =>
++    admitPreparedWorkerRead(target, child, childSessionKey, sessionId, () =>
++      controller.signal.throwIfAborted(),
++    );
++  bind({ ...request });
++  bind(request, "old-session");
++  expect(readScheduledMcpRequester(child)).toBeUndefined();
++  bind(request);
++  return { child, key: childSessionKey, controller };
++}
++
 +it("binds the stored requester to a detached current-session occurrence until settlement", async () => {
 +  const sessionKey = "agent:main:whatsapp:group:team";
 +  const { storePath } = fixtures.makeStorePath();
@@ -451,6 +535,8 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..731b3ed3171f5668bb90d58035c9424c
 +  const gateway = createDirectChatContext({ getRuntimeConfig: () => cfg });
 +  let retained: ReturnType<typeof readScheduledMcpRequester>;
 +  let verifiedWhileRunning = false;
++  let inherited: ReturnType<typeof readScheduledMcpRequester>;
++  let status: (() => Promise<unknown>) | undefined;
 +  runEmbeddedAgentMock.mockImplementationOnce(async (params: RunEmbeddedAgentParams) => {
 +    const admitted = await expectDefined(params.preparedRunAdmission, "cron run admission").admit(
 +      "embedded",
@@ -467,6 +553,32 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..731b3ed3171f5668bb90d58035c9424c
 +    });
 +    expect(retained.resolveGatewayContext()).toBe(gateway);
 +    retained.assertSourceCurrent();
++    const first = handoff(
++      admitted.operationalRunInstance,
++      expectDefined(params.sessionKey, "session"),
++      "first",
++    );
++    const nested = handoff(first.child, first.key, "nested");
++    const disabled = handoff(first.child, first.key, "disabled", false);
++    expect(readScheduledMcpRequester(disabled.child)).toBeUndefined();
++    expect(readScheduledMcpRequester({ ...nested.child })).toBeUndefined();
++    inherited = readScheduledMcpRequester(nested.child);
++    expectDefined(inherited, "nested requester").assertSourceCurrent();
++    const readStatus = (operationalRunInstance: OperationalRunInstanceRef) =>
++      expectDefined(
++        resolveTranscriptsTool(cfg, "research", { operationalRunInstance }),
++        "transcripts",
++      ).execute("status", { action: "status" });
++    await expect(readStatus(disabled.child)).rejects.toThrow(/no user or operator identity/);
++    status = () => readStatus(nested.child);
++    await status();
++    const retired = handoff(first.child, first.key, "retired");
++    const prior = readScheduledMcpRequester(retired.child);
++    retired.controller.abort(new Error("Worker stopped"));
++    await expect(readStatus(retired.child)).rejects.toThrow(/Worker stopped/);
++    expect(() => expectDefined(prior, "worker requester").assertSourceCurrent()).toThrow(
++      /Worker stopped/,
++    );
 +    verifiedWhileRunning = true;
 +    return { payloads: [{ text: "Status read" }], meta: { agentMeta: {} } };
 +  });
@@ -483,7 +595,17 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..731b3ed3171f5668bb90d58035c9424c
 +    await list(state);
 +    await onTimer(state);
 +    expect(runEmbeddedAgentMock).toHaveBeenCalledOnce();
++    expect(inherited).toMatchObject({
++      creatorAgentId: "main",
++      requester: retained?.requester,
++      ownerSessionKey: sessionKey,
++      tools: new Set(["*"]),
++    });
 +    expect(verifiedWhileRunning).toBe(true);
++    expect(() => expectDefined(inherited, "nested requester").assertSourceCurrent()).toThrow(
++      /settled/,
++    );
++    await expect(expectDefined(status, "nested status")()).rejects.toThrow(/settled/);
 +    expect(() => expectDefined(retained, "retained authority").assertSourceCurrent()).toThrow(
 +      /settled/u,
 +    );
@@ -786,10 +908,10 @@ index bf64a3832437519edddea570087c95496f0f321d..744dfb8b4c37cb2f831174ff8bb96a76
        script.trim().length === 0 ||
        scheduleKind === "at" ||
 diff --git a/src/cron/run-admission.ts b/src/cron/run-admission.ts
-index 698d150e6a5c51eb0451061937a4c7a8398fdcda..9db0fbb2aa00ce39acfef7fec2d1d83d2fdf8705 100644
+index 698d150e6a5c51eb0451061937a4c7a8398fdcda..2bce4851489aca2f2f185117b7dfa0c37852b80e 100644
 --- a/src/cron/run-admission.ts
 +++ b/src/cron/run-admission.ts
-@@ -72,6 +72,26 @@ export function prepareCronRunAdmission(params: {
+@@ -72,6 +72,27 @@ export function prepareCronRunAdmission(params: {
    const operationalRunInstance = createOperationalRunInstanceRef(runId);
    const resolveGatewayContext =
      params.resolveGatewayContext ?? getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext;
@@ -807,6 +929,7 @@ index 698d150e6a5c51eb0451061937a4c7a8398fdcda..9db0fbb2aa00ce39acfef7fec2d1d83d
 +    mcpSelectors.size > 0
 +      ? {
 +          requester,
++          creatorAgentId: params.agentId,
 +          ownerSessionKey: scheduledToolPolicy.ownerSessionKey,
 +          tools: mcpSelectors,
 +          resolveGatewayContext,
@@ -816,7 +939,7 @@ index 698d150e6a5c51eb0451061937a4c7a8398fdcda..9db0fbb2aa00ce39acfef7fec2d1d83d
    let assertAdmitted: SessionSourceAssertion | undefined;
    const readAdmittedSource = () => {
      if (!assertAdmitted) {
-@@ -99,7 +119,11 @@ export function prepareCronRunAdmission(params: {
+@@ -99,7 +120,11 @@ export function prepareCronRunAdmission(params: {
        bindGatewayContextResolver(admitted, resolveGatewayContext);
        assertAdmitted = resolveAdmittedRunActiveAssertion(admitted);
        params.onAdmitted?.(admitted);
@@ -830,7 +953,7 @@ index 698d150e6a5c51eb0451061937a4c7a8398fdcda..9db0fbb2aa00ce39acfef7fec2d1d83d
    });
    const preparedRunAdmission = params.executionIdentity?.onPostAdmission
 diff --git a/src/cron/scheduled-occurrence.ts b/src/cron/scheduled-occurrence.ts
-index a7c4137e182e89d84844c38519551980f4a6f303..4ace97d449da8b294580a49c5635b34b4adeb34e 100644
+index a7c4137e182e89d84844c38519551980f4a6f303..b68d5b316244047a5f0651e9e75b1dd92bd5b80d 100644
 --- a/src/cron/scheduled-occurrence.ts
 +++ b/src/cron/scheduled-occurrence.ts
 @@ -10,7 +10,9 @@ import type { OperationalRunInstanceRef } from "../agents/operational-run-instan
@@ -843,11 +966,12 @@ index a7c4137e182e89d84844c38519551980f4a6f303..4ace97d449da8b294580a49c5635b34b
  import type { DeliveryContext } from "../utils/delivery-context.types.js";
  import type {
    ScheduledExecutionContextResult,
-@@ -18,6 +20,14 @@ import type {
+@@ -18,6 +20,15 @@ import type {
  } from "./execution-context.js";
  import type { CronParentUnavailable } from "./types.js";
  
 +export type ScheduledMcpRequesterAuthority = Readonly<{
++  creatorAgentId?: string;
 +  requester: CronAuthenticatedChannelRequester;
 +  ownerSessionKey: string;
 +  tools: ReadonlySet<string>;
@@ -858,7 +982,7 @@ index a7c4137e182e89d84844c38519551980f4a6f303..4ace97d449da8b294580a49c5635b34b
  export type ScheduledExecutionContext = ScheduledExecutionFacts &
    Readonly<{
      telegramPostingRestrictions?: readonly TelegramPostingRestriction[];
-@@ -27,6 +37,7 @@ export type ScheduledExecutionContext = ScheduledExecutionFacts &
+@@ -27,6 +38,7 @@ export type ScheduledExecutionContext = ScheduledExecutionFacts &
      assertCurrent: () => void;
      /** Owner-only effects retain the same occurrence and run lifetime fence. */
      assertOwnerCurrent?: () => void;
@@ -866,7 +990,7 @@ index a7c4137e182e89d84844c38519551980f4a6f303..4ace97d449da8b294580a49c5635b34b
    }>;
  
  /** Run-specific facts an executor supplies when its run is admitted. */
-@@ -44,7 +55,11 @@ type ScheduledOccurrenceRun = {
+@@ -44,7 +56,11 @@ type ScheduledOccurrenceRun = {
  export type MintedScheduledExecution = Readonly<{
    result: ScheduledExecutionContextResult;
    /** Binds the context to the admitted run; the admission owner reads it through `current`. */

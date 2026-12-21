@@ -1763,6 +1763,43 @@ index 828e6fcdd1910042e46d882f42f7e021e0352794..735358105bd26172d90d51c44318a920
      const fetchInit = await toFetchInit(request);
      const firstInit = accessToken ? withBearerHeader(fetchInit, accessToken) : fetchInit;
      const response = await params.fetchFn(requestUrl, firstInit);
+diff --git a/src/agents/mcp-oauth-requesters.test.ts b/src/agents/mcp-oauth-requesters.test.ts
+index 8dd23ed98a827507b458e3d99dc0511ba195b389..a163440412112916aec836f622f61d327dc72671 100644
+--- a/src/agents/mcp-oauth-requesters.test.ts
++++ b/src/agents/mcp-oauth-requesters.test.ts
+@@ -59,6 +59,19 @@ requesterTest("fails closed when canonical SQLite JSON is malformed", async () =
+   });
+ });
+ 
++requesterTest("counts only requesters whose grant is usable after a refresh", async () => {
++  const { serverName, serverUrl } = REMOTE_IDENTITY;
++  const requester = requesterIdentity(serverName, serverUrl, "paused");
++  await saveAccessToken(requesterIdentity(serverName, serverUrl, "ready"), "ready-token");
++  await saveAccessToken(requester, "paused-token");
++  sql(
++    "UPDATE mcp_oauth_stores SET store_json = json_set(store_json, '$.tokens.refresh_token', 'fixture-refresh', '$.refreshClaim', 'unsettled') WHERE store_key = ?",
++  ).run(requester.storeKey);
++  await reopenState();
++  expect((await readMcpOAuthCredentialsStatus(requester)).state).toBe("requires-authorization");
++  expect(await countMcpOAuthPrincipals(REMOTE_IDENTITY)).toBe(1);
++});
++
+ requesterTest(
+   "isolates, counts, and clears requester credentials by configured server",
+   async () => {
+diff --git a/src/agents/mcp-oauth-store.kernel.ts b/src/agents/mcp-oauth-store.kernel.ts
+index 648d279720911fe6c23e8f72de38db06edc68741..58ec2663506fb0864b4333e8d2e3318997f522ed 100644
+--- a/src/agents/mcp-oauth-store.kernel.ts
++++ b/src/agents/mcp-oauth-store.kernel.ts
+@@ -308,7 +308,7 @@ export function countMcpOAuthPrincipalsInDatabase(
+   );
+   let count = 0;
+   for (const row of rows) {
+-    if (storeFromRow(row.store_key, row).tokens !== undefined) {
++    if (projectMcpOAuthCredentialsStatus(storeFromRow(row.store_key, row)).state === "authorized") {
+       count++;
+     }
+   }
 diff --git a/src/agents/mcp-stdio-client.ts b/src/agents/mcp-stdio-client.ts
 index 17ece655aa2b8bef74ef3592e6ee6b5dffece930..8f5d762e3c5f1858e7f9ad63c9055d546f495f0b 100644
 --- a/src/agents/mcp-stdio-client.ts
@@ -2080,6 +2117,40 @@ index bcf0f29e5e487f8667c65287f239aac276bfce9c..07606002cc1aded72fb452269d513371
        });
        expect(callGatewayMock.mock.calls.map(([call]) => call.method)).toEqual(["agent"]);
        expect(decisionWork).toHaveLength(1);
+diff --git a/src/agents/openclaw-tools.transcripts.ts b/src/agents/openclaw-tools.transcripts.ts
+index ff16b54ab77752a30d1ecd154bb142fc97694efb..9ef2f79e99a020da902e90d0805646f3deecdee4 100644
+--- a/src/agents/openclaw-tools.transcripts.ts
++++ b/src/agents/openclaw-tools.transcripts.ts
+@@ -1,6 +1,8 @@
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
++import { readScheduledWorkerAssertion } from "../cron/execution-context-registry.js";
+ import type { TranscriptToolCaller } from "../transcripts/provider-types.js";
+ import { bindActiveOperatorTurnAuthority } from "./cron-creator-authority-context.js";
++import type { OperationalRunInstanceRef } from "./operational-run-instance.js";
+ import type { AnyAgentTool } from "./tools/common.js";
+ import { createTranscriptsTool } from "./tools/transcripts-tool.js";
+ 
+@@ -14,6 +16,7 @@ function resolveTranscriptCaller(options: {
+   gatewayCallerChannel?: string | null;
+   gatewayCallerLocal?: boolean;
+   gatewayCallerScheduled?: boolean;
++  operationalRunInstance?: OperationalRunInstanceRef;
+   requesterSenderId?: string | null;
+   runId?: string;
+ }): { caller: TranscriptToolCaller; assertCallerActive?: () => void } | undefined {
+@@ -23,9 +26,11 @@ function resolveTranscriptCaller(options: {
+       ? undefined
+       : (options.gatewayCallerChannel ?? options.agentChannel)?.trim().toLowerCase();
+   const operatorAuthority = bindActiveOperatorTurnAuthority(options.runId);
+-  if (options.gatewayCallerScheduled) {
++  const assertWorkerActive = readScheduledWorkerAssertion(options.operationalRunInstance);
++  if (options.gatewayCallerScheduled || assertWorkerActive) {
+     return {
+       caller: Object.freeze({ kind: "operator", source: "scheduled" }),
++      ...(assertWorkerActive ? { assertCallerActive: assertWorkerActive } : {}),
+     };
+   }
+   if (operatorAuthority) {
 diff --git a/src/agents/openclaw-tools.types.ts b/src/agents/openclaw-tools.types.ts
 index 488bff58ac11e5726c43793c9b20b932991dd055..1b1ea90343dbe33f371eb53d1a1ebf64e9f0d9a9 100644
 --- a/src/agents/openclaw-tools.types.ts
@@ -3325,7 +3396,7 @@ index 0000000000000000000000000000000000000000..de329b70a8e1f0d74c8a04a25271659f
 +});
 diff --git a/src/agents/scheduled-requester-mcp.ts b/src/agents/scheduled-requester-mcp.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..05c38b8d464f85ef61172243e0d99bab9a617a38
+index 0000000000000000000000000000000000000000..8b90d50f57a3732c9fcb76221da95f52cf4f8dd2
 --- /dev/null
 +++ b/src/agents/scheduled-requester-mcp.ts
 @@ -0,0 +1,159 @@
@@ -3412,7 +3483,7 @@ index 0000000000000000000000000000000000000000..05c38b8d464f85ef61172243e0d99bab
 +        connection = await prepareMcpEventConnection({
 +          cfg: liveConfig,
 +          principal: {
-+            agentId: config.agentId,
++            agentId: authority.creatorAgentId ?? config.agentId,
 +            sessionKey: authority.ownerSessionKey,
 +            account: { id: authority.requester.accountId, channel: authority.requester.channel },
 +            requester,
@@ -5328,13 +5399,14 @@ index c6cbb2b06e025d071f0ad885445228e21153aefd..c574c0a35a4edc0d3c1805ef5ea6f970
      creatorProfileId: requesterCreatorProfileId(gatewayCaller?.requesterOrigin),
    };
 diff --git a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
-index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..6b3008d00f8a34721e2a91b92bc5b6594ccdb8b7 100644
+index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..ba048a36777a770fd15bf80d3518988aea2cc353 100644
 --- a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
 +++ b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
-@@ -1,9 +1,14 @@
+@@ -1,9 +1,15 @@
 +import { capturePrivateWorkerReads } from "../../../channels/message-access/retained-personal-read.js";
  import type { SessionEntry } from "../../../config/sessions/types.js";
 -import type { FreshChildSession } from "../../../gateway/in-process-session-run.js";
++import { captureScheduledWorkerBinding } from "../../../cron/execution-context-registry.js";
 +import type {
 +  FreshChildSession,
 +  PreparedSessionRun,
@@ -5347,7 +5419,7 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..6b3008d00f8a34721e2a91b92bc5b659
  import type { RequesterOrigin } from "../../requester-origin.js";
  import { normalizeSpawnedRunMetadata } from "../../spawned-context.js";
  import type { SubagentLaunchAuthorization } from "./subagent-launch-authorization.js";
-@@ -13,6 +18,7 @@ import type { SpawnSubagentMode } from "./subagent-spawn.types.js";
+@@ -13,6 +19,7 @@ import type { SpawnSubagentMode } from "./subagent-spawn.types.js";
  import type { SubagentCompletionMode } from "./subagent-system-prompt.js";
  
  export function buildSubagentLaunchRequest(params: {
@@ -5355,7 +5427,7 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..6b3008d00f8a34721e2a91b92bc5b659
    completionMode: SubagentCompletionMode;
    spawnMode: SpawnSubagentMode;
    message: string;
-@@ -25,6 +31,13 @@ export function buildSubagentLaunchRequest(params: {
+@@ -25,6 +32,13 @@ export function buildSubagentLaunchRequest(params: {
      freshChild?: FreshChildSession;
    };
    childSessionOrigin?: DeliveryContext;
@@ -5369,7 +5441,7 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..6b3008d00f8a34721e2a91b92bc5b659
    childIdem: string;
    outputSchema?: Record<string, unknown>;
    childSystemPrompt: string;
-@@ -71,7 +84,7 @@ export function buildSubagentLaunchRequest(params: {
+@@ -71,7 +85,7 @@ export function buildSubagentLaunchRequest(params: {
      idempotencyKey: params.childIdem,
      deliver: params.completionMode === "thread-direct",
      lane: AGENT_LANE_SUBAGENT,
@@ -5378,7 +5450,7 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..6b3008d00f8a34721e2a91b92bc5b659
      swarmCollector: collect,
      swarmOutputSchema: params.outputSchema,
      cleanupBundleMcpOnRunEnd: params.spawnMode !== "session",
-@@ -92,27 +105,45 @@ export function buildSubagentLaunchRequest(params: {
+@@ -92,27 +106,49 @@ export function buildSubagentLaunchRequest(params: {
      timeoutMs: resolveSubagentAgentGatewayTimeoutMs(params.runTimeoutSeconds),
    };
    const childEntry = params.childSession.entry;
@@ -5415,6 +5487,10 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..6b3008d00f8a34721e2a91b92bc5b659
 +          runId: params.childIdem,
 +          freshChild: params.childSession.freshChild,
 +          personalReadSource,
++          bindScheduledWorker:
++            params.inheritProfileTools && parent?.run && params.completionMode !== "thread-direct"
++              ? captureScheduledWorkerBinding(parent.run)
++              : undefined,
 +        }
 +      : undefined;
    return {
