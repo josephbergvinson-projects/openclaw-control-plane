@@ -1114,6 +1114,220 @@ index 0673056f0084b3c55687d3af4367cc226a2a958f..6f487c5bb9207edc02fea5c90ab39d90
    // config/read materializes an unset verbosity as null. Authored native settings
    // and own request values still win; Codex owns model support and its fallback.
    const defaultVerbosity =
+diff --git a/extensions/codex/src/session-catalog-listing.ts b/extensions/codex/src/session-catalog-listing.ts
+index 0c856f2e3057e5a227bd3985c4d25e4b92ddd9b7..8a9111e0a1c49aa62247c5c036bc4be1492f2658 100644
+--- a/extensions/codex/src/session-catalog-listing.ts
++++ b/extensions/codex/src/session-catalog-listing.ts
+@@ -209,9 +209,8 @@ export async function readCodexSessionTranscript(params: {
+   );
+   // Transcript presentation uses the harness runtime; listing/registration stays lightweight.
+   const {
+-    parseCodexCatalogTranscriptPage,
++    readPairedCodexTranscriptPage,
+     readCodexCatalogTranscriptPage,
+-    readLegacyCodexTranscriptPage,
+     projectCodexCatalogTranscriptPageForDisplay,
+   } = await loadCatalogTranscript();
+   if (params.source || params.hostId === CODEX_LOCAL_SESSION_HOST_ID) {
+@@ -253,20 +252,17 @@ export async function readCodexSessionTranscript(params: {
+         scopes: ["operator.write"],
+       }),
+     );
+-  // The shipped turns command is also consumed by native continuation. Older/native
+-  // nodes keep that contract; upgraded headless nodes bound before node serialization.
+-  const page = node.commands?.includes(CODEX_CATALOG_TRANSCRIPT_READ_COMMAND)
+-    ? parseCodexCatalogTranscriptPage(
+-        await invoke(CODEX_CATALOG_TRANSCRIPT_READ_COMMAND, { cursor, limit }),
+-      )
+-    : await readLegacyCodexTranscriptPage(
+-        ({ cursor: turnCursor, limit: turnLimit }) =>
+-          invoke(CODEX_APP_SERVER_THREAD_TURNS_LIST_COMMAND, {
+-            cursor: turnCursor,
+-            limit: turnLimit,
+-          }),
+-        { threadId: params.threadId, cursor, limit },
+-      );
++  const page = await readPairedCodexTranscriptPage(
++    node.commands?.includes(CODEX_CATALOG_TRANSCRIPT_READ_COMMAND)
++      ? (count) => invoke(CODEX_CATALOG_TRANSCRIPT_READ_COMMAND, { cursor, limit: count })
++      : undefined,
++    ({ cursor: turnCursor, limit: turnLimit }) =>
++      invoke(CODEX_APP_SERVER_THREAD_TURNS_LIST_COMMAND, {
++        cursor: turnCursor,
++        limit: turnLimit,
++      }),
++    { threadId: params.threadId, cursor, limit },
++  );
+   const { nodeLabel } = await loadNodeContinue();
+   return {
+     hostId: params.hostId,
+diff --git a/extensions/codex/src/session-catalog-node-listing.test.ts b/extensions/codex/src/session-catalog-node-listing.test.ts
+index 4fc3314bee26cc8f0b63ebd97b42ea3de2b77323..0847b760cb43f97e1dafe9b77c0ae717f7fa54b0 100644
+--- a/extensions/codex/src/session-catalog-node-listing.test.ts
++++ b/extensions/codex/src/session-catalog-node-listing.test.ts
+@@ -520,6 +520,73 @@ it("serves bounded generic items through the optional node transcript command",
+   ]);
+ });
+ 
++it("reads item pages from a paired Mac without asking for its oversized turn", async () => {
++  const newest = catalogThreadItem("item-3", { text: "latest reply" });
++  const older = catalogThreadItem("item-2", { text: "earlier reply" });
++  const invoke = vi.fn(async () =>
++    nodePayload({
++      nativeItems: {
++        data: [newest, older].map((item) => ({ turnId: "large-turn", item })),
++        nextCursor: "older-within-turn",
++      },
++    }),
++  );
++  const { runtime } = createRuntime({ nodes: [transcriptNode()], invoke });
++  const result = await readCodexSessionTranscript({
++    runtime,
++    control: createEligibleControl(),
++    hostId: "node:devbox",
++    threadId: "thread-1",
++    sourceHomeId: "node-native",
++    cursor: "item-page",
++    limit: 2,
++  });
++  expect(invoke).toHaveBeenCalledExactlyOnceWith(
++    expect.objectContaining({
++      command: CODEX_CATALOG_TRANSCRIPT_READ_COMMAND,
++      nodeId: "devbox",
++      params: expect.objectContaining({
++        sourceHomeId: "node-native",
++        threadId: "thread-1",
++        cursor: "item-page",
++        limit: 2,
++      }),
++    }),
++  );
++  expect(result.items).toMatchObject([
++    { id: "item-3", text: "latest reply" },
++    { id: "item-2", text: "earlier reply" },
++  ]);
++  expect(result.nextCursor).toBe("older-within-turn");
++});
++
++it("uses full turns only for a Mac thread identified as legacy", async () => {
++  const item = catalogThreadItem("answer", { text: "legacy answer" });
++  const invoke = vi
++    .fn()
++    .mockResolvedValueOnce(nodePayload({ historyMode: "legacy" }))
++    .mockResolvedValueOnce(nodePayload({ data: [{ id: "legacy-turn", items: [item] }] }));
++  const { runtime } = createRuntime({ nodes: [transcriptNode()], invoke });
++  const result = await readTranscript(runtime);
++  expect(invoke).toHaveBeenLastCalledWith(
++    expect.objectContaining({
++      command: CODEX_APP_SERVER_THREAD_TURNS_LIST_COMMAND,
++    }),
++  );
++  expect(result.items).toMatchObject([{ id: "answer", text: "legacy answer" }]);
++});
++
++it("rejects an invalid native item page without switching to another reader", async () => {
++  const invoke = vi.fn(async () =>
++    nodePayload({
++      nativeItems: { data: [{ turnId: "turn", item: { type: "agentMessage" } }] },
++    }),
++  );
++  const { runtime } = createRuntime({ nodes: [transcriptNode()], invoke });
++  await expect(readTranscript(runtime)).rejects.toThrow();
++  expect(invoke).toHaveBeenCalledTimes(1);
++});
++
+ it("bounds recovered display inputs from released nodes without losing their source or cursor", async () => {
+   const largeInput = { prompt: "x".repeat(11 * 1024 * 1024) };
+   const source = catalogThreadItem("large-input", {
+diff --git a/extensions/codex/src/session-catalog-transcript.ts b/extensions/codex/src/session-catalog-transcript.ts
+index bb50739a7cc5c002a9906d045579a65dc8230d93..ffa5f552606e32eeeb58aa2e19dc5c844e87543c 100644
+--- a/extensions/codex/src/session-catalog-transcript.ts
++++ b/extensions/codex/src/session-catalog-transcript.ts
+@@ -35,8 +35,49 @@ const transcriptPageSchema = z.strictObject({
+   nextCursor: z.string().optional(),
+ });
+ 
+-export function parseCodexCatalogTranscriptPage(value: unknown): TranscriptPage {
+-  return transcriptPageSchema.parse(value);
++const nativeItemsSchema = z.strictObject({
++  nativeItems: z.object({
++    data: z.array(
++      z.object({
++        turnId: z.string().min(1),
++        item: jsonObjectSchema.transform((value, ctx) => {
++          const item = readItem(value);
++          if (item) {
++            return item;
++          }
++          ctx.addIssue({ code: "custom", message: "Invalid native Codex history item" });
++          return z.NEVER;
++        }),
++      }),
++    ),
++    nextCursor: z.string().nullish(),
++  }),
++});
++const nodeTranscriptSchema = z.union([
++  transcriptPageSchema,
++  nativeItemsSchema,
++  z.strictObject({ historyMode: z.literal("legacy") }),
++]);
++
++export async function readPairedCodexTranscriptPage(
++  read: ((limit: number) => Promise<unknown>) | undefined,
++  readTurns: ReadTurns,
++  request: TranscriptRequest,
++): Promise<TranscriptPage> {
++  if (read) {
++    const first = nodeTranscriptSchema.parse(await read(request.limit));
++    if ("items" in first) {
++      return first;
++    }
++    if ("nativeItems" in first) {
++      return readItemPages(request.limit, async (limit) =>
++        limit === request.limit
++          ? first.nativeItems
++          : nativeItemsSchema.parse(await read(limit)).nativeItems,
++      );
++    }
++  }
++  return readLegacyCodexTranscriptPage(readTurns, request);
+ }
+ 
+ /** Enrich local and released-node source pages once, without changing their rows or cursor. */
+@@ -193,14 +234,28 @@ export async function readCodexCatalogTranscriptPage(
+   if (thread.historyMode !== "paginated") {
+     return readLegacyCodexTranscriptPage((params) => control.listTurnPage(params), request);
+   }
+-  let limit = request.limit;
+-  for (;;) {
+-    const page = await control.listItemPage({
++  return readItemPages(request.limit, (limit) =>
++    control.listItemPage({
+       threadId: request.threadId,
+       limit,
+       sortDirection: "desc",
+       ...(request.cursor ? { cursor: request.cursor } : {}),
+-    });
++    }),
++  );
++}
++
++async function readItemPages(
++  requested: number,
++  readPage: (
++    limit: number,
++  ) => Promise<{ data: { item: CodexThreadItem }[]; nextCursor?: string | null }>,
++): Promise<TranscriptPage> {
++  let limit = requested;
++  for (;;) {
++    const page = await readPage(limit);
++    if (page.data.length > limit) {
++      throw new Error("Codex returned more history items than requested");
++    }
+     const nextCursor = readControlCursor(page.nextCursor, "chat history next response");
+     const items = projectTranscriptPage(page.data, limit);
+     const result = { items, ...(nextCursor ? { nextCursor } : {}) };
 diff --git a/src/agents/command/requester-final-binding.types.ts b/src/agents/command/requester-final-binding.types.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..f4dc1913d30fc432367718b1273aa0280d0ba704

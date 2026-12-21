@@ -3256,6 +3256,181 @@ index ca6bb9b75ea9753e160dea1339a5efbe40421df5..83ad7394b131c247c78636c07dd0e8ba
 +            [entry.path]
      }
  }
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalog.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalog.swift
+index 79d42ebbf1548f9996bfaec2ba475f62a0ab6b9b..e17065c38ff46a550d69bf333eed92d52ca6f473 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalog.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalog.swift
+@@ -136,6 +136,7 @@ enum MacNodeCodexThreadCatalog {
+         var modelProvider: String?
+         var cliVersion: String?
+         var gitBranch: String?
++        var historyMode: String?
+         var archived: Bool
+     }
+ 
+@@ -158,7 +159,8 @@ enum MacNodeCodexThreadCatalog {
+     static func turns(
+         paramsJSON: String?,
+         loadRoot: () -> [String: Any],
+-        client: CodexAppServerThreadClient) async throws -> String
++        client: CodexAppServerThreadClient,
++        transcript: Bool = false) async throws -> String
+     {
+         let params = try decodeTurnParams(paramsJSON)
+         let root = loadRoot()
+@@ -168,43 +170,62 @@ enum MacNodeCodexThreadCatalog {
+         return try await self.turns(
+             params: params,
+             invocation: resolveInvocation(root: root),
+-            client: client)
++            client: client,
++            transcript: transcript)
+     }
+ 
+     private static func turns(
+         params: TurnParams,
+         invocation: ResolvedInvocation,
+         client: CodexAppServerThreadClient,
++        transcript: Bool,
+         timeoutSeconds: Double = MacNodeCodexThreadCatalog.defaultTimeoutSeconds,
+         maxLineBytes: Int = 20 * 1024 * 1024) async throws -> String
+     {
+         let deadline = Date().addingTimeInterval(max(0.01, timeoutSeconds))
+-        let sourceHomeId = try await self.requireCatalogThread(
+-            params.threadId,
+-            sourceHomeId: params.sourceHomeId,
+-            invocation: invocation,
+-            client: client,
+-            deadline: deadline)
+-        var requestParams: [String: Any] = [
+-            "threadId": params.threadId,
+-            "limit": params.limit,
+-            "sortDirection": "desc",
+-            "itemsView": "full",
+-        ]
+-        if let cursor = params.cursor {
+-            requestParams["cursor"] = cursor
+-        }
+-        let response = try await client.request(
+-            invocation: invocation,
+-            method: "thread/turns/list",
+-            requestParams: requestParams,
+-            sourceHomeId: sourceHomeId,
+-            timeoutSeconds: max(0.01, deadline.timeIntervalSinceNow),
+-            maxLineBytes: maxLineBytes)
+-        guard let payload = String(data: response.data, encoding: .utf8) else {
+-            throw CatalogError.appServerUnavailable
++        var home = params.sourceHomeId
++        var limit = params.limit
++        while true {
++            let thread = try await self.requireCatalogThread(
++                params.threadId,
++                sourceHomeId: home,
++                invocation: invocation,
++                client: client,
++                deadline: deadline)
++            home = thread.sourceHomeId
++            if transcript, !thread.paginated {
++                return #"{"historyMode":"legacy"}"#
++            }
++            var requestParams: [String: Any] = [
++                "threadId": params.threadId,
++                "limit": limit,
++                "sortDirection": "desc",
++            ]
++            if !transcript { requestParams["itemsView"] = "full" }
++            if let cursor = params.cursor { requestParams["cursor"] = cursor }
++            let remaining = deadline.timeIntervalSinceNow
++            guard remaining > 0 else { throw CatalogError.timedOut }
++            do {
++                let response = try await client.request(
++                    invocation: invocation,
++                    method: transcript ? "thread/items/list" : "thread/turns/list",
++                    requestParams: requestParams,
++                    sourceHomeId: home,
++                    timeoutSeconds: remaining,
++                    maxLineBytes: maxLineBytes)
++                guard let payload = String(data: response.data, encoding: .utf8) else {
++                    throw CatalogError.appServerUnavailable
++                }
++                guard transcript else { return payload }
++                let page = #"{"nativeItems":\#(payload)}"#
++                guard try JSONEncoder().encode(["payloadJSON": page]).count <= maxLineBytes else {
++                    throw CatalogError.responseTooLarge
++                }
++                return page
++            } catch CatalogError.responseTooLarge where transcript && limit > 1 {
++                limit /= 2
++            }
+         }
+-        return payload
+     }
+ 
+     private static func requireCatalogThread(
+@@ -212,7 +233,7 @@ enum MacNodeCodexThreadCatalog {
+         sourceHomeId: String?,
+         invocation: ResolvedInvocation,
+         client: CodexAppServerThreadClient,
+-        deadline: Date) async throws -> String
++        deadline: Date) async throws -> (sourceHomeId: String, paginated: Bool)
+     {
+         var sourceHomeId = sourceHomeId
+         var cursor: String?
+@@ -226,8 +247,8 @@ enum MacNodeCodexThreadCatalog {
+                 client: client,
+                 timeoutSeconds: remainingTimeout)
+             sourceHomeId = response.sourceHomeId
+-            if response.sessions.contains(where: { $0.threadId == threadId }) {
+-                return response.sourceHomeId
++            if let thread = response.sessions.first(where: { $0.threadId == threadId }) {
++                return (response.sourceHomeId, thread.historyMode == "paginated")
+             }
+             guard let nextCursor = response.nextCursor,
+                   !seenCursors.contains(nextCursor)
+@@ -613,7 +634,7 @@ extension MacNodeCodexThreadCatalog {
+             // Codex's stable interactive-session default.
+             "modelProviders": [String](),
+             "archived": false,
+-            "useStateDbOnly": false,
++            "useStateDbOnly": true,
+         ]
+         if let cursor = params.cursor {
+             result["cursor"] = cursor
+@@ -676,6 +697,7 @@ extension MacNodeCodexThreadCatalog {
+ 
+         let sessions = rawThreads.compactMap { value -> WireSession? in
+             guard let thread = value as? [String: Any],
++                  thread["archived"] as? Bool != true,
+                   let threadId = self.boundedString(
+                       thread["id"],
+                       maxLength: self.maxSessionIdLength)
+@@ -725,6 +747,7 @@ extension MacNodeCodexThreadCatalog {
+                     gitInfo?["branch"],
+                     maxLength: self.maxMetadataLength,
+                     overflow: .truncate),
++                historyMode: thread["historyMode"] as? String == "paginated" ? "paginated" : nil,
+                 archived: false)
+         }
+ 
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalogClient.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalogClient.swift
+index 93992bb427ddab5a929cf2c16645ffbd904aadad..86560666907b570b07b58fac107efb1c9e3b1e36 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalogClient.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalogClient.swift
+@@ -22,11 +22,12 @@ final class MacNodeCodexThreadCatalogClient: @unchecked Sendable {
+             client: self.appServerClient)
+     }
+ 
+-    func turns(paramsJSON: String?) async throws -> String {
++    func turns(paramsJSON: String?, transcript: Bool = false) async throws -> String {
+         try await MacNodeCodexThreadCatalog.turns(
+             paramsJSON: paramsJSON,
+             loadRoot: self.loadRoot,
+-            client: self.appServerClient)
++            client: self.appServerClient,
++            transcript: transcript)
+     }
+ 
+     func shutdown() async {
 diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeHostWorker.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeHostWorker.swift
 index 17618d06dff6386bd8e8c29c87f65a1be9cafa7e..ba4d86472ba4e812680626a82a09d938a339f995 100644
 --- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeHostWorker.swift
@@ -3419,10 +3594,20 @@ index b63e227852681eea10538868bf98202ac1d01fb7..e4d5d5ebdb1e7ad291395d5ab8de8641
  
      nonisolated static func mergingUnique(_ primary: [String], _ additional: [String]) -> [String] {
 diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
-index adaf630d0e0da54b308ec8d3af460705aca2a867..5e3d1c03d1cb8ca9dd345f6c4f22d995c7265fd2 100644
+index adaf630d0e0da54b308ec8d3af460705aca2a867..45c773053054a6c3ab8669b0d233cdbcb225666a 100644
 --- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
 +++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntime.swift
-@@ -145,12 +145,51 @@ actor MacNodeRuntime {
+@@ -109,7 +109,8 @@ actor MacNodeRuntime {
+             case OpenClawSystemCommand.notify.rawValue:
+                 return try await handleSystemNotify(req)
+             case MacNodeCodexThreadCatalogContract.listCommand,
+-                 MacNodeCodexThreadCatalogContract.turnsCommand:
++                 MacNodeCodexThreadCatalogContract.turnsCommand,
++                 MacNodeCodexThreadCatalogContract.transcriptCommand:
+                 return try await self.handleCodexThreadInvoke(req)
+             case MacNodeClaudeSessionCatalogContract.listCommand,
+                  MacNodeClaudeSessionCatalogContract.readCommand:
+@@ -145,12 +146,51 @@ actor MacNodeRuntime {
      private struct DesktopExecutionEnvelope: Decodable {
          var executionId: String?
          var action: String?
@@ -3474,7 +3659,7 @@ index adaf630d0e0da54b308ec8d3af460705aca2a867..5e3d1c03d1cb8ca9dd345f6c4f22d995
          } catch {
              return Self.invalidDesktopParamsResponse(req)
          }
-@@ -158,8 +197,16 @@ actor MacNodeRuntime {
+@@ -158,8 +198,16 @@ actor MacNodeRuntime {
              if let id = envelope.executionId, UUID(uuidString: id) == nil {
                  return Self.errorResponse(req, code: .invalidRequest, message: "INVALID_REQUEST: invalid executionId")
              }
@@ -3492,7 +3677,7 @@ index adaf630d0e0da54b308ec8d3af460705aca2a867..5e3d1c03d1cb8ca9dd345f6c4f22d995
              let desktop = if let desktopAvailability {
                  desktopAvailability
              } else {
-@@ -188,8 +235,7 @@ actor MacNodeRuntime {
+@@ -188,8 +236,7 @@ actor MacNodeRuntime {
              self.activeDesktopInvokes[req.id] = permit
              defer { self.activeDesktopInvokes.removeValue(forKey: req.id) }
              let services = await self.mainActorServices()
@@ -3502,7 +3687,7 @@ index adaf630d0e0da54b308ec8d3af460705aca2a867..5e3d1c03d1cb8ca9dd345f6c4f22d995
              let capabilities: [Capability] = controlsComputer
                  ? [.accessibility, .eventPosting, .screenRecording, .computerControl] : [.screenRecording]
              if let error = await services.missingPermissions(
-@@ -205,9 +251,7 @@ actor MacNodeRuntime {
+@@ -205,9 +252,7 @@ actor MacNodeRuntime {
                  return Self.errorResponse(
                      req, code: .unavailable, message: "UNAVAILABLE: computer control lifecycle changed")
              }
@@ -3513,7 +3698,7 @@ index adaf630d0e0da54b308ec8d3af460705aca2a867..5e3d1c03d1cb8ca9dd345f6c4f22d995
                  await desktop.invalidate(permit, reason: "computer-disabled")
                  await desktop.finishInvocation(permit)
                  return BridgeInvokeResponse(
-@@ -218,31 +262,34 @@ actor MacNodeRuntime {
+@@ -218,31 +263,34 @@ actor MacNodeRuntime {
              }
              let response: BridgeInvokeResponse
              do {
@@ -3567,6 +3752,25 @@ index adaf630d0e0da54b308ec8d3af460705aca2a867..5e3d1c03d1cb8ca9dd345f6c4f22d995
                      response = req.command == OpenClawScreenCommand.snapshot.rawValue
                          ? try await self.handleScreenSnapshotInvoke(req, desktopPermit: permit)
                          : try await self.handleComputerActInvoke(req, desktopPermit: permit)
+@@ -338,10 +386,14 @@ actor MacNodeRuntime {
+                 code: .unavailable,
+                 message: "UNAVAILABLE: Codex session catalog is disabled")
+         }
+-        let request = req.command == MacNodeCodexThreadCatalogContract.listCommand
+-            ? self.codexThreadListRequest
+-            : self.codexThreadTurnsRequest
+-        let payload = try await request(req.paramsJSON)
++        let payload: String = switch req.command {
++        case MacNodeCodexThreadCatalogContract.listCommand:
++            try await self.codexThreadListRequest(req.paramsJSON)
++        case MacNodeCodexThreadCatalogContract.transcriptCommand:
++            try await self.codexThreadCatalogClient.turns(paramsJSON: req.paramsJSON, transcript: true)
++        default:
++            try await self.codexThreadTurnsRequest(req.paramsJSON)
++        }
+         return BridgeInvokeResponse(id: req.id, ok: true, payloadJSON: payload)
+     }
+ 
 diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntimeMainActorServices.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntimeMainActorServices.swift
 index 056956c7a94f2fa6d047ff992b12a5d847b85801..1a6d60ad427876270c710d215c291dcc72a8bd6d 100644
 --- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeRuntimeMainActorServices.swift
@@ -3600,6 +3804,18 @@ index 056956c7a94f2fa6d047ff992b12a5d847b85801..1a6d60ad427876270c710d215c291dcc
      func performComputerAct(
          _ params: OpenClawComputerActParams,
          lifecycleGeneration: UInt64,
+diff --git a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeSessionCatalogContract.swift b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeSessionCatalogContract.swift
+index 1dca0216b341072c7abd65b54b1db3895a1ed0f0..a4040a28ba793146c5ca18fc83872428ff10244b 100644
+--- a/apps/macos/Sources/OpenClaw/NodeMode/MacNodeSessionCatalogContract.swift
++++ b/apps/macos/Sources/OpenClaw/NodeMode/MacNodeSessionCatalogContract.swift
+@@ -9,5 +9,6 @@ enum MacNodeCodexThreadCatalogContract {
+     static let capability = "codex-app-server-threads"
+     static let listCommand = "codex.appServer.threads.list.v1"
+     static let turnsCommand = "codex.appServer.thread.turns.list.v1"
+-    static let commands = [listCommand, turnsCommand]
++    static let transcriptCommand = "codex.sessionCatalog.transcript.read.v1"
++    static let commands = [listCommand, turnsCommand, transcriptCommand]
+ }
 diff --git a/apps/macos/Sources/OpenClaw/Resources/Localizable.xcstrings b/apps/macos/Sources/OpenClaw/Resources/Localizable.xcstrings
 index 5fa9fda0415a254f18b9d781bf300014845d34e5..ca20c66ef6ed3c974090045c2ea4ee846de3cd83 100644
 --- a/apps/macos/Sources/OpenClaw/Resources/Localizable.xcstrings
@@ -4989,6 +5205,108 @@ index 0000000000000000000000000000000000000000..8e6417ddc020e866f7bdf6fcb15fc907
 +        #expect(scenario == .app ? result == expected : result == nil)
 +    }
 +}
+diff --git a/apps/macos/Tests/OpenClawIPCTests/MacNodeCodexThreadCatalogTests.swift b/apps/macos/Tests/OpenClawIPCTests/MacNodeCodexThreadCatalogTests.swift
+index 541a3ffe5f7ee847e0accdd419277872cf00afe0..c62eb45c836aa78373533eba0fe7ec805904c0bb 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/MacNodeCodexThreadCatalogTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/MacNodeCodexThreadCatalogTests.swift
+@@ -775,7 +775,7 @@ struct MacNodeCodexThreadCatalogTests {
+         #expect(listParams["sortDirection"] as? String == "desc")
+         #expect((listParams["modelProviders"] as? [Any])?.isEmpty == true)
+         #expect(listParams["sourceKinds"] == nil)
+-        #expect(listParams["useStateDbOnly"] as? Bool == false)
++        #expect(listParams["useStateDbOnly"] as? Bool == true)
+     }
+ 
+     @Test @MainActor func `Mac node runtime keeps its user home across Gateway catalog owners`() async throws {
+@@ -847,14 +847,20 @@ struct MacNodeCodexThreadCatalogTests {
+         }
+     }
+ 
+-    @Test func `reads one paginated transcript turn page from App Server`() async throws {
++    @Test(arguments: [false, true])
++    func `keeps continuation turns separate from paginated transcript items`(_ transcript: Bool) async throws {
++        let message = #"{"id":"item-1","type":"agentMessage","text":"full answer"}"#
++        let entry = transcript
++            ? #"{"turnId":"turn-1","item":\#(message)}"#
++            : #"{"id":"turn-1","items":[\#(message)]}"#
++        let resultJSON = #"{"id":3,"result":{"data":[\#(entry)],"nextCursor":"turns-2"}}"#
+         let fake = try makeAppServer(captureHandshake: true, body: #"""
+         IFS= read -r list || exit 4
+         printf '%s\n' "$list" >> "${0}.requests"
+-        printf '%s\n' '{"id":2,"result":{"data":[{"id":"thread-1","name":"Task","status":{"type":"notLoaded"}}],"nextCursor":null,"backwardsCursor":null}}'
++        printf '%s\n' '{"id":2,"result":{"data":[{"id":"thread-1","historyMode":"paginated"}]}}'
+         IFS= read -r turns || exit 5
+         printf '%s\n' "$turns" >> "${0}.requests"
+-        printf '%s\n' '{"id":3,"result":{"data":[{"id":"turn-1","items":[{"id":"item-1","type":"agentMessage","text":"full answer"}]}],"nextCursor":"turns-2","backwardsCursor":null}}'
++        printf '%s\n' '\#(resultJSON)'
+         sleep 1
+         """#)
+ 
+@@ -871,16 +877,20 @@ struct MacNodeCodexThreadCatalogTests {
+             codexThreadCatalogClient: client)
+         let result = await runtime.handleInvoke(BridgeInvokeRequest(
+             id: "gateway-transcript",
+-            command: MacNodeCodexThreadCatalogContract.turnsCommand,
++            command: transcript
++                ? MacNodeCodexThreadCatalogContract.transcriptCommand
++                : MacNodeCodexThreadCatalogContract.turnsCommand,
+             paramsJSON: #"{"agentId":"gateway-only","threadId":" thread-1 ","cursor":" turns-1 ","limit":25}"#))
+         await runtime.shutdown()
+         try #require(result.ok, "\(result.error?.message ?? "missing transcript response")")
+         let payload = try #require(result.payloadJSON)
+         let response = try #require(
+             JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+-        let firstTurn = try #require((response["data"] as? [[String: Any]])?.first)
+-        #expect((firstTurn["items"] as? [[String: Any]])?.first?["text"] as? String == "full answer")
+-        #expect(response["nextCursor"] as? String == "turns-2")
++        let page = try #require(transcript ? response["nativeItems"] as? [String: Any] : response)
++        let record = try #require((page["data"] as? [[String: Any]])?.first)
++        let item = transcript ? record["item"] as? [String: Any] : (record["items"] as? [[String: Any]])?.first
++        #expect(item?["text"] as? String == "full answer")
++        #expect(page["nextCursor"] as? String == "turns-2")
+ 
+         let captured = try String(contentsOf: fake.capture, encoding: .utf8)
+             .split(whereSeparator: \.isNewline)
+@@ -890,7 +900,7 @@ struct MacNodeCodexThreadCatalogTests {
+         let capabilities = try #require(initializeParams["capabilities"] as? [String: Any])
+         #expect(capabilities["experimentalApi"] as? Bool == true)
+         #expect(captured[2]?["method"] as? String == "thread/list")
+-        #expect(captured[3]?["method"] as? String == "thread/turns/list")
++        #expect(captured[3]?["method"] as? String == (transcript ? "thread/items/list" : "thread/turns/list"))
+         #expect(captured.compactMap { ($0?["id"] as? NSNumber)?.intValue } == [1, 2, 3])
+         let eligibilityParams = try #require(captured[2]?["params"] as? [String: Any])
+         #expect(eligibilityParams["agentId"] == nil)
+@@ -900,7 +910,7 @@ struct MacNodeCodexThreadCatalogTests {
+         #expect(params["cursor"] as? String == "turns-1")
+         #expect(params["limit"] as? Int == 25)
+         #expect(params["sortDirection"] as? String == "desc")
+-        #expect(params["itemsView"] as? String == "full")
++        #expect(params["itemsView"] as? String == (transcript ? nil : "full"))
+     }
+ 
+     @Test func `title search fills one result page across bounded native pages`() async throws {
+@@ -1645,6 +1655,9 @@ extension MacNodeCodexThreadCatalogTests {
+                 (
+                     MacNodeCodexThreadCatalogContract.turnsCommand,
+                     #"{"agentId":\#(agentIdJSON),"threadId":"thread-1","limit":25}"#),
++                (
++                    MacNodeCodexThreadCatalogContract.transcriptCommand,
++                    #"{"agentId":\#(agentIdJSON),"threadId":"thread-1","limit":25}"#),
+             ]
+             for (command, paramsJSON) in requests {
+                 let result = await runtime.handleInvoke(BridgeInvokeRequest(
+@@ -1765,6 +1778,11 @@ extension MacNodeCodexThreadCatalogTests {
+         await #expect(throws: expected) {
+             try await client.turns(paramsJSON: #"{"sourceHomeId":"\#(stale)","threadId":"thread-1"}"#)
+         }
++        await #expect(throws: expected) {
++            try await client.turns(
++                paramsJSON: #"{"sourceHomeId":"\#(stale)","threadId":"thread-1"}"#,
++                transcript: true)
++        }
+         await client.shutdown()
+         let requests = try String(contentsOf: fake.capture, encoding: .utf8)
+             .split(whereSeparator: \.isNewline)
 diff --git a/apps/macos/Tests/OpenClawIPCTests/MacNodeHostWorkerTests.swift b/apps/macos/Tests/OpenClawIPCTests/MacNodeHostWorkerTests.swift
 index 4f6603714192ed9a680f8900a03037b32cd06323..8f3a41b2f0a196a27e637e16f3eb95ae4065ffc2 100644
 --- a/apps/macos/Tests/OpenClawIPCTests/MacNodeHostWorkerTests.swift
@@ -5135,6 +5453,26 @@ index 4f6603714192ed9a680f8900a03037b32cd06323..8f3a41b2f0a196a27e637e16f3eb95ae
  
          let cua = try #require(MacNodeModeCoordinator.workerManifest(manifest, for: .cua))
          #expect(cua.commands == manifest.commands)
+diff --git a/apps/macos/Tests/OpenClawIPCTests/MacNodeModeCoordinatorTests.swift b/apps/macos/Tests/OpenClawIPCTests/MacNodeModeCoordinatorTests.swift
+index 1e3ea26517f9d61f84a5d6c7b47aa643818e7669..d2d0fc442e879c96e4a7383449542603af58a530 100644
+--- a/apps/macos/Tests/OpenClawIPCTests/MacNodeModeCoordinatorTests.swift
++++ b/apps/macos/Tests/OpenClawIPCTests/MacNodeModeCoordinatorTests.swift
+@@ -886,6 +886,7 @@ extension MacNodeModeCoordinatorTests {
+         #expect(!caps.contains(MacNodeCodexThreadCatalogContract.capability))
+         #expect(!commands.contains(MacNodeCodexThreadCatalogContract.listCommand))
+         #expect(!commands.contains(MacNodeCodexThreadCatalogContract.turnsCommand))
++        #expect(!commands.contains(MacNodeCodexThreadCatalogContract.transcriptCommand))
+     }
+ 
+     @Test func `remote mode advertises native session catalogs`() {
+@@ -897,6 +898,7 @@ extension MacNodeModeCoordinatorTests {
+         #expect(caps.contains(MacNodeCodexThreadCatalogContract.capability))
+         #expect(commands.contains(MacNodeCodexThreadCatalogContract.listCommand))
+         #expect(commands.contains(MacNodeCodexThreadCatalogContract.turnsCommand))
++        #expect(commands.contains(MacNodeCodexThreadCatalogContract.transcriptCommand))
+         #expect(MacNodeModeCoordinator.routeSnapshotAllowsCodexCatalogInvoke(
+             command: MacNodeCodexThreadCatalogContract.listCommand,
+             catalogAdvertised: true))
 diff --git a/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift b/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
 index e56ed683c35114fabfca9d5bb143957882e64701..e1c06453c0cdf974c34c0231ff568f6aff4ed654 100644
 --- a/apps/macos/Tests/OpenClawIPCTests/MacNodeRuntimeTests.swift
