@@ -752,6 +752,136 @@ index 738bfdb0f7f2ce5d3810427ce0010e6f634dc34e..754cafed06ab4d42f1847e6c6bd3ba67
 -  );
 +  return commands.includes(COMPUTER_ACT_COMMAND) && commands.includes(SCREEN_SNAPSHOT_COMMAND);
  }
+diff --git a/src/agents/conversation-capability-profile.ts b/src/agents/conversation-capability-profile.ts
+index 1f8cd4ddcbb40f1a8beb54940d49460b505abef6..262e25433f5c644e127e8e3d9f68a152b1782a3a 100644
+--- a/src/agents/conversation-capability-profile.ts
++++ b/src/agents/conversation-capability-profile.ts
+@@ -227,6 +227,7 @@ export function resolveConversationCapabilityPolicy(params: ConversationCapabili
+     ...effective,
+     operatorAuthority: params.pluginExecutionAuthority,
+     sessionKey: params.sessionKey,
++    scheduledRequester: callerContext.scheduled,
+     subagentSessionKey,
+     profilePolicy,
+     providerProfilePolicy,
+@@ -327,6 +328,11 @@ export function prepareDelegatedToolDenyFloor(
+     policy.inheritedToolPolicyForSpawn;
+   return {
+     policyAgentId: policy.agentId,
++    ...(policy.scheduledRequester &&
++      !continuation &&
++      profile.requesterOrigin?.sessionKey === policy.sessionKey && {
++        scheduledRequester: true as const,
++      }),
+     ...(completionPolicy && {
+       completionBlocksGrant: !expandToolGroups(policy.agentPolicy?.deny).some(
+         createToolPolicyMatcher(completionPolicy),
+diff --git a/src/agents/delegated-tool-policy.test.ts b/src/agents/delegated-tool-policy.test.ts
+index 49e62a19634b902a3b2c665af6aeffa7440ef710..e8edb3f432e11c8a8cc665f1a77b6a5c4de48434 100644
+--- a/src/agents/delegated-tool-policy.test.ts
++++ b/src/agents/delegated-tool-policy.test.ts
+@@ -149,6 +149,55 @@ function completionProfile(
+ 
+ describe("deny-only native tool delegation", () => {
+   afterEach(() => clearRuntimeConfigSnapshot());
++  it.each(["trusted", "account"] as const)(
++    "keeps the %s schedule's sender policy on its native child only",
++    (mode) => {
++      const cfg = config({ deny: ["edit"] });
++      const targets = cfg.agents!.entries!;
++      targets.worker = {
++        tools: { toolsBySender: { "*": { deny: ["exec"] } } },
++      };
++      const key = "agent:front:cron:daily:run:occurrence";
++      const parentProfile = profile(cfg, {
++        sessionKey: key,
++        messageChannel: "discord",
++        scheduledToolPolicy:
++          mode === "trusted"
++            ? { version: 1, mode }
++            : {
++                version: 1,
++                mode,
++                ownerAccountId: "default",
++                ownerSessionKey: requester,
++                ownerOrigin: { kind: "local" },
++              },
++      });
++      const delegatedToolPolicy = select({
++        config: cfg,
++        requesterSessionKey: key,
++        floor: prepareFloor(parentProfile),
++        requesterToolDenylist: parentProfile.policy.explicitToolDenylist,
++      });
++      const persisted = { ...entry(), spawnedBy: key, delegatedToolPolicy };
++      const origin = parentProfile.requesterOrigin!;
++      const childTools = (requesterOrigin: typeof origin, record: typeof persisted = persisted) =>
++        project(
++          childProfile(cfg, {
++            requesterOrigin,
++            preparedSessionCapabilityStore: { [child]: record },
++          }),
++          ["read", "exec", "edit"],
++        );
++      expect(childTools(origin)).toEqual(["read", "exec"]);
++      expect(childTools({ ...origin, senderId: "visitor" })).toEqual(["read"]);
++      expect(childTools({ ...origin, sessionKey: requester })).toEqual(["read"]);
++      const legacy = { ...entry().delegatedToolPolicy, requesterSessionKey: key };
++      expect(childTools(origin, { ...persisted, delegatedToolPolicy: legacy })).toEqual(["read"]);
++      targets.front.subagents!.delegateToolsTo = [];
++      expect(childTools(origin)).toEqual(["read"]);
++    },
++  );
++
+   it("prepares a floor without changing the requester's callable tools", () => {
+     const p = profile();
+     expect(prepareFloor(p)).toEqual({ policyAgentId: "front", deny: [] });
+diff --git a/src/agents/delegated-tool-policy.ts b/src/agents/delegated-tool-policy.ts
+index cafa2b17653bdc30aaba7a2f3e044c1dd97e35b8..eb11ce85bf3b265bb84d8163614bda331724b914 100644
+--- a/src/agents/delegated-tool-policy.ts
++++ b/src/agents/delegated-tool-policy.ts
+@@ -26,6 +26,7 @@ export type DelegatedToolPolicyContext = {
+ 
+ export type DelegatedToolDenyFloor = {
+   policyAgentId: string;
++  scheduledRequester?: true;
+   deny: string[];
+   completionBlocksGrant?: boolean;
+   continuation?: Pick<DelegatedToolPolicy, "requesterSessionKey" | "targetAgentId">;
+@@ -116,6 +117,7 @@ export function selectDelegatedToolPolicy(params: {
+   return {
+     requesterSessionKey,
+     targetAgentId: params.targetAgentId,
++    ...(params.floor.scheduledRequester && { scheduledRequester: true as const }),
+     deny: [...params.floor.deny],
+     requesterDeny: normalizeInheritedToolDenylist(params.requesterToolDenylist),
+   };
+@@ -156,8 +158,16 @@ export function readDelegatedToolPolicy(value: unknown): DelegatedToolPolicy | u
+     typeof value.targetAgentId !== "string" ||
+     !isStringArray(value.deny) ||
+     !isStringArray(value.requesterDeny) ||
++    (value.scheduledRequester !== undefined && value.scheduledRequester !== true) ||
+     Object.keys(value).some(
+-      (key) => !["requesterSessionKey", "targetAgentId", "deny", "requesterDeny"].includes(key),
++      (key) =>
++        ![
++          "requesterSessionKey",
++          "targetAgentId",
++          "scheduledRequester",
++          "deny",
++          "requesterDeny",
++        ].includes(key),
+     )
+   ) {
+     return undefined;
+@@ -165,6 +175,7 @@ export function readDelegatedToolPolicy(value: unknown): DelegatedToolPolicy | u
+   return {
+     requesterSessionKey: value.requesterSessionKey,
+     targetAgentId: value.targetAgentId,
++    ...(value.scheduledRequester && { scheduledRequester: true as const }),
+     deny: normalizeInheritedToolDenylist(value.deny),
+     requesterDeny: normalizeInheritedToolDenylist(value.requesterDeny),
+   };
 diff --git a/src/agents/embedded-agent-runner.superseded-preparation.test.ts b/src/agents/embedded-agent-runner.superseded-preparation.test.ts
 index 1d746e0851f4e22c16bcbd7a5f54ac7411a5d6bc..bf27f38f9f212302537db5d89de502d57a8a0bb9 100644
 --- a/src/agents/embedded-agent-runner.superseded-preparation.test.ts
@@ -2251,6 +2381,40 @@ index 018900e6b4989cb529379fcadbf84048c64a00e9..5ff6210526f0a7cbbbb64a91ac264753
      params.warn?.(`realtime bootstrap context unavailable: ${String(error)}`);
    }
    return sections.join("\n\n");
+diff --git a/src/agents/requester-tool-policy.ts b/src/agents/requester-tool-policy.ts
+index 6873efc19e1750f6335b0985388664f35b324b94..4866d36bf05ad35bad61a349df8371b5f3aa2b39 100644
+--- a/src/agents/requester-tool-policy.ts
++++ b/src/agents/requester-tool-policy.ts
+@@ -378,12 +378,27 @@ export function resolveRequesterToolPolicies(
+     !delegatedPolicy.delegated ||
+     (delegatedPolicy.source === "persisted-child" && params.requesterOrigin !== undefined);
+   const requester = params.requesterOrigin ?? params;
+-  const senderPolicyMode = params.senderPolicyMode ?? "always";
++  // A scheduled delivery route carries no human sender. Preserve that distinction
++  // only on the original handoff with a current, host-approved native grant.
++  const grant =
++    delegatedPolicy.delegated && delegatedPolicy.source === "persisted-child"
++      ? delegatedPolicy.delegatedToolPolicy
++      : undefined;
++  const scheduledOrigin =
++    grant?.scheduledRequester === true &&
++    params.requesterOrigin?.sessionKey === grant.requesterSessionKey &&
++    !requester.senderId &&
++    !requester.senderName &&
++    !requester.senderUsername &&
++    !requester.senderE164;
++  const senderPolicyMode = scheduledOrigin ? "never" : (params.senderPolicyMode ?? "always");
+   const shouldResolveSenderPolicy =
+     senderPolicyMode === "always" ||
+     (senderPolicyMode === "when-sender-id" && Boolean(requester.senderId));
+   const groupPolicy = resolveCurrentRequesterPolicy
+-    ? resolveRequesterConversationToolPolicy(params)
++    ? resolveRequesterConversationToolPolicy(
++        scheduledOrigin ? { ...params, senderPolicyMode } : params,
++      )
+     : undefined;
+   const senderPolicy =
+     resolveCurrentRequesterPolicy && shouldResolveSenderPolicy
 diff --git a/src/agents/scheduled-requester-mcp-policy.ts b/src/agents/scheduled-requester-mcp-policy.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..9f8db2928b9a5d09a1578045d2e911e6939cde7a

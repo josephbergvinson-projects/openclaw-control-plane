@@ -68,6 +68,7 @@ To verify a change, run the tests for the behavior you touched.
 
 | Symptom | Inspect | Test |
 | --- | --- | --- |
+| A scheduled handoff lists tools but refuses to run them | `src/agents/requester-tool-policy.ts` distinguishes a scheduled delivery channel from an unknown person. A native handoff retains that distinction only for its original request and current grant. | `src/agents/delegated-tool-policy.test.ts` |
 | A command stops before it can return a process handle | `src/agents/exec-tool-timeout.ts` gives Codex enough time to wait for a foreground command or a delayed handoff on the gateway and in a sandbox. Explicit process deadlines and cancellation still apply. | `src/agents/bash-tools.exec-target.test.ts` |
 | A long Codex chat opens empty on a paired Mac | `apps/macos/Sources/OpenClaw/NodeMode/MacNodeCodexThreadCatalog.swift` reads indexed sessions in item pages. `extensions/codex/src/session-catalog-transcript.ts` keeps the native cursor across pages within a turn. | `extensions/codex/src/session-catalog-node-listing.test.ts` and `apps/macos/Tests/OpenClawIPCTests/MacNodeCodexThreadCatalogTests.swift` |
 | A Mac home folder appears under a login name instead of Personal | `ui/src/lib/sessions/catalog-session-groups.ts` keeps the original directory as the group key. An explicit group takes priority. | `ui/src/lib/sessions/catalog-project-grouping.test.ts` |
