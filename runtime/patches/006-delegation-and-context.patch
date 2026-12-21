@@ -494,6 +494,50 @@ index 595781b54d442dc5f4e81b297a079650b8327b53..5d5c02b9b19df64c5ed46e535d193559
 -  "sessionReadScopeKey" | "onProgressCardPlanSaved" | "onWebSearchConfiguration"
 +  "sessionReadScopeKey" | "onProgressCardPlanSaved" | "onWebSearchConfiguration" | "taskAbortSignal"
  >;
+diff --git a/src/agents/agent-tools.policy.ts b/src/agents/agent-tools.policy.ts
+index 303b24216634ac8170bd3b74d12c7e236de9bec2..3c4580f54d4af84b2900c473e229718daad4b102 100644
+--- a/src/agents/agent-tools.policy.ts
++++ b/src/agents/agent-tools.policy.ts
+@@ -56,10 +56,6 @@ import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
+ 
+ export { resolveProviderToolPolicy };
+ 
+-/**
+- * Default hard denies for hidden sub-agents regardless of depth. Visible spawned
+- * sessions are interactive and skip these defaults.
+- */
+ const SUBAGENT_TOOL_DENY_ALWAYS = [
+   // System admin - dangerous from subagent
+   "gateway",
+@@ -94,6 +90,7 @@ export function resolveSubagentToolPolicyForSession(
+   opts?: {
+     store?: SessionCapabilityStore;
+     personalAutomations?: boolean;
++    inheritProfileTools?: boolean;
+   },
+ ): SandboxToolPolicy {
+   const configured = cfg?.tools?.subagents?.tools;
+@@ -103,14 +100,14 @@ export function resolveSubagentToolPolicyForSession(
+   });
+   const allow = configured?.allow;
+   const alsoAllow = configured?.alsoAllow;
+-  // Operator-configured sub-agent policy applies to every spawned session; the
+-  // built-in defaults only constrain hidden delegated workers.
+-  const visibleSpawn = isVisibleSpawnedSession(sessionKey, { cfg, store });
++  const useProfileTools =
++    opts?.inheritProfileTools || isVisibleSpawnedSession(sessionKey, { cfg, store });
+   const leaf =
+-    !visibleSpawn && resolveStoredSubagentCapabilities(sessionKey, { cfg, store }).role === "leaf";
++    !useProfileTools &&
++    resolveStoredSubagentCapabilities(sessionKey, { cfg, store }).role === "leaf";
+   const deny = [
+-    ...(visibleSpawn ? [] : SUBAGENT_TOOL_DENY_ALWAYS),
+-    ...(!visibleSpawn && !opts?.personalAutomations ? [AUTOMATIONS_TOOL_NAME] : []),
++    ...(useProfileTools ? [] : SUBAGENT_TOOL_DENY_ALWAYS),
++    ...(!useProfileTools && !opts?.personalAutomations ? [AUTOMATIONS_TOOL_NAME] : []),
+     ...(leaf ? SUBAGENT_TOOL_DENY_LEAF : []),
+     ...(configured?.deny ?? []),
+   ];
 diff --git a/src/agents/bash-tools.exec-output.ts b/src/agents/bash-tools.exec-output.ts
 index 8cb2ca036b24f4445ae5d110b627d238a30aaf24..e77edc3b23b3bd6749838d131e4405b1c747625c 100644
 --- a/src/agents/bash-tools.exec-output.ts
@@ -753,39 +797,54 @@ index 738bfdb0f7f2ce5d3810427ce0010e6f634dc34e..754cafed06ab4d42f1847e6c6bd3ba67
 +  return commands.includes(COMPUTER_ACT_COMMAND) && commands.includes(SCREEN_SNAPSHOT_COMMAND);
  }
 diff --git a/src/agents/conversation-capability-profile.ts b/src/agents/conversation-capability-profile.ts
-index 1f8cd4ddcbb40f1a8beb54940d49460b505abef6..262e25433f5c644e127e8e3d9f68a152b1782a3a 100644
+index 1f8cd4ddcbb40f1a8beb54940d49460b505abef6..515e4c9ec39e624e199c8ad6954d7857d9a5f1a0 100644
 --- a/src/agents/conversation-capability-profile.ts
 +++ b/src/agents/conversation-capability-profile.ts
-@@ -227,6 +227,7 @@ export function resolveConversationCapabilityPolicy(params: ConversationCapabili
+@@ -227,6 +227,11 @@ export function resolveConversationCapabilityPolicy(params: ConversationCapabili
      ...effective,
      operatorAuthority: params.pluginExecutionAuthority,
      sessionKey: params.sessionKey,
-+    scheduledRequester: callerContext.scheduled,
++    requesterKind: callerContext.scheduled
++      ? ("schedule" as const)
++      : senderIsOwner && params.config?.tools?.subagents?.inheritProfileTools
++        ? ("owner" as const)
++        : undefined,
      subagentSessionKey,
      profilePolicy,
      providerProfilePolicy,
-@@ -327,6 +328,11 @@ export function prepareDelegatedToolDenyFloor(
+@@ -318,15 +323,21 @@ export function prepareDelegatedToolDenyFloor(
+   ) {
+     return undefined;
+   }
+-  if (!continuation && !policy.agentPolicy?.deny?.length) {
++  if (!continuation && !policy.requesterKind && !policy.agentPolicy?.deny?.length) {
+     return undefined;
+   }
+   const completionPolicy =
+     !continuation &&
+     policy.requesterPolicySource === "completion-handoff" &&
      policy.inheritedToolPolicyForSpawn;
++  const requesterKind = continuation
++    ? continuation.requesterKind
++    : profile.requesterOrigin?.sessionKey === policy.sessionKey
++      ? policy.requesterKind
++      : undefined;
    return {
      policyAgentId: policy.agentId,
-+    ...(policy.scheduledRequester &&
-+      !continuation &&
-+      profile.requesterOrigin?.sessionKey === policy.sessionKey && {
-+        scheduledRequester: true as const,
-+      }),
++    ...(requesterKind && { requesterKind }),
      ...(completionPolicy && {
        completionBlocksGrant: !expandToolGroups(policy.agentPolicy?.deny).some(
          createToolPolicyMatcher(completionPolicy),
 diff --git a/src/agents/delegated-tool-policy.test.ts b/src/agents/delegated-tool-policy.test.ts
-index 49e62a19634b902a3b2c665af6aeffa7440ef710..e8edb3f432e11c8a8cc665f1a77b6a5c4de48434 100644
+index 49e62a19634b902a3b2c665af6aeffa7440ef710..3667a04d42233cd0272295d3290a56dafe948574 100644
 --- a/src/agents/delegated-tool-policy.test.ts
 +++ b/src/agents/delegated-tool-policy.test.ts
-@@ -149,6 +149,55 @@ function completionProfile(
+@@ -149,6 +149,222 @@ function completionProfile(
  
  describe("deny-only native tool delegation", () => {
    afterEach(() => clearRuntimeConfigSnapshot());
 +  it.each(["trusted", "account"] as const)(
-+    "keeps the %s schedule's sender policy on its native child only",
++    "keeps the %s schedule’s tools through same-profile continuations",
 +    (mode) => {
 +      const cfg = config({ deny: ["edit"] });
 +      const targets = cfg.agents!.entries!;
@@ -826,62 +885,355 @@ index 49e62a19634b902a3b2c665af6aeffa7440ef710..e8edb3f432e11c8a8cc665f1a77b6a5c
 +      expect(childTools(origin)).toEqual(["read", "exec"]);
 +      expect(childTools({ ...origin, senderId: "visitor" })).toEqual(["read"]);
 +      expect(childTools({ ...origin, sessionKey: requester })).toEqual(["read"]);
++      const worker = childProfile(cfg, {
++        requesterOrigin: origin,
++        preparedSessionCapabilityStore: { [child]: persisted },
++      });
++      const nested = "agent:worker:subagent:nested";
++      const nextGrant = selectChild(cfg, prepareFloor(worker), {
++        requesterToolDenylist: worker.policy.explicitToolDenylist,
++      });
++      const nestedTools = (requesterOrigin: typeof origin) =>
++        project(
++          childProfile(cfg, {
++            sessionKey: nested,
++            requesterOrigin,
++            preparedSessionCapabilityStore: {
++              [child]: persisted,
++              [nested]: {
++                ...persisted,
++                sessionId: "nested",
++                spawnedBy: child,
++                spawnDepth: 2,
++                delegatedToolPolicy: nextGrant,
++              },
++            },
++          }),
++          ["read", "exec", "edit"],
++        );
++      expect(nestedTools(origin)).toEqual(["read", "exec"]);
++      expect(nestedTools({ ...origin, senderId: "visitor" })).toEqual(["read"]);
 +      const legacy = { ...entry().delegatedToolPolicy, requesterSessionKey: key };
 +      expect(childTools(origin, { ...persisted, delegatedToolPolicy: legacy })).toEqual(["read"]);
 +      targets.front.subagents!.delegateToolsTo = [];
 +      expect(childTools(origin)).toEqual(["read"]);
++      expect(nestedTools(origin)).toEqual(["read"]);
 +    },
 +  );
++
++  it("keeps scheduled self-spawns inside the full inherited policy without a wildcard sender", () => {
++    const cfg = config();
++    cfg.agents!.entries!.front = {
++      tools: { toolsBySender: { "*": { deny: ["exec"] } } },
++    };
++    const sessionKey = "agent:front:cron:job:run:task";
++    const origin = profile(cfg, {
++      sessionKey,
++      messageChannel: "discord",
++      scheduledToolPolicy: { version: 1, mode: "trusted" },
++    });
++    const nested = "agent:front:subagent:child";
++    const persisted = {
++      ...entry(["edit"]),
++      spawnedBy: sessionKey,
++      delegatedToolPolicy: select({
++        config: cfg,
++        requesterSessionKey: sessionKey,
++        targetAgentId: "front",
++        floor: prepareFloor(origin),
++        requesterToolDenylist: ["edit"],
++      }),
++    };
++    const available = (senderId?: string) =>
++      project(
++        profile(cfg, {
++          sessionKey: nested,
++          requesterOrigin: { ...origin.requesterOrigin!, senderId },
++          preparedSessionCapabilityStore: { [nested]: persisted },
++        }),
++        ["read", "exec", "edit"],
++      );
++    expect(available()).toEqual(["read", "exec"]);
++    expect(available("another")).toEqual(["read"]);
++  });
++
++  it.each(["owner", "schedule"] as const)(
++    "keeps profile tools for the %s in hidden native workers and their descendants",
++    (kind) => {
++      const cfg = config({
++        profile: "full",
++        subagents: {
++          inheritProfileTools: true,
++          tools: { allow: ["*"], deny: ["conversations_send"] },
++        },
++      });
++      cfg.agents!.entries!.worker = {
++        tools: {
++          deny: ["browser"],
++          toolsBySender: { "*": { deny: ["exec"] }, "channel:discord:owner": {} },
++        },
++      };
++      const sender =
++        kind === "owner"
++          ? { senderIsOwner: true, senderId: "owner" }
++          : { scheduledToolPolicy: { version: 1 as const, mode: "trusted" as const } };
++      const top = profile(cfg, { messageChannel: "discord", ...sender });
++      const key = "agent:worker:subagent:work";
++      const grant = select({
++        config: cfg,
++        floor: prepareFloor(top),
++        requesterToolDenylist: fullDeny,
++      });
++      const persisted = { ...entry(), delegatedToolPolicy: grant };
++      const tools = [
++        "read",
++        "exec",
++        "session_status",
++        "message",
++        "agents_list",
++        "automations",
++        "gateway",
++        "progress_card",
++        "sessions_spawn",
++        "conversations_send",
++        "browser",
++      ];
++      const expected = tools.slice(0, -2);
++      const context = { sessionKey: key, preparedSessionCapabilityStore: { [key]: persisted } };
++      const first = childProfile(cfg, { ...context, requesterOrigin: top.requesterOrigin });
++      expect(project(first, tools)).toEqual(expected);
++      expect(project(childProfile(cfg, context), tools)).toEqual(expected);
++      const inner = "agent:worker:subagent:inner";
++      const nested = selectChild(cfg, prepareFloor(first), { requesterSessionKey: key });
++      expect(
++        project(
++          childProfile(cfg, {
++            sessionKey: inner,
++            requesterOrigin: first.requesterOrigin,
++            preparedSessionCapabilityStore: {
++              ...context.preparedSessionCapabilityStore,
++              [inner]: { ...persisted, spawnedBy: key, spawnDepth: 2, delegatedToolPolicy: nested },
++            },
++          }),
++          tools,
++        ),
++      ).toEqual(expected);
++      expect(
++        project(
++          childProfile(cfg, {
++            ...context,
++            requesterOrigin: { ...top.requesterOrigin!, senderId: "visitor" },
++          }),
++          tools,
++        ),
++      ).toEqual(["read", "sessions_spawn"]);
++      cfg.agents!.entries!.front.subagents!.delegateToolsTo = [];
++      expect(project(childProfile(cfg, context), tools)).toEqual(["read", "sessions_spawn"]);
++      cfg.agents!.entries!.front.subagents!.delegateToolsTo = ["worker"];
++      cfg.tools!.subagents!.inheritProfileTools = false;
++      expect(project(childProfile(cfg, context), tools)).toEqual([
++        "read",
++        "exec",
++        "sessions_spawn",
++      ]);
++    },
++  );
++
++  it("applies the same profile on a local owner's hidden self-spawn without any cross-agent grant", () => {
++    const cfg: OpenClawConfig = {
++      tools: { subagents: { inheritProfileTools: true } },
++      agents: { entries: { front: {} } },
++    };
++    const top = profile(cfg, { senderIsOwner: true });
++    const key = "agent:front:subagent:local";
++    const childPolicy = select({ config: cfg, targetAgentId: "front", floor: prepareFloor(top) });
++    const available = (delegatedToolPolicy: typeof childPolicy) =>
++      project(
++        profile(cfg, {
++          sessionKey: key,
++          preparedSessionCapabilityStore: { [key]: { ...entry(["edit"]), delegatedToolPolicy } },
++        }),
++        ["read", "message", "edit"],
++      );
++    expect(available(childPolicy)).toEqual(["read", "message"]);
++    expect(available(undefined)).toEqual(["read"]);
++  });
 +
    it("prepares a floor without changing the requester's callable tools", () => {
      const p = profile();
      expect(prepareFloor(p)).toEqual({ policyAgentId: "front", deny: [] });
+@@ -292,6 +508,20 @@ describe("deny-only native tool delegation", () => {
+     expect(result.inheritedToolPolicy).toEqual({ deny: fullDeny });
+   });
+ 
++  it("rejects a change of requester kind within a handoff", () => {
++    const cfg = config({ subagents: { inheritProfileTools: true } });
++    const sessionKey = "agent:worker:subagent:nested";
++    const grant = entry().delegatedToolPolicy;
++    expect(readDelegatedToolPolicy({ ...grant, requesterKind: "visitor" })).toBeUndefined();
++    const preparedSessionCapabilityStore = descendantStore(
++      sessionKey,
++      { ...grant, requesterKind: "schedule" },
++      { spawnDepth: 2 },
++    );
++    const nested = childProfile(cfg, { sessionKey, preparedSessionCapabilityStore });
++    expect(project(nested, ["exec", "gateway", "read"])).toEqual(["read"]);
++  });
++
+   it("preserves both facts on reset and rejects malformed exception metadata", () => {
+     const original = entry();
+     const preserved = preserveSessionInheritedToolPolicy(original);
 diff --git a/src/agents/delegated-tool-policy.ts b/src/agents/delegated-tool-policy.ts
-index cafa2b17653bdc30aaba7a2f3e044c1dd97e35b8..eb11ce85bf3b265bb84d8163614bda331724b914 100644
+index cafa2b17653bdc30aaba7a2f3e044c1dd97e35b8..953f35b061ad21971771bdc853669a77cbf4746f 100644
 --- a/src/agents/delegated-tool-policy.ts
 +++ b/src/agents/delegated-tool-policy.ts
-@@ -26,6 +26,7 @@ export type DelegatedToolPolicyContext = {
+@@ -9,6 +9,15 @@ import { resolveSubagentTargetPolicy } from "./subagents/spawn/subagent-target-p
+ import { hasRestrictiveAllowPolicy } from "./tool-policy.js";
+ 
+ export type DelegatedToolPolicy = NonNullable<SessionEntry["delegatedToolPolicy"]>;
++export function inheritsProfileTools(
++  config: OpenClawConfig | undefined,
++  grant: DelegatedToolPolicy | undefined,
++): boolean {
++  return (
++    config?.tools?.subagents?.inheritProfileTools === true && grant?.requesterKind !== undefined
++  );
++}
++
+ export type DelegatedToolPolicyContext = {
+   inheritedToolAllowlist?: string[];
+   inheritedToolDenylist?: string[];
+@@ -26,6 +35,7 @@ export type DelegatedToolPolicyContext = {
  
  export type DelegatedToolDenyFloor = {
    policyAgentId: string;
-+  scheduledRequester?: true;
++  requesterKind?: DelegatedToolPolicy["requesterKind"];
    deny: string[];
    completionBlocksGrant?: boolean;
    continuation?: Pick<DelegatedToolPolicy, "requesterSessionKey" | "targetAgentId">;
-@@ -116,6 +117,7 @@ export function selectDelegatedToolPolicy(params: {
+@@ -33,23 +43,30 @@ export type DelegatedToolDenyFloor = {
+ 
+ function hasCurrentDelegationGrant(
+   config: OpenClawConfig,
+-  requesterSessionKey: string,
+-  targetAgentId: string,
++  {
++    requesterSessionKey,
++    targetAgentId,
++    requesterKind,
++  }: Pick<DelegatedToolPolicy, "requesterSessionKey" | "targetAgentId" | "requesterKind">,
+ ): boolean {
+   const requesterAgentId = parseAgentSessionKey(requesterSessionKey)?.agentId;
+-  if (!requesterAgentId || requesterAgentId === targetAgentId) {
++  if (!requesterAgentId) {
+     return false;
+   }
+   const requester = resolveAgentConfig(config, requesterAgentId)?.subagents;
+-  // This exact per-agent grant has no wildcard or global-default fallback.
+-  if (!requester?.delegateToolsTo?.includes(targetAgentId)) {
++  const permitted =
++    requesterAgentId === targetAgentId
++      ? requesterKind === "schedule" ||
++        (requesterKind === "owner" && config.tools?.subagents?.inheritProfileTools)
++      : requester?.delegateToolsTo?.includes(targetAgentId);
++  if (!permitted) {
+     return false;
+   }
+   return resolveSubagentTargetPolicy({
+     requesterAgentId,
+     targetAgentId,
+     requestedAgentId: targetAgentId,
+-    allowAgents: requester.allowAgents ?? config.agents?.defaults?.subagents?.allowAgents,
++    allowAgents: requester?.allowAgents ?? config.agents?.defaults?.subagents?.allowAgents,
+     configuredAgentIds: listAgentIds(config),
+   }).ok;
+ }
+@@ -64,9 +81,7 @@ export function captureDelegatedToolPolicyAssertion(
+     return undefined;
+   }
+   return () => {
+-    if (
+-      !hasCurrentDelegationGrant(readConfig(), policy.requesterSessionKey, policy.targetAgentId)
+-    ) {
++    if (!hasCurrentDelegationGrant(readConfig(), policy)) {
+       throw new Error("Delegated tool target authorization changed.");
+     }
+   };
+@@ -90,7 +105,11 @@ export function selectDelegatedToolPolicy(params: {
+     (continuation &&
+       (params.requesterAgentId !== continuation.targetAgentId ||
+         params.targetAgentId !== continuation.targetAgentId)) ||
+-    !hasCurrentDelegationGrant(params.config, requesterSessionKey, params.targetAgentId)
++    !hasCurrentDelegationGrant(params.config, {
++      requesterSessionKey,
++      targetAgentId: params.targetAgentId,
++      requesterKind: params.floor?.requesterKind,
++    })
+   ) {
+     return undefined;
+   }
+@@ -116,6 +135,7 @@ export function selectDelegatedToolPolicy(params: {
    return {
      requesterSessionKey,
      targetAgentId: params.targetAgentId,
-+    ...(params.floor.scheduledRequester && { scheduledRequester: true as const }),
++    ...(params.floor.requesterKind && { requesterKind: params.floor.requesterKind }),
      deny: [...params.floor.deny],
      requesterDeny: normalizeInheritedToolDenylist(params.requesterToolDenylist),
    };
-@@ -156,8 +158,16 @@ export function readDelegatedToolPolicy(value: unknown): DelegatedToolPolicy | u
+@@ -156,8 +176,18 @@ export function readDelegatedToolPolicy(value: unknown): DelegatedToolPolicy | u
      typeof value.targetAgentId !== "string" ||
      !isStringArray(value.deny) ||
      !isStringArray(value.requesterDeny) ||
-+    (value.scheduledRequester !== undefined && value.scheduledRequester !== true) ||
++    (value.requesterKind !== undefined &&
++      value.requesterKind !== "owner" &&
++      value.requesterKind !== "schedule") ||
      Object.keys(value).some(
 -      (key) => !["requesterSessionKey", "targetAgentId", "deny", "requesterDeny"].includes(key),
 +      (key) =>
 +        ![
 +          "requesterSessionKey",
 +          "targetAgentId",
-+          "scheduledRequester",
++          "requesterKind",
 +          "deny",
 +          "requesterDeny",
 +        ].includes(key),
      )
    ) {
      return undefined;
-@@ -165,6 +175,7 @@ export function readDelegatedToolPolicy(value: unknown): DelegatedToolPolicy | u
+@@ -165,6 +195,7 @@ export function readDelegatedToolPolicy(value: unknown): DelegatedToolPolicy | u
    return {
      requesterSessionKey: value.requesterSessionKey,
      targetAgentId: value.targetAgentId,
-+    ...(value.scheduledRequester && { scheduledRequester: true as const }),
++    ...(value.requesterKind && { requesterKind: value.requesterKind }),
      deny: normalizeInheritedToolDenylist(value.deny),
      requesterDeny: normalizeInheritedToolDenylist(value.requesterDeny),
    };
+@@ -175,6 +206,7 @@ export function resolveDelegatedExecutionToolPolicy(params: {
+   config?: OpenClawConfig;
+   sessionKey: string;
+   inheritedToolAllow: string[];
++  inheritedToolDeny: string[];
+   inheritedToolPolicySource?: "sender";
+   delegatedToolPolicy?: DelegatedToolPolicy;
+ }): { allow?: string[]; deny: string[] } | undefined {
+@@ -187,12 +219,15 @@ export function resolveDelegatedExecutionToolPolicy(params: {
+     !child ||
+     !(child.rest.startsWith("subagent:") || child.rest.startsWith("dashboard:")) ||
+     child.agentId !== floor.targetAgentId ||
+-    !hasCurrentDelegationGrant(params.config, floor.requesterSessionKey, floor.targetAgentId)
++    !hasCurrentDelegationGrant(params.config, floor)
+   ) {
+     return undefined;
+   }
+   return {
+     ...(params.inheritedToolAllow.length ? { allow: [...params.inheritedToolAllow] } : {}),
+-    deny: [...floor.deny],
++    deny:
++      parseAgentSessionKey(floor.requesterSessionKey)?.agentId === child.agentId
++        ? [...params.inheritedToolDeny]
++        : [...floor.deny],
+   };
+ }
 diff --git a/src/agents/embedded-agent-runner.superseded-preparation.test.ts b/src/agents/embedded-agent-runner.superseded-preparation.test.ts
 index 1d746e0851f4e22c16bcbd7a5f54ac7411a5d6bc..bf27f38f9f212302537db5d89de502d57a8a0bb9 100644
 --- a/src/agents/embedded-agent-runner.superseded-preparation.test.ts
@@ -2382,22 +2734,45 @@ index 018900e6b4989cb529379fcadbf84048c64a00e9..5ff6210526f0a7cbbbb64a91ac264753
    }
    return sections.join("\n\n");
 diff --git a/src/agents/requester-tool-policy.ts b/src/agents/requester-tool-policy.ts
-index 6873efc19e1750f6335b0985388664f35b324b94..4866d36bf05ad35bad61a349df8371b5f3aa2b39 100644
+index 6873efc19e1750f6335b0985388664f35b324b94..a9e8a703fe5f191d0b7d7739e080239bf3b96cbc 100644
 --- a/src/agents/requester-tool-policy.ts
 +++ b/src/agents/requester-tool-policy.ts
-@@ -378,12 +378,27 @@ export function resolveRequesterToolPolicies(
+@@ -18,6 +18,7 @@ import {
+ } from "./agent-tools.policy.js";
+ import { readPersonalCronGrant } from "./cron-creator-authority-context.js";
+ import {
++  inheritsProfileTools,
+   resolveDelegatedExecutionToolPolicy,
+   type DelegatedToolPolicy,
+ } from "./delegated-tool-policy.js";
+@@ -361,29 +362,31 @@ export function resolveRequesterToolPolicies(
+     store: params.preparedSessionCapabilityStore,
+   });
+   const delegatedPolicy = resolveDelegatedPolicy({ ...params, subagentSessionKey }, subagentStore);
+-  const subagentPolicy =
+-    subagentSessionKey &&
+-    isSubagentEnvelopeSession(subagentSessionKey, {
+-      cfg: params.config,
+-      store: subagentStore,
+-    })
+-      ? resolveSubagentToolPolicyForSession(params.config, subagentSessionKey, {
+-          store: subagentStore,
+-          personalAutomations: Boolean(readPersonalCronGrant(params.runId)),
+-        })
+-      : undefined;
+   // Preserved origin supplies requester facts for a new admission without
+   // replacing the child's persisted ceiling or its explicit delegation grant.
+   const resolveCurrentRequesterPolicy =
      !delegatedPolicy.delegated ||
      (delegatedPolicy.source === "persisted-child" && params.requesterOrigin !== undefined);
    const requester = params.requesterOrigin ?? params;
 -  const senderPolicyMode = params.senderPolicyMode ?? "always";
-+  // A scheduled delivery route carries no human sender. Preserve that distinction
-+  // only on the original handoff with a current, host-approved native grant.
 +  const grant =
 +    delegatedPolicy.delegated && delegatedPolicy.source === "persisted-child"
 +      ? delegatedPolicy.delegatedToolPolicy
 +      : undefined;
 +  const scheduledOrigin =
-+    grant?.scheduledRequester === true &&
++    grant?.requesterKind === "schedule" &&
 +    params.requesterOrigin?.sessionKey === grant.requesterSessionKey &&
 +    !requester.senderId &&
 +    !requester.senderName &&
@@ -2415,6 +2790,26 @@ index 6873efc19e1750f6335b0985388664f35b324b94..4866d36bf05ad35bad61a349df8371b5
      : undefined;
    const senderPolicy =
      resolveCurrentRequesterPolicy && shouldResolveSenderPolicy
+@@ -398,6 +401,19 @@ export function resolveRequesterToolPolicies(
+           senderE164: requester.senderE164,
+         })
+       : undefined;
++  const subagentPolicy =
++    subagentSessionKey &&
++    isSubagentEnvelopeSession(subagentSessionKey, {
++      cfg: params.config,
++      store: subagentStore,
++    })
++      ? resolveSubagentToolPolicyForSession(params.config, subagentSessionKey, {
++          store: subagentStore,
++          inheritProfileTools:
++            inheritsProfileTools(params.config, grant) && !toolPolicyRestrictsTools(senderPolicy),
++          personalAutomations: Boolean(readPersonalCronGrant(params.runId)),
++        })
++      : undefined;
+   if (delegatedPolicy.delegated) {
+     // Senderless resumes and verified completion handoffs retain their snapshot;
+     // resolving them without requester identity would select an unrelated wildcard.
 diff --git a/src/agents/scheduled-requester-mcp-policy.ts b/src/agents/scheduled-requester-mcp-policy.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..9f8db2928b9a5d09a1578045d2e911e6939cde7a
@@ -3093,6 +3488,20 @@ index 0000000000000000000000000000000000000000..05c38b8d464f85ef61172243e0d99bab
 +    throw error;
 +  }
 +}
+diff --git a/src/agents/schema/typebox.ts b/src/agents/schema/typebox.ts
+index 21f6f080a1d75e9304ce82dc7ffc0bf487cc03d9..a2146a0685cbfe93d5533a3c9bf3ada3d8b439e3 100644
+--- a/src/agents/schema/typebox.ts
++++ b/src/agents/schema/typebox.ts
+@@ -26,8 +26,7 @@ export function executionTitleSchema(options: { required: true }): TString;
+ export function executionTitleSchema(options?: { required?: false }): TOptional<TString>;
+ export function executionTitleSchema(options: { required?: boolean } = {}) {
+   const schema = Type.String({
+-    maxLength: 120,
+-    description: "Every call: short purpose; never claim success. No secrets.",
++    description: "Give a short purpose in 3–7 words. Omit secrets and success claims.",
+     ...(options.required ? { minLength: 1, pattern: "\\S" } : {}),
+   });
+   return options.required ? schema : Type.Optional(schema);
 diff --git a/src/agents/sessions/agent-session-compaction-bounded-view.test.ts b/src/agents/sessions/agent-session-compaction-bounded-view.test.ts
 index eed4f08a56337e0d8888b3cb6f59ab7663b98b42..c30c5026867b933dc4419b606e9070cc94011232 100644
 --- a/src/agents/sessions/agent-session-compaction-bounded-view.test.ts
@@ -4892,6 +5301,20 @@ index cce0d427b81508a25ff8109b6ba7e3d8dca759db..73573749130c859253a1d4f6fad70312
 -  state.byOwner.clear();
 +  clearAttachments(state);
  });
+diff --git a/src/agents/subagents/spawn/subagent-capabilities.ts b/src/agents/subagents/spawn/subagent-capabilities.ts
+index e7f469ef8c1f2a49e239881524a2f941457eef4b..d11641a508d32793714c93bb4c583dd2dac4a74e 100644
+--- a/src/agents/subagents/spawn/subagent-capabilities.ts
++++ b/src/agents/subagents/spawn/subagent-capabilities.ts
+@@ -385,7 +385,8 @@ export function resolvePersistedSubagentToolPolicyEnvelope(
+       (!direct &&
+         (parent?.delegatedToolPolicy?.requesterSessionKey !==
+           delegatedToolPolicy.requesterSessionKey ||
+-          parent.delegatedToolPolicy?.targetAgentId !== targetAgentId))
++          parent.delegatedToolPolicy?.targetAgentId !== targetAgentId ||
++          parent.delegatedToolPolicy?.requesterKind !== delegatedToolPolicy.requesterKind))
+     ) {
+       delegatedToolPolicy = undefined;
+     }
 diff --git a/src/agents/subagents/spawn/subagent-spawn-gateway.ts b/src/agents/subagents/spawn/subagent-spawn-gateway.ts
 index c6cbb2b06e025d071f0ad885445228e21153aefd..c574c0a35a4edc0d3c1805ef5ea6f970b481cf21 100644
 --- a/src/agents/subagents/spawn/subagent-spawn-gateway.ts
@@ -4905,7 +5328,7 @@ index c6cbb2b06e025d071f0ad885445228e21153aefd..c574c0a35a4edc0d3c1805ef5ea6f970
      creatorProfileId: requesterCreatorProfileId(gatewayCaller?.requesterOrigin),
    };
 diff --git a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
-index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..f3335ff4bc53bb26c6278c306723ab377d55d98e 100644
+index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..6b3008d00f8a34721e2a91b92bc5b6594ccdb8b7 100644
 --- a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
 +++ b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
 @@ -1,9 +1,14 @@
@@ -4924,7 +5347,15 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..f3335ff4bc53bb26c6278c306723ab37
  import type { RequesterOrigin } from "../../requester-origin.js";
  import { normalizeSpawnedRunMetadata } from "../../spawned-context.js";
  import type { SubagentLaunchAuthorization } from "./subagent-launch-authorization.js";
-@@ -25,6 +30,13 @@ export function buildSubagentLaunchRequest(params: {
+@@ -13,6 +18,7 @@ import type { SpawnSubagentMode } from "./subagent-spawn.types.js";
+ import type { SubagentCompletionMode } from "./subagent-system-prompt.js";
+ 
+ export function buildSubagentLaunchRequest(params: {
++  inheritProfileTools: boolean;
+   completionMode: SubagentCompletionMode;
+   spawnMode: SpawnSubagentMode;
+   message: string;
+@@ -25,6 +31,13 @@ export function buildSubagentLaunchRequest(params: {
      freshChild?: FreshChildSession;
    };
    childSessionOrigin?: DeliveryContext;
@@ -4938,7 +5369,16 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..f3335ff4bc53bb26c6278c306723ab37
    childIdem: string;
    outputSchema?: Record<string, unknown>;
    childSystemPrompt: string;
-@@ -92,27 +104,45 @@ export function buildSubagentLaunchRequest(params: {
+@@ -71,7 +84,7 @@ export function buildSubagentLaunchRequest(params: {
+     idempotencyKey: params.childIdem,
+     deliver: params.completionMode === "thread-direct",
+     lane: AGENT_LANE_SUBAGENT,
+-    disableMessageTool: true,
++    disableMessageTool: collect || !params.inheritProfileTools,
+     swarmCollector: collect,
+     swarmOutputSchema: params.outputSchema,
+     cleanupBundleMcpOnRunEnd: params.spawnMode !== "session",
+@@ -92,27 +105,45 @@ export function buildSubagentLaunchRequest(params: {
      timeoutMs: resolveSubagentAgentGatewayTimeoutMs(params.runTimeoutSeconds),
    };
    const childEntry = params.childSession.entry;
@@ -5003,11 +5443,69 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..f3335ff4bc53bb26c6278c306723ab37
      spawnedMetadata,
    };
  }
+diff --git a/src/agents/subagents/spawn/subagent-spawn.test.ts b/src/agents/subagents/spawn/subagent-spawn.test.ts
+index cc56fd4944a27fc64bf3291900e018e73f7d8e08..bfc77f46f44e5185d2a8230956a7b4ae9f50cc5d 100644
+--- a/src/agents/subagents/spawn/subagent-spawn.test.ts
++++ b/src/agents/subagents/spawn/subagent-spawn.test.ts
+@@ -305,6 +305,33 @@ describe("spawnSubagentDirect seam flow", () => {
+     expect(gatewayRequestRecords().some((request) => request.method === "agent")).toBe(false);
+   });
+ 
++  it.each([
++    [true, "owner", false],
++    [true, "schedule", false],
++    [false, "schedule", true],
++    [true, undefined, true],
++  ] as const)(
++    "sets launch messaging for inheritProfileTools=%s and requester=%s",
++    async (inheritProfileTools, requesterKind, disabled) => {
++      configureWorker({}, { tools: { subagents: { inheritProfileTools } } });
++      const readStore = captureStore();
++      const run = await spawn(
++        { task: "check a delegated request" },
++        {
++          delegatedToolDenyFloor: { policyAgentId: "main", requesterKind, deny: [] },
++        },
++      );
++      expect(run.status).toBe("accepted");
++      await vi.waitFor(() => gatewayRequest("agent"));
++      expect(agentParams().disableMessageTool).toBe(disabled);
++      if (!disabled) {
++        expect(readStore()[run.childSessionKey!]).toMatchObject({
++          delegatedToolPolicy: { requesterKind },
++        });
++      }
++    },
++  );
++
+   it("defaults collector group id from requester session and requesting run", async () => {
+     configureSwarm();
+     const readStore = captureStore();
+@@ -342,6 +369,7 @@ describe("spawnSubagentDirect seam flow", () => {
+     await vi.waitFor(() => gatewayRequest("agent"));
+     const request = agentParams();
+     expect(request).toMatchObject({
++      disableMessageTool: true,
+       swarmCollector: true,
+       swarmOutputSchema: { type: "object", required: ["answer"] },
+     });
 diff --git a/src/agents/subagents/spawn/subagent-spawn.ts b/src/agents/subagents/spawn/subagent-spawn.ts
-index 1a9030ccef39829b2fb7172cf1d4a98973b95fa2..5fba1eaa20b59c81f10cd63d1e72dcb31fd9caad 100644
+index 1a9030ccef39829b2fb7172cf1d4a98973b95fa2..68813c1655eb3dcee7b04e108c6db3b02d795004 100644
 --- a/src/agents/subagents/spawn/subagent-spawn.ts
 +++ b/src/agents/subagents/spawn/subagent-spawn.ts
-@@ -85,7 +85,7 @@ export async function spawnSubagentDirect(
+@@ -9,7 +9,10 @@ import { listRegisteredPluginAgentPromptGuidance } from "../../../plugins/comman
+ import { getCanonicalGatewayContextResolver } from "../../../plugins/runtime/gateway-request-scope.js";
+ import { hasDeliveryTargetFields } from "../../../utils/delivery-context.shared.js";
+ import { runWithAgentToolSourceExecutionScope } from "../../agent-tool-source-execution-guard.js";
+-import { prepareNativeDelegatedToolPolicy } from "../../delegated-tool-policy.js";
++import {
++  inheritsProfileTools,
++  prepareNativeDelegatedToolPolicy,
++} from "../../delegated-tool-policy.js";
+ import { runSpawnPipeline, type SpawnBackendAdapter } from "../../spawn-pipeline.js";
+ import { withGatewayToolOperatorContinuation } from "../../tools/gateway-caller-context.js";
+ import { cleanupMaterializedSubagentAttachments } from "../subagent-attachment-cleanup.js";
+@@ -85,7 +88,7 @@ export async function spawnSubagentDirect(
    if (!requestResolution.ok) {
      return requestResolution.result;
    }
@@ -5016,7 +5514,15 @@ index 1a9030ccef39829b2fb7172cf1d4a98973b95fa2..5fba1eaa20b59c81f10cd63d1e72dcb3
      requestResolution.resolved.gateway;
    const withOperatorAuthority = bindSubagentSpawnOperatorAuthority(
      requestResolution.resolved.gateway,
-@@ -368,6 +368,13 @@ export async function spawnSubagentDirect(
+@@ -359,6 +362,7 @@ export async function spawnSubagentDirect(
+     }
+ 
+     const launchContext = buildSubagentLaunchRequest({
++      inheritProfileTools: inheritsProfileTools(cfg, delegatedToolPolicy),
+       completionMode,
+       spawnMode,
+       message: envelope.message,
+@@ -368,6 +372,13 @@ export async function spawnSubagentDirect(
        childSessionKey,
        childSession: { entry: childEntry, freshChild: initialSession.freshChild },
        childSessionOrigin,
@@ -5256,6 +5762,27 @@ index 01b60b27dc595bc5ef2d8f734fedc6206496822e..cf180403e8c18a2d48bda36285b7c7b5
      describeRequiredHumanActionTool("ask_user"),
      "Ask exactly one question per call unless several answers must be submitted together; one single-select question uses native controls on supported messaging channels.",
      "Put every selectable choice in `options`, never only in the question text. Put the recommended option first and suffix its label with ` (Recommended)`.",
+diff --git a/src/agents/tool-display-exec-title.test.ts b/src/agents/tool-display-exec-title.test.ts
+index b03b9de79c6e80945acb4a6900a917dcc0aea78c..bf8bb321daa9e62115ba093cf81e62b288588a39 100644
+--- a/src/agents/tool-display-exec-title.test.ts
++++ b/src/agents/tool-display-exec-title.test.ts
+@@ -1,4 +1,6 @@
++import { Value } from "typebox/value";
+ import { describe, expect, it } from "vitest";
++import { execSchema } from "./bash-tools.schemas.js";
+ import { resolveExecDetail } from "./tool-display-exec.js";
+ import { formatToolDetail, resolveToolDisplay } from "./tool-display.js";
+ 
+@@ -19,6 +21,9 @@ describe("execution purpose display", () => {
+   it("bounds execution titles while keeping untitled code activity meaningful", () => {
+     const title = `Checking ${"x".repeat(150)}`;
+     const token = `ghp_${"a".repeat(36)}`;
++    expect(Value.Check(execSchema, { title, command: "pwd" })).toBe(true);
++    expect(Value.Check(execSchema, { title: 5, command: "pwd" })).toBe(false);
++    expect(Value.Check(execSchema, { title })).toBe(false);
+     expect(resolveExecDetail({ title, code: "return 1" })).toHaveLength(120);
+     expect(resolveExecDetail({ title: `Reading token=${token}`, code: "return 1" })).toContain(
+       token,
 diff --git a/src/context-engine/transcript-byte-limit.ts b/src/context-engine/transcript-byte-limit.ts
 index ecdb8ef3ee8d94c78e4de5e716996bb8c592809b..e29d1611406d26876592e7c19624f95a4c328e7c 100644
 --- a/src/context-engine/transcript-byte-limit.ts

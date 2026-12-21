@@ -1412,6 +1412,34 @@ index 0f93b4d16c30f043c8ee0b736e2674da3e56560b..3cf8b203fb9d55079153bc3c0d31b559
    "agents.entries.*.newSessionPermissionMode":
      "Permission mode saved on new attended, profiled operator sessions when no explicit mode is supplied. Does not change existing, forked, delegated, or autonomous sessions. Full still requires operator.admin.",
    "agents.entries.*.fastModeDefault":
+diff --git a/src/config/schema.help.runtime.ts b/src/config/schema.help.runtime.ts
+index 896e08fe4800ca58b4cce65255dd7156d837f6c7..6862a7968e716278fde3fff91258b339d5a864b3 100644
+--- a/src/config/schema.help.runtime.ts
++++ b/src/config/schema.help.runtime.ts
+@@ -199,8 +199,10 @@ export const RUNTIME_FIELD_HELP: Record<string, string> = {
+     "Sender allow rules for elevated tools, usually keyed by channel/provider identity formats. Use narrow, explicit identities so elevated commands cannot be triggered by unintended users.",
+   "tools.subagents":
+     "Tool policy wrapper for spawned subagents to restrict or expand tool availability compared to parent defaults. Use this to keep delegated agent capabilities scoped to task intent.",
++  "tools.subagents.inheritProfileTools":
++    "Give native background workers the target profile's tool set for verified owner requests and scheduled work. Existing sender, channel, sandbox, tool and account permissions still apply. Defaults to off.",
+   "tools.subagents.tools":
+-    "Allow/deny tool policy applied to spawned subagent runtimes. Keep this narrower than parent scope. Parent-owned tools such as progress_card are always denied, including through allow/alsoAllow.",
++    "Apply additional allow and deny rules to spawned sessions. An allowlist alone does not enable tools reserved for the parent.",
+   "tools.sandbox":
+     "Tool policy wrapper for sandboxed agent executions so sandbox runs can have distinct capability boundaries. Use this to enforce stronger safety in sandbox contexts.",
+   "tools.sandbox.tools":
+diff --git a/src/config/schema.labels.ts b/src/config/schema.labels.ts
+index d43983cbd6a621ec6ea5fe19db1e0b75215b96f0..b269b8a3620ae9cda1ab7cc260d152b01956e469 100644
+--- a/src/config/schema.labels.ts
++++ b/src/config/schema.labels.ts
+@@ -239,6 +239,7 @@ export const FIELD_LABELS: Record<string, string> = {
+   "tools.elevated.enabled": "Enable Elevated Tool Access",
+   "tools.elevated.allowFrom": "Elevated Tool Allow Rules",
+   "tools.subagents": "Subagent Tool Policy",
++  "tools.subagents.inheritProfileTools": "Use Profile Tools in Background Workers",
+   "tools.subagents.tools": "Subagent Tool Allow/Deny Policy",
+   "tools.sandbox": "Sandbox Tool Policy",
+   "tools.sandbox.tools": "Sandbox Tool Allow/Deny Policy",
 diff --git a/src/config/sessions/reset-preserved-selection.test.ts b/src/config/sessions/reset-preserved-selection.test.ts
 index 492770905aaf329a29eac3e3ad25dbdf9c6359a6..0ea3cb74283548865a82310a0bcbb79b22faa453 100644
 --- a/src/config/sessions/reset-preserved-selection.test.ts
@@ -1503,19 +1531,18 @@ index 0f38ab6c95b897b63af3d1cd983862551092ae6e..c4914c5a79eb24b19742674c7aee4d15
    if (authProfileOverrideSource === "user" || authProfileOverrideSource === "user-link") {
      preserved.authProfileOverride = entry.authProfileOverride;
 diff --git a/src/config/sessions/types.ts b/src/config/sessions/types.ts
-index 2c67e6ce38200351527acf05c55b84c806590f06..bb33ddb33200609750dbe7bb0fda3fdeb7dc32de 100644
+index 2c67e6ce38200351527acf05c55b84c806590f06..750c63fbc3ce05486e5426e1953480702376a1ec 100644
 --- a/src/config/sessions/types.ts
 +++ b/src/config/sessions/types.ts
-@@ -412,6 +412,8 @@ type SessionEntryCore = SessionEntryProvenance &
+@@ -412,6 +412,7 @@ type SessionEntryCore = SessionEntryProvenance &
      delegatedToolPolicy?: {
        requesterSessionKey: string;
        targetAgentId: string;
-+      /** The host admitted the original request as a schedule without a channel sender. */
-+      scheduledRequester?: true;
++      requesterKind?: "schedule" | "owner";
        deny: string[];
        /** The immediate parent’s effective deny snapshot, separately from revocation fallback. */
        requesterDeny: string[];
-@@ -513,8 +515,8 @@ type SessionEntryCore = SessionEntryProvenance &
+@@ -513,8 +514,8 @@ type SessionEntryCore = SessionEntryProvenance &
      lastSubmittedModel?: { provider: string; model: string };
      /** Session-scoped agent runtime/harness override selected with the model picker. */
      agentRuntimeOverride?: string;
@@ -1616,6 +1643,25 @@ index 7f63fb525b6e1462e8fbc7b453663348630d943d..883ce58f43a639736d26502272420780
    fastModeDefault: z.union([z.boolean(), z.literal("auto"), z.literal("ultrafast")]).optional(),
    verboseDefault: z.union([z.literal("off"), z.literal("on"), z.literal("full")]).optional(),
    toolProgressDetail: z.union([z.literal("explain"), z.literal("raw")]).optional(),
+diff --git a/src/config/zod-schema.agent-runtime.ts b/src/config/zod-schema.agent-runtime.ts
+index 263cfbf4b2e8d750e803dc77601309418d0da9c8..7919b8bcaa58afb66a500f5f8001d6dba7bf9ad8 100644
+--- a/src/config/zod-schema.agent-runtime.ts
++++ b/src/config/zod-schema.agent-runtime.ts
+@@ -683,8 +683,12 @@ const ToolsObjectSchema = z
+     exec: ToolExecSchema,
+     openclaw: OpenClawToolConfigSchema,
+     fs: ToolFsSchema,
+-    /** Sub-agent tool policy defaults (deny wins; progress_card is always denied). */
+-    subagents: NestedToolPolicySchema,
++    subagents: z
++      .strictObject({
++        tools: ToolPolicySchema,
++        inheritProfileTools: z.boolean().optional(),
++      })
++      .optional(),
+     /** Sandbox tool policy defaults (deny wins). */
+     sandbox: NestedToolPolicySchema,
+     sessions_spawn: z
 diff --git a/src/infra/agent-run-status-events.ts b/src/infra/agent-run-status-events.ts
 index fb8ec1b372b2c6d2fd1f881337cf559fb1aae7ce..10d2ee748cfab0c66465aebc36e51bde40525266 100644
 --- a/src/infra/agent-run-status-events.ts
