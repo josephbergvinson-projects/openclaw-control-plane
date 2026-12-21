@@ -2014,6 +2014,80 @@ index fb1e39bdb1630c993004f7a3699e5d81a734a9f2..dac5a6ffec725b966cc21d75d5a7fd04
    // The transport reports a bare chat ID; the receipt supplies its topic.
    it("marks a Telegram topic reply as current-source when the receipt reports the topic", async () => {
      const topicTarget = "telegram:-100123:topic:77";
+diff --git a/src/infra/question-channel-runtime-internal.ts b/src/infra/question-channel-runtime-internal.ts
+index fabe711ddd3695f91060da3d15e46a7a5c1a99d9..6596e9d7dc07f3e86c669f3e07e042c55bd107ad 100644
+--- a/src/infra/question-channel-runtime-internal.ts
++++ b/src/infra/question-channel-runtime-internal.ts
+@@ -64,6 +64,7 @@ export function createQuestionChannelRuntime(
+ ) {
+   const entries = new Map<string, QuestionChannelEntry>();
+   const retainedEntries = new Set<QuestionChannelEntry>();
++  const directReplies = new WeakMap<object, () => boolean>();
+   const deliveryContext = new AsyncLocalStorage<{
+     entries: Map<string, QuestionChannelEntry | undefined>;
+     track: ReturnType<typeof captureAsyncWorkTracker>;
+@@ -171,6 +172,21 @@ export function createQuestionChannelRuntime(
+         run,
+       );
+     },
++    // Hold the exact generation. A replacement, timeout or a moved channel cannot
++    // turn an earlier reply into an answer to a different question.
++    bindDirectReply: (caller: object, questionId: string, deliveryId: string) => {
++      const entry = entries.get(questionId);
++      if (!entry || entry.terminal || !entry.deliveries.has(deliveryId)) {
++        return false;
++      }
++      directReplies.set(
++        caller,
++        () =>
++          entries.get(questionId) === entry && !entry.terminal && entry.deliveries.has(deliveryId),
++      );
++      return true;
++    },
++    isCurrentDirectReply: (caller: object) => directReplies.get(caller)?.() === true,
+     registerDelivery: ({
+       questionId,
+       deliveryId,
+diff --git a/src/infra/question-channel-runtime.test.ts b/src/infra/question-channel-runtime.test.ts
+index 5c204bd878b070eae21efeccad6d28dbe9684974..7777dd06fc69acd54cddd78adc6f590fc538f4a7 100644
+--- a/src/infra/question-channel-runtime.test.ts
++++ b/src/infra/question-channel-runtime.test.ts
+@@ -57,6 +57,24 @@ function deliver(
+   runtime.registerDelivery({ questionId, deliveryId, finalize });
+ }
+ 
++it("binds text replies to the exact live delivery generation", () => {
++  runtime.handleRequested(record, scheduler);
++  const caller = {};
++  const deliveryId = "discord:default:room:question";
++  deliver(deliveryId, async () => {});
++  expect(runtime.bindDirectReply(caller, record.id, "discord:other:room:question")).toBe(false);
++  expect(runtime.bindDirectReply(caller, record.id, "discord:default:other:question")).toBe(false);
++  expect(runtime.bindDirectReply(caller, "other", deliveryId)).toBe(false);
++  expect(runtime.bindDirectReply(caller, record.id, deliveryId)).toBe(true);
++  expect(runtime.isCurrentDirectReply(caller)).toBe(true);
++  runtime.handleResolved(answer());
++  expect(runtime.isCurrentDirectReply(caller)).toBe(false);
++  runtime.handleRequested(record, scheduler);
++  deliver(deliveryId, async () => {});
++  expect(runtime.isCurrentDirectReply(caller)).toBe(false);
++  expect(runtime.bindDirectReply({}, record.id, deliveryId)).toBe(true);
++});
++
+ const freshRuntime = (scope: string) =>
+   importFreshModule<typeof import("./question-channel-runtime.js")>(
+     import.meta.url,
+diff --git a/src/infra/question-channel-runtime.ts b/src/infra/question-channel-runtime.ts
+index a352c89bf81e167a49895d07389ef84952f4b8c9..a86af926eab00fdd6c79a8c9c4409fa85239929c 100644
+--- a/src/infra/question-channel-runtime.ts
++++ b/src/infra/question-channel-runtime.ts
+@@ -23,4 +23,6 @@ export const handleQuestionChannelRequested = questionChannelRuntime.handleReque
+ export const handleQuestionChannelResolved = questionChannelRuntime.handleResolved;
+ export const runWithQuestionChannelDeliveries = questionChannelRuntime.runWithDeliveries;
+ export const registerQuestionChannelDelivery = questionChannelRuntime.registerDelivery;
++export const bindDirectQuestionReply = questionChannelRuntime.bindDirectReply;
++export const isCurrentDirectQuestionReply = questionChannelRuntime.isCurrentDirectReply;
+ export const retireQuestionChannelGateway = questionChannelRuntime.retireGateway;
 diff --git a/src/infra/state-migrations.media-persistence.bounded.test.ts b/src/infra/state-migrations.media-persistence.bounded.test.ts
 index 3ba19a42d7e60c5769c0c1ce3d5fe22d19387eb1..e9f6361f56b9cb1cd590e71f6e7426fb369b7a22 100644
 --- a/src/infra/state-migrations.media-persistence.bounded.test.ts

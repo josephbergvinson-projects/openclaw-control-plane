@@ -8422,6 +8422,27 @@ index 0000000000000000000000000000000000000000..9e5e8dcf76645736acb0c13199464e3e
 +    },
 +  };
 +}
+diff --git a/extensions/discord/src/outbound-adapter.test.ts b/extensions/discord/src/outbound-adapter.test.ts
+index e1071976c923f15c7ba413f68e926ba3ecbb2fe4..aec84d9f2650688b8586952b204a8f5ec97232c1 100644
+--- a/extensions/discord/src/outbound-adapter.test.ts
++++ b/extensions/discord/src/outbound-adapter.test.ts
+@@ -679,6 +679,16 @@ it("renders channelData Discord components on payload sends", async () => {
+   expect(sendMessage).not.toHaveBeenCalled();
+ });
+ 
++it.each([true, false])(
++  "formats the runtime warning only for error replies (error=%s)",
++  async (isError) => {
++    const body = "The service is busy. Saved progress is intact.";
++    const text = String.fromCodePoint(0x26a0, 0xfe0f) + " " + body;
++    await sendPayload({ text, isError });
++    expectMessage(isError ? body : text);
++  },
++);
++
+ it("neutralizes approval mentions only for approval payloads", async () => {
+   await sendPayload(approvalPayload("Approval @everyone <@123> <#456>"));
+ 
 diff --git a/extensions/discord/src/outbound-payload.contract.test.ts b/extensions/discord/src/outbound-payload.contract.test.ts
 index 656f5f68987ef6e7cec8d478ea5d94f789478cac..73f7239e9e3b07e01003b89f3ee223f0cc223ed0 100644
 --- a/extensions/discord/src/outbound-payload.contract.test.ts
@@ -8538,7 +8559,7 @@ index 656f5f68987ef6e7cec8d478ea5d94f789478cac..73f7239e9e3b07e01003b89f3ee223f0
    afterEach(() => vi.restoreAllMocks());
  
 diff --git a/extensions/discord/src/outbound-payload.ts b/extensions/discord/src/outbound-payload.ts
-index b45979069ccaa52ca215d64d91695e66ead0216b..bb4dcfe2738c4668871f32b6b327388241012c58 100644
+index b45979069ccaa52ca215d64d91695e66ead0216b..a01005787a60c41a8d3e86b4876b83f80d442077 100644
 --- a/extensions/discord/src/outbound-payload.ts
 +++ b/extensions/discord/src/outbound-payload.ts
 @@ -40,6 +40,7 @@ import {
@@ -8549,7 +8570,55 @@ index b45979069ccaa52ca215d64d91695e66ead0216b..bb4dcfe2738c4668871f32b6b3273882
  import {
    createDiscordSendReceipt,
    createDiscordSendReceiptFromResults,
-@@ -351,6 +352,27 @@ const createDiscordOutbound = (
+@@ -158,18 +159,26 @@ async function createDiscordOutboundSendContext(
+   };
+ }
+ 
+-function normalizeDiscordApprovalPayload<
++function normalizeDiscordPayload<
+   T extends {
+     text?: string;
+     channelData?: unknown;
++    isError?: boolean;
+   },
+ >(payload: T): T {
+-  if (!asOptionalRecord(payload.channelData)?.execApproval || !payload.text) {
++  if (!payload.text) {
+     return payload;
+   }
++  // Remove the host's error marker only. Preserve quoted content and normal messages.
++  const text = payload.isError
++    ? payload.text.replace(/^\u26a0\ufe0f?\s+(?=\S)/u, "")
++    : payload.text;
++  if (!asOptionalRecord(payload.channelData)?.execApproval) {
++    return text === payload.text ? payload : { ...payload, text };
++  }
+   return {
+     ...payload,
+-    text: payload.text
++    text: text
+       .replace(/@everyone/gi, "@\u200beveryone")
+       .replace(/@here/gi, "@\u200bhere")
+       .replace(/<@/g, "<@\u200b")
+@@ -214,7 +223,7 @@ const createDiscordOutbound = (
+     }),
+   textChunkLimit: DISCORD_TEXT_CHUNK_LIMIT,
+   pollMaxOptions: 10,
+-  normalizePayload: ({ payload }) => normalizeDiscordApprovalPayload(payload),
++  normalizePayload: ({ payload }) => normalizeDiscordPayload(payload),
+   presentationCapabilities: DISCORD_PRESENTATION_CAPABILITIES,
+   deliveryCapabilities: {
+     durableFinal: {
+@@ -231,7 +240,7 @@ const createDiscordOutbound = (
+   renderPresentation: buildDiscordPresentationPayload,
+   resolveTarget: ({ to, allowFrom }) => normalizeDiscordOutboundTarget(to, allowFrom),
+   sendPayload: async (ctx) => {
+-    const payload = normalizeDiscordApprovalPayload({
++    const payload = normalizeDiscordPayload({
+       ...ctx.payload,
+       text: ctx.payload.text ?? "",
+     });
+@@ -351,6 +360,27 @@ const createDiscordOutbound = (
        !componentSpec && Array.isArray(discordData.embeds)
          ? (discordData.embeds as DiscordSendEmbeds)
          : undefined;
@@ -8577,6 +8646,109 @@ index b45979069ccaa52ca215d64d91695e66ead0216b..bb4dcfe2738c4668871f32b6b3273882
      if (!literalText && !componentSpec && !nativeComponents && !embeds?.length && !filename) {
        const result = await sendTextMediaPayload({
          channel: "discord",
+@@ -559,7 +589,11 @@ const createDiscordOutbound = (
+     const componentSpec = questionId ? await resolveDiscordComponentSpec(payload) : undefined;
+     if (questionId && result && componentSpec) {
+       const to = resolveDiscordAttachedOutboundTarget({ to: target.to, threadId: target.threadId });
+-      const channelId = result.target?.kind === "channel" ? result.target.id : to;
++      // A thread fallback carries a routing prefix. Native replies carry the bare channel ID.
++      const channelId =
++        result.target?.kind === "channel"
++          ? result.target.id
++          : to.replace(/^(?:discord:)?channel:/i, "");
+       questionGatewayRuntime.registerChannelDelivery({
+         questionId,
+         deliveryId: `discord:${target.accountId ?? "default"}:${channelId}:${result.messageId}`,
+diff --git a/extensions/discord/src/question-finalization.test.ts b/extensions/discord/src/question-finalization.test.ts
+index c4e276f371a23fa5f98633149f9f09a6f44b8c47..3c1547fa9740f9ca5e2ddf6b0776680945d7f39e 100644
+--- a/extensions/discord/src/question-finalization.test.ts
++++ b/extensions/discord/src/question-finalization.test.ts
+@@ -25,44 +25,50 @@ vi.mock("./send.components.js", () => ({ editDiscordComponentMessage: hoisted.ed
+ import { discordOutbound } from "./outbound-payload.js";
+ 
+ describe("Discord question finalization", () => {
+-  it("removes action rows and appends terminal status", async () => {
+-    await discordOutbound.afterDeliverPayload?.({
+-      cfg: {},
+-      target: { channel: "discord", to: "channel:123", accountId: "default" },
+-      payload: {
+-        channelData: {
+-          askUser: { questionId: "ask_0123456789abcdef0123456789abcdef" },
+-          discord: {
+-            presentationComponents: {
+-              blocks: [
+-                { type: "text", text: "Pick one" },
+-                { type: "actions", buttons: [{ label: "One", internalCustomId: "q" }] },
+-              ],
++  it.each([true, false])(
++    "links a direct reply and finalizes the same thread (receipt target %s)",
++    async (hasTarget) => {
++      hoisted.edit.mockClear();
++      const messageId = hasTarget ? "55" : "56";
++      await discordOutbound.afterDeliverPayload?.({
++        cfg: {},
++        target: { channel: "discord", to: "channel:456", threadId: "123", accountId: "default" },
++        payload: {
++          channelData: {
++            askUser: { questionId: "ask_0123456789abcdef0123456789abcdef" },
++            discord: {
++              presentationComponents: {
++                blocks: [
++                  { type: "text", text: "Pick one" },
++                  { type: "actions", buttons: [{ label: "One", internalCustomId: "q" }] },
++                ],
++              },
+             },
+           },
+         },
+-      },
+-      results: [
++        results: [
++          {
++            channel: "discord",
++            messageId,
++            ...(hasTarget ? { target: { kind: "channel" as const, id: "123" } } : {}),
++          },
++        ],
++      });
++
++      expect(hoisted.registration?.deliveryId).toBe(`discord:default:123:${messageId}`);
++      await hoisted.registration?.finalize("Expired");
++      expect(hoisted.edit).toHaveBeenCalledWith(
++        "channel:123",
++        messageId,
+         {
+-          channel: "discord",
+-          messageId: "55",
+-          target: { kind: "channel", id: "123" },
++          blocks: [
++            { type: "text", text: "Pick one" },
++            { type: "text", text: "-# Expired" },
++          ],
++          modal: undefined,
+         },
+-      ],
+-    });
+-
+-    await hoisted.registration?.finalize("Expired");
+-    expect(hoisted.edit).toHaveBeenCalledWith(
+-      "channel:123",
+-      "55",
+-      {
+-        blocks: [
+-          { type: "text", text: "Pick one" },
+-          { type: "text", text: "-# Expired" },
+-        ],
+-        modal: undefined,
+-      },
+-      { cfg: {}, accountId: "default" },
+-    );
+-  });
++        { cfg: {}, accountId: "default" },
++      );
++    },
++  );
+ });
 diff --git a/extensions/discord/src/scheduled-report.ts b/extensions/discord/src/scheduled-report.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..81cafe3f2abd8f8b5e1d0f8337073c032dd93c74

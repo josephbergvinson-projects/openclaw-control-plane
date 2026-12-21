@@ -1345,6 +1345,53 @@ index ac8cc58c55790cfa46411ff6689e9a382037fcbd..317b01d2bb2688704ab0d0e5984532f9
      ? renderUserFacingText(text, { errorContext: true, conversationContext })
      : sanitizeUserFacingText(text, { conversationContext });
  }
+diff --git a/src/auto-reply/reply/agent-runner-question-input.ts b/src/auto-reply/reply/agent-runner-question-input.ts
+index 5a8fcea78cb374e1530e0122ccb6eee0b5f38a42..6957995408e16d4d996a95ab7a5bebf69d8e168e 100644
+--- a/src/auto-reply/reply/agent-runner-question-input.ts
++++ b/src/auto-reply/reply/agent-runner-question-input.ts
+@@ -32,6 +32,7 @@ type ReplyQuestionInputParams = Pick<
+ /** Question-only runtimes accept answers without exposing ordinary steering. */
+ export async function runReplyQuestionInput(
+   params: ReplyQuestionInputParams,
++  requireDirectReply = false,
+ ): Promise<
+   | { handled: false; requesterMismatch?: true }
+   | { handled: true; payload: ReplyPayload | undefined }
+@@ -67,6 +68,26 @@ export async function runReplyQuestionInput(
+     toolsAllow: followupRun.toolsAllow,
+     disableTools: followupRun.disableTools === true,
+   });
++  let replyToDeliveryId: string | undefined;
++  if (requireDirectReply) {
++    const channel = params.sessionCtx.NativeChannelId?.trim() || caller.conversationId;
++    const message = params.sessionCtx.ReplyToIdFull?.trim() || params.sessionCtx.ReplyToId?.trim();
++    if (
++      !caller.senderIsOwner ||
++      params.sessionCtx.SenderIsBot ||
++      !caller.messageProvider ||
++      !channel ||
++      !message
++    ) {
++      return { handled: false };
++    }
++    replyToDeliveryId = [
++      caller.messageProvider,
++      caller.agentAccountId ?? "default",
++      channel,
++      message,
++    ].join(":");
++  }
+   const sourceAbort = opts?.abortSignal;
+   const queuedAbort = resolveFollowupAbortSignal(followupRun);
+   const assertSourceCurrent = () => {
+@@ -98,6 +119,7 @@ export async function runReplyQuestionInput(
+         sessionKey,
+         text,
+         caller,
++        replyToDeliveryId,
+         assertSourceCurrent,
+         sourceRecorder: followupRun.userTurnTranscriptRecorder,
+         onAnswerProcessed: () => {
 diff --git a/src/auto-reply/reply/agent-runner-result-payloads.ts b/src/auto-reply/reply/agent-runner-result-payloads.ts
 index 1358f443f564ae4c24e02888f9e2f15d49c63225..98eb0e33b7de428bc79969ee78874cb13c003dd9 100644
 --- a/src/auto-reply/reply/agent-runner-result-payloads.ts
@@ -1366,6 +1413,25 @@ index 1358f443f564ae4c24e02888f9e2f15d49c63225..98eb0e33b7de428bc79969ee78874cb1
            // Child spawns do not suppress a model-authored acknowledgment.
            hasVisibleMessageDelivery:
              successfulSourceReplyDelivery ||
+diff --git a/src/auto-reply/reply/agent-runner-run.ts b/src/auto-reply/reply/agent-runner-run.ts
+index cf3c04d2810e8516ef900589c97a66b11d9f5252..5c51733e643148bf112b817e92a535b050539127 100644
+--- a/src/auto-reply/reply/agent-runner-run.ts
++++ b/src/auto-reply/reply/agent-runner-run.ts
+@@ -215,10 +215,10 @@ export async function runReplyAgent(
+       mode: typingMode,
+     });
+     // Direct question creators can attest their caller before publishing a reply operation.
+-    const questionInput: Awaited<ReturnType<typeof runReplyQuestionInput>> =
+-      steeringRequesterMismatch && activeReplyOperation
+-        ? { handled: false }
+-        : await runReplyQuestionInput(params);
++    const questionInput = await runReplyQuestionInput(
++      params,
++      Boolean(steeringRequesterMismatch && activeReplyOperation),
++    );
+     if (questionInput.handled) {
+       typing.cleanup();
+       return questionInput.payload;
 diff --git a/src/auto-reply/reply/agent-runner-steer-adoption.ts b/src/auto-reply/reply/agent-runner-steer-adoption.ts
 index 3afcfc3d3785a727c2c95eeef6c42fdbab38b9e0..6296de9d6837a57317a71c08690356bd262be8f4 100644
 --- a/src/auto-reply/reply/agent-runner-steer-adoption.ts
@@ -3319,6 +3385,354 @@ index 360c447cceb7f14babe0b39b0a2472f2bb20778f..c3514010d00ad3183860f41e5a9288af
      toolOverrides: params.sessionEntry?.toolOverrides,
      originatingChannel: ctx.OriginatingChannel,
      messageProvider: resolveOriginMessageProvider({
+diff --git a/src/auto-reply/reply/reply-tool-authority.requester.test.ts b/src/auto-reply/reply/reply-tool-authority.requester.test.ts
+index 120f55f4bd634c2f3e3caf6ed6f0351c7385ddc3..203b97b5eae4e42f945c073b1a2cdd0c79a5a8c8 100644
+--- a/src/auto-reply/reply/reply-tool-authority.requester.test.ts
++++ b/src/auto-reply/reply/reply-tool-authority.requester.test.ts
+@@ -1,24 +1,230 @@
+ import { afterEach, describe, expect, it, vi } from "vitest";
++import type { AgentQuestionDispatcher } from "../../agents/harness/gateway-question-dispatch.js";
++import { registerPendingAgentQuestion } from "../../agents/harness/gateway-question.js";
++import {
++  createAgentQuestionAnswerAuthority,
++  prepareReplyToolAuthorityCallerRead,
++  withAgentQuestionAnswerAuthority,
++} from "../../agents/harness/host-private-capabilities.js";
+ import type { ChannelPlugin } from "../../channels/plugins/types.public.js";
+ import type { OpenClawConfig } from "../../config/types.openclaw.js";
++import { makeCronJob } from "../../cron/delivery.test-helpers.js";
++import { TEST_SCHEDULED_OCCURRENCE } from "../../cron/scheduled-occurrence.test-support.js";
++import {
++  handleQuestionChannelRequested,
++  registerQuestionChannelDelivery,
++  handleQuestionChannelResolved,
++} from "../../infra/question-channel-runtime.js";
+ import { withPluginRuntimeRegistryScope } from "../../plugins/runtime/gateway-request-scope.js";
+ import { testing } from "../../sessions/session-controller.test-support.js";
+ import {
+   createChannelTestPluginBase,
+   createTestRegistry,
+ } from "../../test-utils/channel-plugins.js";
++import {
++  createGatewaySchedulerClock,
++  createTestGatewayScheduler,
++} from "../../test-utils/gateway-scheduler-clock.js";
++import { bindCommandOwnerAuthority } from "../command-owner-authority.js";
++import { runReplyQuestionInput } from "./agent-runner-question-input.js";
++import { runReplyAgent } from "./agent-runner-run.js";
++import { getExistingFollowupQueue } from "./queue/state.js";
++import {
++  REPLY_OPERATION_RUN_STATE,
++  type ReplyOperationRunState,
++} from "./reply-operation-run-state.js";
+ import {
+   createTestReplyOperation,
+   queueCurrentReplyRunMessage,
+ } from "./reply-run-registry.test-helpers.js";
+ import { prepareReplyToolAuthority } from "./reply-tool-authority.js";
+ import { createQueueTestRun, toolAuthorityOverlay } from "./reply-tool-authority.test-support.js";
++import { buildTestCtx } from "./test-ctx.js";
++import { createReplyParams } from "./test-helpers.js";
+ 
+ describe("reply requester authority", () => {
+   afterEach(() => {
+     testing.resetSessionControllerForTest();
+   });
+ 
++  it("accepts only a live answer by the authenticated owner of a scheduled question", async () => {
++    const sessionKey = "agent:main:discord:channel:room";
++    const run = createQueueTestRun({ prompt: "scheduled work" });
++    delete run.run.senderId;
++    run.run.agentId = "main";
++    run.run.sessionKey = sessionKey;
++    run.run.inputProvenance = { kind: "internal_system", sourceTool: "cron_execution" };
++    run.run.messageProvider = "discord";
++    run.run.requesterOrigin = {
++      sessionKey,
++      messageProvider: "discord",
++      accountId: "default",
++      chatType: "channel",
++      messageThreadId: "room",
++      groupId: "guild",
++    };
++    run.run.scheduledToolPolicy = {
++      version: 1,
++      mode: "account",
++      ownerAccountId: "default",
++      ownerSessionKey: sessionKey,
++    };
++    run.run.scheduledAutomation = {
++      job: makeCronJob({
++        scheduledToolPolicy: run.run.scheduledToolPolicy,
++        owner: { agentId: "main", accountId: "default", sessionKey },
++        payload: { kind: "agentTurn", message: "check" },
++        sessionTarget: `session:${sessionKey}`,
++      }),
++      occurrence: TEST_SCHEDULED_OCCURRENCE,
++      admissionSource: "requester-schedule",
++      assertCurrent() {},
++    };
++    const principal = { channelId: "discord", accountId: "default", senderId: "alice" };
++    let ownerLive = true;
++    bindCommandOwnerAuthority(run.run, { channelPrincipal: principal, isCurrent: () => ownerLive });
++    const scheduler = createTestGatewayScheduler(createGatewaySchedulerClock().clock);
++    const id = "ask_0123456789abcdef0123456789abcdef";
++    const deliveryId = "discord:default:room:request";
++    const snapshot = prepareReplyToolAuthority(run);
++    const step = {
++      header: "Manual step",
++      question: "Ready?",
++      options: [{ label: "Ready to recheck" }, { label: "Stop this task" }],
++      isOther: true,
++    };
++    handleQuestionChannelRequested(
++      {
++        id,
++        status: "pending",
++        questions: [{ questionId: "required_action", ...step }],
++        createdAtMs: 1,
++        expiresAtMs: 2,
++      },
++      scheduler,
++    );
++    const finalize = vi.fn(async () => {});
++    registerQuestionChannelDelivery({ questionId: id, deliveryId, finalize });
++    const fp = await snapshot.fingerprintAsync(run.run);
++    const creator = createAgentQuestionAnswerAuthority({
++      sessionKey,
++      fingerprint: fp,
++      assertActive() {},
++      project: (caller) => snapshot.project(caller, run.run),
++      prepareCaller: (caller) =>
++        prepareReplyToolAuthorityCallerRead(snapshot.projectAsync, caller, fp, run.run, () => {}),
++    });
++    const resolve = vi.fn();
++    const pending = withAgentQuestionAnswerAuthority(creator, () =>
++      registerPendingAgentQuestion({
++        sessionKey,
++        questionId: id,
++        questions: [{ id: "required_action", ...step }],
++        gatewayCall: {
++          version: 2,
++          call: async ({ method, params, authority }) => {
++            if (authority.kind !== "source-bound") {
++              throw new Error("missing creator check");
++            }
++            await authority.assertCurrentAsync?.();
++            authority.assertCurrent();
++            resolve(method, params);
++            return {};
++          },
++        } satisfies AgentQuestionDispatcher,
++      }),
++    );
++    pending.attachRegistration(Promise.resolve());
++    const text = "The input is disabled. I completed the first step.";
++    const incoming = (senderId: string, replyToId: string, live = true, channel = "room") => {
++      const sessionCtx = buildTestCtx({
++        Provider: "discord",
++        Surface: "discord",
++        OriginatingChannel: "discord",
++        SessionKey: sessionKey,
++        AccountId: "default",
++        ChatType: "channel",
++        NativeChannelId: channel,
++        SenderId: senderId,
++        MessageThreadId: channel,
++        ReplyToId: replyToId,
++        Body: text,
++      });
++      bindCommandOwnerAuthority(sessionCtx, {
++        channelPrincipal: { ...principal, senderId },
++        isCurrent: () => live,
++      });
++      const input = createQueueTestRun({ prompt: text });
++      input.run.senderId = senderId;
++      input.run.senderIsOwner = true;
++      input.run.messageProvider = "discord";
++      input.run.sessionKey = sessionKey;
++      input.originatingChannel = "discord";
++      return { sessionKey, sessionCtx, followupRun: input, commandBody: text };
++    };
++    const answer = (...args: Parameters<typeof incoming>) =>
++      runReplyQuestionInput(incoming(...args), true);
++    try {
++      expect(await answer("alice", "")).toEqual({ handled: false });
++      expect(await answer("alice", "old")).toEqual({ handled: false });
++      expect(await answer("alice", "request", true, "elsewhere")).toEqual({ handled: false });
++      expect(await answer("bob", "request")).toMatchObject({ handled: false });
++      expect(await answer("alice", "request", false)).toMatchObject({ handled: false });
++      ownerLive = false;
++      expect(await answer("alice", "request")).toMatchObject({ handled: false });
++      ownerLive = true;
++      expect(resolve).not.toHaveBeenCalled();
++      // Enter through the normal runner. The requester mismatch used to bypass
++      // question matching altogether and put the answer in the follow-up queue.
++      const { sessionCtx, followupRun } = incoming("alice", "request");
++      const operation = createTestReplyOperation({
++        sessionKey,
++        sessionId: followupRun.run.sessionId,
++      });
++      operation.attachBackend({
++        kind: "cli",
++        runId: "scheduled",
++        toolAuthorityFingerprint: fp,
++        supportsTranscriptCommitWait: true,
++        cancel: vi.fn(),
++      });
++      operation.setPhase("running");
++      const state: ReplyOperationRunState = {};
++      await runReplyAgent(
++        createReplyParams(followupRun, {
++          opts: { [REPLY_OPERATION_RUN_STATE]: state },
++          resolvedQueue: { mode: "steer" },
++          shouldSteer: true,
++          isActive: true,
++          sessionCtx,
++          sessionKey,
++        }),
++      );
++      expect(state.questionInputHandled).toBe(true);
++      expect(getExistingFollowupQueue(sessionKey)).toBeUndefined();
++      expect(resolve).toHaveBeenCalledExactlyOnceWith(
++        "question.resolve",
++        expect.objectContaining({
++          id,
++          answers: { answers: { required_action: [text] } },
++          resolvedBy: "plain-text",
++        }),
++      );
++      handleQuestionChannelResolved({
++        id,
++        status: "answered",
++        answers: { answers: { required_action: [text] } },
++      });
++      await vi.waitFor(() => expect(finalize).toHaveBeenCalledExactlyOnceWith("Answered"));
++      expect(await answer("alice", "request")).toMatchObject({ handled: false });
++    } finally {
++      pending.dispose();
++      snapshot.close();
++      handleQuestionChannelResolved({ id, status: "cancelled" });
++      await scheduler.stop();
++    }
++  });
++
+   it.each<{
+     name: string;
+     senderId: string | undefined;
+diff --git a/src/auto-reply/reply/reply-tool-authority.ts b/src/auto-reply/reply/reply-tool-authority.ts
+index 08b8d94d0306ca3a663e498fdb36367a2c9d8e03..59e4e2de62eeed448b9823fc48c67d81f2194e07 100644
+--- a/src/auto-reply/reply/reply-tool-authority.ts
++++ b/src/auto-reply/reply/reply-tool-authority.ts
+@@ -43,6 +43,7 @@ import {
+   prepareGatewaySessionEntryReadOnlyInWorker,
+   type GatewaySessionEntryReadPlan,
+ } from "../../gateway/session-utils-store-worker.js";
++import { isCurrentDirectQuestionReply } from "../../infra/question-channel-runtime.js";
+ import { warnPluginSdkDeprecation } from "../../plugins/sdk-deprecation.js";
+ import { parseAgentSessionKey } from "../../routing/session-key.js";
+ import { GATEWAY_OWNER_ONLY_CORE_TOOLS } from "../../security/dangerous-tools.js";
+@@ -58,9 +59,15 @@ import {
+ } from "../../sessions/session-controller.message-join-observation.js";
+ import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
+ import { isDeliverableMessageChannel } from "../../utils/message-channel-normalize.js";
+-import { getCommandOwnerAuthority } from "../command-owner-authority.js";
++import {
++  currentScheduledChannelOwner,
++  getCommandOwnerAuthority,
++} from "../command-owner-authority.js";
+ import { readTransferredRequesterProfile } from "../requester-profile.js";
+-import { MessageInjectionPolicyMismatchError } from "./message-injection-authority.js";
++import {
++  MessageInjectionPolicyMismatchError,
++  MessageInjectionRequesterMismatchError,
++} from "./message-injection-authority.js";
+ import {
+   captureReplyToolAuthoritySession,
+   retainReplyToolAuthorityClassification,
+@@ -78,6 +85,7 @@ import {
+ } from "./reply-tool-authority-memory.js";
+ import { captureReplyToolAuthorityInput } from "./reply-tool-authority-snapshot.js";
+ import type { ReplyToolAuthorityInput } from "./reply-tool-authority.types.js";
++import type { ScheduledSessionAutomation } from "./session-event-contract.js";
+ 
+ export { resolveInboundReplyToolAuthorityOverlay } from "./reply-tool-authority-inbound.js";
+ 
+@@ -331,7 +339,7 @@ export function prepareReplyRunToolAuthority(
+ }
+ 
+ export function prepareReplyToolAuthority(
+-  run: ReplyToolAuthorityInput,
++  run: ReplyToolAuthorityInput & { run: { scheduledAutomation?: ScheduledSessionAutomation } },
+   narrow?: ReplyToolAuthorityNarrow,
+   resolveReader?: () => SessionEntryCohortReader | undefined,
+   joinObservation?: ReplyMessageJoinObservation,
+@@ -362,13 +370,48 @@ export function prepareReplyToolAuthority(
+     (!selectedProfileId || selectedProfileId === directRequester?.id)
+       ? directRequester?.id
+       : undefined;
+-  const projectInput = (caller?: ReplyToolAuthorityCaller, preserveIncumbentAuthority = false) =>
+-    projectReplyToolAuthorityInput(
++  // A scheduled event has no human sender. Only a direct answer by its
++  // re-admitted creator can keep this policy. It cannot steer the job.
++  const scheduledOwner =
++    !requesterPrincipalKey && snapshot.run.inputProvenance?.kind === "internal_system"
++      ? currentScheduledChannelOwner(run.run, run.run.scheduledAutomation)
++      : undefined;
++  const assertDirectReply = (caller: ReplyToolAuthorityCaller) => {
++    const authority = getCommandOwnerAuthority(caller);
++    const principal = authority?.channelPrincipal;
++    if (
++      !scheduledOwner ||
++      !channelOwner?.isCurrent() ||
++      !principal ||
++      !authority.isCurrent() ||
++      "kind" in caller ||
++      "requesterOrigin" in caller ||
++      !caller.senderIsOwner ||
++      caller.sessionKey !== snapshot.run.sessionKey ||
++      caller.senderId !== principal.senderId ||
++      principal.senderId !== scheduledOwner.senderId ||
++      caller.messageProvider !== principal.channelId ||
++      principal.channelId !== scheduledOwner.channelId ||
++      (caller.agentAccountId ?? "default") !== principal.accountId ||
++      principal.accountId !== scheduledOwner.accountId ||
++      !isCurrentDirectQuestionReply(caller)
++    ) {
++      throw new MessageInjectionRequesterMismatchError();
++    }
++    assertIssuedOperatorAuthority(caller.operatorAuthority);
++  };
++  const projectInput = (caller?: ReplyToolAuthorityCaller, preserveIncumbentAuthority = false) => {
++    if (caller && isCurrentDirectQuestionReply(caller)) {
++      assertDirectReply(caller);
++      return snapshot;
++    }
++    return projectReplyToolAuthorityInput(
+       snapshot,
+       caller,
+       requesterPrincipalKey,
+       preserveIncumbentAuthority,
+     );
++  };
+   const env = { ...process.env };
+   const sessionKey = snapshot.run.runtimePolicySessionKey ?? snapshot.run.sessionKey;
+   const agentId = sessionKey
+@@ -613,10 +656,14 @@ export function prepareReplyToolAuthority(
+       channelOwner,
+       inputChannel,
+     });
++    const directReply = caller && isCurrentDirectQuestionReply(caller) ? caller : undefined;
+     const assertCurrent = () => {
+       assertActive();
+       assertOpen();
+       assertContinuationCurrent();
++      if (directReply) {
++        assertDirectReply(directReply);
++      }
+     };
+     assertCurrent();
+     return {
 diff --git a/src/auto-reply/reply/reply-workspace.ts b/src/auto-reply/reply/reply-workspace.ts
 index 3ec96ce55ef34d851c28f02006e1eb482b4625fb..0aeb3bfe39216cc0b258693f69a8e603e7b52002 100644
 --- a/src/auto-reply/reply/reply-workspace.ts
@@ -3566,6 +3980,62 @@ index eb7b72150e4de06d942126448b730ff1ba30a296..76dbc34b4b5b6bc5d523487105cfc324
  it("records operation-only Stop for a staged event before execution", async ({ signal }) => {
    await withOpenClawTestState(
      { label: "session-event-operation-stop", env: { OPENCLAW_TEST_FAST: "0" } },
+diff --git a/src/auto-reply/reply/session-event-batch.test.ts b/src/auto-reply/reply/session-event-batch.test.ts
+index 1551d04be593eff0469e710218b2df6df91a7bb1..44ff4fb9bc7ab892255a3d945fe5eae01509e332 100644
+--- a/src/auto-reply/reply/session-event-batch.test.ts
++++ b/src/auto-reply/reply/session-event-batch.test.ts
+@@ -39,11 +39,12 @@ afterEach(() => {
+   resetSystemEventsForTest();
+ });
+ 
+-function completion(text: string): SessionEventReceipt {
++function completion(text: string, advisory = false): SessionEventReceipt {
+   return enqueueBatchedSessionEventForHost(text, {
+     agentId: "main",
+     sessionKey: "agent:main:budget",
+     source: "exec",
++    ...(advisory ? { suppressErrorDelivery: true } : {}),
+     expectedTarget: { sessionId: "budget", generation: "g", storePath: "/tmp/budget" },
+   } satisfies SessionEventOptions);
+ }
+@@ -69,7 +70,7 @@ test("coalesces close completions and pauses a runaway loop with one notice", as
+     };
+   });
+   // Five exits inside the settle window share one turn.
+-  const burst = ["a", "b", "c", "d", "e"].map(completion);
++  const burst = ["a", "b", "c", "d", "e"].map((text) => completion(text));
+   await vi.advanceTimersByTimeAsync(1_000);
+   expect(mocks.enqueue).toHaveBeenCalledTimes(1);
+   expect(mocks.enqueue.mock.calls[0]?.[0]).toBe("a\nb\nc\nd\ne");
+@@ -105,4 +106,16 @@ test("coalesces close completions and pauses a runaway loop with one notice", as
+   await vi.advanceTimersByTimeAsync(1_000);
+   await resumed.settled;
+   expect(mocks.enqueue).toHaveBeenCalledTimes(22);
++
++  // Neither direction may let a quiet check change how a real exit is reported.
++  const mixed = [completion("quiet", true), completion("exit"), completion("quiet again", true)];
++  await vi.advanceTimersByTimeAsync(3_000);
++  await Promise.all(mixed.map((receipt) => receipt.settled));
++  expect(
++    mocks.enqueue.mock.calls.slice(22).map(([text, opts]) => [text, opts.suppressErrorDelivery]),
++  ).toEqual([
++    ["quiet", true],
++    ["exit", undefined],
++    ["quiet again", true],
++  ]);
+ });
+diff --git a/src/auto-reply/reply/session-event-batch.ts b/src/auto-reply/reply/session-event-batch.ts
+index b1e8c2eb691eae84b1f45267755661a1a54001c2..46d59abb4d283c94cd9f2c1c6002f03877d62ad6 100644
+--- a/src/auto-reply/reply/session-event-batch.ts
++++ b/src/auto-reply/reply/session-event-batch.ts
+@@ -180,6 +180,7 @@ function sameBatch(first: HeldOccurrence, member: HeldOccurrence): boolean {
+   return (
+     first.options.sourceRunId === member.options.sourceRunId &&
+     first.options.execResultStored === member.options.execResultStored &&
++    first.options.suppressErrorDelivery === member.options.suppressErrorDelivery &&
+     owners.size === new Set(memberOwners).size &&
+     memberOwners.every((owner) => owners.has(owner)) &&
+     channelRouteDedupeKey(first.options.deliveryContext) ===
 diff --git a/src/auto-reply/reply/source-message-revision.test.ts b/src/auto-reply/reply/source-message-revision.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..b069b124b7f7018c5f41d0f7f27969254cba5e42
