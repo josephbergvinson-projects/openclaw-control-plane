@@ -494,6 +494,107 @@ index 595781b54d442dc5f4e81b297a079650b8327b53..5d5c02b9b19df64c5ed46e535d193559
 -  "sessionReadScopeKey" | "onProgressCardPlanSaved" | "onWebSearchConfiguration"
 +  "sessionReadScopeKey" | "onProgressCardPlanSaved" | "onWebSearchConfiguration" | "taskAbortSignal"
  >;
+diff --git a/src/agents/bash-tools.exec-output.ts b/src/agents/bash-tools.exec-output.ts
+index 8cb2ca036b24f4445ae5d110b627d238a30aaf24..e77edc3b23b3bd6749838d131e4405b1c747625c 100644
+--- a/src/agents/bash-tools.exec-output.ts
++++ b/src/agents/bash-tools.exec-output.ts
+@@ -5,6 +5,7 @@
+ import { isTimeoutReason } from "../process/supervisor/cancellation-policy.js";
+ import type { RunExit, TerminationReason } from "../process/supervisor/types.js";
+ import { isOneShotRunSessionKey } from "../sessions/session-key-utils.js";
++import { MAX_EXEC_YIELD_MS } from "./exec-tool-timeout.js";
+ import type { PrivateTempFileStream } from "./sessions/tools/private-temp-file.js";
+ import { formatFullOutputFooter } from "./sessions/tools/tool-contracts.js";
+ 
+@@ -52,7 +53,6 @@ export const EXEC_NO_OUTPUT_PLACEHOLDER = "(no output)";
+ // Keep launch and later process observations consistent without naming an aliased tool.
+ export const EXEC_MANUAL_COLLECTION_FOLLOW_UP =
+   "Automatic completion wake is unavailable after ending this turn. If the task needs this result, use poll with a timeout to collect it before ending the turn, unless another continuation is already arranged.";
+-export const MAX_EXEC_YIELD_MS = 120_000;
+ const BACKGROUND_EXEC_FOLLOW_UP =
+   "Use process (list/poll/log/write/send-keys/submit/paste/kill/clear/remove) to control it. New output while it runs does not start another turn. Ending the turn does not stop it; use process kill when it is no longer needed. This is not a saved, restartable automation.";
+ /** One waiting recipe for every surface that tells the agent how to wait. */
+diff --git a/src/agents/bash-tools.exec-run.ts b/src/agents/bash-tools.exec-run.ts
+index 4238a4a9e5c30025fb40ab13e12626064d643a41..6e071974373e8544280f8fe640333a1a3571bb60 100644
+--- a/src/agents/bash-tools.exec-run.ts
++++ b/src/agents/bash-tools.exec-run.ts
+@@ -32,11 +32,7 @@ import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
+ import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";
+ import { execDeniedError } from "./bash-tools.exec-host-shared.js";
+ import { ExecProcessPreflightError } from "./bash-tools.exec-launch.js";
+-import {
+-  buildExecRuntimeErrorOutcome,
+-  hasExitWake,
+-  MAX_EXEC_YIELD_MS,
+-} from "./bash-tools.exec-output.js";
++import { buildExecRuntimeErrorOutcome, hasExitWake } from "./bash-tools.exec-output.js";
+ import {
+   assertSupportedExecParams,
+   createExecRequestPreparation,
+@@ -68,10 +64,12 @@ import {
+ import type { ExecToolDefaults } from "./bash-tools.exec-types.js";
+ import { formatUnavailableWorkdirFailure, resolveExecWorkdir } from "./bash-tools.exec-workdir.js";
+ import { createExecSchema, execSchema } from "./bash-tools.schemas.js";
+-import { clampWithDefault, readEnvInt } from "./bash-tools.shared.js";
++import { clampWithDefault } from "./bash-tools.shared.js";
+ import { isAcceptedTurnHandoff } from "./embedded-agent-runner/run/attempt-sessions-yield.js";
+ import {
+   createExecToolExecutionTimeoutResolver,
++  MAX_EXEC_YIELD_MS,
++  resolveExecDefaultYieldMs,
+   resolveExecLifetime,
+   resolveExecTimeoutDefaults,
+ } from "./exec-tool-timeout.js";
+@@ -129,12 +127,7 @@ export function createExecTool(defaults?: ExecToolDefaults) {
+     }
+     return storeEnvPromise;
+   };
+-  const defaultBackgroundMs = clampWithDefault(
+-    defaults?.backgroundMs ?? readEnvInt("OPENCLAW_BASH_YIELD_MS", "PI_BASH_YIELD_MS"),
+-    10_000,
+-    10,
+-    MAX_EXEC_YIELD_MS,
+-  );
++  const defaultBackgroundMs = resolveExecDefaultYieldMs(defaults?.backgroundMs);
+   // An owner that has no later turn to collect a handle turns continuation off for good.
+   const processToolAvailable = defaults?.processToolAvailabilityRef?.value ?? true;
+   const backgroundAvailable = defaults?.allowBackground !== false && processToolAvailable;
+diff --git a/src/agents/bash-tools.exec-target.test.ts b/src/agents/bash-tools.exec-target.test.ts
+index 28efe4121f9843e853fffaf4b4ae4c1dc6c3e682..acc18d3c3434c1a9263256f896dd10050ef22aff 100644
+--- a/src/agents/bash-tools.exec-target.test.ts
++++ b/src/agents/bash-tools.exec-target.test.ts
+@@ -189,6 +189,31 @@ describe("named node host policy", () => {
+   });
+ });
+ 
++describe("local exec wait budgets", () => {
++  it("keeps the caller alive through foreground execution and delayed handoff", () => {
++    for (const createTool of [createExecTool, createLazyExecTool]) {
++      const tool = createTool({ host: "gateway" });
++      const args = { command: "echo ready" };
++      expect(tool.getExecutionTimeoutMs?.({ ...args, awaitResults: true })).toBe(120_000);
++      expect(tool.getExecutionTimeoutMs?.({ ...args, yieldMs: 180_000 })).toBe(120_000);
++      expect(tool.getExecutionTimeoutMs?.({ ...args, background: true })).toBeUndefined();
++      expect(tool.getExecutionTimeoutMs?.(args)).toBeUndefined();
++      expect(tool.getExecutionTimeoutMs?.({ ...args, awaitResults: true, timeoutSeconds: 0 })).toBe(
++        120_000,
++      );
++      expect(
++        tool.getExecutionTimeoutMs?.({ ...args, awaitResults: true, timeoutSeconds: 370 }),
++      ).toBeUndefined();
++      const foreground = createTool({ host: "gateway", allowBackground: false, timeoutSec: 375 });
++      expect(foreground.getExecutionTimeoutMs?.(args)).toBe(375_000);
++      const pinned = pinExecToolTarget(createTool({ host: "node", backgroundMs: 120_000 }), {
++        host: "gateway",
++      });
++      expect(pinned.getExecutionTimeoutMs?.(args)).toBe(120_000);
++    }
++  });
++});
++
+ describe("foreground node exec wait budgets", () => {
+   it.each([
+     { timeoutSec: undefined, timeoutSeconds: undefined, expectedMs: 1_810_000 },
 diff --git a/src/agents/compaction-recovery-lifecycle-error.ts b/src/agents/compaction-recovery-lifecycle-error.ts
 index 9e3cbfde96ff9506f112076bbf5d84920809e4aa..cc48be34972e4ab31e3760f27445c35077aae526 100644
 --- a/src/agents/compaction-recovery-lifecycle-error.ts
@@ -1023,6 +1124,88 @@ index 4e3291220bb16e2b5107af0b2f8866436d291f53..022cf070525397cdd74077ed0fc2df6c
      ...(outcomeReason ? { reason: outcomeReason } : {}),
    });
  
+diff --git a/src/agents/exec-tool-timeout.ts b/src/agents/exec-tool-timeout.ts
+index b0a338c17d4ce811c4858653b761a8bd33ac3953..04588aea89184b655a45626fc6f0770200c36fac 100644
+--- a/src/agents/exec-tool-timeout.ts
++++ b/src/agents/exec-tool-timeout.ts
+@@ -3,6 +3,19 @@ import { isOneShotRunSessionKey } from "../sessions/session-key-utils.js";
+ import { addSafeTimeoutDelayGraceMs } from "../utils/timer-delay.js";
+ import { resolveRequestedExecTarget } from "./bash-tools.exec-target.js";
+ import type { ExecToolDefaults } from "./bash-tools.exec-types.js";
++import { clampWithDefault, readEnvInt } from "./bash-tools.shared.js";
++
++const DEFAULT_EXEC_YIELD_MS = 10_000;
++export const MAX_EXEC_YIELD_MS = 120_000;
++
++export function resolveExecDefaultYieldMs(backgroundMs?: number): number {
++  return clampWithDefault(
++    backgroundMs ?? readEnvInt("OPENCLAW_BASH_YIELD_MS", "PI_BASH_YIELD_MS"),
++    DEFAULT_EXEC_YIELD_MS,
++    10,
++    MAX_EXEC_YIELD_MS,
++  );
++}
+ 
+ function resolveExecDefaultTimeoutSec(timeoutSec?: number): number {
+   return timeoutSec && timeoutSec > 0 ? timeoutSec : 1800;
+@@ -90,20 +103,35 @@ export function resolveNodeExecTimeouts(
+ }
+ 
+ export function createExecToolExecutionTimeoutResolver(
+-  defaults?: Pick<ExecToolDefaults, "host" | "timeoutSec">,
++  defaults?: Pick<
++    ExecToolDefaults,
++    "host" | "timeoutSec" | "backgroundMs" | "allowBackground" | "processToolAvailabilityRef"
++  >,
+ ): (args: unknown) => number | undefined {
+   const defaultTimeoutSec = resolveExecDefaultTimeoutSec(defaults?.timeoutSec);
+   const defaultHost = defaults?.host;
++  const defaultYieldMs = resolveExecDefaultYieldMs(defaults?.backgroundMs);
+   return (args) => {
+     const params = asNonArrayRecord(args);
+     const requestedHost = resolveRequestedExecTarget(params);
+     const host = requestedHost && requestedHost !== "auto" ? requestedHost : defaultHost;
+-    if (host !== "node") {
++    const timeoutSec =
++      typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : undefined;
++    if (host === "node") {
++      return resolveNodeExecTimeouts(timeoutSec, defaultTimeoutSec).invokeWaitMs;
++    }
++    if (params.background === true || (timeoutSec !== undefined && timeoutSec > 0)) {
+       return undefined;
+     }
+-    return resolveNodeExecTimeouts(
+-      typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : undefined,
+-      defaultTimeoutSec,
+-    ).invokeWaitMs;
++    if (
++      defaults?.allowBackground === false ||
++      defaults?.processToolAvailabilityRef?.value === false
++    ) {
++      return defaultTimeoutSec * 1_000;
++    }
++    const yieldMs = typeof params.yieldMs === "number" ? params.yieldMs : defaultYieldMs;
++    return params.awaitResults === true || yieldMs > DEFAULT_EXEC_YIELD_MS
++      ? MAX_EXEC_YIELD_MS
++      : undefined;
+   };
+ }
+diff --git a/src/agents/lazy-exec-tool.ts b/src/agents/lazy-exec-tool.ts
+index aec26de4cc4246867ecfa9a9944a7067c46e6132..6fd00f04a5ee72679b0e2ff760593582baaf8765 100644
+--- a/src/agents/lazy-exec-tool.ts
++++ b/src/agents/lazy-exec-tool.ts
+@@ -75,7 +75,10 @@ export function createLazyExecTool(
+       label: "exec",
+       interruptible: (args) => canInterruptExec(args, { ...defaults, processToolAvailabilityRef }),
+       displaySummary: presentation?.displaySummary ?? EXEC_TOOL_DISPLAY_SUMMARY,
+-      getExecutionTimeoutMs: createExecToolExecutionTimeoutResolver(defaults),
++      getExecutionTimeoutMs: createExecToolExecutionTimeoutResolver({
++        ...defaults,
++        processToolAvailabilityRef,
++      }),
+       get description() {
+         return (
+           presentation?.description ??
 diff --git a/src/agents/mcp-oauth-fetch.test.ts b/src/agents/mcp-oauth-fetch.test.ts
 index 375a8f7503e3fe6c14574c3973a696df03d23374..3b23055e03e99c251d8459966487c9e1d282aef0 100644
 --- a/src/agents/mcp-oauth-fetch.test.ts
