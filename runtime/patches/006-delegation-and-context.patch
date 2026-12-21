@@ -538,6 +538,155 @@ index 303b24216634ac8170bd3b74d12c7e236de9bec2..3c4580f54d4af84b2900c473e229718d
      ...(leaf ? SUBAGENT_TOOL_DENY_LEAF : []),
      ...(configured?.deny ?? []),
    ];
+diff --git a/src/agents/bash-tools.exec-background-followup.test.ts b/src/agents/bash-tools.exec-background-followup.test.ts
+index 74954b3ccc954fb9e10902c947d29d232c4306f2..cb174d310d36d031bddcc9da8b453c01bb119f66 100644
+--- a/src/agents/bash-tools.exec-background-followup.test.ts
++++ b/src/agents/bash-tools.exec-background-followup.test.ts
+@@ -797,6 +797,65 @@ test("wakes a reset conversation by its key", async ({ signal }) => {
+   await vi.waitFor(() => expect(wakes.mock.calls.length).toBe(calls + 1), WAKE_WAIT);
+ });
+ 
++test("discards a quiet notice queued behind another turn when its command exits", async ({
++  signal,
++}) => {
++  const sessionKey = "agent:main:dashboard:queued-quiet";
++  await seedOrigin(sessionKey);
++  const gate = createDeferredCore();
++  const started = createDeferredCore();
++  model.mockImplementationOnce(async (params: RunEmbeddedAgentParams) => {
++    await admitModelTurn(params);
++    started.resolve();
++    await gate.promise;
++    return { payloads: [{ text: "NO_REPLY" }], meta: { durationMs: 1 } };
++  });
++  const exec = backgroundExec(sessionKey, { agentId: "main" });
++  const release = path.join(state.workspaceDir, "release-queued-quiet");
++  try {
++    await exec("first", 'process.stdout.write("FIRST")');
++    await withinTest(started.promise, signal);
++    const timers = vi.spyOn(globalThis, "setTimeout");
++    try {
++      const { sessionId } = runningSession((await exec("quiet", waitForRelease(release))).details);
++      const [check] = expectDefined(
++        timers.mock.calls.find(([, delay]) => delay === 15 * 60_000),
++        "quiet deadline",
++      );
++      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
++      try {
++        (check as () => void)();
++      } finally {
++        clock.mockRestore();
++      }
++      expect(
++        peekSystemEventEntries(sessionKey).some((event) =>
++          event.text.includes(`process poll ${sessionId}`),
++        ),
++      ).toBe(true);
++    } finally {
++      timers.mockRestore();
++    }
++    await fs.writeFile(release, "release");
++    await withinTest(waitForExecScope(sessionKey), signal);
++    await vi.waitFor(
++      () =>
++        expect(
++          peekSystemEventEntries(sessionKey).some((event) => event.text.includes("WAITER_DONE")),
++        ).toBe(true),
++      WAKE_WAIT,
++    );
++    expect(peekSystemEventEntries(sessionKey).map((event) => event.text)).toEqual([
++      expect.stringMatching(/^Exec completed /),
++    ]);
++  } finally {
++    gate.resolve();
++  }
++  await vi.waitFor(() => expect(receipts).toHaveLength(2), WAKE_WAIT);
++  await completion(signal);
++  expect(model.mock.calls.at(-1)?.[0].prompt).toContain("WAITER_DONE");
++});
++
+ test("notices a quiet background command once, and its exit still wakes the chat", async ({
+   signal,
+ }) => {
+diff --git a/src/agents/bash-tools.exec-notify.ts b/src/agents/bash-tools.exec-notify.ts
+index 90eb90fcd850c662e6f3b872a55dfb080fb58e2c..4383de1494f546f52aa4a9f3043387b44b759b37 100644
+--- a/src/agents/bash-tools.exec-notify.ts
++++ b/src/agents/bash-tools.exec-notify.ts
+@@ -175,9 +175,9 @@ export function openExecYieldResume(chat: ExecChat) {
+ 
+ /** A background command silent this long gets one notice; it never stops the command. */
+ const EXEC_STALL_QUIET_MS = 15 * 60_000;
+-// One deadline per command, and one "noticed" mark: a command is noticed at most once.
+ const execStallDeadlines = new WeakMap<ProcessSession, NodeJS.Timeout>();
+-const execStallNoticed = new WeakSet<ProcessSession>();
++// Presence means noticed once. Keep the cancellation handle only until the notice settles.
++const execStallNotices = new WeakMap<ProcessSession, (() => boolean) | undefined>();
+ 
+ /**
+  * Arms the one quiet-output deadline of a wake-armed command. The deadline re-arms from the
+@@ -200,7 +200,7 @@ export function armExecStallNotice(session: ProcessSession, subagentSession: boo
+     // a separate notice turn would queue behind that run. A durable command's launchd or
+     // systemd job records no output time, so its silence cannot be measured.
+     if (
+-      execStallNoticed.has(session) ||
++      execStallNotices.has(session) ||
+       session.durable ||
+       session.exitWakeAfterYield ||
+       session.resumesYieldedRun ||
+@@ -217,7 +217,7 @@ export function armExecStallNotice(session: ProcessSession, subagentSession: boo
+     if (!session.backgrounded || quietMs < EXEC_STALL_QUIET_MS) {
+       return schedule(Math.max(EXEC_STALL_QUIET_MS - Math.max(quietMs, 0), 60_000));
+     }
+-    execStallNoticed.add(session);
++    execStallNotices.set(session, undefined);
+     notifyExecStall(session, sessionKey, quietMs);
+   };
+   schedule(EXEC_STALL_QUIET_MS);
+@@ -242,7 +242,7 @@ function notifyExecStall(session: ProcessSession, sessionKey: string, quietMs: n
+   const id = `exec-stall:${processSessionInstanceId(session)}`;
+   try {
+     // The notice outlives the turn that started the command, like the exit wake.
+-    void runOutsideAsyncWorkScope(() =>
++    const receipt = runOutsideAsyncWorkScope(() =>
+       runWithoutSessionActorStorage(() =>
+         enqueueSessionEvent(
+           text,
+@@ -259,15 +259,19 @@ function notifyExecStall(session: ProcessSession, sessionKey: string, quietMs: n
+             },
+             readExecRequestOwners(session),
+           ),
+-        ).settled.then((outcome) => {
+-          if (outcome.status === "failed") {
+-            logWarn(
+-              `exec: stall notice ${session.id} was not delivered (${sessionKind(eventSessionKey)} session; ${outcome.error}).`,
+-            );
+-          }
+-        }),
++        ),
+       ),
+     );
++    execStallNotices.set(session, receipt.cancel);
++    void receipt.settled.then((outcome) => {
++      execStallNotices.set(session, undefined);
++
++      if (outcome.status === "failed") {
++        logWarn(
++          `exec: stall notice ${session.id} was not delivered (${sessionKind(eventSessionKey)} session; ${outcome.error}).`,
++        );
++      }
++    });
+   } catch (error) {
+     logWarn(
+       `exec: stall notice ${session.id} was not admitted (${sessionKind(eventSessionKey)} session; ${formatErrorMessage(error)}).`,
+@@ -284,6 +288,8 @@ export async function maybeNotifyOnExit(
+   const chat = processChat(session);
+   clearTimeout(execStallDeadlines.get(session));
+   execStallDeadlines.delete(session);
++  // A busy chat can hold the quiet notice past exit. Its claim only cancels before execution.
++  execStallNotices.get(session)?.();
+   const resume = chat ? execYieldResumes.get(chat) : undefined;
+   if (!resume?.awaited.has(session)) {
+     return notifyOnExit(session, status, subagentSession, resolveGatewayContext);
 diff --git a/src/agents/bash-tools.exec-output.ts b/src/agents/bash-tools.exec-output.ts
 index 8cb2ca036b24f4445ae5d110b627d238a30aaf24..e77edc3b23b3bd6749838d131e4405b1c747625c 100644
 --- a/src/agents/bash-tools.exec-output.ts
