@@ -118,6 +118,8 @@ For a form, check the observed browser origin and field in `extensions/browser/s
 | Last reported device version | `src/gateway/node-connection-history.ts` |
 | Session list timing | `src/gateway/server-methods/session-catalog-list.ts` |
 
+For a large accessibility tree, the computer tool fits whole controls into the model’s text budget. It counts the preceding action and any screenshot in the same result. If `truncatedElements` is positive, request a narrower observation for the missing control. The structured result keeps its existing limit of 200 controls. Reading more of the window does not require repeating the input.
+
 Check observation ownership in `src/agents/tools/computer-tool.observation.test.ts` and `apps/macos/Tests/OpenClawIPCTests/ComputerWindowObservationTests.swift`. Use an installed application to verify the result on the intended device.
 
 ## Voice and delivery
