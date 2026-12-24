@@ -1462,7 +1462,7 @@ index 3500f44a33ad7fcfcf9da4abfda0f6ccc0eedec6..f418e47620866e00561cff171b429c1b
 +  expect(h.inFlight("client-compact").events?.at(-1)?.data).toEqual({ phase: "preparing_context" });
 +});
 diff --git a/src/gateway/server-cron-notifications.test.ts b/src/gateway/server-cron-notifications.test.ts
-index 5c79f8f717a3fcc89059c20cd0c7feb05348f6db..4f1aa19a9030fcf4eb7c033301369756ed39210e 100644
+index 5c79f8f717a3fcc89059c20cd0c7feb05348f6db..d52748935c1ce8e44df6001b0d2f8702801fa989 100644
 --- a/src/gateway/server-cron-notifications.test.ts
 +++ b/src/gateway/server-cron-notifications.test.ts
 @@ -11,6 +11,7 @@ import {
@@ -1473,7 +1473,29 @@ index 5c79f8f717a3fcc89059c20cd0c7feb05348f6db..4f1aa19a9030fcf4eb7c033301369756
  import type { CronJob } from "../cron/types.js";
  import type { GuardedFetchOptions } from "../infra/net/fetch-guard.js";
  import {
-@@ -696,6 +697,49 @@ describe("dispatchGatewayCronFinishedNotifications", () => {
+@@ -335,6 +336,21 @@ describe("dispatchGatewayCronFinishedNotifications", () => {
+     expect(getActiveGatewayRootWorkCount()).toBe(0);
+   });
+ 
++  it("retains the distinct platform message ids for a multi-part failure alert", async () => {
++    mocks.sendCronAnnouncePayloadStrict.mockImplementationOnce(async ({ onDeliveryReceipt }) => {
++      onDeliveryReceipt({ messageId: "msg-1" });
++      onDeliveryReceipt({ messageId: "msg-1" });
++      onDeliveryReceipt({ messageId: "msg-2" });
++      return sentFailureAlert();
++    });
++    await sendGatewayCronFailureAlert({ job: announceJob() });
++    expect(onDeliverySettled).toHaveBeenCalledExactlyOnceWith({
++      delivered: true,
++      status: "delivered",
++      messageIds: ["msg-1", "msg-2"],
++    });
++  });
++
+   it("sends a failure alert that starts after its run's async scope closed", async () => {
+     // The owner-repair fallback starts once the failed run's scope is closing.
+     mocks.sendCronAnnouncePayloadStrict.mockResolvedValue(sentFailureAlert());
+@@ -696,6 +712,49 @@ describe("dispatchGatewayCronFinishedNotifications", () => {
      });
    });
  
@@ -1524,9 +1546,18 @@ index 5c79f8f717a3fcc89059c20cd0c7feb05348f6db..4f1aa19a9030fcf4eb7c033301369756
      const gateway = {
        publicOrigin: "https://gateway.example",
 diff --git a/src/gateway/server-cron-notifications.ts b/src/gateway/server-cron-notifications.ts
-index e142e44d3f18c92012ca3a56a942f69baa8b9f58..4730aeea69556f0a03ad603ac1c8e33be5f602a9 100644
+index e142e44d3f18c92012ca3a56a942f69baa8b9f58..dd40113401d2a7a544d5c36ded01ec5bb5eae627 100644
 --- a/src/gateway/server-cron-notifications.ts
 +++ b/src/gateway/server-cron-notifications.ts
+@@ -28,7 +28,7 @@ import { resolveCronFailureAlertSessionRoute } from "../cron/service/notificatio
+ import type { CronFailureRepairRequest, CronServiceDeps } from "../cron/service/state.js";
+ import { resolveCronDeliverySessionKey } from "../cron/session-target.js";
+ import type {
+-  CronFailureNotificationDelivery,
++  CronFailureAlertOutcome,
+   CronJob,
+   CronWebhookDeliveryOutcome,
+ } from "../cron/types.js";
 @@ -235,6 +235,48 @@ function resolveCronCompletionWebhook(delivery: CronJob["delivery"]): string | u
    return normalizeHttpWebhookUrl(delivery?.completionDestination?.to) ?? undefined;
  }
@@ -1576,7 +1607,40 @@ index e142e44d3f18c92012ca3a56a942f69baa8b9f58..4730aeea69556f0a03ad603ac1c8e33b
  function appendCronFailureAlertDetails(
    message: string,
    runAtMs: number | undefined,
-@@ -562,7 +604,17 @@ async function sendGatewayCronFailureAlertUnderAdmission(
+@@ -453,12 +495,21 @@ export async function sendGatewayCronFailureAlert(params: CronFailureAlertParams
+ }
+ 
+ type FailureAlertTransportResult =
+-  | { kind: "settled"; outcome: CronFailureNotificationDelivery }
+-  | { kind: "failed"; error: unknown; outcome: CronFailureNotificationDelivery };
++  | { kind: "settled"; outcome: CronFailureAlertOutcome }
++  | { kind: "failed"; error: unknown; outcome: CronFailureAlertOutcome };
+ 
+ async function sendGatewayCronFailureAlertUnderAdmission(
+   params: CronFailureAlertParams,
+ ): Promise<FailureAlertTransportResult> {
++  const messageIds = new Set<string>();
++  const delivered = (): FailureAlertTransportResult => ({
++    kind: "settled",
++    outcome: {
++      delivered: true,
++      status: "delivered",
++      ...(messageIds.size ? { messageIds: [...messageIds] } : {}),
++    },
++  });
+   const delivery: CronWebhookDeliveryOutcome = { status: "not-delivered" };
+   const onDeliveryState = (status: CronWebhookDeliveryOutcome["status"]) => {
+     delivery.status = status;
+@@ -489,7 +540,7 @@ async function sendGatewayCronFailureAlertUnderAdmission(
+           runAtMs: params.runAtMs,
+         },
+       });
+-      return { kind: "settled", outcome: { delivered: true, status: "delivered" } };
++      return delivered();
+     }
+ 
+     const abortController = new AbortController();
+@@ -562,7 +613,17 @@ async function sendGatewayCronFailureAlertUnderAdmission(
            jobId: params.job.id,
            target: resolved,
            transcriptRoute: resolved.sessionRoute,
@@ -1595,6 +1659,58 @@ index e142e44d3f18c92012ca3a56a942f69baa8b9f58..4730aeea69556f0a03ad603ac1c8e33b
            inspectionUrl: resolveControlUiAutomationRunUrl(runtimeConfig, {
              jobId: params.job.id,
              runId:
+@@ -572,6 +633,11 @@ async function sendGatewayCronFailureAlertUnderAdmission(
+           }),
+           abortSignal: abortController.signal,
+           onDeliveryState,
++          onDeliveryReceipt: ({ messageId }) => {
++            if (messageId) {
++              messageIds.add(messageId);
++            }
++          },
+         });
+       })(),
+       CRON_WEBHOOK_TIMEOUT_MS,
+@@ -583,7 +649,7 @@ async function sendGatewayCronFailureAlertUnderAdmission(
+       },
+     );
+     if (result.status === "sent") {
+-      return { kind: "settled", outcome: { delivered: true, status: "delivered" } };
++      return delivered();
+     }
+     const uncertain = result.reason === "adapter_returned_no_identity";
+     return {
+@@ -597,7 +663,7 @@ async function sendGatewayCronFailureAlertUnderAdmission(
+   } catch (err) {
+     const error = formatErrorMessage(err);
+     if (delivery.status === "delivered") {
+-      return { kind: "settled", outcome: { delivered: true, status: "delivered" } };
++      return delivered();
+     }
+     return {
+       kind: "failed",
+diff --git a/src/gateway/server-cron-targets.ts b/src/gateway/server-cron-targets.ts
+index f750f71fd6892f86a41466398b005b7e2c4e7ba2..da6c7951284085a36c33671819a43a7491117893 100644
+--- a/src/gateway/server-cron-targets.ts
++++ b/src/gateway/server-cron-targets.ts
+@@ -798,7 +798,8 @@ export function createGatewayCronTargetResolver(
+     if (!agentId || !sessionKey) {
+       throw new Error("Session event has no configured owner");
+     }
+-    const { jobId, requireExactSessionKey, skipRepairAfterPost, ...eventOpts } = opts ?? {};
++    const { jobId, requireExactSessionKey, skipRepairAfterPost, onNoticeDelivered, ...eventOpts } =
++      opts ?? {};
+     if (requireExactSessionKey && sessionKey !== eventOpts.sessionKey) {
+       // Capturing the remapped key would bind both the notice and its repair turn to another session.
+       return Promise.resolve({
+@@ -838,6 +839,7 @@ export function createGatewayCronTargetResolver(
+             },
+             notice: { type: "system-notice", text, data: {} },
+             idempotencyKey: `cron-notice:${randomUUID()}`,
++            onNoticeDelivered,
+             ...(eventOpts.deliver !== false && expectedTarget.deliver !== false
+               ? { deliver: {} }
+               : {}),
 diff --git a/src/gateway/server-cron.ts b/src/gateway/server-cron.ts
 index 7a01aa07d1f7b9e9160c509f7da850d119a1d5ee..14073835a0ab1abd5290a49308dc10affdf4284b 100644
 --- a/src/gateway/server-cron.ts
@@ -3867,3 +3983,192 @@ index 752519cc30947a3a69b1fe2f45f88bebebaae313..4e42d90739e46c3e7f2c0c5840ca224e
          const prompt = plan.assignment.prompt;
          const images = Array.isArray(prompt) ? prompt.filter((part) => part.type === "image") : [];
          expect(images).toEqual(modelHasVision === true ? [image] : []);
+diff --git a/src/infra/client-credential-async.test.ts b/src/infra/client-credential-async.test.ts
+index 19463819da8f6405f57b660d978acfbb671f3889..f194cf8bbf5ad5639e6149dd0831535c9763bab1 100644
+--- a/src/infra/client-credential-async.test.ts
++++ b/src/infra/client-credential-async.test.ts
+@@ -376,6 +376,48 @@ mac.each([
+   },
+ );
+ 
++mac.each(["recovered", "lost", "declined", "revoked"] as const)(
++  "gives a lost read one chance on the same named app when the next request is %s",
++  async (next) => {
++    const { root, env } = fixture();
++    const reads: string[] = [];
++    const controller = new AbortController();
++    await using _ = await listenApp(
++      root,
++      (request, socket) => {
++        reads.push(request.credentialOperation.kind);
++        if (next === "revoked") {
++          controller.abort(new Error("owner changed"));
++        }
++        if (reads.length === 1 || next === "lost") {
++          socket.destroy();
++          return;
++        }
++        const response =
++          next === "declined"
++            ? {
++                ok: false,
++                error: { code: "credential_root_unowned", message: "synthetic refusal" },
++              }
++            : { ok: true, result: { kind: "socket", socket: null } };
++        socket.end(JSON.stringify(response) + "\n");
++      },
++      "p",
++    );
++    const answer = requestClientCredentialsFromApp(
++      { ...env, OPENCLAW_PROFILE: "p" },
++      { kind: "socket.read" },
++      controller.signal,
++    );
++    if (next === "recovered") {
++      await expect(answer).resolves.toEqual({ kind: "socket", socket: null });
++    } else {
++      await expect(answer).rejects.toThrow(next === "revoked" ? "owner changed" : "did not reply");
++    }
++    expect(reads).toEqual(next === "revoked" ? ["socket.read"] : ["socket.read", "socket.read"]);
++  },
++);
++
+ mac("rejects unsafe app credentials before dispatch", async () => {
+   const { root, env } = fixture();
+   const directory = path.join(root, ".openclaw");
+diff --git a/src/infra/client-credential-ipc.ts b/src/infra/client-credential-ipc.ts
+index de9f779db108540ae09f9e8f01027a281b154ec8..75aef9139d468d0379a7664d0601672ad201540a 100644
+--- a/src/infra/client-credential-ipc.ts
++++ b/src/infra/client-credential-ipc.ts
+@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
+ import path from "node:path";
+ import { z } from "zod";
+ import { resolveStateDir } from "../config/paths.js";
++import { isClientCredentialRead } from "./client-credential-schema.js";
+ import type {
+   ClientCredentialOperation,
+   ClientCredentialResult,
+@@ -112,40 +113,52 @@ export async function requestClientCredentialsFromApp(
+     credentialRoot: resolveDatabasePathKey(resolveStateDir(env)),
+     credentialOperation: operation,
+   });
+-  const nonce = crypto.randomUUID();
+-  const ts = Date.now();
+-  const requestLine = JSON.stringify({
+-    id: crypto.randomUUID(),
+-    nonce,
+-    ts,
+-    requestJson,
+-    hmac: crypto.createHmac("sha256", secret).update(`${nonce}:${ts}:${requestJson}`).digest("hex"),
+-  });
+-  if (Buffer.byteLength(requestLine) >= 64 * 1024) {
+-    throw new Error("Client credential request exceeds the app control limit.");
+-  }
+-  const outcome = await requestJsonlSocket<
+-    { kind: "response"; response: z.infer<typeof responseSchema> } | { kind: "lost" }
+-  >({
+-    socketPath: path.join(directory, "mac-control.sock"),
+-    requestLine,
+-    timeoutMs: 15_000,
+-    signal,
+-    beforeSend: () => {
+-      signal?.throwIfAborted();
+-      assertCurrent?.();
+-    },
+-    maxResponseLineBytes: 64 * 1024 - 1,
+-    accept: (value) => ({ kind: "response", response: responseSchema.parse(value) }),
+-    onResponseLost: () => ({ kind: "lost" }),
+-    onTimeout: () => ({ kind: "lost" }),
+-  });
++  const dispatch = async () => {
++    signal?.throwIfAborted();
++    assertCurrent?.();
++    const nonce = crypto.randomUUID();
++    const ts = Date.now();
++    const requestLine = JSON.stringify({
++      id: crypto.randomUUID(),
++      nonce,
++      ts,
++      requestJson,
++      hmac: crypto
++        .createHmac("sha256", secret)
++        .update(`${nonce}:${ts}:${requestJson}`)
++        .digest("hex"),
++    });
++    if (Buffer.byteLength(requestLine) >= 64 * 1024) {
++      throw new Error("Client credential request exceeds the app control limit.");
++    }
++    return await requestJsonlSocket<
++      { kind: "response"; response: z.infer<typeof responseSchema> } | { kind: "lost" }
++    >({
++      socketPath: path.join(directory, "mac-control.sock"),
++      requestLine,
++      timeoutMs: 15_000,
++      signal,
++      beforeSend: () => {
++        signal?.throwIfAborted();
++        assertCurrent?.();
++      },
++      maxResponseLineBytes: 64 * 1024 - 1,
++      accept: (value) => ({ kind: "response", response: responseSchema.parse(value) }),
++      onResponseLost: () => ({ kind: "lost" }),
++      onTimeout: () => ({ kind: "lost" }),
++    });
++  };
++  let outcome = await dispatch();
+   signal?.throwIfAborted();
+   if (!outcome) {
+     return undefined;
+   }
+-  // Dispatch is terminal: a lost response must never become an offline replay.
+-  if (outcome.kind === "lost") {
++  const lost = outcome.kind === "lost";
++  if (lost && isClientCredentialRead(operation.kind)) {
++    outcome = await dispatch();
++    signal?.throwIfAborted();
++  }
++  if (!outcome || outcome.kind === "lost" || (lost && !outcome.response.ok)) {
+     throw new Error(
+       "The client credential owner did not reply; retry through the matching OpenClaw app.",
+     );
+diff --git a/src/infra/client-credential-schema.ts b/src/infra/client-credential-schema.ts
+index 31b55c8539530aad7710474fa4a85be47ab0fac5..96deaba143ff488384b5b23b17fc77df4db27ce9 100644
+--- a/src/infra/client-credential-schema.ts
++++ b/src/infra/client-credential-schema.ts
+@@ -1,6 +1,15 @@
+ // Independent of the selected Gateway engine and its shared schema version.
+ export const CLIENT_CREDENTIAL_SCHEMA_VERSION = 1;
+ 
++export function isClientCredentialRead(kind: string): boolean {
++  return (
++    kind === "identity.read" ||
++    kind === "token.read" ||
++    kind === "token.list" ||
++    kind === "socket.read"
++  );
++}
++
+ export const CLIENT_CREDENTIAL_SOURCE_TABLES = [
+   "device_identities",
+   "device_auth_tokens",
+diff --git a/src/infra/client-credential-store.ts b/src/infra/client-credential-store.ts
+index 6ecc33cdc236d53e335e176538869035319953c7..d4958f128e54b27482289a75dafc6dcfffa05687 100644
+--- a/src/infra/client-credential-store.ts
++++ b/src/infra/client-credential-store.ts
+@@ -18,6 +18,7 @@ import {
+   readClientCredentialAdmission,
+ } from "./client-credential-readiness.js";
+ import {
++  isClientCredentialRead,
+   CLIENT_CREDENTIAL_SCHEMA_SQL,
+   CLIENT_CREDENTIAL_SCHEMA_VERSION,
+ } from "./client-credential-schema.js";
+@@ -436,7 +437,7 @@ function clientCredentialOperationCreatesStore(operation: ClientCredentialOperat
+ }
+ 
+ export function isClientCredentialMutation(operation: ClientCredentialOperation): boolean {
+-  return !["identity.read", "token.read", "token.list", "socket.read"].includes(operation.kind);
++  return !isClientCredentialRead(operation.kind);
+ }
+ 
+ export function runClientCredentialOperation(

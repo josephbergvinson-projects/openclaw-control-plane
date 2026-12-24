@@ -1090,6 +1090,51 @@ index b92c32eff8a455e45ecf78d1ee1b10947ff48e99..1c2232acd4011d0d7d3550c056a2d600
          expect(request.config?.model_verbosity).toBe("low");
          expect(request.model).toBe(modelId);
          expect(request.modelProvider).toBe("openai");
+diff --git a/extensions/codex/src/app-server/thread-prompt.test.ts b/extensions/codex/src/app-server/thread-prompt.test.ts
+index 68914fa438e943ae955f91cc96aeb14c589cfda3..3e25332881c1012f0af44fc856cbf696e4cad32c 100644
+--- a/extensions/codex/src/app-server/thread-prompt.test.ts
++++ b/extensions/codex/src/app-server/thread-prompt.test.ts
+@@ -253,6 +253,19 @@ describe("buildDeveloperInstructions deferred tool discovery", () => {
+ });
+ 
+ describe("buildDeveloperInstructions delegation guidance", () => {
++  it("explains JSON results and collector IDs only on the applicable tool surface", () => {
++    const spawn = tool("sessions_spawn", { collect: { type: "boolean" } }, true);
++    const wait = tool("agents_wait", {}, true);
++    const guidance = (enabled: boolean, ...tools: CodexDynamicToolFunctionSpec[]) =>
++      render({}, { nativeCodeModeEnabled: enabled, dynamicTools: [namespace(tools)] });
++    const native = guidance(true, spawn, wait);
++    expect(native).toContain("JSON.parse");
++    expect(native).toContain("ids: [receipt.runId]");
++    expect(guidance(true, wait)).not.toContain("receipt.runId");
++    expect(guidance(true, spawn)).not.toContain("receipt.runId");
++    expect(guidance(false, spawn, wait)).not.toContain("JSON.parse");
++    expect(guidance(true, tool("message", {}, true))).toContain("JSON.parse");
++  });
+   it.each<Partial<CodexThreadPromptContext>>([
+     { delegationCapability: "report_only" },
+     { disableTools: true },
+diff --git a/extensions/codex/src/app-server/thread-prompt.ts b/extensions/codex/src/app-server/thread-prompt.ts
+index 235ab309ecbfecedd0204f23fd80bce0eb848ec0..1e7e369971d1d32bb586663f03796e883ea8c34a 100644
+--- a/extensions/codex/src/app-server/thread-prompt.ts
++++ b/extensions/codex/src/app-server/thread-prompt.ts
+@@ -387,6 +387,16 @@ export function buildDeveloperInstructions(
+           .join(", ")}.`
+       : undefined,
+     deferredToolDiscoveryGuidance,
++    options.nativeCodeModeEnabled && toolNames.size > 0 && params.disableTools !== true
++      ? "In JavaScript exec, OpenClaw tools can return JSON as text. For a JSON result use const receipt = typeof result === 'string' ? JSON.parse(result) : result before reading fields."
++      : undefined,
++    options.nativeCodeModeEnabled &&
++    delegationGuidanceAvailable &&
++    spawnProperties &&
++    Object.hasOwn(spawnProperties, "collect") &&
++    toolNames.has("agents_wait")
++      ? "After collect=true, keep each accepted receipt and pass ids: [receipt.runId] to agents_wait. Reuse the receipt if collection fails."
++      : undefined,
+     policyInDeveloperCarrier ? listToolPromptGuidance(toolNames.keys()).join("\n\n") : undefined,
+     delegationGuidanceAvailable
+       ? buildDelegationGuidanceSection({
 diff --git a/extensions/codex/src/app-server/thread-requests.ts b/extensions/codex/src/app-server/thread-requests.ts
 index 0673056f0084b3c55687d3af4367cc226a2a958f..6f487c5bb9207edc02fea5c90ab39d90c44afb7a 100644
 --- a/extensions/codex/src/app-server/thread-requests.ts
@@ -1114,6 +1159,96 @@ index 0673056f0084b3c55687d3af4367cc226a2a958f..6f487c5bb9207edc02fea5c90ab39d90
    // config/read materializes an unset verbosity as null. Authored native settings
    // and own request values still win; Codex owns model support and its fallback.
    const defaultVerbosity =
+diff --git a/extensions/codex/src/session-catalog-backoff.test.ts b/extensions/codex/src/session-catalog-backoff.test.ts
+index ca5012f0397e1ef2f003c03a172e6badebed6021..2dce011f8125059b893fc4351295826247dd011e 100644
+--- a/extensions/codex/src/session-catalog-backoff.test.ts
++++ b/extensions/codex/src/session-catalog-backoff.test.ts
+@@ -144,6 +144,56 @@ it("defers an oversized single thread for 15 minutes without repeated background
+   expect((await control.listPage({})).sessions[0]?.fallbackName).toBe("Recovered");
+ });
+ 
++it.each([false, true])(
++  "rediscovers resident homes after a config change before a background native read (removed=%s)",
++  async (removed) => {
++    fakeClock();
++    const warn = warnings();
++    const base = { agents: { ownership: "explicit" as const, entries: { main: {} } } };
++    let current: import("openclaw/plugin-sdk/config-contracts").OpenClawConfig = base;
++    const native = idleThread({
++      id: "active-thread",
++      source: "cli",
++      name: "Initial",
++      recencyAt: 1000,
++    });
++    rpc.mockImplementation(async () => ({ data: [native], nextCursor: null }));
++    const factory = remoteCatalogFactory("changed-roster", { getRuntimeConfig: () => current });
++    try {
++      const source = (await factory.homesForAgent("main"))[0]!;
++      const control = factory.forRequest("main", source);
++      const harness = createClientHarness();
++      await observeCodexCatalogClient(harness.client, {
++        startOptions: source.appServer.start,
++        agentDir: source.agentDir,
++      });
++      await control.initialize();
++      expectCalls(1);
++      native.name = "Activity";
++      harness.send({ method: "thread/started", params: { thread: native } });
++      await vi.waitFor(async () =>
++        expect((await control.listPage({})).sessions[0]?.name).toBe("Activity"),
++      );
++      current = removed
++        ? { agents: { ownership: "explicit", entries: { other: {} } } }
++        : structuredClone(base);
++      await advanceIdle(factory);
++      await expect(control.listPage({})).rejects.toThrow("configuration changed");
++      expectCalls(removed ? 1 : 2);
++      expect(
++        warn.mock.calls.filter(
++          ([message]) => message === "Codex resident catalog background update failed",
++        ),
++      ).toEqual([]);
++      if (removed) {
++        expect(await factory.homesForAgent("main")).toEqual([]);
++      }
++    } finally {
++      await factory.stop();
++    }
++  },
++);
++
+ it("settles a successful prefix recovery probe before the next activity check", async () => {
+   fakeClock();
+   const native = Array.from({ length: 96 }, (_, i) =>
+diff --git a/extensions/codex/src/session-catalog-control.ts b/extensions/codex/src/session-catalog-control.ts
+index 006754aaa70190a6fe29a3f2ab7ce8a1a2ea3c2c..ab32e082ddb463236ff79874d3f39337f3168621 100644
+--- a/extensions/codex/src/session-catalog-control.ts
++++ b/extensions/codex/src/session-catalog-control.ts
+@@ -357,7 +357,23 @@ export function createCodexSessionCatalogControl(params: {
+       index = new CodexCatalogIndex({
+         homeId,
+         requestTimeoutMs: runtime.requestTimeoutMs,
+-        runBackground: (run) => runBackground(run),
++        runBackground: (run) =>
++          runBackground(async () => {
++            if (closed || indexes.get(homeId)?.binding !== binding) {
++              return;
++            }
++            const current = params.getRuntimeConfig();
++            if (current !== generation) {
++              if (binding.source && binding.agentId) {
++                await homesForAgent(binding.agentId);
++              } else {
++                observeHomes(current, binding.agentId, []);
++              }
++            }
++            if (!closed && indexes.get(homeId)?.binding === binding) {
++              await run();
++            }
++          }),
+         localSessionsRoot: root,
+         // A local event home can be reached through different launchers or authenticated sockets.
+         state: params.openResidentState?.(
 diff --git a/extensions/codex/src/session-catalog-listing.ts b/extensions/codex/src/session-catalog-listing.ts
 index 0c856f2e3057e5a227bd3985c4d25e4b92ddd9b7..8a9111e0a1c49aa62247c5c036bc4be1492f2658 100644
 --- a/extensions/codex/src/session-catalog-listing.ts
@@ -1370,6 +1505,32 @@ index 8ba87455a9a719284e9ecb90721f2ba8f6dc1d23..2b0cf99e217777c85b09e00b991b6cfa
    beforeTerminalDelivery: undefined,
    isTerminalOutcomeObserved: undefined,
    prepareAssistantTranscriptMessage: undefined,
+diff --git a/src/agents/embedded-agent-helpers.formatassistanterrortext.test.ts b/src/agents/embedded-agent-helpers.formatassistanterrortext.test.ts
+index 3ddc9ed66e98825c288b5617dd127858d4281902..9a15f0e90f80bbad221917b7c84135240445bdd0 100644
+--- a/src/agents/embedded-agent-helpers.formatassistanterrortext.test.ts
++++ b/src/agents/embedded-agent-helpers.formatassistanterrortext.test.ts
+@@ -47,6 +47,21 @@ describe("formatAssistantErrorText", () => {
+       errorMessage,
+       content: [{ type: "text", text: errorMessage }],
+     });
++  it("projects a rejected prompt without replaying escaped provider text", () => {
++    const errorMessage = "Codex error: Invalid prompt\\: private prompt fragment\\.";
++    const msg = {
++      ...makeAssistantError(errorMessage),
++      errorCode: "invalid_prompt",
++      errorType: "invalid_request_error",
++      errorBody: JSON.stringify({ code: "invalid_prompt", message: errorMessage }),
++    };
++    const notice =
++      "The AI service rejected this request. Check the work already completed before retrying.";
++    expect(formatAssistantErrorText(msg)).toBe(notice);
++    expect(formatUserFacingAssistantErrorText(msg)).toBe(notice);
++    expect(msg.errorMessage).toBe(errorMessage);
++  });
++
+   const authInvalidTokenCopy =
+     "Couldn't sign in to the AI service. Sign in again under Models in the OpenClaw app or run `openclaw configure`.";
+   const replyLimitCopy =
 diff --git a/src/agents/embedded-agent-runner/compact-reasons.ts b/src/agents/embedded-agent-runner/compact-reasons.ts
 index 7454ab80553dc27ced3e03a3faf42239a3bbea6b..49426a743ce176536229431274400b83a19598f5 100644
 --- a/src/agents/embedded-agent-runner/compact-reasons.ts
@@ -3689,7 +3850,7 @@ index 8245813c3927467c2525ebf242d8acc39238decc..750db13447cdc2f244c8711dddbfaed2
    log.warn(`auto-compaction failed for ${provider}/${model}: ${failedReason}`);
    // A benign skip leaves the provider overflow as the accurate cause.
 diff --git a/src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts b/src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts
-index f019871e5fe283047589e559df464b67e63be450..4c9b55c76a3eccd0f19ec17948f5f09efad81f2e 100644
+index f019871e5fe283047589e559df464b67e63be450..6738ac9f9a6bce3a1ce271b1aea849c6272fa303 100644
 --- a/src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts
 +++ b/src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts
 @@ -1,11 +1,18 @@
@@ -3774,7 +3935,50 @@ index f019871e5fe283047589e559df464b67e63be450..4c9b55c76a3eccd0f19ec17948f5f09e
            hookContext: {
              sessionId: session.sessionId,
              sessionKey: "agent:main:main",
-@@ -700,6 +726,33 @@ describe("warm text compaction at the request boundary", () => {
+@@ -509,6 +535,42 @@ describe("warm text compaction at the request boundary", () => {
+     expect(completedCompactions(f.events)).toHaveLength(0);
+   });
+ 
++  it.each([
++    { previous: 3_800, expected: false },
++    { previous: 6_500, expected: true },
++    { previous: 3_800, expected: true, extra: true },
++    { previous: 3_800, expected: true, changedModel: true },
++  ])(
++    "prices a new request independently of replay headroom %j",
++    async ({ previous, expected, extra, changedModel }) => {
++      const manager = SessionManager.inMemory();
++      const keptId = await manager.appendMessageAsync({
++        role: "user",
++        content: "recall the codeword",
++        timestamp: 1,
++      });
++      const checkpoint = await manager.appendCompactionAsync(
++        "Keep the codeword copper.",
++        keptId!,
++        7_500,
++      );
++      await manager.appendMessageAsync({
++        ...createAssistant(
++          changedModel ? { ...model, id: "another-model" } : model,
++          "Old detail. ".repeat(1_835),
++          "stop",
++          previous,
++        ),
++        timestamp: Date.parse(manager.getEntry(checkpoint)!.timestamp) + 1,
++      });
++      const f = await fixture({ history: manager });
++      replies = [expected ? "summary" : "done"];
++      await f.submit(extra ? "new input ".repeat(800) : "what changed?");
++      expect(requests.map(isSummaryRequest)).toEqual([expected]);
++      expect(JSON.stringify(requests[0]?.messages)).toContain("Keep the codeword copper.");
++    },
++  );
++
+   it("sends the cached prefix unchanged plus one unmarked summarize item", async () => {
+     const plain = await fixture({ boundary: false });
+     await plain.submit();
+@@ -700,6 +762,33 @@ describe("warm text compaction at the request boundary", () => {
      },
    );
  
@@ -3808,7 +4012,7 @@ index f019871e5fe283047589e559df464b67e63be450..4c9b55c76a3eccd0f19ec17948f5f09e
    it("continues without compacting when warm and cold both fail", async () => {
      replies = ["length", "done", "done"];
      const f = await fixture();
-@@ -1899,6 +1952,24 @@ describe("stored provider compaction checkpoints", () => {
+@@ -1899,6 +1988,24 @@ describe("stored provider compaction checkpoints", () => {
      contextWindow: 32_000,
      maxTokens: 512,
    } satisfies Model<"openai-responses">;
@@ -3834,7 +4038,7 @@ index f019871e5fe283047589e559df464b67e63be450..4c9b55c76a3eccd0f19ec17948f5f09e
      v: 1 as const,
      provider: activeModel.provider,
 diff --git a/src/agents/embedded-agent-runner/run/request-boundary-compaction.ts b/src/agents/embedded-agent-runner/run/request-boundary-compaction.ts
-index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..7070f2e9be5c9650a8d5a53a646bbfbd161c7ce0 100644
+index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..38ca6e57eff4a25183f43cf8158e498d8b77ed21 100644
 --- a/src/agents/embedded-agent-runner/run/request-boundary-compaction.ts
 +++ b/src/agents/embedded-agent-runner/run/request-boundary-compaction.ts
 @@ -1,7 +1,11 @@
@@ -3850,7 +4054,27 @@ index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..7070f2e9be5c9650a8d5a53a646bbfbd
  import { consumeAgentCoreStream } from "../../../../packages/agent-core/src/runtime-deps.js";
  import { captureSessionModelContextView } from "../../../config/sessions/session-model-context-view.js";
  import type { ContextEngine } from "../../../context-engine/types.js";
-@@ -119,6 +123,8 @@ export function createRequestBoundaryCompaction(params: {
+@@ -26,7 +30,10 @@ import {
+   agentSessionRecoverPreparedCompaction,
+ } from "../../sessions/agent-session-types.js";
+ import type { AgentSession } from "../../sessions/agent-session.js";
+-import { SAFETY_MARGIN } from "../../sessions/context-token-pressure.js";
++import {
++  createFixedRequestTokenEstimator,
++  SAFETY_MARGIN,
++} from "../../sessions/context-token-pressure.js";
+ import type { FixedRequestTokenPressure } from "../../sessions/context-token-pressure.js";
+ import {
+   sessionManagerReadTranscriptBranch,
+@@ -40,6 +47,7 @@ import { getProviderPromptState } from "../provider-prompt-state.js";
+ import {
+   estimateProjectedRequestTokenPressure,
+   estimateToolSchemaTokenPressure,
++  resolvePersistedRequestAnchor,
+   resolveProjectedRequestPressure,
+   shouldPreemptivelyCompactBeforePrompt,
+ } from "./preemptive-compaction.js";
+@@ -119,6 +127,8 @@ export function createRequestBoundaryCompaction(params: {
    withTranscriptWrite: <T>(write: () => Promise<T>) => Promise<T>;
    /** Called before the signal that ends this attempt after a committed compaction. */
    onCompacted: () => void;
@@ -3859,7 +4083,7 @@ index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..7070f2e9be5c9650a8d5a53a646bbfbd
    hookContext?: Pick<
      Parameters<typeof runCompactionHooks>[0],
      | "sessionId"
-@@ -285,11 +291,24 @@ export function createRequestBoundaryCompaction(params: {
+@@ -285,11 +295,24 @@ export function createRequestBoundaryCompaction(params: {
          });
        }
        // Every summary request, warm or cold, runs under the compaction timeout.
@@ -3889,7 +4113,52 @@ index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..7070f2e9be5c9650a8d5a53a646bbfbd
        assertActive();
        if (!compacted) {
          return;
-@@ -450,7 +469,7 @@ export function createRequestBoundaryCompaction(params: {
+@@ -406,14 +429,41 @@ export function createRequestBoundaryCompaction(params: {
+         : (options?.maxTokens ?? params.maxOutputTokens ?? model.maxTokens),
+       options?.reasoning,
+     );
++    const lastRole = context.messages.findLast(
++      (message) => !hasRuntimeContextMarker(message),
++    )?.role;
++    const canAnswerReplay = () => {
++      if (
++        !priceTextReplay ||
++        lastRole !== "user" ||
++        outgoing.estimatedPromptTokens >=
++          Math.min(contextTokens, outgoing.promptBudgetBeforeReserve)
++      ) {
++        return false;
++      }
++      const anchor = resolvePersistedRequestAnchor(context.messages, model);
++      if (!anchor || anchor.messageCount >= context.messages.length) {
++        return false;
++      }
++      const measured = estimateProjectedRequestTokenPressure({
++        context,
++        model,
++        previousRequest: anchor,
++      });
++      const fixed = fixedTokenPressure ?? createFixedRequestTokenEstimator()(context);
++      return (
++        measured.estimatedPromptTokens +
++          Math.ceil((fixed.systemTokens + fixed.toolTokens) * SAFETY_MARGIN) <
++        softTriggerTokens
++      );
++    };
+     if (
+       !failed &&
+-      context.messages.findLast((message) => !hasRuntimeContextMarker(message))?.role ===
+-        "toolResult" &&
+       params.session.agent.state.pendingToolCalls.size === 0 &&
+       params.isToolBoundarySafe?.() === true &&
+       maxOutputTokens > 0 &&
+-      conservativeInputTokens + maxOutputTokens <= contextTokens &&
++      ((lastRole === "toolResult" && conservativeInputTokens + maxOutputTokens <= contextTokens) ||
++        canAnswerReplay()) &&
+       deferBoundaryMaintenanceOnce(params.runId)
+     ) {
+       return undefined;
+@@ -450,7 +500,7 @@ export function createRequestBoundaryCompaction(params: {
      await compact(
        overWindow
          ? undefined
@@ -3898,7 +4167,7 @@ index a96797dbdd8d1a83b0cdb112d088bbac4fde7e92..7070f2e9be5c9650a8d5a53a646bbfbd
              // The provider admits input plus the requested output. A warm request that
              // cannot carry both fails here, and the cold variant serves the summary.
              if (
-@@ -481,6 +500,7 @@ export function createRequestBoundaryCompaction(params: {
+@@ -481,6 +531,7 @@ export function createRequestBoundaryCompaction(params: {
                  },
                  {
                    ...summaryOptions,
@@ -4374,3 +4643,17 @@ index 3f1907a7176ed195afc949d86924962279f27efb..409a28c61abd129d09e644660c8357ca
    const configuredModelProvider = providerConfig
      ? {
          api: modelConfig?.api ?? providerConfig.api ?? "openai-responses",
+diff --git a/src/shared/assistant-error-format.ts b/src/shared/assistant-error-format.ts
+index 0c04ecc08de6db546f98af504c689182363bcedd..ca3ae82727564d8c740b2486bcd74a3c8b02f163 100644
+--- a/src/shared/assistant-error-format.ts
++++ b/src/shared/assistant-error-format.ts
+@@ -128,6 +128,9 @@ export function formatProviderRefusalText(message: {
+       )
+     : undefined;
+   if (!refusal) {
++    if (message.errorCode === "invalid_prompt") {
++      return "The AI service rejected this request. Check the work already completed before retrying.";
++    }
+     // Older transcripts retain the code but have no review findings or continuation state.
+     return message.errorCode === "misalignment_policy_violation"
+       ? PROVIDER_LEGACY_MISALIGNMENT_NOTICE

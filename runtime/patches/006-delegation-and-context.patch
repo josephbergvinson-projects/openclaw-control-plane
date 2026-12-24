@@ -386,7 +386,7 @@ index d393b76b1837f506b3c8e9fbc0cd1ba9388a2296..5f6bec7280e1e61b9e4982bf80aec4ba
    });
  }
 diff --git a/src/agents/agent-tools.assembly.ts b/src/agents/agent-tools.assembly.ts
-index 37157aa0f5ba54370573f9052da82a82c6529565..ce714d70fbf00de9bac33f63417f9b37ef908e3c 100644
+index 37157aa0f5ba54370573f9052da82a82c6529565..f18d096ef26823e40b7d230a780a9cb5ec78ab3c 100644
 --- a/src/agents/agent-tools.assembly.ts
 +++ b/src/agents/agent-tools.assembly.ts
 @@ -13,12 +13,13 @@
@@ -404,7 +404,31 @@ index 37157aa0f5ba54370573f9052da82a82c6529565..ce714d70fbf00de9bac33f63417f9b37
  import { readSessionForkSource } from "../sessions/input-provenance.js";
  import type { SkillReadResources } from "../skills/runtime/skill-read-index.js";
  import { resolveGatewayMessageChannel } from "../utils/message-channel.js";
-@@ -702,6 +703,11 @@ export function* assembleOpenClawCodingTools(
+@@ -94,7 +95,10 @@ import { boundPreparedToolSearchConfig, listsFixedToolSet } from "./tool-search-
+ import { TOOL_SEARCH_CONTROL_TOOL_NAMES } from "./tool-search-protocol.js";
+ import { createToolSearchTools, resolveToolSearchConfig } from "./tool-search.js";
+ import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
+-import { replaceWithEffectiveCronCreatorToolAllowlist } from "./tools/cron-tool-creator-cap.js";
++import {
++  bindSessionEventBundleTools,
++  replaceWithEffectiveCronCreatorToolAllowlist,
++} from "./tools/cron-tool-creator-cap.js";
+ import { prepareSessionPortalToolAccess } from "./tools/session-portal-target.js";
+ 
+ // Yield preparation requests so sync and async entry points keep the same policy ordering.
+@@ -423,8 +427,9 @@ export function* assembleOpenClawCodingTools(
+     ...(runtimePluginToolGrant
+       ? { runtimePluginToolOwnerId: runtimePluginToolGrant.pluginId }
+       : {}),
+-    disableMessageTool:
+-      options?.swarmCollector || (options?.disableMessageTool === true && !fixedListing),
++    disableMessageTool: options?.swarmCollector
++      ? options.disableMessageTool !== false
++      : options?.disableMessageTool === true && !fixedListing,
+     requesterAgentIdOverride: executionAgentId,
+   };
+   // Neither flush arm may regain execution tools outside its persistence projection.
+@@ -702,6 +707,11 @@ export function* assembleOpenClawCodingTools(
      hostSystemTurn: isHostSystemTurn(options ?? {}),
    });
    assertMemoryFlushPersistenceToolAvailable(authorizedTools, options?.memoryFlushTools);
@@ -416,6 +440,39 @@ index 37157aa0f5ba54370573f9052da82a82c6529565..ce714d70fbf00de9bac33f63417f9b37
    authorizedTools.forEach(bindAssembledAgentToolActionDescriptor);
  
    // Any turn can create children, including a turn that is itself a child.
+@@ -771,6 +781,16 @@ export function* assembleOpenClawCodingTools(
+     hookContext,
+     ...(options?.swarmCollector ? { approvalMode: "deny" as const } : {}),
+   });
++  const sessionEventTools = finalizedTools.filter(turnAuthorized).flatMap(toolPolicyNames);
++  if (
++    !finalizedTools.some((tool) => tool.name === "web_search") &&
++    isConversationToolAllowed(capabilityProfile, "web_search")
++  ) {
++    sessionEventTools.push("web_search");
++  }
++  if (options?.cronCreatorToolAllowlistRef && !options.sessionEventSourcePolicy) {
++    bindSessionEventBundleTools(cronCreatorToolAllowlist, sessionEventTools);
++  }
+   return finalizedTools.map(
+     createCodingToolsGatewayCaller({
+       options,
+@@ -781,14 +801,7 @@ export function* assembleOpenClawCodingTools(
+       readOnly: coreToolPolicy.readOnly,
+       tools: finalizedTools,
+       sessionEventSourcePolicy: options?.sessionEventSourcePolicy ?? {
+-        toolsAllow: [
+-          ...finalizedTools.filter(turnAuthorized).flatMap(toolPolicyNames),
+-          // Provider-hosted search has no function tool; keep this turn's decision for it.
+-          ...(!finalizedTools.some((tool) => tool.name === "web_search") &&
+-          isConversationToolAllowed(capabilityProfile, "web_search")
+-            ? ["web_search"]
+-            : []),
+-        ],
++        toolsAllow: sessionEventTools,
+       },
+     }),
+   );
 diff --git a/src/agents/agent-tools.async.ts b/src/agents/agent-tools.async.ts
 index 299faa87d680fe579b7fd937b8e4b950f7127547..f64257c447a3b5d41d25b3bd512c6c7483168ffd 100644
 --- a/src/agents/agent-tools.async.ts
@@ -474,6 +531,239 @@ index 299faa87d680fe579b7fd937b8e4b950f7127547..f64257c447a3b5d41d25b3bd512c6c74
          skillReadResources,
          onPolicyFilter,
          preparedSurface,
+diff --git a/src/agents/agent-tools.collector.integration.test.ts b/src/agents/agent-tools.collector.integration.test.ts
+index e90a7824af46cc7ee80d13b676d91c642de48bb8..40b064a71a28cc534a9788b525c08f973baa0411 100644
+--- a/src/agents/agent-tools.collector.integration.test.ts
++++ b/src/agents/agent-tools.collector.integration.test.ts
+@@ -1,8 +1,16 @@
+ import { expectDefined } from "@openclaw/normalization-core";
+-import { afterEach, beforeEach, expect, it } from "vitest";
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
++import type { ChannelPlugin } from "../channels/plugins/types.public.js";
+ import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../config/io.js";
++import {
++  workspaceConfig,
++  workspaceTestPlugin,
++} from "../infra/outbound/message-action-runner.test-support.js";
++import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../plugins/runtime.js";
++import { createTestRegistry } from "../test-utils/channel-plugins.js";
+ import { createOpenClawCodingTools } from "./agent-tools.js";
++import { resolveConversationCapabilityProfile } from "./conversation-capability-profile.js";
+ import { applyEmbeddedAttemptToolsAllow } from "./embedded-agent-runner/run/attempt-tool-construction-plan.js";
+ import { buildEmbeddedAttemptToolRunContext as buildRunContext } from "./embedded-agent-runner/run/attempt-tool-run-context.js";
+ import { configureMockSubagentRegistryPersistence } from "./subagent-test-fixtures.test-helpers.js";
+@@ -11,6 +19,8 @@ import {
+   getSubagentRunByRunId as getRun,
+   resetSubagentRegistryForTests,
+ } from "./subagents/registry/subagent-registry.test-helpers.js";
++import { jsonResult } from "./tools/common.js";
++import { stubMessageSecrets } from "./tools/message-tool-execution.test-support.js";
+ import { consumeSwarmStructuredOutput } from "./tools/structured-output-tool.js";
+ 
+ const runId = "collector-tool-contract";
+@@ -35,9 +45,122 @@ beforeEach(async () => {
+ afterEach(async () => {
+   consumeSwarmStructuredOutput(runId);
+   await resetSubagentRegistryForTests({ persist: false });
++  vi.restoreAllMocks();
++  resetPluginRuntimeStateForTest();
+   clearRuntimeConfigSnapshot();
+ });
+ 
++it.each(["bundled", "external"] as const)(
++  "checks %s message read access for a collector with an inherited profile",
++  async (origin) => {
++    const cfg = {
++      ...config,
++      channels: workspaceConfig.channels,
++      tools: { ...config.tools, subagents: { inheritProfileTools: true } },
++    };
++    setRuntimeConfigSnapshot(cfg);
++    stubMessageSecrets();
++    const handled: string[] = [];
++    let current = true;
++    const plugin: ChannelPlugin = {
++      ...workspaceTestPlugin,
++      actions: {
++        providerOwnedReadGates: true,
++        readAuthorityActions: ["read", "search"],
++        describeMessageTool: () => ({ actions: ["read", "send", "edit", "search"] }),
++        handleAction: async ({ action }) => {
++          handled.push(action);
++          return jsonResult({ messages: [{ id: "first" }] });
++        },
++      },
++    };
++    const registry = createTestRegistry([
++      {
++        pluginId: plugin.id,
++        plugin,
++        source: "test",
++        origin: origin === "bundled" ? "bundled" : "workspace",
++      },
++    ]);
++    if (origin === "bundled") {
++      const entry = expectDefined(registry.channels[0], "registered channel");
++      entry.captureReadAuthority = () => () => current;
++    }
++    setActivePluginRegistry(registry);
++    await addRun({ runId, childSessionKey: sessionKey, collect: true });
++    const context = buildRunContext({ swarmCollector: true });
++    const requesterSessionKey = "agent:main:cron:job";
++    const conversationCapabilityProfile = resolveConversationCapabilityProfile({
++      config: cfg,
++      sessionKey,
++      agentId: "main",
++      workspaceDir,
++      preparedSessionCapabilityStore: {
++        [sessionKey]: {
++          sessionId: "collector-id",
++          spawnedBy: requesterSessionKey,
++          spawnDepth: 1,
++          inheritedToolPolicyVersion: 1,
++          inheritedToolDeny: [],
++          delegatedToolPolicy: {
++            requesterSessionKey,
++            targetAgentId: "main",
++            requesterKind: "schedule",
++            deny: [],
++            requesterDeny: [],
++          },
++        },
++      },
++    });
++    expect(conversationCapabilityProfile.policy.delegatedToolPolicy?.requesterKind).toBe(
++      "schedule",
++    );
++    const tools = createOpenClawCodingTools({
++      ...context,
++      config: cfg,
++      agentId: "main",
++      modelProvider: "openai",
++      modelId: "gpt-5.6-luna",
++      disableMessageTool: false,
++      runId,
++      sessionKey,
++      workspaceDir,
++      cwd: workspaceDir,
++      conversationCapabilityProfile,
++    });
++    const message = expectDefined(
++      tools.find((tool) => tool.name === "message"),
++      "inherited message tool",
++    );
++    expect(message.parameters).toMatchObject({
++      properties: { action: { enum: ["read", "search"] } },
++    });
++    expect(message.parameters).not.toHaveProperty("properties.message");
++    const read = () =>
++      message.execute("history", {
++        action: "read",
++        channel: "workspace",
++        target: "channel:C123",
++      });
++    if (origin === "bundled") {
++      expect((await read()).details).toEqual({ messages: [{ id: "first" }] });
++      current = false;
++      await expect(read()).rejects.toThrow(/reloaded/i);
++    } else {
++      await expect(read()).rejects.toThrow(/delegated.*requires/i);
++    }
++    await expect(
++      message.execute("forbidden", {
++        action: "send",
++        channel: "workspace",
++        target: "channel:C123",
++        message: "no",
++      }),
++    ).rejects.toThrow(/collector.*read/i);
++    expect(handled).toEqual(origin === "bundled" ? ["read"] : []);
++  },
++);
++
+ it.each<[string[] | undefined, boolean]>([
+   [undefined, false],
+   [[], false],
+diff --git a/src/agents/agent-tools.create-openclaw-coding-tools.test.ts b/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
+index f05732854f9b9d9b22532030994b1ed96ad10ecc..584253633e86ad340c2cdc07c1b043a627a3096f 100644
+--- a/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
++++ b/src/agents/agent-tools.create-openclaw-coding-tools.test.ts
+@@ -9,15 +9,18 @@ import { replaceSessionEntry } from "../config/sessions/session-accessor.js";
+ import type { SessionEntry } from "../config/sessions/types.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { readMemoryArtifactProvenance } from "../memory/memory-artifact-provenance.js";
++import { captureFinalCodexCronCreatorToolAllowlist } from "../plugin-sdk/codex-mcp-projection.js";
+ import {
+   initializeGlobalHookRunner,
+   resetGlobalHookRunner,
+ } from "../plugins/hook-runner-global.js";
+ import { createMockPluginRegistry } from "../plugins/hooks.test-fixtures.js";
++import { setPluginToolMeta } from "../plugins/tool-metadata.js";
++import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
+ import "./test-helpers/fast-bash-tools.js";
+ import "./test-helpers/fast-coding-tools.js";
+ import "./test-helpers/fast-openclaw-tools.js";
+-import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
++import { gateAgentToolExecution } from "./agent-tool-availability.js";
+ import { wrapToolWithBeforeToolCallHook } from "./agent-tools.before-tool-call.js";
+ import { createOpenClawCodingTools } from "./agent-tools.js";
+ import { createSandboxedReadTool } from "./agent-tools.read.js";
+@@ -603,7 +606,10 @@ describe("createOpenClawCodingTools", () => {
+   );
+ 
+   describe("plugin-only caller identity", () => {
+-    async function execute(options: NonNullable<Parameters<typeof createOpenClawCodingTools>[0]>) {
++    async function execute(
++      options: NonNullable<Parameters<typeof createOpenClawCodingTools>[0]>,
++      afterAssembly?: () => Promise<void>,
++    ) {
+       let identity: ReturnType<typeof getGatewayToolCallerIdentity>;
+       using spy = vi.spyOn(openClawPluginTools, "resolveOpenClawPluginToolsForOptions");
+       spy.mockReturnValue([
+@@ -620,6 +626,7 @@ describe("createOpenClawCodingTools", () => {
+         includeCoreTools: false,
+         ...options,
+       });
++      await afterAssembly?.();
+       await requireTool(tools, "file_fetch").execute?.("tool-call", {});
+       return identity;
+     }
+@@ -666,6 +673,34 @@ describe("createOpenClawCodingTools", () => {
+       );
+     });
+ 
++    it("keeps late, callable connectors available when a background command resumes", async () => {
++      const options = {
++        config: testConfig,
++        sessionKey: "agent:main:main",
++        cronCreatorToolAllowlistRef: [],
++        cronCreatorToolAllowlistCaptureRef: {},
++      };
++      const read = createStubTool("tracker__ReadIssue");
++      const write = gateAgentToolExecution(createStubTool("tracker__WriteIssue"), "not available");
++      const remote = createStubTool("remote__read");
++      setPluginToolMeta(read, { pluginId: "bundle-mcp", optional: false });
++      setPluginToolMeta(write, { pluginId: "bundle-mcp", optional: false });
++      setPluginToolMeta(remote, { pluginId: "bundle-mcp", optional: false, ownerUnverified: true });
++      const identity = await execute(options, async () => {
++        await captureFinalCodexCronCreatorToolAllowlist(
++          options.cronCreatorToolAllowlistRef,
++          options.cronCreatorToolAllowlistCaptureRef,
++          [read, write, remote],
++          { nativeToolSurfaceEnabled: true },
++        );
++      });
++      expect(identity?.sessionEventToolsAllow).toEqual([
++        "file_fetch",
++        "web_search",
++        "tracker__readissue",
++      ]);
++    });
++
+     it("carries this turn's provider-hosted web_search decision into session events", async () => {
+       const options = { config: testConfig, sessionKey: "agent:main:main" };
+       expect((await execute(options))?.sessionEventToolsAllow).toEqual([
 diff --git a/src/agents/agent-tools.options.ts b/src/agents/agent-tools.options.ts
 index 595781b54d442dc5f4e81b297a079650b8327b53..5d5c02b9b19df64c5ed46e535d193559ab77a151 100644
 --- a/src/agents/agent-tools.options.ts
@@ -5650,7 +5940,7 @@ index c6cbb2b06e025d071f0ad885445228e21153aefd..c574c0a35a4edc0d3c1805ef5ea6f970
      creatorProfileId: requesterCreatorProfileId(gatewayCaller?.requesterOrigin),
    };
 diff --git a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
-index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..ba048a36777a770fd15bf80d3518988aea2cc353 100644
+index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..d77f366e8e515696c322ca4ccb28545c05c038c3 100644
 --- a/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
 +++ b/src/agents/subagents/spawn/subagent-spawn-launch-request.ts
 @@ -1,9 +1,15 @@
@@ -5697,7 +5987,7 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..ba048a36777a770fd15bf80d3518988a
      deliver: params.completionMode === "thread-direct",
      lane: AGENT_LANE_SUBAGENT,
 -    disableMessageTool: true,
-+    disableMessageTool: collect || !params.inheritProfileTools,
++    disableMessageTool: !params.inheritProfileTools,
      swarmCollector: collect,
      swarmOutputSchema: params.outputSchema,
      cleanupBundleMcpOnRunEnd: params.spawnMode !== "session",
@@ -5771,10 +6061,10 @@ index df8da5f9e1f1d065ee9d19b5602a6436aa5d36f4..ba048a36777a770fd15bf80d3518988a
    };
  }
 diff --git a/src/agents/subagents/spawn/subagent-spawn.test.ts b/src/agents/subagents/spawn/subagent-spawn.test.ts
-index cc56fd4944a27fc64bf3291900e018e73f7d8e08..bfc77f46f44e5185d2a8230956a7b4ae9f50cc5d 100644
+index cc56fd4944a27fc64bf3291900e018e73f7d8e08..89151836bca42b5802cda8bf0aba69ec9f40d76b 100644
 --- a/src/agents/subagents/spawn/subagent-spawn.test.ts
 +++ b/src/agents/subagents/spawn/subagent-spawn.test.ts
-@@ -305,6 +305,33 @@ describe("spawnSubagentDirect seam flow", () => {
+@@ -305,6 +305,56 @@ describe("spawnSubagentDirect seam flow", () => {
      expect(gatewayRequestRecords().some((request) => request.method === "agent")).toBe(false);
    });
  
@@ -5805,10 +6095,33 @@ index cc56fd4944a27fc64bf3291900e018e73f7d8e08..bfc77f46f44e5185d2a8230956a7b4ae
 +    },
 +  );
 +
++  it("keeps the scheduled profile's read surface on an undelivered collector", async () => {
++    configureWorker({}, { tools: { swarm: true, subagents: { inheritProfileTools: true } } });
++    const result = await spawnCollector(
++      "read the change log",
++      {},
++      {
++        agentChannel: "discord",
++        agentTo: "channel:1234",
++        delegatedToolDenyFloor: { policyAgentId: "main", requesterKind: "schedule", deny: [] },
++      },
++    );
++    expect(result.status).toBe("accepted");
++    await vi.waitFor(() => gatewayRequest("agent"));
++    const request = agentParams();
++    expect(request).toMatchObject({
++      disableMessageTool: false,
++      swarmCollector: true,
++      deliver: false,
++    });
++    expect(request).not.toHaveProperty("to");
++    expect(request).not.toHaveProperty("channel");
++  });
++
    it("defaults collector group id from requester session and requesting run", async () => {
      configureSwarm();
      const readStore = captureStore();
-@@ -342,6 +369,7 @@ describe("spawnSubagentDirect seam flow", () => {
+@@ -342,6 +392,7 @@ describe("spawnSubagentDirect seam flow", () => {
      await vi.waitFor(() => gatewayRequest("agent"));
      const request = agentParams();
      expect(request).toMatchObject({

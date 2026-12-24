@@ -39,9 +39,9 @@ class ChromiumSandboxAdmissionTests(unittest.TestCase):
         admission = self.by_id["admit-chromium"]["run"]
         # Replace only kernel/filesystem boundaries; execute the actual workflow
         # shell with fake sysctl/sudo/stat, never alter the test host's policy.
-        admission = admission.replace("/proc/sys/kernel/", str(root / "proc/sys/kernel") + "/")
-        admission = admission.replace("/sys/module", str(module))
-        admission = admission.replace("/etc/apparmor.d/", str(profile.parent) + "/")
+        admission = admission.replace("/proc/sys/kernel/", "./proc/sys/kernel/")
+        admission = admission.replace("/sys/module", "./sys/module")
+        admission = admission.replace("/etc/apparmor.d/", "./etc/apparmor.d/")
         prelude = r'''
 sysctl() {
   printf 'sysctl %s\n' "$*" >> "$FIXTURE_ROOT/calls"
@@ -94,7 +94,7 @@ stat() {
             ("preexisting-policy", "1", "Y", "existing-profile", False, False),
         ]
         for name, restriction, apparmor, mode, success, loaded in cases:
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix="browser fixture ") as directory:
                 result, calls, profile = self.run_admission(
                     directory, restriction=restriction, apparmor=apparmor, mode=mode)
                 self.assertEqual(success, result.returncode == 0, result.stdout + result.stderr)

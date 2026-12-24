@@ -59,12 +59,18 @@ To verify a change, run the tests for the behavior you touched.
 
 ## Delegation and scheduled work
 
+If a parent returns before its workers, check the original run in `src/cron/isolated-agent/run.automation-result.test.ts`. The parent has one opportunity to collect the remaining work within its time budget. A missing result stays incomplete. When a worker finishes during delivery, the parent’s answer takes precedence over a late worker preview. Check `src/cron/isolated-agent/delivery-dispatch.double-announce.test.ts` for that race.
+
+Compare the run outcome, delivery to the destination and repair alert separately. `src/gateway/server-cron-notifications.test.ts` checks platform receipts. `ui/src/pages/cron/cron-page.attention.test.ts` checks when the UI should date a warning retained from an earlier run.
+
 - **Child run.** Start at `src/agents/subagents/spawn/subagent-spawn.ts`. Match the child to its requester, then follow `src/agents/subagents/announce/subagent-announce-dispatch.ts` and `src/agents/subagents/requester-final-attachment.ts` to the result.
 - **Private fork.** Check `src/agents/tools/sessions-send-executor.ts` and `src/agents/tools/sessions-send-followup.ts`. A navigation relationship and a request for later status updates are different things. See `src/agents/tools/sessions-send-followup.test.ts`.
 - **Scheduled continuation.** Inspect `src/cron/execution-context-admission.ts`, `src/cron/session-run.ts` and `src/cron/isolated-agent/session.ts`. Compare the requesting identity and session with the actual tool access and thread setting.
 - **Retry or stop.** Check `src/cron/service/delivery-attempt-fence.ts` and `extensions/discord/src/monitor/requester-stop.ts`. Confirm the domain effect and any reply that arrived before retrying.
 
 ## Context, accounts and sources
+
+For a worker collecting evidence, verify that a permitted read actually reaches its provider. `src/agents/agent-tools.collector.integration.test.ts` exercises the read and rejects writes. `src/agents/agent-tools.create-openclaw-coding-tools.test.ts` checks that tools added during setup remain callable when the same background command resumes.
 
 | Symptom | Inspect | Test |
 | --- | --- | --- |
@@ -93,6 +99,8 @@ To verify a change, run the tests for the behavior you touched.
 | An existing memory database starts slowly | `packages/memory-host-sdk/src/host/memory-schema.ts` | `packages/memory-host-sdk/src/host/memory-schema-admission.test.ts` |
 | A page has visible information absent from the extract | `src/agents/tools/web-fetch-visibility.ts` and `src/web-fetch/content-extractors.runtime.ts` | `src/agents/tools/web-fetch-visibility.test.ts` and `src/web-fetch/content-extractors.runtime.test.ts` |
 
+For a short follow-up in a long conversation, compare the anchored estimate with the hard prompt budget in `src/agents/embedded-agent-runner/run/request-boundary-compaction.test.ts`. If the requester corrects a buffered answer, check the sender, thread and reply reference in `src/agents/embedded-agent-subscribe.reply-source.test.ts`. A correction in the same exchange can replace a plain text draft. Replies with attached media or explicit destinations stay separate.
+
 A screenshot-heavy conversation can hit the chat byte limit midway through a tool exchange. Before summarizing a clipped view, the transcript worker reloads the active range from the last checkpoint, including the messages it retained. The ordinary chat read stays bounded.
 
 Both direct replies from the requester and queued messages keep their original place while a summary is in progress. When a checkpoint replaces the running attempt, the same task can accept the reply on the next attempt. If compaction skips the checkpoint, the current attempt can still accept it. Check that the resumed request includes the reply once and that it appears once in the conversation before the final answer.
@@ -102,6 +110,8 @@ When investigating a summary, check `qualityDegraded` and `summaryRefused` on `e
 Account enrollment and refresh use the upstream auth profile store, including `src/agents/auth-profiles/oauth-manager.ts`. Check the selected account before and after recovery. A switch that completes the task can still leave the original account unavailable.
 
 ## Browser and desktop
+
+Use `list_apps` on the selected device. A unique exact display name can resolve to the current application. For ambiguous matches, keep the returned application reference intact. A window reference scopes the next observation to that window. Check `src/agents/tools/computer-tool.node-resolution.test.ts` and `extensions/cua-computer/src/commands.test.ts`.
 
 For a form, check the observed browser origin and field in `extensions/browser/src/browser-credential-observation.ts`. For a paired desktop, begin at `src/agents/tools/computer-tool-node.ts` and `src/gateway/server-methods/computer.ts`. Identify the device and the provider that produced the observation.
 

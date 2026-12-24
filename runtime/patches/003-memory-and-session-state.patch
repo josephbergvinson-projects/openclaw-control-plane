@@ -263,6 +263,675 @@ index ce248d53dd638620a8048263440e94bc3f9779e4..d7f1c8c4e51b01ebce33c09bd361611e
    it("reads published memory changes without database diagnostic queries", async () => {
      const cfg = keywordConfig();
      const manager = await indexedManager(cfg);
+diff --git a/src/config/sessions/session-accessor.sqlite-export-read.ts b/src/config/sessions/session-accessor.sqlite-export-read.ts
+index 32185fdb2393e52e632618fda5e7b22e7427de66..fa900ba289daccdce038068df05c087ef43b81bc 100644
+--- a/src/config/sessions/session-accessor.sqlite-export-read.ts
++++ b/src/config/sessions/session-accessor.sqlite-export-read.ts
+@@ -115,7 +115,7 @@ export function readTranscriptExportSnapshotReadOnlySync(
+  */
+ export function openTranscriptExportReadOnly(
+   scope: SessionTranscriptReadScope,
+-  options: Omit<TranscriptExportOptions, "projection"> = {},
++  options: Omit<TranscriptExportOptions, "projection"> & { retainPrefixOnAppend?: boolean } = {},
+   batchHead?: TranscriptExportSnapshot,
+ ) {
+   return openTranscriptExportInSlices(transcriptExportSliceSource(scope, options, batchHead));
+diff --git a/src/config/sessions/session-accessor.sqlite-export-slices.ts b/src/config/sessions/session-accessor.sqlite-export-slices.ts
+index fa4bb576575dfde9f892a14625fd4766c195f600..ea89534322c1294f43b3ee20bb754c0a1072dfc3 100644
+--- a/src/config/sessions/session-accessor.sqlite-export-slices.ts
++++ b/src/config/sessions/session-accessor.sqlite-export-slices.ts
+@@ -31,6 +31,7 @@ type TranscriptExportSliceParams<Snapshot> = {
+   readHead: (database: ExportDatabase, slicing?: { deferAboveBytes: number }) => Snapshot | "cold";
+   /** A deferred head the caller's batch transaction already read. */
+   batchHead?: Snapshot;
++  retainPrefixOnAppend?: boolean;
+   projectEvent?: (event: TranscriptEvent) => TranscriptEvent;
+ };
+ 
+@@ -91,14 +92,21 @@ export function openTranscriptExportInSlices<
+       if (afterSeq === undefined || !deferred) {
+         return;
+       }
+-      const next = transaction((database) =>
+-        isSameTranscriptContextVersion(
+-          readTranscriptContextVersionInTransaction(database, sessionId),
+-          deferred.version,
+-        )
++      const next = transaction((database) => {
++        const current = readTranscriptContextVersionInTransaction(database, sessionId);
++        const head = deferred.version;
++        const prefixIntact =
++          params.retainPrefixOnAppend &&
++          head.generation !== null &&
++          head.generation === current.generation &&
++          head.rawSeq !== null &&
++          current.rawSeq !== null &&
++          current.rawSeq > head.rawSeq &&
++          deferred.throughSeq <= head.rawSeq;
++        return prefixIntact || isSameTranscriptContextVersion(current, head)
+           ? readTranscriptPayloadSlice(database, sessionId, deferred, afterSeq)
+-          : undefined,
+-      );
++          : undefined;
++      });
+       if (!next.found || !next.value) {
+         throw new SessionTranscriptExportChangedError(sessionId);
+       }
+diff --git a/src/config/sessions/session-cold-storage-selection.ts b/src/config/sessions/session-cold-storage-selection.ts
+index 30654e70711a7e87301d31e6e4195bca6eac30c3..d4db49a9a258736028d81166d22f117de7644007 100644
+--- a/src/config/sessions/session-cold-storage-selection.ts
++++ b/src/config/sessions/session-cold-storage-selection.ts
+@@ -197,10 +197,9 @@ function selectSessionColdCleanupSessions(
+   const filterCleanupPage =
+     !isPostgresSqlConnection(database.db) && supportsSqliteSubqueryOrderReuse();
+   const pending: string[] = [];
+-  let remainingRows = 65_536;
++  let remainingRows = 4096;
+   let cleanupCursor: SessionColdCleanupCursor | undefined;
+-  let archives = 0;
+-  for (const cold of iterateSqliteQuerySync(
++  const archives = executeSqliteQuerySync(
+     database.db,
+     db
+       .selectFrom("session_transcript_cold_archives as cold")
+@@ -234,93 +233,121 @@ function selectSessionColdCleanupSessions(
+       )
+       .orderBy("cold.session_id")
+       .limit(limit),
+-  )) {
+-    archives++;
+-    cleanupCursor = { sessionId: cold.session_id };
+-    let needsCleanup = Boolean(cold.hasCleanup);
+-    if (!needsCleanup) {
+-      const events = db
+-        .selectFrom("transcript_events")
+-        .where("session_id", "=", cold.session_id)
+-        .where("seq", ">", cursor?.sessionId === cold.session_id ? (cursor.afterSeq ?? -1) : -1)
+-        .orderBy("seq")
+-        .limit(remainingRows);
+-      // Apply the row budget before filtering so stripped events still advance discovery.
+-      const page = events.select("seq");
+-      const rows = filterCleanupPage
+-        ? iterateSqliteQuerySync(
+-            database.db,
+-            db
+-              .selectFrom(page.select(projectColdCleanupCandidate).as("page"))
+-              .selectAll()
+-              .where("candidate", "is not", null)
+-              .orderBy("seq"),
+-          )
+-        : iterateSqliteQuerySync(
+-            database.db,
+-            events
+-              .select(["seq", "event_json", "event_zstd", "event_utf8_bytes"])
+-              .select((eb) => eb("navigation_json", "is not", null).as("hasNavigation")),
+-          );
+-      let scannedRows = 0;
+-      for (const row of rows) {
+-        scannedRows++;
+-        cleanupCursor.afterSeq = row.seq;
+-        const candidate = "candidate" in row ? row.candidate : (row.event_json ?? row.event_zstd);
+-        if (candidate === null) {
+-          continue;
+-        }
+-        if (
+-          candidate === RETAINED_WITH_NAVIGATION ||
+-          ("hasNavigation" in row && row.hasNavigation) ||
+-          prepareColdTranscriptPayload(
+-            database.db,
+-            typeof candidate === "string"
+-              ? candidate
+-              : readTranscriptPayload({
+-                  event_json: null,
+-                  event_zstd: candidate,
+-                  event_utf8_bytes: row.event_utf8_bytes,
+-                }),
+-          ).navigation_json !== null
+-        ) {
+-          needsCleanup = true;
+-          break;
+-        }
++  ).rows;
++  for (let start = 0; start < archives.length;) {
++    const cold = archives[start]!;
++    if (cold.hasCleanup) {
++      pending.push(cold.session_id);
++      cleanupCursor = { sessionId: cold.session_id };
++      start++;
++      continue;
++    }
++    const resume = cursor?.sessionId === cold.session_id ? cursor.afterSeq : undefined;
++    let end = start + 1;
++    if (filterCleanupPage && resume === undefined) {
++      while (end < archives.length && end - start < 128 && !archives[end]!.hasCleanup) {
++        end++;
+       }
+-      if (filterCleanupPage) {
+-        // Sequence gaps do not count. Charge physical rows through the hit or the end of the page.
+-        const through = needsCleanup ? cleanupCursor.afterSeq : undefined;
+-        const scanned = (through === undefined ? events : events.where("seq", "<=", through))
+-          .select("seq")
+-          .as("scanned");
+-        const span = executeSqliteQuerySync(
++    }
++    const ids = archives.slice(start, end).map((archive) => archive.session_id);
++    const events = db
++      .selectFrom("transcript_events")
++      .where("session_id", "in", ids)
++      .where("seq", ">", resume ?? -1)
++      .orderBy("session_id")
++      .orderBy("seq")
++      .limit(remainingRows);
++    const page = events.select(["session_id", "seq"]);
++    const rows = filterCleanupPage
++      ? iterateSqliteQuerySync(
+           database.db,
+           db
+-            .selectFrom(scanned)
+-            .select(({ fn }) => [
+-              fn.countAll<number | bigint>().as("count"),
+-              fn.max<number | null>("seq").as("lastSeq"),
+-            ]),
+-        ).rows[0]!;
+-        scannedRows = Number(span.count);
+-        if (span.lastSeq !== null) {
+-          cleanupCursor.afterSeq = span.lastSeq;
+-        }
++            .selectFrom(page.select(projectColdCleanupCandidate).as("page"))
++            .selectAll()
++            .where("candidate", "is not", null)
++            .orderBy("session_id")
++            .orderBy("seq"),
++        )
++      : iterateSqliteQuerySync(
++          database.db,
++          events
++            .select(["session_id", "seq", "event_json", "event_zstd", "event_utf8_bytes"])
++            .select((eb) => eb("navigation_json", "is not", null).as("hasNavigation")),
++        );
++    let scannedRows = 0;
++    let hit: { session_id: string; seq: number } | undefined;
++    for (const row of rows) {
++      if (!filterCleanupPage) {
++        scannedRows++;
++        cleanupCursor = { sessionId: row.session_id, afterSeq: row.seq };
++      }
++      const candidate = "candidate" in row ? row.candidate : (row.event_json ?? row.event_zstd);
++      if (candidate === null) {
++        continue;
++      }
++      if (
++        candidate === RETAINED_WITH_NAVIGATION ||
++        ("hasNavigation" in row && row.hasNavigation) ||
++        prepareColdTranscriptPayload(
++          database.db,
++          typeof candidate === "string"
++            ? candidate
++            : readTranscriptPayload({
++                event_json: null,
++                event_zstd: candidate,
++                event_utf8_bytes: row.event_utf8_bytes,
++              }),
++        ).navigation_json !== null
++      ) {
++        hit = row;
++        break;
+       }
+-      remainingRows -= scannedRows;
+     }
+-    if (needsCleanup) {
+-      pending.push(cold.session_id);
++    if (filterCleanupPage) {
++      const scanned = (
++        hit
++          ? page.where((eb) =>
++              eb.or([
++                eb("session_id", "<", hit.session_id),
++                eb.and([eb("session_id", "=", hit.session_id), eb("seq", "<=", hit.seq)]),
++              ]),
++            )
++          : page
++      ).as("scanned");
++      const spans = executeSqliteQuerySync(
++        database.db,
++        db
++          .selectFrom(scanned)
++          .select("session_id")
++          .select(({ fn }) => [
++            fn.countAll<number | bigint>().as("count"),
++            fn.max<number>("seq").as("lastSeq"),
++          ])
++          .groupBy("session_id")
++          .orderBy("session_id"),
++      ).rows;
++      scannedRows = spans.reduce((sum, span) => sum + Number(span.count), 0);
++      const last = spans.at(-1);
++      if (last) {
++        cleanupCursor = { sessionId: last.session_id, afterSeq: last.lastSeq };
++      }
++    }
++    remainingRows -= scannedRows;
++    if (hit) {
++      pending.push(hit.session_id);
++      end = start + ids.indexOf(hit.session_id) + 1;
++    }
++    if (hit || remainingRows > 0) {
++      cleanupCursor = { sessionId: archives[end - 1]!.session_id };
+     }
+     if (remainingRows === 0) {
+       return { cleanupSessionIds: pending, cleanupCursor };
+     }
+-    cleanupCursor = { sessionId: cold.session_id };
++    start = end;
+   }
+   return {
+     cleanupSessionIds: pending,
+-    cleanupCursor: archives === limit ? cleanupCursor : undefined,
++    cleanupCursor: archives.length === limit ? cleanupCursor : undefined,
+   };
+ }
+ 
+diff --git a/src/config/sessions/session-cold-storage-worker.test.ts b/src/config/sessions/session-cold-storage-worker.test.ts
+index 39de0ccd635281390820b8de9c1a4e4677a10aa8..6c09239b06595a2c287aa28006b6d8bfacbf679e 100644
+--- a/src/config/sessions/session-cold-storage-worker.test.ts
++++ b/src/config/sessions/session-cold-storage-worker.test.ts
+@@ -144,7 +144,13 @@ it("bounds cleanup discovery across 10,000 clean archives and eventually sweeps
+         FROM main.transcript_events`);
+     }
+     const decode = vi.spyOn(payloads, "readTranscriptPayload");
+-    const counts: { archives: number; events: number; textBytes: number; blobBytes: number }[] = [];
++    const counts: {
++      archives: number;
++      events: number;
++      queries: number;
++      textBytes: number;
++      blobBytes: number;
++    }[] = [];
+     const snapshot = snapshots.runSqliteReadSnapshotSync;
+     vi.spyOn(snapshots, "runSqliteReadSnapshotSync").mockImplementation(
+       (database, run, options) => {
+@@ -166,6 +172,7 @@ it("bounds cleanup discovery across 10,000 clean archives and eventually sweeps
+         } finally {
+           counts.push({
+             ...work.rowCounts,
++            queries: work.counts.events,
+             textBytes: work.textBytes.events,
+             blobBytes: work.blobBytes.events,
+           });
+@@ -192,12 +199,17 @@ it("bounds cleanup discovery across 10,000 clean archives and eventually sweeps
+       assert(batch.found);
+       expect(counts.at(-1)!.archives).toBeLessThanOrEqual(128);
+       // Each archive retains a header, with a cleanup candidate on the first and last pages.
+-      const eventLimit = streamsFilteredPages ? counts.at(-1)!.archives + 1 : 65_536;
++      const eventLimit = streamsFilteredPages ? counts.at(-1)!.archives + 1 : 4096;
+       expect(counts.at(-1)!.events).toBeLessThanOrEqual(eventLimit);
+-      expect(decode.mock.calls.length).toBeLessThanOrEqual(65_536);
++      if (streamsFilteredPages) {
++        expect(counts.at(-1)!.queries).toBeLessThanOrEqual(2);
++      }
++      expect(decode.mock.calls.length).toBeLessThanOrEqual(4096);
+       discovered.push(...batch.value.cleanupSessionIds);
+       cleanupCursor = batch.value.cleanupCursor;
+       if (cleanupCursor?.sessionId === lastId && cleanupCursor.afterSeq !== undefined) {
++        const priorSeq = continuedAfterSeq ?? 0;
++        expect(cleanupCursor.afterSeq - priorSeq).toBeLessThanOrEqual(2 * 4096);
+         continuedAfterSeq = cleanupCursor.afterSeq;
+       }
+       expect(++passes).toBeLessThan(100);
+@@ -210,7 +222,9 @@ it("bounds cleanup discovery across 10,000 clean archives and eventually sweeps
+       expect(oversizedByteCountReads).toBe(0);
+       // Only the 10,000 retained headers and the legacy boundary event need their text.
+       expect(counts.reduce((bytes, pass) => bytes + pass.textBytes, 0)).toBeLessThanOrEqual(
+-        10_000 * Buffer.byteLength(header) + payloads.MAX_COMPRESSED_EVENT_BYTES,
++        10_000 * Buffer.byteLength(header) +
++          10_002 * Buffer.byteLength(lastId) +
++          payloads.MAX_COMPRESSED_EVENT_BYTES,
+       );
+       expect(counts.every((pass) => pass.blobBytes === 0)).toBe(true);
+     }
+diff --git a/src/config/sessions/session-memory-entry.worker.test.ts b/src/config/sessions/session-memory-entry.worker.test.ts
+index af6402617e1167f843d4e0181ec437b8551fe53a..c653fa10021f5d2bcce61e4a4eb98eb5c1e35cc4 100644
+--- a/src/config/sessions/session-memory-entry.worker.test.ts
++++ b/src/config/sessions/session-memory-entry.worker.test.ts
+@@ -192,6 +192,76 @@ it("waits for delivery before reading later export batches and retries a failed
+   });
+ });
+ 
++it("finishes a stable generation while messages keep arriving and indexes the tail on the next pass", async () => {
++  await withOpenClawTestState({ label: "session-memory-entry-growth" }, async (state) => {
++    const scope = scopeFor(path.join(state.sessionsDir(), "sessions.json"), "growing");
++    replaceSessionEntrySync(scope, { sessionId: scope.sessionId, updatedAt: 1 });
++    const rows = Array.from({ length: 6 }, (_, i) =>
++      userEvent("row-" + i, ("row" + i + " ").repeat(200_000)),
++    );
++    replace(scope, rows);
++    const request = { absPath: scope.sessionKey, options: scope, pages: true };
++    let appended = 0;
++    let active = false;
++    const [exported] = await collectSessionMemoryEntries([request], undefined, (_index, update) => {
++      if ("reset" in update) {
++        active = false;
++        return;
++      }
++      if (active) {
++        return;
++      }
++      active = true;
++      appended++;
++      expect(
++        appendTranscriptMessageSync(scope, {
++          eventId: "append-" + appended,
++          message: { role: "assistant", content: "Answer " + appended + "." },
++        }),
++      ).toMatchObject({ ok: true });
++    });
++    assert(exported && "entry" in exported && exported.entry);
++    expect(appended).toBe(3);
++    expect(exported.entry.content).toContain("User: row5 ");
++    expect(exported.entry.content.endsWith("Answer 2.")).toBe(true);
++    expect(exported.entry.content).not.toContain("Answer 3.");
++    const [refreshed] = await collectSessionMemoryEntries([request]);
++    assert(refreshed && "entry" in refreshed && refreshed.entry);
++    expect(refreshed.entry.content).toEqual(exported.entry.content + "\nAssistant: Answer 3.");
++  });
++});
++
++it("never mixes memory pages from an overwritten transcript, even under repeated changes", async () => {
++  await withOpenClawTestState({ label: "session-memory-entry-churn" }, async (state) => {
++    const scope = scopeFor(path.join(state.sessionsDir(), "sessions.json"), "replaced");
++    replaceSessionEntrySync(scope, { sessionId: scope.sessionId, updatedAt: 1 });
++    const rows = Array.from({ length: 6 }, (_, i) =>
++      userEvent("row-" + i, ("row" + i + " ").repeat(200_000)),
++    );
++    replace(scope, rows);
++    const request = { absPath: scope.sessionKey, options: scope, pages: true };
++    let active = false;
++    let turns = 0;
++    await expect(
++      collectSessionMemoryEntries([request], undefined, (_index, update) => {
++        if ("reset" in update) {
++          active = false;
++          return;
++        }
++        if (active) {
++          return;
++        }
++        active = true;
++        turns++;
++        rows[0] = userEvent("replacement-" + turns, ("new" + turns + " ").repeat(200_000));
++        rows.push(userEvent("tail-" + turns, "Later"));
++        replace(scope, rows);
++      }),
++    ).rejects.toThrow("changed during a sliced export");
++    expect(turns).toBe(3);
++  });
++});
++
+ it.each([true, false])("resets a changed sliced export (rendered pages: %s)", async (pages) => {
+   await withOpenClawTestState({ label: "session-memory-entry-restart" }, async (state) => {
+     const scope = scopeFor(path.join(state.sessionsDir(), "sessions.json"), "restart");
+diff --git a/src/config/sessions/session-memory-entry.worker.ts b/src/config/sessions/session-memory-entry.worker.ts
+index c088bc8bb1ffa336b59c15d4ffe6dc4ff8019563..3e8e86478e65dd0a58a2e40149432167e71b997c 100644
+--- a/src/config/sessions/session-memory-entry.worker.ts
++++ b/src/config/sessions/session-memory-entry.worker.ts
+@@ -239,7 +239,9 @@ async function streamSessionMemoryEntry(
+           ? batchSnapshot && { snapshot: batchSnapshot, events: batchSnapshot.events }
+           : openDeferredExport(
+               request,
+-              exportOptions,
++              attempt === MAX_EXPORT_ATTEMPTS && !request.admission
++                ? { ...exportOptions, retainPrefixOnAppend: true }
++                : exportOptions,
+               attempt === 1 ? (batchSnapshot ?? undefined) : undefined,
+             );
+       const summary = opened
+@@ -275,7 +277,7 @@ async function streamSessionMemoryEntry(
+ /** Opens a transcript above the retention limit for slice-by-slice rendering. */
+ function openDeferredExport(
+   request: StreamRequest,
+-  options: ExportRequest["options"],
++  options: Parameters<typeof openTranscriptExportReadOnly>[1],
+   batchHead: Snapshot | undefined,
+ ) {
+   // A fresh head still reuses a retained prefix while its generation matches.
+diff --git a/src/infra/session-cost-usage-aggregation.ts b/src/infra/session-cost-usage-aggregation.ts
+index 7848b517d930a2c399e903d34a34521d7d0e8b29..aa99f1f3323783acb329c31fbcf377d220202527 100644
+--- a/src/infra/session-cost-usage-aggregation.ts
++++ b/src/infra/session-cost-usage-aggregation.ts
+@@ -29,10 +29,11 @@ export async function refreshCostUsageCacheForAgent(params: {
+   rebuildRows?: SessionCostUsageRollupRow[];
+   sessionActor?: SessionActorStorageBinding;
+   waitForRefresh?: boolean;
+-}): Promise<"refreshed" | "busy"> {
++}): Promise<"refreshed" | "busy" | "partial"> {
+   const prepared = prepareUsageCostWorker(params);
+   const agentId = normalizeAgentId(params.agentId);
+   try {
++    let partial = false;
+     let sessionFiles =
+       params.maxFiles === undefined ? params.sessionFiles?.slice() : params.sessionFiles;
+     do {
+@@ -54,8 +55,18 @@ export async function refreshCostUsageCacheForAgent(params: {
+       if (result.kind !== "refresh") {
+         throw new Error("Invalid usage refresh worker result");
+       }
+-      if (result.changed) {
+-        publishSessionCostUsageUpdated(agentId);
++      if (result.unavailableCount) {
++        partial = true;
++        logger.debug("Usage refresh needs source discovery", {
++          agentId,
++          count: result.unavailableCount,
++        });
++      }
++      if (result.changed || result.unavailableCount) {
++        publishSessionCostUsageUpdated(
++          agentId,
++          Boolean(result.unavailableCount && !result.changed),
++        );
+       }
+       for (const { sessionFile, message } of result.unreadableFiles ?? []) {
+         if (!reportedUnreadableFiles.has(sessionFile)) {
+@@ -69,13 +80,13 @@ export async function refreshCostUsageCacheForAgent(params: {
+         if (result.remainingFiles?.length) {
+           params.onRemaining?.(result.remainingFiles);
+         }
+-        return "refreshed";
++        return partial ? "partial" : "refreshed";
+       }
+       // Files a batch could not reach keep their place ahead of files not yet listed.
+       sessionFiles ??= [];
+       sessionFiles.unshift(...(result.remainingFiles ?? []).map((file) => file.sessionFile));
+     } while (sessionFiles.length > 0);
+-    return "refreshed";
++    return partial ? "partial" : "refreshed";
+   } catch (error) {
+     if (!getAsyncWorkSignal()?.aborted) {
+       publishSessionCostUsageUpdated(agentId, true);
+diff --git a/src/infra/session-cost-usage-cache-runtime.ts b/src/infra/session-cost-usage-cache-runtime.ts
+index dd691051c3b3b5d645e26e6d1b6cddfdc7dfc1e4..937185d56f9109c7ba1ef613e6d723fef0630c37 100644
+--- a/src/infra/session-cost-usage-cache-runtime.ts
++++ b/src/infra/session-cost-usage-cache-runtime.ts
+@@ -843,6 +843,10 @@ async function runQueuedUsageCostRefresh(
+             busyRetryDelayMs = Math.min(busyRetryDelayMs * 2, USAGE_COST_REFRESH_RETRY_MAX_MS);
+             continue;
+           }
++          if (result === "partial" && !recoveredPartialFailure) {
++            recoveredPartialFailure = true;
++            state.fullRefreshRequested = true;
++          }
+           for (const row of rebuildRows) {
+             if (
+               (fullRefreshRequested || sessionFiles.includes(row.key)) &&
+diff --git a/src/infra/session-cost-usage-cache.worker.test.ts b/src/infra/session-cost-usage-cache.worker.test.ts
+index ff56c117a1c9093bf6b2f85f2e50cc17779b90c1..5dccacc1d5160469ce5b537d1521fcfc6a6d5a52 100644
+--- a/src/infra/session-cost-usage-cache.worker.test.ts
++++ b/src/infra/session-cost-usage-cache.worker.test.ts
+@@ -201,6 +201,28 @@ function waitForHost(gate: Promise<void>, operation: Promise<unknown>, message:
+   return withTestTimeout(awaitGateBeforeSettlement(gate, operation, message), 10_000, message);
+ }
+ 
++it("continues a background refresh past an unavailable source and still rejects incomplete direct refreshes", async () => {
++  await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
++    const agentId = "usage-absent";
++    const valid = state.path("available.jsonl");
++    const absent = state.path("absent.jsonl");
++    await fs.writeFile(valid, usageLine("live"));
++    const sessionFiles = [absent, valid];
++    const { prepared } = await sessionReport(agentId, valid);
++    const result = await runUsageCostWorker(prepared, {
++      kind: "refresh",
++      sessionFiles,
++      background: true,
++    });
++    expect(result).toMatchObject({ kind: "refresh", changed: true, unavailableCount: 1 });
++    expectFresh(await readSession(agentId, valid), 10);
++    await expect(refresh(agentId, sessionFiles)).rejects.toThrow("requested usage is unavailable");
++    await fs.writeFile(absent, usageLine("restored"));
++    await refresh(agentId, sessionFiles);
++    expectFresh(await readSession(agentId, absent), 10);
++  });
++});
++
+ it("bounds prune writer batches and recovers partial cleanup after restart without changing live totals", async () => {
+   await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+     const agentId = "usage-prune-refresh";
+@@ -781,7 +803,7 @@ it("settles canceled refresh cleanup without waiting for its admitted successor"
+       (value) => ({ ok: true, value }),
+       (error: unknown) => ({ ok: false, error }),
+     );
+-    let refreshB: Promise<"refreshed" | "busy"> | undefined;
++    let refreshB: ReturnType<typeof refresh> | undefined;
+     try {
+       await waitForHost(
+         first.entered.promise,
+diff --git a/src/infra/session-cost-usage-memory.test.ts b/src/infra/session-cost-usage-memory.test.ts
+index cc08a8569caddd9efa968476d1046721d1efda96..a11c585878b46c3012ce8aa23e2cefea7ebd80be 100644
+--- a/src/infra/session-cost-usage-memory.test.ts
++++ b/src/infra/session-cost-usage-memory.test.ts
+@@ -197,6 +197,27 @@ function sessionReport(sessionFiles: string[], pricingFingerprint = "fixture") {
+ }
+ 
+ describe("actor memory usage", () => {
++  it("keeps an unavailable background selector distinct from the live actor", async () => {
++    const { binding, append, sessionFile, report } = await fixture();
++    await append(5);
++    const missing = formatSqliteSessionFileMarker({
++      agentId: "main",
++      storePath: binding.path,
++      sessionId: "absent",
++    });
++    const request = {
++      kind: "refresh" as const,
++      pricingFingerprint: "fixture",
++      sessionFiles: [missing, sessionFile],
++    };
++    await expect(runUsage(binding, request)).rejects.toThrow("requested usage is unavailable");
++    expect(await runUsage(binding, { ...request, background: true })).toMatchObject({
++      kind: "refresh",
++      changed: true,
++      unavailableCount: 1,
++    });
++    expectReport(await report([missing, sessionFile]), { summaries: [null, { totalTokens: 7 }] });
++  });
+   it.each(["valid", "missing", "corrupt", "oversized-header"] as const)(
+     "defers an oversized current body or repairs %s cache data through the actor owner",
+     async (mode) => {
+diff --git a/src/infra/session-cost-usage-memory.ts b/src/infra/session-cost-usage-memory.ts
+index 6da47b67d5082260002ae3b4da64820464fe0c0a..210f4d2ce811ed15cdf1a5192393aa7541f0f77f 100644
+--- a/src/infra/session-cost-usage-memory.ts
++++ b/src/infra/session-cost-usage-memory.ts
+@@ -298,7 +298,8 @@ async function runCapturedSessionActorUsage(
+     if (!binding.actor) {
+       return { kind: "refresh", changed: false };
+     }
+-    if (selectedFiles?.some((file) => !file)) {
++    const unavailableCount = selectedFiles?.filter((file) => !file).length ?? 0;
++    if (unavailableCount && !operation.background) {
+       throw new Error("Chat history for the requested usage is unavailable");
+     }
+     const rebuild = new Set(operation.rebuildRows?.map((row) => row.key));
+@@ -354,12 +355,16 @@ async function runCapturedSessionActorUsage(
+       const saved = readSessionActorStorageResult(outcome);
+       changed ||= saved;
+     }
++    const result = {
++      kind: "refresh" as const,
++      changed,
++      ...(unavailableCount ? { unavailableCount } : {}),
++    };
+     if (!limit || stale.length <= limit) {
+-      return { kind: "refresh", changed };
++      return result;
+     }
+     return {
+-      kind: "refresh",
+-      changed,
++      ...result,
+       remainingFiles: stale.slice(limit).map(({ file }) => ({
+         sessionFile: file.sourcePath,
+         rollupId: file.filePath,
+diff --git a/src/infra/session-cost-usage-worker-env.test.ts b/src/infra/session-cost-usage-worker-env.test.ts
+index f4f3673728d479bad3f3a59f48c12c0fbf3808c8..91d4db51a045c93f9829aae83ceb94a2545d9c11 100644
+--- a/src/infra/session-cost-usage-worker-env.test.ts
++++ b/src/infra/session-cost-usage-worker-env.test.ts
+@@ -529,7 +529,7 @@ test("refreshes usage while the lifecycle owner is creating the agent database",
+       message: { role: "assistant", usage: { input: 3, output: 2, totalTokens: 5 } },
+     });
+     const creator = captureOpenClawAgentDatabaseExecution({ agentId, env: state.env });
+-    let refreshing: Promise<"refreshed" | "busy"> | undefined;
++    let refreshing: ReturnType<typeof refresh> | undefined;
+     try {
+       await creator.prepare(
+         createAgentCreationWitnessSource((request) => {
+diff --git a/src/infra/session-cost-usage-worker.ts b/src/infra/session-cost-usage-worker.ts
+index 90bd1edb836859a2a395a7ac59d0ed1475629bd3..e197f76586be40fb6c785f6538f071316220767b 100644
+--- a/src/infra/session-cost-usage-worker.ts
++++ b/src/infra/session-cost-usage-worker.ts
+@@ -387,7 +387,8 @@ export async function executeUsageCostWorker(
+     : [];
+ 
+   const requestedFiles = selectedFiles.filter((file) => file !== undefined);
+-  if (requestedFiles.length !== (operation.sessionFiles?.length ?? 0)) {
++  const unavailableCount = (operation.sessionFiles?.length ?? 0) - requestedFiles.length;
++  if (unavailableCount > 0 && !operation.background) {
+     throw new WorkerTaskError("Chat history for the requested usage is unavailable", "unavailable");
+   }
+   const sources = operation.sessionFiles
+@@ -842,13 +843,17 @@ export async function executeUsageCostWorker(
+         })),
+       }
+     : {};
++  const result = {
++    kind: "refresh" as const,
++    changed,
++    ...unreadableFiles,
++    ...(unavailableCount ? { unavailableCount } : {}),
++  };
+   if (remaining.length === 0 && deferredSources.length === 0) {
+-    return { kind: "refresh", changed, ...unreadableFiles };
++    return result;
+   }
+   return {
+-    kind: "refresh",
+-    changed,
+-    ...unreadableFiles,
++    ...result,
+     // Keep every requested alias pending even when scanning deduplicated physical keys.
+     remainingFiles: [
+       ...(operation.sessionFiles
+diff --git a/src/infra/session-cost-usage-worker.types.ts b/src/infra/session-cost-usage-worker.types.ts
+index d5d1675317643970655d00100b18c43b08f8ac50..f73b2d25520658eb8b49e2497c1385a76f5c7082 100644
+--- a/src/infra/session-cost-usage-worker.types.ts
++++ b/src/infra/session-cost-usage-worker.types.ts
+@@ -170,6 +170,7 @@ export type UsageCostWorkerResult =
+       kind: "refresh";
+       changed: boolean;
+       remainingFiles?: UsageCostPendingFile[];
++      unavailableCount?: number;
+       /** Archives that cannot be decoded; their last rollup is kept and the batch completes. */
+       unreadableFiles?: Array<{ sessionFile: string; message: string }>;
+     };
 diff --git a/src/sessions/session-controller.backend-contracts.ts b/src/sessions/session-controller.backend-contracts.ts
 index 92d97b079b393825d8192a9182de24a6482377ba..6bbe18a53fe1895a680cc18a8ebb0efee5bf8e6b 100644
 --- a/src/sessions/session-controller.backend-contracts.ts

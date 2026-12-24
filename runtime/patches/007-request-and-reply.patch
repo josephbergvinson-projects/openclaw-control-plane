@@ -1,3 +1,334 @@
+diff --git a/src/agents/embedded-agent-reply-source.ts b/src/agents/embedded-agent-reply-source.ts
+index f8588dd409313244aea9fe28b383f397ba6eaba6..da9a842991528f94c54d6f6fa31e873b87182aad 100644
+--- a/src/agents/embedded-agent-reply-source.ts
++++ b/src/agents/embedded-agent-reply-source.ts
+@@ -7,6 +7,69 @@ import {
+ import type { PersistedUserTurnMessage } from "../sessions/user-turn-input.types.js";
+ import type { UserTranscriptContext } from "./embedded-agent-runner/run/attempt-llm-boundary.types.js";
+ 
++export function hasReplyToActiveExchange(
++  contexts: readonly UserTranscriptContext[] | undefined,
++  channel: string | undefined,
++  runId: string,
++): boolean {
++  if (!channel || !runId || contexts?.length !== 2) {
++    return false;
++  }
++  const [start, update] = contexts.map(({ transcriptMessage }) => {
++    if (transcriptMessage.role !== "user") {
++      return undefined;
++    }
++    const user: PersistedUserTurnMessage = transcriptMessage;
++    if (user.provenance?.kind && user.provenance.kind !== "external_user") {
++      return undefined;
++    }
++    const origin = user["__openclaw"];
++    const sender = asOptionalRecord(origin?.senderIdentity);
++    const transport = asOptionalRecord(origin?.transport);
++    if (
++      !sender?.id ||
++      !sender.accountId ||
++      !transport?.conversationRef ||
++      transport.channel !== channel ||
++      !transport.messageId
++    ) {
++      return undefined;
++    }
++    return { sender, transport, runId: origin?.steerTargetRunId };
++  });
++  if (
++    !start ||
++    !update ||
++    update.runId !== runId ||
++    start.sender.id !== update.sender.id ||
++    start.sender.accountId !== update.sender.accountId ||
++    start.transport.conversationRef !== update.transport.conversationRef ||
++    start.transport.threadId !== update.transport.threadId
++  ) {
++    return false;
++  }
++  const first = start.transport.messageId;
++  const last = update.transport.messageId;
++  const target = update.transport.replyToId;
++  if (
++    typeof first !== "string" ||
++    typeof last !== "string" ||
++    typeof target !== "string" ||
++    first === last
++  ) {
++    return false;
++  }
++  if (target === first) {
++    return true;
++  }
++  return (
++    channel === "discord" &&
++    [first, last, target].every((id) => /^[1-9]\d{0,19}$/.test(id)) &&
++    BigInt(first) < BigInt(target) &&
++    BigInt(target) < BigInt(last)
++  );
++}
++
+ /** Snapshot the input consumed by this assistant, before later steering arrives. */
+ export function resolveAssistantReplySource(
+   contexts: readonly UserTranscriptContext[] | undefined,
+diff --git a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts
+index dd76f313cb6b37288e6065727caa90afe5f7a635..390c6a81d5ce3185695ecd4942e3aa9ff4b37cf3 100644
+--- a/src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts
++++ b/src/agents/embedded-agent-runner/run/attempt-bundle-tools.test.ts
+@@ -19,6 +19,7 @@ import { createClientToolDefinition, createStubTool } from "../../test-helpers/a
+ import { attachToolAllowlistIntersection } from "../../tool-policy.js";
+ import { listPersistedRuntimeToolSchemaQuarantines } from "../../tool-schema-quarantine-health.js";
+ import { withRuntimeToolSchemaQuarantine } from "../../tool-schema-quarantine.js";
++import { bindSessionEventBundleTools } from "../../tools/cron-tool-creator-cap.js";
+ 
+ const mocks = vi.hoisted(() => ({
+   createBundleLspToolRuntime: vi.fn(),
+@@ -411,6 +412,8 @@ describe("prepareEmbeddedAttemptBundleTools", () => {
+       const inherited = ["initial"];
+       const input = createInput(inherited, core);
+       const creatorTools = input.preparedToolBase.cronCreatorToolAllowlist;
++      const followup = ["web_search"];
++      bindSessionEventBundleTools(creatorTools, followup);
+       mockMcp([bundled]);
+ 
+       const result = await prepare(input);
+@@ -420,6 +423,7 @@ describe("prepareEmbeddedAttemptBundleTools", () => {
+         source: "final-executable-surface",
+       });
+       expect(toolNames(retained)).toEqual(["core_first", "server__read"]);
++      expect(followup).toEqual(["web_search", "server__read"]);
+       expect(creatorTools).toEqual([
+         { name: "core_first" },
+         { name: "server__read", pluginId: "bundle-mcp" },
+@@ -432,6 +436,7 @@ describe("prepareEmbeddedAttemptBundleTools", () => {
+ 
+       expect(toolNames(retained)).toEqual(["core_second"]);
+       expect(inherited).toEqual(["core_second"]);
++      expect(followup).toEqual(["web_search"]);
+       expect(creatorTools).toEqual([{ name: "core_second" }]);
+       expect(await listPersistedRuntimeToolSchemaQuarantines()).toMatchObject([
+         {
+@@ -445,6 +450,7 @@ describe("prepareEmbeddedAttemptBundleTools", () => {
+       await withRuntimeToolSchemaQuarantine((record) => result.refreshTools(record));
+ 
+       expect(toolNames(retained)).toEqual(["core_first", "server__read"]);
++      expect(followup).toEqual(["web_search", "server__read"]);
+       expect(inherited).toEqual(["core_first", "server__read"]);
+       expect(creatorTools).toEqual([
+         { name: "core_first" },
+diff --git a/src/agents/embedded-agent-runner/run/payloads.ts b/src/agents/embedded-agent-runner/run/payloads.ts
+index bf5ffdd7761feee3b70dfcb8903ae12651186eb6..c05aff0c9d37c2bc11fae85ccc2f097f8154e2ff 100644
+--- a/src/agents/embedded-agent-runner/run/payloads.ts
++++ b/src/agents/embedded-agent-runner/run/payloads.ts
+@@ -487,7 +487,39 @@ export function buildEmbeddedRunPayloads(params: {
+     }
+     textStart = segment.textEnd;
+   }
++  const previousCount = replyItems.length;
+   appendSegmentAnswer({ ...params, assistantTexts: params.assistantTexts.slice(textStart) });
++  const previous = params.answerSegments?.[0];
++  if (
++    previous?.replyToActiveExchange &&
++    previous.lastAssistant.stopReason === "stop" &&
++    params.currentAssistant?.stopReason === "stop" &&
++    !params.runAborted &&
++    !sourceReplies.length &&
++    previousCount === 1 &&
++    replyItems.length === 2 &&
++    replyItems.every(
++      (item) =>
++        item.text?.trim() &&
++        !item.isError &&
++        !item.isReasoning &&
++        !item.isCommentary &&
++        !item.replyToId &&
++        !item.replyToTag &&
++        item.replyToCurrent === undefined &&
++        !item.mediaUrl &&
++        !item.mediaUrls?.length &&
++        !item.audioAsVoice &&
++        !item.channelData &&
++        !item.interactive &&
++        !item.presentation &&
++        item.replyToCurrent === undefined &&
++        !getReplyPayloadMetadata(item)?.tts &&
++        !getReplyPayloadMetadata(item)?.assistantMediaFailures?.length,
++    )
++  ) {
++    replyItems.shift();
++  }
+   // Native projections with no assistant text still deliver their committed reply.
+   replyItems.push(...sourceReplyStateFor([...pendingAuthoredReplies]).replyItems);
+   // A conversational NO_REPLY is an authored outcome, not a missing answer.
+diff --git a/src/agents/embedded-agent-subscribe.reply-source.test.ts b/src/agents/embedded-agent-subscribe.reply-source.test.ts
+index bca20a1b422dfc09c284681c9cecf7cc741a91e6..8e172a650af954292a075b096d49766456fdbbd9 100644
+--- a/src/agents/embedded-agent-subscribe.reply-source.test.ts
++++ b/src/agents/embedded-agent-subscribe.reply-source.test.ts
+@@ -37,6 +37,117 @@ const assistant = (text: string) =>
+   makeAgentAssistantMessage({ content: [{ type: "text", text }] });
+ 
+ describe("consumed input reply sources", () => {
++  it.each([
++    {
++      label: "updated reply",
++      prior: "Draft",
++      next: "Revised answer",
++      expected: ["Revised answer"],
++    },
++    {
++      label: "different participant",
++      prior: "Draft",
++      next: "Answer",
++      expected: ["Draft", "Answer"],
++    },
++    {
++      label: "different conversation",
++      prior: "Draft",
++      next: "Answer",
++      expected: ["Draft", "Answer"],
++    },
++    {
++      label: "outside this exchange",
++      prior: "Draft",
++      next: "Answer",
++      expected: ["Draft", "Answer"],
++    },
++    { label: "future reference", prior: "Draft", next: "Answer", expected: ["Draft", "Answer"] },
++    {
++      label: "non-numeric other reference",
++      prior: "Draft",
++      next: "Answer",
++      expected: ["Draft", "Answer"],
++    },
++    { label: "direct reference", prior: "Draft", next: "Corrected", expected: ["Corrected"] },
++    { label: "other turn", prior: "Draft", next: "Answer", expected: ["Draft", "Answer"] },
++    { label: "separate message", prior: "Draft", next: "Answer", expected: ["Draft", "Answer"] },
++    {
++      label: "explicit destination",
++      prior: "Quoted",
++      next: "Answer",
++      expected: ["Quoted", "Answer"],
++    },
++    { label: "silent followup", prior: "Draft", next: "NO_REPLY", expected: ["Draft"] },
++  ])(
++    "reconciles only pending text from a single Discord exchange: $label",
++    async ({ label, prior, next, expected }) => {
++      function discordInput(id: string, steer = false): UserTranscriptContext {
++        const msg: PersistedUserTurnMessage = {
++          role: "user",
++          content: "request",
++          timestamp: 1,
++          __openclaw: {
++            transport: {
++              channel: "discord",
++              messageId: id,
++              conversationRef: steer && label === "different conversation" ? "b" : "a",
++              ...(steer && label !== "separate message"
++                ? {
++                    replyToId:
++                      (
++                        {
++                          "outside this exchange": "8",
++                          "future reference": "99",
++                          "non-numeric other reference": "elsewhere",
++                          "direct reference": "10",
++                        } as Record<string, string>
++                      )[label] ?? "11",
++                  }
++                : {}),
++            },
++            senderIdentity: {
++              id: steer && label === "different participant" ? "other" : "one",
++              accountId: "default",
++            },
++            ...(steer
++              ? { steerTargetRunId: label === "other turn" ? "previous" : "exchange" }
++              : {}),
++          },
++        };
++        return { runtimeMessage: { ...msg }, transcriptMessage: msg };
++      }
++      const contexts = [discordInput("10")];
++      const { emit, subscription } = createSubscribedSessionHarness({
++        runId: "exchange",
++        messageChannel: "discord",
++        getUserTranscriptContexts: () => contexts,
++      });
++      onTestFinished(() => subscription.unsubscribe());
++      const first = assistant(prior);
++      if (label === "explicit destination") {
++        first.openclawDelivery = { replyToId: "7" };
++      }
++      emit({ type: "message_start", message: first });
++      emit({ type: "message_end", message: first });
++      contexts.push(discordInput("12", true));
++      emit({ type: "message_end", message: contexts[1]!.runtimeMessage });
++      const second = assistant(next);
++      emit({ type: "message_start", message: second });
++      emit({ type: "message_end", message: second });
++      emit({ type: "agent_end", messages: [first, second] });
++      await subscription.waitForPendingEvents();
++      const replies = buildPayloads({
++        assistantTexts: subscription.assistantTexts,
++        answerSegments: subscription.answerSegments,
++        currentAssistant: second,
++        lastAssistant: second,
++        assistantMessageIndex: 2,
++      });
++      expect(replies.map((item) => item.text)).toEqual(expected);
++    },
++  );
++
+   it("keeps buffered and final answers on their consumed inputs after later steering", async () => {
+     const state = await createOpenClawTestState({ label: "reply-source-persistence" });
+     onTestFinished(() => state.cleanup());
+diff --git a/src/agents/embedded-agent-subscribe.run-state.ts b/src/agents/embedded-agent-subscribe.run-state.ts
+index 73a66c3d429e7435ba879949b76ed8f702861591..81008012624f117b85ff0d87d0ff5e0d2aaa812f 100644
+--- a/src/agents/embedded-agent-subscribe.run-state.ts
++++ b/src/agents/embedded-agent-subscribe.run-state.ts
+@@ -95,6 +95,7 @@ export type CompletedAssistantAnswer = { assistant: AssistantHistoryMessage; mes
+ export class EmbeddedAgentSubscribeState {
+   assistantTexts: string[] = [];
+   answerSegments: Array<{
++    replyToActiveExchange?: boolean;
+     textEnd: number;
+     messageEnd: number;
+     finalMessageStart: number;
+diff --git a/src/agents/embedded-agent-subscribe.ts b/src/agents/embedded-agent-subscribe.ts
+index dc153a00a584e74cb7222f82eece745419f40839..6bbcac7edce34941ad70cf2fd912a3327ad6d43b 100644
+--- a/src/agents/embedded-agent-subscribe.ts
++++ b/src/agents/embedded-agent-subscribe.ts
+@@ -6,6 +6,7 @@ import { parseInlineDirectives } from "../utils/directive-tags.js";
+ import { isDeliverableMessageChannel, normalizeMessageChannel } from "../utils/message-channel.js";
+ import { EmbeddedBlockChunker } from "./embedded-agent-block-chunker.js";
+ import { MAX_MESSAGING_HISTORY_ENTRIES } from "./embedded-agent-messaging-history.js";
++import { hasReplyToActiveExchange } from "./embedded-agent-reply-source.js";
+ import { hasCommittedMessagingToolDeliveryEvidence } from "./embedded-agent-runner/delivery-evidence.js";
+ import { mergeEmbeddedRunReplayState } from "./embedded-agent-runner/replay-state.js";
+ import { installToolAuthoredSourceReplyTerminalHook } from "./embedded-agent-runner/run/message-tool-terminal.js";
+@@ -421,7 +422,20 @@ export function subscribeEmbeddedAgentSession(input: SubscribeEmbeddedAgentSessi
+ 
+   return {
+     assistantTexts,
+-    answerSegments: state.answerSegments,
++    get answerSegments() {
++      const segments = state.answerSegments;
++      if (
++        segments.length === 1 &&
++        hasReplyToActiveExchange(
++          params.getUserTranscriptContexts?.(),
++          params.messageChannel,
++          params.runId,
++        )
++      ) {
++        return [{ ...segments[0]!, replyToActiveExchange: true }];
++      }
++      return segments;
++    },
+     getCurrentAttemptAssistant,
+     getKeptAnswer: () => state.keptAnswer,
+     hasSuccessfulModelResponse,
 diff --git a/src/auto-reply/chunk.ts b/src/auto-reply/chunk.ts
 index 7340172b101df530838c978e6c932d2600acdd9d..0c70146b27d1d4c8fe689df6d8d05f685e7a76b1 100644
 --- a/src/auto-reply/chunk.ts
@@ -1433,18 +1764,26 @@ index cf3c04d2810e8516ef900589c97a66b11d9f5252..5c51733e643148bf112b817e92a535b0
        typing.cleanup();
        return questionInput.payload;
 diff --git a/src/auto-reply/reply/agent-runner-steer-adoption.ts b/src/auto-reply/reply/agent-runner-steer-adoption.ts
-index 3afcfc3d3785a727c2c95eeef6c42fdbab38b9e0..6296de9d6837a57317a71c08690356bd262be8f4 100644
+index 3afcfc3d3785a727c2c95eeef6c42fdbab38b9e0..e2497185b02106dd0141fbc2a7f2f9fa1f5b6977 100644
 --- a/src/auto-reply/reply/agent-runner-steer-adoption.ts
 +++ b/src/auto-reply/reply/agent-runner-steer-adoption.ts
-@@ -7,6 +7,7 @@ import {
+@@ -1,12 +1,15 @@
+ import { expectDefined } from "@openclaw/normalization-core";
+ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
++import { appendCurrentInboundContext } from "../../agents/embedded-agent-runner/run/runtime-context-prompt.js";
+ import {
+   bindWorkerToolPreparation,
+   readReplyInputChannel,
+ } from "../../agents/harness/host-private-capabilities.js";
  import { bindPreparedToolAuthority } from "../../agents/harness/tool-authority-preparation.js";
++import { buildCurrentTurnInstructions } from "../../agents/internal-runtime-context.js";
  import { isIngressAdoptionLostError } from "../../channels/message/ingress-drain.js";
  import { logVerbose } from "../../globals.js";
 +import { racePromiseWithAbortSignal } from "../../infra/abort-signal.js";
  import { formatErrorMessage } from "../../infra/errors.js";
  import { diagnosticLogger } from "../../logging/diagnostic-runtime.js";
  import type {
-@@ -233,6 +234,9 @@ export async function runActiveReplySteer(
+@@ -233,6 +236,9 @@ export async function runActiveReplySteer(
    let replayForbidden = false;
    try {
      assertReadCurrent();
@@ -1454,7 +1793,7 @@ index 3afcfc3d3785a727c2c95eeef6c42fdbab38b9e0..6296de9d6837a57317a71c08690356bd
      const admission = await parked.admit();
      if (admission === "cancelled") {
        parked.consume();
-@@ -245,6 +249,9 @@ export async function runActiveReplySteer(
+@@ -245,6 +251,9 @@ export async function runActiveReplySteer(
      if (params.steeringIntent?.kind === "new-execution") {
        return await fallback("execution-settings-changed");
      }
@@ -1464,7 +1803,7 @@ index 3afcfc3d3785a727c2c95eeef6c42fdbab38b9e0..6296de9d6837a57317a71c08690356bd
      if (
        !activeReplyOperation ||
        !isCurrentOwner() ||
-@@ -257,9 +264,9 @@ export async function runActiveReplySteer(
+@@ -257,9 +266,9 @@ export async function runActiveReplySteer(
        return await fallback("reply-owner-ended");
      }
      const steerSessionId = activeReplyOperation.sessionId;
@@ -1477,6 +1816,25 @@ index 3afcfc3d3785a727c2c95eeef6c42fdbab38b9e0..6296de9d6837a57317a71c08690356bd
        injectionTarget = captureReplyMessageInjectionTarget(activeReplyOperation);
      }
      if (!injectionTarget) {
+@@ -395,7 +404,17 @@ export async function runActiveReplySteer(
+     const queueIdentity = resolveAcceptedSteerRunId(params);
+     const steerNow = { target: injectionTarget, queueIdentity };
+     const injectionAttempt = await beginReplyMessageInjectionTarget(injectionTarget, text, {
+-      currentInboundContext: followupRun.currentInboundContext,
++      currentInboundContext:
++        isInboundUserMessage &&
++        (params.sessionCtx.ReplyToId || params.sessionCtx.ReplyToIdFull) &&
++        !hasReplySteeringRequesterMismatch(followupRun, activeReplyOperation)
++          ? appendCurrentInboundContext(followupRun.currentInboundContext, [
++              buildCurrentTurnInstructions(
++                "This reply arrived during your work. Reconcile it with the original request. Your previous draft may still be buffered. Give a complete current answer covering both messages, keeping any separate questions and dropping superseded advice.",
++                true,
++              ),
++            ])
++          : followupRun.currentInboundContext,
+       inboundAudio: followupRun.currentInboundAudio === true,
+       assertCurrent: assertReadCurrent,
+       toolAuthorityPreparation: bindPreparedToolAuthority(
 diff --git a/src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts b/src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts
 index 151661a6d27c8f4ad54d136275eccc914736e9bd..f653d9a1cc20f87f2c2302865dbe510476084c97 100644
 --- a/src/auto-reply/reply/agent-runner-steer-adoption.worker.test.ts

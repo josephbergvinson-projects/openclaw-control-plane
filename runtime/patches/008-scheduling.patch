@@ -111,10 +111,26 @@ index 97bba08782f3e6d12ed82ad41eda8bdc5823551a..375879bc7c8302d8abfca3e06b81a202
      return { status: "suppressed", reason: "empty_after_tts" };
    }
 diff --git a/src/cron/execution-context-admission.ts b/src/cron/execution-context-admission.ts
-index e9ea702f4c79ff39c670d83b2977fdcb9545a1d7..a69ef1553c35b237256bd437f8852700323749c8 100644
+index e9ea702f4c79ff39c670d83b2977fdcb9545a1d7..d9dd658a9032bf890fc9741830825925631b6b25 100644
 --- a/src/cron/execution-context-admission.ts
 +++ b/src/cron/execution-context-admission.ts
-@@ -338,7 +338,7 @@ export async function admitScheduledOccurrence(
+@@ -278,6 +278,7 @@ export async function admitScheduledOccurrence(
+       let result: ScheduledExecutionContextResult;
+       let telegramPostingRestrictions: TelegramPostingRestriction[] | undefined;
+       let requesterCeiling: ScheduledExecutionContext["requesterCeiling"];
++      let verifiedOwner = false;
+       try {
+         // Stored operator sources carry the owner from their run admission's grant.
+         // Other requesters are admitted now: run settings can predate a slot wait.
+@@ -314,6 +315,7 @@ export async function admitScheduledOccurrence(
+             : requesterAdmission?.grant.owner,
+         );
+         requesterCeiling = requesterAdmission?.ceiling;
++        verifiedOwner = facts.requesterCheck?.owner === true;
+         result = buildScheduledExecutionContext(job, facts);
+         if (
+           result.status === "ready" &&
+@@ -338,7 +340,7 @@ export async function admitScheduledOccurrence(
        let unbind = () => {};
        return {
          result,
@@ -123,7 +139,23 @@ index e9ea702f4c79ff39c670d83b2977fdcb9545a1d7..a69ef1553c35b237256bd437f8852700
            if (result.status !== "ready") {
              return;
            }
-@@ -357,6 +357,7 @@ export async function admitScheduledOccurrence(
+@@ -351,12 +353,23 @@ export async function admitScheduledOccurrence(
+             assertAdmitted();
+             assertParentCurrent();
+           };
++          const { authority, placement, toolPolicy } = result.facts;
++          const delegatedOwner =
++            authority.owner &&
++            placement !== "in-session" &&
++            !requesterCeiling &&
++            (verifiedOwner ||
++              (requester?.kind === "unknown" && toolPolicy.policy?.mode === "trusted"));
+           context = {
+             ...result.facts,
++            ...(delegatedOwner && toolPolicy.allow
++              ? { deviceTools: new Set(toolPolicy.allow) }
++              : {}),
+             telegramPostingRestrictions,
              ...(requesterCeiling ? { requesterCeiling } : {}),
              assertCurrent,
              ...(result.facts.authority.owner ? { assertOwnerCurrent: assertCurrent } : {}),
@@ -132,10 +164,10 @@ index e9ea702f4c79ff39c670d83b2977fdcb9545a1d7..a69ef1553c35b237256bd437f8852700
            const unbindContext = bindScheduledExecutionContext(admittedRun, context);
            unbind = () => {
 diff --git a/src/cron/execution-context-registry.ts b/src/cron/execution-context-registry.ts
-index 835582dbf3af21483262f3217d711a125bfc6a18..1a0fe1425d876458d1fab822fbbc74cd162fb561 100644
+index 835582dbf3af21483262f3217d711a125bfc6a18..99c970290cedc7104d0f5779bc94ce19423f77d8 100644
 --- a/src/cron/execution-context-registry.ts
 +++ b/src/cron/execution-context-registry.ts
-@@ -10,10 +10,59 @@ import type {
+@@ -10,10 +10,77 @@ import type {
    ScheduledExecutionContextResult,
    ScheduledExecutionFacts,
  } from "./execution-context.js";
@@ -147,7 +179,10 @@ index 835582dbf3af21483262f3217d711a125bfc6a18..1a0fe1425d876458d1fab822fbbc74cd
  
  const contextsByRun = new WeakMap<OperationalRunInstanceRef, ScheduledExecutionContext>();
  
-+type WorkerCaller = Pick<ScheduledExecutionContext, "assertCurrent" | "mcpRequester">;
++type WorkerCaller = Pick<
++  ScheduledExecutionContext,
++  "assertCurrent" | "mcpRequester" | "deviceTools"
++>;
 +const workerCallers = new WeakMap<OperationalRunInstanceRef, WorkerCaller>();
 +
 +export function captureScheduledWorkerBinding(parent: OperationalRunInstanceRef) {
@@ -162,12 +197,27 @@ index 835582dbf3af21483262f3217d711a125bfc6a18..1a0fe1425d876458d1fab822fbbc74cd
 +  return (child: OperationalRunInstanceRef, assertChildCurrent: () => void) => {
 +    workerCallers.set(child, {
 +      mcpRequester: source.mcpRequester,
++      deviceTools: source.deviceTools,
 +      assertCurrent: () => {
 +        assertChildCurrent();
 +        source.assertCurrent();
 +      },
 +    });
 +  };
++}
++
++const deviceOperations = new Set(["computer", "nodes", "screen", "mobile_ui"]);
++
++export function readScheduledDeviceAccess(run: OperationalRunInstanceRef | undefined) {
++  const source = run && (contextsByRun.get(run) ?? workerCallers.get(run));
++  const allowed = source?.deviceTools;
++  if (!source || !allowed) {
++    return undefined;
++  }
++  return (name: string) =>
++    deviceOperations.has(name) && (allowed.has("*") || allowed.has(name))
++      ? source.assertCurrent
++      : undefined;
 +}
 +
 +export function readScheduledWorkerAssertion(run: OperationalRunInstanceRef | undefined) {
@@ -243,6 +293,127 @@ index 50b171723cb223e5535e3797583344a8d7765bde..61fb2758e2cebda70786392e3de70113
      scheduledToolPolicy: job.scheduledToolPolicy,
      owner: job.owner,
    });
+diff --git a/src/cron/isolated-agent/delivery-dispatch-policy.ts b/src/cron/isolated-agent/delivery-dispatch-policy.ts
+index 169af592ecb0540bab505413b18acf0c946f2dbb..5f5389f2d178c1da022f6b79b6bff2415ebcc1c7 100644
+--- a/src/cron/isolated-agent/delivery-dispatch-policy.ts
++++ b/src/cron/isolated-agent/delivery-dispatch-policy.ts
+@@ -130,6 +130,7 @@ export async function resolveDescendantSubagentFollowup(params: {
+   timeoutMs: number;
+   deliveryBestEffort: boolean;
+   spawnOnlyHandoff: boolean;
++  parentOwnsResult?: boolean;
+   initialSynthesizedText: string;
+   abortSignal?: AbortSignal;
+ }): Promise<DescendantSubagentFollowup> {
+@@ -178,7 +179,12 @@ export async function resolveDescendantSubagentFollowup(params: {
+     hasUnsettledDescendants = await subagentRegistryRuntime.hasUnsettledCronDescendants(
+       params.sessionKey,
+     );
+-    if (!params.abortSignal?.aborted && !finalReply && !hasUnsettledDescendants) {
++    if (
++      !params.abortSignal?.aborted &&
++      !finalReply &&
++      !hasUnsettledDescendants &&
++      !params.parentOwnsResult
++    ) {
+       finalReply = await followupRuntime?.readDescendantSubagentFallbackReply({
+         sessionKey: params.sessionKey,
+         runStartedAt: params.runStartedAt,
+diff --git a/src/cron/isolated-agent/delivery-dispatch-types.ts b/src/cron/isolated-agent/delivery-dispatch-types.ts
+index 204eaaf13a32b533295b50418e9cef25a76bc98c..c25d06f3665cd2e39cb1e54f109ce2d079b6761c 100644
+--- a/src/cron/isolated-agent/delivery-dispatch-types.ts
++++ b/src/cron/isolated-agent/delivery-dispatch-types.ts
+@@ -42,6 +42,7 @@ export type DispatchCronDeliveryParams = {
+   executionReplyAlreadyVisible?: boolean;
+   skipDelivery?: NormalizeReplySkipReason;
+   spawnOnlyHandoff: boolean;
++  parentOwnsResult?: boolean;
+   sourceDeliveryOutcome: SourceDeliveryOutcome;
+   deliveryBestEffort: boolean;
+   deliveryPayloads: ReplyPayload[];
+diff --git a/src/cron/isolated-agent/delivery-dispatch.double-announce.test.ts b/src/cron/isolated-agent/delivery-dispatch.double-announce.test.ts
+index 23f88aefd6138a07034ad8a3d98ffe02a9bb1d5c..6663e7c047a8fe4cb2b6a5f4ead5ca9ae3251aab 100644
+--- a/src/cron/isolated-agent/delivery-dispatch.double-announce.test.ts
++++ b/src/cron/isolated-agent/delivery-dispatch.double-announce.test.ts
+@@ -444,6 +444,18 @@ describe("dispatchCronDelivery", () => {
+     },
+   );
+ 
++  it("keeps a parent answer when a worker finishes while delivery is settling", async () => {
++    descendants.mockResolvedValueOnce(true).mockResolvedValue(false);
++    childFallback.mockResolvedValue("Internal worker receipt");
++    const state = await dispatchCronDelivery({
++      ...makeBaseParams({ synthesizedText: "Reviewed the evidence", deliveryBestEffort: false }),
++      parentOwnsResult: true,
++    });
++    expect(childFallback).not.toHaveBeenCalled();
++    expectDelivered(state);
++    expectDeliveryCall(0, { payloads: [{ text: "Reviewed the evidence" }] });
++  });
++
+   it("delivers a settled child's task-failure prose unchanged", async () => {
+     const reply = "AUTOMATION_FAILED\nNo shell tool is available in this run.";
+     childResult.mockResolvedValue({
+diff --git a/src/cron/isolated-agent/delivery-dispatch.ts b/src/cron/isolated-agent/delivery-dispatch.ts
+index 4f2c50f8667c91a6f0005b622d95bb55f684682d..d529493cd05e4efe6b6c37a3d4a1d411f9ffaebd 100644
+--- a/src/cron/isolated-agent/delivery-dispatch.ts
++++ b/src/cron/isolated-agent/delivery-dispatch.ts
+@@ -238,6 +238,7 @@ export async function dispatchCronDelivery(
+         timeoutMs: params.timeoutMs,
+         deliveryBestEffort: params.deliveryBestEffort,
+         spawnOnlyHandoff: params.spawnOnlyHandoff,
++        parentOwnsResult: params.parentOwnsResult,
+         initialSynthesizedText: initial,
+         abortSignal: params.abortSignal,
+       });
+diff --git a/src/cron/isolated-agent/helpers.test.ts b/src/cron/isolated-agent/helpers.test.ts
+index fc74a328d9df5a939275c64f50715b85689a6362..cd9ce712d2bb6558c3902fb56d7484a8954f48aa 100644
+--- a/src/cron/isolated-agent/helpers.test.ts
++++ b/src/cron/isolated-agent/helpers.test.ts
+@@ -2,7 +2,16 @@ import { describe, expect, it } from "vitest";
+ import { withAgentTerminalPayloadSnapshot } from "../../agents/agent-terminal-snapshot.js";
+ import { captureAgentTerminalSnapshot } from "../../agents/embedded-agent-runner/run/attempt-terminal-snapshot.js";
+ import { setReplyPayloadMetadata } from "../../auto-reply/reply-payload.js";
+-import { resolveCronPayloadOutcome } from "./helpers.js";
++import { pickSummaryFromOutput, resolveCronPayloadOutcome } from "./helpers.js";
++
++it("keeps the automation summary within its display budget without partial sources", () => {
++  const body = "One outcome. ".repeat(141).trim();
++  const url = "https://example.com/" + "x".repeat(220);
++  expect(pickSummaryFromOutput(body + " [long report](" + url + ")")).toBe(body + "…");
++  expect(pickSummaryFromOutput(body + " " + url)).toBe(body + "…");
++  expect(pickSummaryFromOutput("a".repeat(1998) + "🦉extra")).toBe("a".repeat(1998) + "…");
++  expect(pickSummaryFromOutput("b".repeat(2000))).toHaveLength(2000);
++});
+ 
+ describe("cron delivery outcomes", () => {
+   it.each(["exec", "node_exec", "gateway_exec", "sandbox_exec"])(
+diff --git a/src/cron/isolated-agent/helpers.ts b/src/cron/isolated-agent/helpers.ts
+index 88c1a1aea902b067598dd47a61ca57c287c498b8..bcefac6106b5a4759a14abf939f21cb0d20c05d8 100644
+--- a/src/cron/isolated-agent/helpers.ts
++++ b/src/cron/isolated-agent/helpers.ts
+@@ -75,7 +75,20 @@ export function pickSummaryFromOutput(text: string | undefined) {
+     return undefined;
+   }
+   const limit = 2000;
+-  return clean.length > limit ? `${truncateUtf16Safe(clean, limit)}…` : clean;
++  if (clean.length <= limit) {
++    return clean;
++  }
++  const prefix = truncateUtf16Safe(clean, limit - 1);
++  const bracket = prefix.lastIndexOf("[");
++  if (
++    bracket > 0 &&
++    (bracket > prefix.lastIndexOf("]") ||
++      (prefix.includes("](", bracket) && prefix.lastIndexOf(")") < bracket))
++  ) {
++    return prefix.slice(0, bracket).trimEnd() + "…";
++  }
++  const whole = prefix.replace(/\S+$/u, "").trimEnd();
++  return (whole || prefix) + "…";
+ }
+ 
+ /** Picks the last non-empty payload text while ignoring terminal error payloads first. */
 diff --git a/src/cron/isolated-agent/run-admission.ts b/src/cron/isolated-agent/run-admission.ts
 index eb0f9e4a6de6142e6b593df3d90dac7f3b6fd055..d94153075341cd6e2654959edf968334dc22476a 100644
 --- a/src/cron/isolated-agent/run-admission.ts
@@ -322,11 +493,168 @@ index eb0f9e4a6de6142e6b593df3d90dac7f3b6fd055..d94153075341cd6e2654959edf968334
  
  // A CLI child in its parent's workspace runs native tools no tool check sees, so
  // its process also ends when the parent resets.
+diff --git a/src/cron/isolated-agent/run-execution.types.ts b/src/cron/isolated-agent/run-execution.types.ts
+index 854002f6b90fdb4aab3845d7a9b24039ce86f580..934055f8417863f5efd48714f96c57e1b1c7417e 100644
+--- a/src/cron/isolated-agent/run-execution.types.ts
++++ b/src/cron/isolated-agent/run-execution.types.ts
+@@ -70,7 +70,11 @@ export type CronRunExecutionParams = Pick<
+     abortReason: () => string;
+     isAborted: () => boolean;
+     lifecycle: Omit<AgentLifecycleTerminalBackstop, "emit">;
+-    onPromptAdmission: (admission: { close: () => void; finish: () => Promise<void> }) => void;
++    onPromptAdmission: (admission: {
++      close: () => void;
++      drain: () => Promise<void>;
++      finish: () => Promise<void>;
++    }) => void;
+     onExecutionStarted?: (info?: CronRunnerStartedInfo) => void | Promise<void>;
+     onExecutionPhase?: (
+       info: Pick<CronAgentExecutionPhaseUpdate, "phase"> &
+diff --git a/src/cron/isolated-agent/run-executor.ts b/src/cron/isolated-agent/run-executor.ts
+index 3f2807917dc492530f038a7467829f4d34039635..ceaa0ef5aeab356840c4ccb01ce541d126d3f608 100644
+--- a/src/cron/isolated-agent/run-executor.ts
++++ b/src/cron/isolated-agent/run-executor.ts
+@@ -1,11 +1,14 @@
++import { hasOutboundReplyContent } from "openclaw/plugin-sdk/reply-payload";
+ import { openExecYieldResume } from "../../agents/bash-tools.exec-notify.js";
+-/** Executes isolated cron prompts with model fallbacks. */
+ import {
+   getGeneratedMediaTaskIdsForSessionKey,
+   hasNewGeneratedMediaTaskForSessionKey,
+ } from "../../agents/media-generation-activity.js";
+ import type { VerboseLevel } from "../../auto-reply/thinking.js";
++import { createAutomationResultRecorder } from "../../infra/agent-run-registry.automation.js";
++import { getAgentRunContext } from "../../infra/agent-run-registry.js";
+ import { withSessionTurn } from "../../sessions/session-controller.admission.js";
++import { hasPendingAutomationContinuation } from "../automation-result.js";
+ import {
+   LiveSessionModelSwitchError,
+   logWarn,
+@@ -34,6 +37,49 @@ export async function executeCronRun(params: CronRunExecutionParams): Promise<Cr
+   );
+ }
+ 
++function pendingCollectors(
++  params: CronRunExecutionParams,
++  result: CronCompletedPromptRun["runResult"],
++) {
++  const collectors = result.acceptedSessionSpawns?.filter((worker) => worker.collector);
++  if (
++    !collectors?.length ||
++    result.meta?.terminalReply?.disposition !== "visible" ||
++    result.meta.error ||
++    result.meta.failureSignal ||
++    result.meta.aborted ||
++    result.meta.terminalToolFailure ||
++    result.didSendViaMessagingTool ||
++    hasPendingAutomationContinuation(result.meta) ||
++    result.payloads?.some(
++      (payload) =>
++        payload.isError ||
++        hasOutboundReplyContent({ ...payload, text: undefined }, { trimText: true }),
++    ) ||
++    getAgentRunContext(params.runId)?.cronRunsByJobId?.get(params.job.id)?.result ||
++    params.isAborted()
++  ) {
++    return undefined;
++  }
++  return collectors;
++}
++
++async function waitForCollection(params: CronRunExecutionParams) {
++  const { hasUnsettledCronDescendants } = await import("./delivery-subagent-registry.runtime.js");
++  if (await hasUnsettledCronDescendants(params.runSessionKey)) {
++    const { waitForDescendantSubagentSummary } = await import("./subagent-followup.runtime.js");
++    await waitForDescendantSubagentSummary({
++      sessionKey: params.runSessionKey,
++      timeoutMs: params.timeoutMs,
++      abortSignal: params.abortSignal,
++      observedActiveDescendants: true,
++      awaitParentSynthesis: false,
++    });
++    return !params.isAborted() && !(await hasUnsettledCronDescendants(params.runSessionKey));
++  }
++  return !params.isAborted();
++}
++
+ async function executeCronRunOwned(params: CronRunExecutionParams): Promise<CronExecutionResult> {
+   const resolvedVerboseLevel: VerboseLevel =
+     normalizeVerboseLevel(params.cronSession.sessionEntry.verboseLevel) ??
+@@ -58,6 +104,7 @@ async function executeCronRunOwned(params: CronRunExecutionParams): Promise<Cron
+ 
+   const MAX_MODEL_SWITCH_RETRIES = 2;
+   let modelSwitchRetries = 0;
++  let resumedCollection = false;
+   let promptMediaTaskIds: ReadonlySet<string> = new Set();
+   let execution: CronCompletedPromptRun;
+   using execYield = openExecYieldResume({
+@@ -76,6 +123,35 @@ async function executeCronRunOwned(params: CronRunExecutionParams): Promise<Cron
+         prompt = exitWake;
+         continue;
+       }
++      const collectors = pendingCollectors(params, execution.runResult);
++      if (!collectors) {
++        break;
++      }
++      if (!resumedCollection && (await waitForCollection(params))) {
++        resumedCollection = true;
++        const ids = collectors.map((worker) => worker.runId);
++        prompt = `Continue this scheduled task. Collect the existing worker results with agents_wait using ids=${JSON.stringify(ids)}. Reconcile them with the original request and report one verified outcome. Keep worker notes private. Do not repeat completed actions or restart the workers.`;
++        continue;
++      }
++      if (!params.isAborted()) {
++        const summary =
++          "I couldn't reconcile the outstanding worker results. Check this run for completed work before retrying.";
++        createAutomationResultRecorder(
++          params.runId,
++          params.job.id,
++        )({
++          outcome: "needs_attention",
++          summary,
++        });
++        execution = {
++          ...execution,
++          runResult: {
++            ...execution.runResult,
++            payloads: [{ text: summary }],
++            meta: { ...execution.runResult.meta, finalAssistantVisibleText: summary },
++          },
++        };
++      }
+       break;
+     } catch (err) {
+       if (
+diff --git a/src/cron/isolated-agent/run-finalize.ts b/src/cron/isolated-agent/run-finalize.ts
+index d944cf6d95ed8e34c854137c06e610e715008255..93334e9fe1960c10121f4ed84a8fca6e58cf1bcf 100644
+--- a/src/cron/isolated-agent/run-finalize.ts
++++ b/src/cron/isolated-agent/run-finalize.ts
+@@ -492,6 +492,12 @@ export async function finalizeCronRun(params: {
+             : deliveryDisposition.kind
+           : undefined),
+     spawnOnlyHandoff,
++    parentOwnsResult:
++      replyDisposition === "visible" &&
++      (params.automationResult !== undefined ||
++        execution.completedPromptRuns.some((run) =>
++          run.runResult.acceptedSessionSpawns?.some((worker) => worker.collector),
++        )),
+     sourceDeliveryOutcome,
+     deliveryBestEffort: prepared.input.job.delivery?.bestEffort === true,
+     deliveryPayloads,
 diff --git a/src/cron/isolated-agent/run-prompt-executor.ts b/src/cron/isolated-agent/run-prompt-executor.ts
-index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e73b30fe51 100644
+index 7793e9c9f3369db93de6e5d81dc30033e445686e..0619f95b3a6b9ccfc1fe950d3b8e222745d910c9 100644
 --- a/src/cron/isolated-agent/run-prompt-executor.ts
 +++ b/src/cron/isolated-agent/run-prompt-executor.ts
-@@ -55,6 +55,7 @@ import {
+@@ -1,4 +1,8 @@
+ /** Executes one isolated cron prompt with model fallback candidates. */
++import {
++  mergeAcceptedSessionSpawnsForRun,
++  type AcceptedSessionSpawn,
++} from "../../agents/accepted-session-spawn.js";
+ import { resolveGroupToolPolicy } from "../../agents/agent-tools.policy.js";
+ import { resolveCliBackendConfig } from "../../agents/cli-backends.js";
+ import {
+@@ -55,6 +59,7 @@ import {
    assertCronRuntimeAuthorityCandidate,
    resolveCliChildAbortSignal,
    resolveCronSandboxPlacement,
@@ -334,7 +662,15 @@ index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e7
    type CronSandboxPlacement,
  } from "./run-admission.js";
  import {
-@@ -201,6 +202,7 @@ export function createCronPromptExecutor(
+@@ -152,6 +157,7 @@ export function createCronPromptExecutor(
+   let thinkingCatalog = params.thinkingCatalog;
+   let hydratedThinkingSelection: string | undefined;
+   let preparedSessionAvailable = params.preRunSessionPersisted;
++  let collectors: AcceptedSessionSpawn[] = [];
+   const currentAttemptCommittedMedia = () =>
+     hasNewGeneratedMediaTaskForSessionKey(params.runSessionKey, attemptMediaTaskIds);
+ 
+@@ -201,6 +207,7 @@ export function createCronPromptExecutor(
        toolsAllow: params.agentPayload?.toolsAllow,
        operatorAuthority: params.operatorAuthority,
      });
@@ -342,7 +678,7 @@ index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e7
      const cronAdmission = prepareCronRunAdmission({
        storeAdmission: params.preRunSessionPersisted ? params.cronSession : undefined,
        scheduledExecution,
-@@ -217,7 +219,7 @@ export function createCronPromptExecutor(
+@@ -217,12 +224,16 @@ export function createCronPromptExecutor(
        sessionId: params.cronSession.sessionEntry.sessionId,
        sessionKey: params.runSessionKey,
        jobId: params.job.id,
@@ -351,7 +687,16 @@ index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e7
        toolsAllow: params.agentPayload?.toolsAllow,
        scheduledToolPolicy,
        executionIdentity: params.executionIdentity,
-@@ -429,6 +431,11 @@ export function createCronPromptExecutor(
+     });
+     params.onPromptAdmission(cronAdmission);
++    const instance = cronAdmission.preparedRunAdmission.operationalRunInstance;
++    if (collectors.length > 0) {
++      mergeAcceptedSessionSpawnsForRun(instance, collectors);
++    }
+     // Sessions this attempt spawns resolve memory through the row's receipt, so
+     // it must name this occurrence's admitted parent before the agent runs.
+     await params.recordScheduledMemoryParent?.(
+@@ -429,6 +440,11 @@ export function createCronPromptExecutor(
            sessionEntry: params.cronSession.sessionEntry,
            sessionModel: speedModel,
          });
@@ -363,7 +708,7 @@ index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e7
          // Snapshot mutable session and transcript facts only when the runtime is invoked.
          const buildCommonRunParams = () =>
            ({
-@@ -445,6 +452,7 @@ export function createCronPromptExecutor(
+@@ -445,6 +461,7 @@ export function createCronPromptExecutor(
              // Embedded, Codex and CLI candidates share this one sender bit for the run;
              // the CLI loopback reads the same decision from the run's context.
              ...cronAdmission.scheduledSender,
@@ -371,7 +716,7 @@ index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e7
              messageActionTurnCapability: cronAdmission.messageActionTurnCapability,
              config: params.cfgWithAgentDefaults,
              prompt: promptText,
-@@ -560,7 +568,9 @@ export function createCronPromptExecutor(
+@@ -560,7 +577,9 @@ export function createCronPromptExecutor(
                  const candidateResult = await runCliAgent({
                    ...buildCommonRunParams(),
                    diagnosticOwner,
@@ -382,11 +727,28 @@ index 7793e9c9f3369db93de6e5d81dc30033e445686e..c1b587f26b079155dcdd1a0c2983e2e7
                    contextWindow: params.cronSession.sessionEntry.contextWindow,
                    cleanupCliLiveSessionOnRunEnd: params.usesDetachedRunSession,
                    sessionFile: params.runSessionKey,
+@@ -731,8 +750,15 @@ export function createCronPromptExecutor(
+       provider: fallbackResult.provider,
+       model: fallbackResult.model,
+     });
++    const accepted = mergeAcceptedSessionSpawnsForRun(
++      instance,
++      fallbackResult.result.acceptedSessionSpawns,
++    );
++    collectors = accepted.filter((worker) => worker.collector);
+     const completed = {
+-      runResult: fallbackResult.result,
++      runResult: accepted.length
++        ? { ...fallbackResult.result, acceptedSessionSpawns: accepted }
++        : fallbackResult.result,
+       currentContextSnapshot,
+       fallbackProvider: fallbackResult.provider,
+       fallbackModel: fallbackResult.model,
 diff --git a/src/cron/isolated-agent/run.account-policy.test.ts b/src/cron/isolated-agent/run.account-policy.test.ts
-index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..9118ae08408f450531e1c0db4c1e3f46c1505cc9 100644
+index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..a5a4ec4320a8b3a7b765f75830f965b499bf26bb 100644
 --- a/src/cron/isolated-agent/run.account-policy.test.ts
 +++ b/src/cron/isolated-agent/run.account-policy.test.ts
-@@ -7,13 +7,27 @@ import {
+@@ -7,13 +7,28 @@ import {
    setupCronRegressionFixtures,
  } from "../../../test/helpers/cron/service-regression-fixtures.js";
  import "../../agents/test-helpers/fast-coding-tools.js";
@@ -397,6 +759,7 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..9118ae08408f450531e1c0db4c1e3f46
 +  type OperationalRunInstanceRef,
 +} from "../../agents/operational-run-instance.js";
 +import { buildSubagentLaunchRequest } from "../../agents/subagents/spawn/subagent-spawn-launch-request.js";
++import { prepareSessionPortalToolAccess } from "../../agents/tools/session-portal-target.js";
  import { setRuntimeConfigSnapshot } from "../../config/config.js";
 +import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
  import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -414,9 +777,11 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..9118ae08408f450531e1c0db4c1e3f46
  import {
    readCronRunHistoryPageForTests,
    readCronRunRecordsForTests,
-@@ -28,11 +42,13 @@ import { cronJobNeedsCreatorReauthorization } from "../tools-allow.js";
+@@ -27,12 +42,15 @@ import { cronStoreKey } from "../store/key.js";
+ import { cronJobNeedsCreatorReauthorization } from "../tools-allow.js";
  import type { CronEvent, CronStoredJob } from "../types.js";
  import {
++  dispatchCronDeliveryMock,
    getChannelPluginMock,
 +  isCliProviderMock,
    loadRunCronIsolatedAgentTurn,
@@ -428,7 +793,7 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..9118ae08408f450531e1c0db4c1e3f46
    runEmbeddedAgentMock,
  } from "./run.test-harness.js";
  
-@@ -55,6 +71,306 @@ beforeEach(() => {
+@@ -55,6 +73,356 @@ beforeEach(() => {
  
  afterEach(() => vi.unstubAllEnvs());
  
@@ -510,109 +875,159 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..9118ae08408f450531e1c0db4c1e3f46
 +  return { child, key: childSessionKey, controller };
 +}
 +
-+it("binds the stored requester to a detached current-session occurrence until settlement", async () => {
-+  const sessionKey = "agent:main:whatsapp:group:team";
-+  const { storePath } = fixtures.makeStorePath();
-+  const sessionStorePath = join(dirname(storePath), "scheduled-mcp-sessions.json");
-+  const sourceEntry = { sessionId: "fixture-source-session", updatedAt: Date.now() };
-+  const cfg: OpenClawConfig = {
-+    session: { store: sessionStorePath },
-+    channels: { whatsapp: { accounts: { work: {}, delivery: {} } } },
-+  };
-+  setRuntimeConfigSnapshot(cfg);
-+  await replaceSessionEntry(
-+    { agentId: "main", sessionKey, storePath: sessionStorePath },
-+    sourceEntry,
-+  );
-+  resolveCronSessionMock.mockReturnValue(
-+    makeCronSession({
-+      storePath: sessionStorePath,
-+      store: { [sessionKey]: sourceEntry },
-+    }),
-+  );
-+  const job = makeCurrentJob(sessionKey);
-+  await saveCronStore(storePath, { version: 1, jobs: [job] });
-+  const gateway = createDirectChatContext({ getRuntimeConfig: () => cfg });
-+  let retained: ReturnType<typeof readScheduledMcpRequester>;
-+  let verifiedWhileRunning = false;
-+  let inherited: ReturnType<typeof readScheduledMcpRequester>;
-+  let status: (() => Promise<unknown>) | undefined;
-+  runEmbeddedAgentMock.mockImplementationOnce(async (params: RunEmbeddedAgentParams) => {
-+    const admitted = await expectDefined(params.preparedRunAdmission, "cron run admission").admit(
-+      "embedded",
++it.each([false, true])(
++  "retains the scheduled requester's read context across settlement boundaries (device owner %s)",
++  async (owner) => {
++    const sessionKey = "agent:main:whatsapp:group:team";
++    const { storePath } = fixtures.makeStorePath();
++    const sessionStorePath = join(dirname(storePath), "scheduled-mcp-sessions.json");
++    let checkDevice: (() => void) | undefined;
++    const sourceEntry = { sessionId: "fixture-source-session", updatedAt: Date.now() };
++    const cfg: OpenClawConfig = {
++      session: { store: sessionStorePath },
++      commands: {
++        ownerAllowFrom: owner ? ["whatsapp:fixture-creator"] : ["whatsapp:someone-else"],
++      },
++      channels: { whatsapp: { accounts: { work: {}, delivery: {} } } },
++    };
++    setRuntimeConfigSnapshot(cfg);
++    await replaceSessionEntry(
++      { agentId: "main", sessionKey, storePath: sessionStorePath },
++      sourceEntry,
 +    );
-+    expect(params.sessionKey).toMatch(/:cron:scheduled-mcp-requester:run:/u);
-+    retained = expectDefined(
-+      readScheduledMcpRequester(admitted.operationalRunInstance),
-+      "MCP requester",
++    resolveCronSessionMock.mockReturnValue(
++      makeCronSession({
++        storePath: sessionStorePath,
++        store: { [sessionKey]: sourceEntry },
++      }),
 +    );
-+    expect(retained).toMatchObject({
-+      ownerSessionKey: sessionKey,
-+      requester: { channel: "whatsapp", accountId: "work", senderId: "fixture-creator" },
-+      tools: new Set(["*"]),
++    const job = makeCurrentJob(sessionKey);
++    if (owner) {
++      job.id += "-owner";
++    }
++    await saveCronStore(storePath, { version: 1, jobs: [job] });
++    const gateway = createDirectChatContext({ getRuntimeConfig: () => cfg });
++    let retained: ReturnType<typeof readScheduledMcpRequester>;
++    let verifiedWhileRunning = false;
++    let verifiedDuringCollection = false;
++    const dispatch = expectDefined(dispatchCronDeliveryMock.getMockImplementation(), "dispatch");
++    dispatchCronDeliveryMock.mockImplementationOnce(async (options) => {
++      expectDefined(inherited, "child access while collecting").assertSourceCurrent();
++      checkDevice?.();
++      await expectDefined(status, "child read while collecting")();
++      verifiedDuringCollection = true;
++      return dispatch(options);
 +    });
-+    expect(retained.resolveGatewayContext()).toBe(gateway);
-+    retained.assertSourceCurrent();
-+    const first = handoff(
-+      admitted.operationalRunInstance,
-+      expectDefined(params.sessionKey, "session"),
-+      "first",
-+    );
-+    const nested = handoff(first.child, first.key, "nested");
-+    const disabled = handoff(first.child, first.key, "disabled", false);
-+    expect(readScheduledMcpRequester(disabled.child)).toBeUndefined();
-+    expect(readScheduledMcpRequester({ ...nested.child })).toBeUndefined();
-+    inherited = readScheduledMcpRequester(nested.child);
-+    expectDefined(inherited, "nested requester").assertSourceCurrent();
-+    const readStatus = (operationalRunInstance: OperationalRunInstanceRef) =>
-+      expectDefined(
-+        resolveTranscriptsTool(cfg, "research", { operationalRunInstance }),
-+        "transcripts",
-+      ).execute("status", { action: "status" });
-+    await expect(readStatus(disabled.child)).rejects.toThrow(/no user or operator identity/);
-+    status = () => readStatus(nested.child);
-+    await status();
-+    const retired = handoff(first.child, first.key, "retired");
-+    const prior = readScheduledMcpRequester(retired.child);
-+    retired.controller.abort(new Error("Worker stopped"));
-+    await expect(readStatus(retired.child)).rejects.toThrow(/Worker stopped/);
-+    expect(() => expectDefined(prior, "worker requester").assertSourceCurrent()).toThrow(
-+      /Worker stopped/,
-+    );
-+    verifiedWhileRunning = true;
-+    return { payloads: [{ text: "Status read" }], meta: { agentMeta: {} } };
-+  });
-+  const state = createCronRegressionState({
-+    storePath,
-+    defaultAgentId: "main",
-+    runSchedulerOwned: createScheduledGatewayRunner(() => gateway),
-+    admitScheduledOccurrence: ({ job: stored }) =>
-+      admitScheduledOccurrence({ cfg, job: stored, agentId: "main", trigger: "cron" }),
-+    runIsolatedAgentJob: (params) =>
-+      runCronIsolatedAgentTurn({ ...params, cfg, deps: {}, sessionKey: `cron:${params.job.id}` }),
-+  });
-+  try {
-+    await list(state);
-+    await onTimer(state);
-+    expect(runEmbeddedAgentMock).toHaveBeenCalledOnce();
-+    expect(inherited).toMatchObject({
-+      creatorAgentId: "main",
-+      requester: retained?.requester,
-+      ownerSessionKey: sessionKey,
-+      tools: new Set(["*"]),
++    let inherited: ReturnType<typeof readScheduledMcpRequester>;
++    let status: (() => Promise<unknown>) | undefined;
++    runEmbeddedAgentMock.mockImplementationOnce(async (params: RunEmbeddedAgentParams) => {
++      const admitted = await expectDefined(params.preparedRunAdmission, "cron run admission").admit(
++        "embedded",
++      );
++      expect(params.sessionKey).toContain(`:cron:${job.id}:run:`);
++      retained = expectDefined(
++        readScheduledMcpRequester(admitted.operationalRunInstance),
++        "MCP requester",
++      );
++      expect(retained).toMatchObject({
++        ownerSessionKey: sessionKey,
++        requester: { channel: "whatsapp", accountId: "work", senderId: "fixture-creator" },
++        tools: new Set(["*"]),
++      });
++      expect(retained.resolveGatewayContext()).toBe(gateway);
++      retained.assertSourceCurrent();
++      const first = handoff(
++        admitted.operationalRunInstance,
++        expectDefined(params.sessionKey, "session"),
++        "first",
++      );
++      const nested = handoff(first.child, first.key, "nested");
++      const disabled = handoff(first.child, first.key, "disabled", false);
++      const access = (operationalRunInstance: OperationalRunInstanceRef, tainted = false) =>
++        prepareSessionPortalToolAccess({
++          operationalRunInstance,
++          senderIsOwner: false,
++          sandboxed: false,
++          isTurnTainted: () => tainted,
++        });
++      for (const run of [first.child, nested.child]) {
++        const policy = access(run);
++        expect(policy.ownerOnlyCoreToolDenylist.includes("nodes")).toBe(!owner);
++        expect(policy.ownerOnlyCoreToolDenylist.includes("computer")).toBe(!owner);
++        expect(policy.ownerOnlyCoreToolDenylist).toContain("intent");
++        expect(policy.ownerOnlyCoreToolDenylist).toContain("gateway");
++        expect(access(run, true).ownerOnlyCoreToolDenylist).toContain("computer");
++      }
++      expect(access(disabled.child).ownerOnlyCoreToolDenylist).toContain("computer");
++      expect(access({ ...nested.child }).ownerOnlyCoreToolDenylist).toContain("computer");
++      checkDevice = access(nested.child).ownerToolCurrentAssertion?.("computer");
++      if (owner) {
++        expectDefined(checkDevice, "live scheduled device access")();
++      }
++      expect(readScheduledMcpRequester(disabled.child)).toBeUndefined();
++      expect(readScheduledMcpRequester({ ...nested.child })).toBeUndefined();
++      inherited = readScheduledMcpRequester(nested.child);
++      expectDefined(inherited, "nested requester").assertSourceCurrent();
++      const readStatus = (operationalRunInstance: OperationalRunInstanceRef) =>
++        expectDefined(
++          resolveTranscriptsTool(cfg, "research", { operationalRunInstance }),
++          "transcripts",
++        ).execute("status", { action: "status" });
++      await expect(readStatus(disabled.child)).rejects.toThrow(/no user or operator identity/);
++      status = () => readStatus(nested.child);
++      await status();
++      const retired = handoff(first.child, first.key, "retired");
++      const prior = readScheduledMcpRequester(retired.child);
++      const device = access(retired.child).ownerToolCurrentAssertion?.("nodes");
++      retired.controller.abort(new Error("Worker stopped"));
++      if (owner) {
++        expect(expectDefined(device, "bound node access")).toThrow(/Worker stopped/);
++      }
++      await expect(readStatus(retired.child)).rejects.toThrow(/Worker stopped/);
++      expect(() => expectDefined(prior, "worker requester").assertSourceCurrent()).toThrow(
++        /Worker stopped/,
++      );
++      verifiedWhileRunning = true;
++      return { payloads: [{ text: "Status read" }], meta: { agentMeta: {} } };
 +    });
-+    expect(verifiedWhileRunning).toBe(true);
-+    expect(() => expectDefined(inherited, "nested requester").assertSourceCurrent()).toThrow(
-+      /settled/,
-+    );
-+    await expect(expectDefined(status, "nested status")()).rejects.toThrow(/settled/);
-+    expect(() => expectDefined(retained, "retained authority").assertSourceCurrent()).toThrow(
-+      /settled/u,
-+    );
-+  } finally {
-+    stop(state);
-+  }
-+});
++    const state = createCronRegressionState({
++      storePath,
++      defaultAgentId: "main",
++      runSchedulerOwned: createScheduledGatewayRunner(() => gateway),
++      admitScheduledOccurrence: ({ job: stored }) =>
++        admitScheduledOccurrence({ cfg, job: stored, agentId: "main", trigger: "cron" }),
++      runIsolatedAgentJob: (params) =>
++        runCronIsolatedAgentTurn({ ...params, cfg, deps: {}, sessionKey: `cron:${params.job.id}` }),
++    });
++    try {
++      await list(state);
++      await onTimer(state);
++      const completed = await loadCronStore(storePath);
++      expect(completed.jobs[0]?.state.lastError).toBeUndefined();
++      expect(runEmbeddedAgentMock).toHaveBeenCalledOnce();
++      expect(inherited).toMatchObject({
++        creatorAgentId: "main",
++        requester: retained?.requester,
++        ownerSessionKey: sessionKey,
++        tools: new Set(["*"]),
++      });
++      expect(verifiedWhileRunning).toBe(true);
++      expect(verifiedDuringCollection).toBe(true);
++      expect(() => expectDefined(inherited, "nested requester").assertSourceCurrent()).toThrow(
++        /settled/,
++      );
++      await expect(expectDefined(status, "nested status")()).rejects.toThrow(/settled/);
++      if (owner) {
++        expect(expectDefined(checkDevice, "bound desktop access")).toThrow(/settled/);
++      }
++      expect(() => expectDefined(retained, "retained authority").assertSourceCurrent()).toThrow(
++        /settled/u,
++      );
++    } finally {
++      stop(state);
++    }
++  },
++);
 +
 +it.each([
 +  ["embedded", "full"],
@@ -735,6 +1150,180 @@ index f85bcaaa10fa9caa6604dfcafb978ec07fee478a..9118ae08408f450531e1c0db4c1e3f46
  type AccountCase = [
    name: string,
    accountId: string | undefined,
+diff --git a/src/cron/isolated-agent/run.automation-result.test.ts b/src/cron/isolated-agent/run.automation-result.test.ts
+index 8cd91e98ddd8c473291a8c018374363905169e1b..2874aaa6b98c6ae9bc9825172b7ef7b15c9b0694 100644
+--- a/src/cron/isolated-agent/run.automation-result.test.ts
++++ b/src/cron/isolated-agent/run.automation-result.test.ts
+@@ -1,4 +1,8 @@
+-import { describe, expect, it } from "vitest";
++import { describe, expect, it, vi } from "vitest";
++import {
++  mergeAcceptedSessionSpawnsForRun,
++  retireAcceptedSessionSpawnCollectionForRun,
++} from "../../agents/accepted-session-spawn.js";
+ import { createAutomationResultRecorder } from "../../infra/agent-run-registry.automation.js";
+ import { makeIsolatedAgentJobFixture, makeIsolatedAgentParamsFixture } from "./job-fixtures.js";
+ import { setupRunCronIsolatedAgentTurnSuite } from "./run.suite-helpers.js";
+@@ -6,9 +10,118 @@ import * as h from "./run.test-harness.js";
+ 
+ const runCronIsolatedAgentTurn = await h.loadRunCronIsolatedAgentTurn();
+ 
++async function useRealOutcome() {
++  const { resolveCronPayloadOutcome } =
++    await vi.importActual<typeof import("./helpers.js")>("./helpers.js");
++  h.resolveCronPayloadOutcomeMock.mockImplementation(resolveCronPayloadOutcome);
++}
++
+ describe("isolated automation result settlement", () => {
+   setupRunCronIsolatedAgentTurnSuite();
+ 
++  it("collects outstanding workers in the same run before announcing a visible result", async () => {
++    h.mockRunCronFallbackPassthrough();
++    h.resolveCronDeliveryPlanMock.mockReturnValue({ requested: true, mode: "announce" });
++    await useRealOutcome();
++    h.hasUnsettledCronDescendantsMock.mockResolvedValueOnce(true);
++    const workers = ["first", "second"].map((runId) => ({
++      runId,
++      childSessionKey: "agent:default:subagent:" + runId,
++      collector: true as const,
++    }));
++    h.runEmbeddedAgentMock.mockResolvedValueOnce({
++      payloads: [{ text: "Unverified draft" }],
++      acceptedSessionSpawns: workers,
++      meta: { terminalReply: { disposition: "visible" } },
++    });
++    h.runEmbeddedAgentMock.mockImplementationOnce(async ({ runId, preparedRunAdmission }) => {
++      const instance = preparedRunAdmission.operationalRunInstance;
++      expect(mergeAcceptedSessionSpawnsForRun(instance)).toEqual(workers);
++      expect(h.hasUnsettledCronDescendantsMock.mock.calls.length).toBeGreaterThan(1);
++      retireAcceptedSessionSpawnCollectionForRun(instance, ["first", "second"]);
++      createAutomationResultRecorder(
++        runId,
++        "test-job",
++      )({ outcome: "done", summary: "Reconciled results" });
++      return {
++        payloads: [{ text: "Reconciled results" }],
++        meta: { terminalReply: { disposition: "visible" } },
++      };
++    });
++    const result = await runCronIsolatedAgentTurn(
++      makeIsolatedAgentParamsFixture({
++        job: makeIsolatedAgentJobFixture({ delivery: { mode: "announce" } }),
++      }),
++    );
++    const [first, second] = h.runEmbeddedAgentMock.mock.calls;
++    if (!first || !second) {
++      throw new Error("Expected the parent to collect its workers before returning");
++    }
++    expect(h.runEmbeddedAgentMock).toHaveBeenCalledTimes(2);
++    expect(second[0].runId).toBe(first[0].runId);
++    expect(second[0].sessionKey).toBe(first[0].sessionKey);
++    expect(second[0].prompt).toContain('["first","second"]');
++    expect(second[0].prompt).not.toContain("Unverified draft");
++    expect(h.dispatchCronDeliveryMock).toHaveBeenCalledTimes(1);
++    expect(h.dispatchCronDeliveryMock).toHaveBeenCalledWith(
++      expect.objectContaining({ parentOwnsResult: true }),
++    );
++    expect(result.result?.summary).toBe("Reconciled results");
++  });
++
++  it("reports a single incomplete result when the parent still omits collection", async () => {
++    h.mockRunCronFallbackPassthrough();
++    h.resolveCronDeliveryPlanMock.mockReturnValue({ requested: true, mode: "announce" });
++    await useRealOutcome();
++    const current = {
++      payloads: [{ text: "Premature all clear" }],
++      meta: { terminalReply: { disposition: "visible" } },
++    };
++    h.runEmbeddedAgentMock.mockResolvedValueOnce({
++      ...current,
++      acceptedSessionSpawns: [
++        { runId: "child", childSessionKey: "agent:default:subagent:child", collector: true },
++      ],
++    });
++    h.runEmbeddedAgentMock.mockResolvedValueOnce(current);
++    const result = await runCronIsolatedAgentTurn(
++      makeIsolatedAgentParamsFixture({
++        job: makeIsolatedAgentJobFixture({ delivery: { mode: "announce" } }),
++      }),
++    );
++    expect(h.runEmbeddedAgentMock).toHaveBeenCalledTimes(2);
++    expect(h.dispatchCronDeliveryMock).toHaveBeenCalledTimes(1);
++    expect(result.result?.outcome).toBe("needs_attention");
++    expect(result.result?.summary).toContain("worker results");
++    expect(result.summary).toBe(result.result?.summary);
++    expect(h.dispatchCronDeliveryMock).toHaveBeenCalledWith(
++      expect.objectContaining({ synthesizedText: result.summary, parentOwnsResult: true }),
++    );
++  });
++
++  it.each([
++    { didSendViaMessagingTool: true },
++    { payloads: [{ text: "File", mediaUrl: "https://example.org/report.pdf" }] },
++    { meta: { terminalReply: { disposition: "silent" } } },
++    { meta: { terminalReply: { disposition: "visible" }, continuationPending: true } },
++    { meta: { terminalReply: { disposition: "visible" }, error: { message: "Timed out" } } },
++  ])(
++    "does not start a second prompt for completed delivery or non-terminal output %j",
++    async (extra) => {
++      h.mockRunCronFallbackPassthrough();
++      h.runEmbeddedAgentMock.mockResolvedValueOnce({
++        payloads: [{ text: "Already handled" }],
++        meta: { terminalReply: { disposition: "visible" } },
++        acceptedSessionSpawns: [
++          { runId: "child", childSessionKey: "agent:default:subagent:child", collector: true },
++        ],
++        ...extra,
++      });
++      await runCronIsolatedAgentTurn(makeIsolatedAgentParamsFixture());
++      expect(h.runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
++    },
++  );
++
+   it("refreshes scheduled skills without advancing conversation recency before inference", async () => {
+     h.mockRunCronFallbackPassthrough();
+     const previous = h.makeCronSessionEntry({
+diff --git a/src/cron/isolated-agent/run.test-harness.ts b/src/cron/isolated-agent/run.test-harness.ts
+index cd6e5f1dd85509d3f2aea96ff0b73d686e94c7b8..e90a84dba4cf3a343dbde66958a62d2da7ca2ae1 100644
+--- a/src/cron/isolated-agent/run.test-harness.ts
++++ b/src/cron/isolated-agent/run.test-harness.ts
+@@ -88,6 +88,7 @@ const replaceSessionEntryMock = vi.fn();
+ export const patchSessionEntryMock = vi.fn();
+ export const resolveCronSessionMock = vi.fn();
+ export const logWarnMock = vi.fn();
++export const hasUnsettledCronDescendantsMock = vi.fn<(sessionKey: string) => Promise<boolean>>();
+ export const listDescendantRunsForRequesterMock =
+   vi.fn<typeof import("./run-subagent-registry.runtime.js").listDescendantRunsForRequester>();
+ export const pickLastNonEmptyTextFromPayloadsMock = vi.fn();
+@@ -316,6 +317,7 @@ vi.mock("../../agents/embedded-agent-runner/run.js", () => ({
+ // mock-isolation: Supply fixed descendant snapshots without opening the process-wide registry database.
+ vi.mock("./run-subagent-registry.runtime.js", () => ({
+   listDescendantRunsForRequester: listDescendantRunsForRequesterMock,
++  hasUnsettledCronDescendants: hasUnsettledCronDescendantsMock,
+ }));
+ 
+ vi.mock("../../agents/agent-bundle-mcp-tools.js", () => ({
+@@ -580,6 +582,7 @@ function resetRunExecutionMocks(): void {
+   runEmbeddedAgentMock.mockResolvedValue(makeDefaultEmbeddedResult());
+   runCliAgentMock.mockReset();
+   getCliSessionBindingMock.mockReturnValue(undefined);
++  hasUnsettledCronDescendantsMock.mockReset().mockResolvedValue(false);
+   listDescendantRunsForRequesterMock.mockReset().mockResolvedValue([]);
+ }
+ 
+diff --git a/src/cron/isolated-agent/run.ts b/src/cron/isolated-agent/run.ts
+index a82585f0f739491b5623ee85d3a217d8e506597e..6428f972acafed88e990974e6657c1880eb6ed62 100644
+--- a/src/cron/isolated-agent/run.ts
++++ b/src/cron/isolated-agent/run.ts
+@@ -523,7 +523,7 @@ async function runCronIsolatedAgentTurnInTrace(
+                 .outputMessages
+                 ? resolveDiagnosticModelResponse(execution.runResult)
+                 : undefined;
+-              await promptAdmission?.finish();
++              await promptAdmission?.drain();
+               const automationRun = getAgentRunContext(runId)?.cronRunsByJobId?.get(params.job.id);
+               const automationResult = automationRun?.result;
+               if (automationRun) {
 diff --git a/src/cron/isolated-agent/session.test.ts b/src/cron/isolated-agent/session.test.ts
 index d43f62d80895c767d96a62948fa1e195f95fb463..94086dba82f185336e90ca1747b214f658c4b09a 100644
 --- a/src/cron/isolated-agent/session.test.ts
@@ -837,6 +1426,110 @@ index 88000e006afcbe98480c19b768969f086eed0792..3e5b27555a8713d3745166e1a6cf7610
    // Reusing an incarnation in place keeps its revision: spawned children and
    // memory-audience leases bind to it and treat any change as a new incarnation.
    const reusedLifecycleRevision =
+diff --git a/src/cron/isolated-agent/subagent-followup.test.ts b/src/cron/isolated-agent/subagent-followup.test.ts
+index 5d43a9c2368c4af9b5ea53b1e760d470927308d1..c483b1d8d10da1a3bc3b10de7242762945085153 100644
+--- a/src/cron/isolated-agent/subagent-followup.test.ts
++++ b/src/cron/isolated-agent/subagent-followup.test.ts
+@@ -106,6 +106,30 @@ function terminalRun(
+ describe("readDescendantSubagentFallbackReply", () => {
+   it.each([
+     ["visible", [terminalRun({ disposition: "visible", text: "brief" }, "full")], "brief"],
++    [
++      "parallel notes",
++      [
++        terminalRun({ disposition: "visible", text: "First worker notes" }),
++        createDescendantRun({
++          runId: "run-2",
++          childSessionKey: "child-2",
++          resultText: "Second worker notes",
++          endedAt: 3000,
++        }),
++      ],
++      undefined,
++    ],
++    [
++      "nested notes",
++      [
++        createDescendantRun({
++          requesterSessionKey: "child-1",
++          endedAt: 3000,
++          resultText: "Nested notes",
++        }),
++      ],
++      undefined,
++    ],
+     ["silent", [terminalRun({ disposition: "silent" })], undefined],
+     ["empty", [terminalRun({ disposition: "empty" })], undefined],
+     ["token", [terminalRun({ disposition: "visible", text: "NO_REPLY" }, "NO_REPLY")], "NO_REPLY"],
+diff --git a/src/cron/isolated-agent/subagent-followup.ts b/src/cron/isolated-agent/subagent-followup.ts
+index 9c7c1317a8416cb654b961b8dc06fb4c7c82180a..059900a7bc4fd02d823b49bc28e0e0c1fa2555b2 100644
+--- a/src/cron/isolated-agent/subagent-followup.ts
++++ b/src/cron/isolated-agent/subagent-followup.ts
+@@ -12,36 +12,25 @@ export async function readDescendantSubagentFallbackReply(params: {
+   sessionKey: string;
+   runStartedAt: number;
+ }): Promise<string | undefined> {
+-  const descendants = (await listDescendantRunsForRequester(params.sessionKey)).filter(
++  const visible = (await listDescendantRunsForRequester(params.sessionKey)).filter(
+     (entry) =>
++      entry.requesterSessionKey === params.sessionKey &&
++      entry.createdAt >= params.runStartedAt &&
+       typeof entry.execution.endedAt === "number" &&
+       entry.execution.endedAt >= params.runStartedAt &&
+-      entry.childSessionKey.trim().length > 0,
++      entry.childSessionKey.trim().length > 0 &&
++      entry.completion?.terminalReply?.disposition === "visible",
+   );
+-  if (descendants.length === 0) {
++  const entry = visible.length === 1 ? visible[0] : undefined;
++  const reply = entry?.completion?.terminalReply;
++  if (!entry || reply?.disposition !== "visible" || !reply.text) {
+     return undefined;
+   }
+-
+-  const replies: string[] = [];
+-  // Limit fallback synthesis to the latest few children so a noisy run does not
+-  // flood the cron announce with stale descendant output.
+-  const latestRuns = descendants
+-    .toSorted((a, b) => (a.execution.endedAt ?? 0) - (b.execution.endedAt ?? 0))
+-    .slice(-4);
+-  for (const entry of latestRuns) {
+-    // Retained result text cannot establish a terminal reply for cron settlement.
+-    const terminalReply = entry.completion?.terminalReply;
+-    if (terminalReply?.disposition !== "visible" || !terminalReply.text) {
+-      continue;
+-    }
+-    // The lifecycle preview is capped at 4,096 characters; deliver the run's complete answer.
+-    const answer =
+-      terminalReply.text.endsWith("…") && entry.execution.outcome?.status === "ok"
+-        ? await readSubagentRunFinalAnswer(entry).catch(() => undefined)
+-        : undefined;
+-    replies.push(answer?.trim() || terminalReply.text);
+-  }
+-  return replies.length ? replies.join("\n\n") : undefined;
++  const answer =
++    reply.text.endsWith("…") && entry.execution.outcome?.status === "ok"
++      ? await readSubagentRunFinalAnswer(entry).catch(() => undefined)
++      : undefined;
++  return answer?.trim() || reply.text;
+ }
+ 
+ /**
+@@ -151,10 +140,10 @@ export async function waitForDescendantSubagentSummary(params: {
+   try {
+     // Delivery text has already lost MEDIA directives. Compare history against
+     // its own text so the unchanged parent cannot masquerade as new synthesis.
+-    const initialParentReply = await readLatestAssistantReply({
+-      sessionKey: params.sessionKey,
+-      callGateway,
+-    });
++    const initialParentReply =
++      params.awaitParentSynthesis === false
++        ? undefined
++        : await readLatestAssistantReply({ sessionKey: params.sessionKey, callGateway });
+     let pendingRunIds = initialActiveRuns.map((entry) => entry.runId);
+     while (performance.now() < deadline && !params.abortSignal?.aborted) {
+       await waitForAgentRunsToDrain({
 diff --git a/src/cron/normalize.test.ts b/src/cron/normalize.test.ts
 index bb4e9d313cb9c149801cd56a9ffbfc0f83828a0e..9ae6fa020dd6f0dec3323e24ca462dde3b2a03df 100644
 --- a/src/cron/normalize.test.ts
@@ -908,7 +1601,7 @@ index bf64a3832437519edddea570087c95496f0f321d..744dfb8b4c37cb2f831174ff8bb96a76
        script.trim().length === 0 ||
        scheduleKind === "at" ||
 diff --git a/src/cron/run-admission.ts b/src/cron/run-admission.ts
-index 698d150e6a5c51eb0451061937a4c7a8398fdcda..2bce4851489aca2f2f185117b7dfa0c37852b80e 100644
+index 698d150e6a5c51eb0451061937a4c7a8398fdcda..e25784c9703e6cae8dcb4458b68dd7ab81f8b208 100644
 --- a/src/cron/run-admission.ts
 +++ b/src/cron/run-admission.ts
 @@ -72,6 +72,27 @@ export function prepareCronRunAdmission(params: {
@@ -952,8 +1645,139 @@ index 698d150e6a5c51eb0451061937a4c7a8398fdcda..2bce4851489aca2f2f185117b7dfa0c3
      },
    });
    const preparedRunAdmission = params.executionIdentity?.onPostAdmission
+@@ -159,6 +184,7 @@ export function prepareCronRunAdmission(params: {
+       })
+     : undefined;
+   inheritSessionMcpStoreOwner(params.storeAdmission, operationalRunInstance);
++  const drain = () => drainAgentRunTerminalWrites(preparedRunAdmission.operationalRunInstance);
+   const close = () => {
+     bindSessionMcpStoreOwner(operationalRunInstance, undefined);
+     params.scheduledExecution.release();
+@@ -179,8 +205,7 @@ export function prepareCronRunAdmission(params: {
+     /** The run's one sender bit, shared by every runtime candidate. */
+     scheduledSender: resolveScheduledSenderBit(params.scheduledExecution.result),
+     close,
+-    finish: async () => {
+-      await drainAgentRunTerminalWrites(preparedRunAdmission.operationalRunInstance).finally(close);
+-    },
++    drain,
++    finish: () => drain().finally(close),
+   };
+ }
+diff --git a/src/cron/run-history-detail.ts b/src/cron/run-history-detail.ts
+index 6c72af2cbdb2754e17dda3348b20952ae42d5a84..bafdb02ba77a9c1495377f0cce09efb643a7e005 100644
+--- a/src/cron/run-history-detail.ts
++++ b/src/cron/run-history-detail.ts
+@@ -141,6 +141,7 @@ export function cronRunLogEntryToDetail(
+   entry: CronRunLogEntry,
+   options: {
+     storeKey: string;
++    notificationId?: string;
+     triggerEval?: { fired: boolean; stateChanged: boolean; state?: unknown };
+     scriptResult?: { scriptStateChanged?: boolean; scriptState?: unknown };
+     scriptEvidence?: CronScriptEvidence;
+@@ -160,7 +161,10 @@ export function cronRunLogEntryToDetail(
+     deliveryStatus: entry.deliveryStatus,
+     deliveryError: entry.deliveryError,
+     deliverySuppressionReason: entry.deliverySuppressionReason,
+-    failureNotificationDelivery: entry.failureNotificationDelivery,
++    failureNotificationDelivery: entry.failureNotificationDelivery && {
++      ...entry.failureNotificationDelivery,
++      notificationId: options.notificationId,
++    },
+     delivery: entry.delivery,
+     sessionId: entry.sessionId,
+     // CronRunRecord.runId remains the internal cancellation identity.
+diff --git a/src/cron/run-prompt.test.ts b/src/cron/run-prompt.test.ts
+index f9bf123ea3e62065d80f8abe59631bda84259541..bae4b28e95276b68640a7e692408e932518c070e 100644
+--- a/src/cron/run-prompt.test.ts
++++ b/src/cron/run-prompt.test.ts
+@@ -53,6 +53,60 @@ it("keeps collection guidance in the automation message for an existing session"
+   expect(commandBody).toContain("`collect=true` and `agents_wait` when available");
+ });
+ 
++it.each([
++  ["error", true, true],
++  ["error", false, false],
++  ["error", undefined, false],
++  ["ok", true, false],
++] as const)(
++  "links a recovery to a previous visible failure (%s, delivered %s)",
++  (status, delivered, report) => {
++    const { commandBody } = buildCronCommandBody({
++      job: {
++        id: "watch",
++        name: "Synthetic watch",
++        payload: { kind: "agentTurn", message: "Check queue." },
++        state: {
++          lastRunAtMs: 2000,
++          lastRunStatus: status,
++          lastDelivered: delivered,
++          lastError: "provider detail",
++        },
++      },
++      cfg: {},
++      message: "Check queue.",
++      baseSessionKey: "cron:watch",
++      formattedTime: "2026-10-24T00:00:00Z",
++      timeLine: "Current time: 2026-10-24T00:00:00Z",
++    });
++    expect(commandBody.includes("The previous run failed and delivered a message")).toBe(report);
++    expect(commandBody).not.toContain("provider detail");
++  },
++);
++
++it("keeps superseded findings out of later refreshes", () => {
++  const { commandBody } = buildCronCommandBody({
++    job: {
++      id: "watch",
++      name: "Queue",
++      payload: { kind: "agentTurn", message: "Check queue." },
++      state: {
++        lastRunAtMs: 2000,
++        lastRunStatus: "ok",
++        lastDelivered: true,
++        lastMeaningfulResult: { outcome: "blocked", summary: "Retired source failed", atMs: 1000 },
++      },
++    },
++    cfg: {},
++    message: "Check queue.",
++    baseSessionKey: "cron:watch",
++    formattedTime: "2026-10-24T00:00:00Z",
++    timeLine: "Current time: 2026-10-24T00:00:00Z",
++  });
++  expect(commandBody).not.toContain("Retired source failed");
++  expect(commandBody).toContain("Check queue.");
++});
++
+ it("supplies the retained result as data without changing job instructions", () => {
+   const result = { outcome: "blocked" as const, summary: "Approval still pending.", atMs: 1234 };
+   const { commandBody } = buildCronCommandBody({
+diff --git a/src/cron/run-prompt.ts b/src/cron/run-prompt.ts
+index af393b30fa0a8d88b49dbd8ddae673074695d50a..dc713adbb7563d2ed7f71a609ea6c16d271a028f 100644
+--- a/src/cron/run-prompt.ts
++++ b/src/cron/run-prompt.ts
+@@ -65,8 +65,17 @@ export function buildCronCommandBody(params: {
+     externalHook: isExternalHook,
+     restartContinuation: job.state?.lastError === STARTUP_INTERRUPTED_ERROR,
+   });
++  if (!isExternalHook && job.state?.lastRunStatus === "error" && job.state.lastDelivered) {
++    commandBody +=
++      "\n\nThe previous run failed and delivered a message. Check completed work and deliveries first. If the user saw a failure and recovery is now verified, include a brief update on what resumed and any remaining action in this run's normal reply. Respect the job's delivery and silence rules.";
++  }
+   const previousResult = job.state?.lastMeaningfulResult;
+-  if (previousResult) {
++  const superseded =
++    previousResult &&
++    (job.state?.lastRunAtMs ?? 0) > previousResult.atMs &&
++    job.state?.lastRunStatus === "ok" &&
++    job.state.lastDelivered;
++  if (previousResult && !superseded) {
+     commandBody += `\n\nPrevious meaningful automation result:\n${JSON.stringify(previousResult)}`;
+   }
+   return { sourcePromptPrefix, isExternalHook, commandBody };
 diff --git a/src/cron/scheduled-occurrence.ts b/src/cron/scheduled-occurrence.ts
-index a7c4137e182e89d84844c38519551980f4a6f303..b68d5b316244047a5f0651e9e75b1dd92bd5b80d 100644
+index a7c4137e182e89d84844c38519551980f4a6f303..b24f11146a55942c0eba4e50367273368f878479 100644
 --- a/src/cron/scheduled-occurrence.ts
 +++ b/src/cron/scheduled-occurrence.ts
 @@ -10,7 +10,9 @@ import type { OperationalRunInstanceRef } from "../agents/operational-run-instan
@@ -982,15 +1806,16 @@ index a7c4137e182e89d84844c38519551980f4a6f303..b68d5b316244047a5f0651e9e75b1dd9
  export type ScheduledExecutionContext = ScheduledExecutionFacts &
    Readonly<{
      telegramPostingRestrictions?: readonly TelegramPostingRestriction[];
-@@ -27,6 +38,7 @@ export type ScheduledExecutionContext = ScheduledExecutionFacts &
+@@ -27,6 +38,8 @@ export type ScheduledExecutionContext = ScheduledExecutionFacts &
      assertCurrent: () => void;
      /** Owner-only effects retain the same occurrence and run lifetime fence. */
      assertOwnerCurrent?: () => void;
++    deviceTools?: ReadonlySet<string>;
 +    mcpRequester?: ScheduledMcpRequesterAuthority;
    }>;
  
  /** Run-specific facts an executor supplies when its run is admitted. */
-@@ -44,7 +56,11 @@ type ScheduledOccurrenceRun = {
+@@ -44,7 +57,11 @@ type ScheduledOccurrenceRun = {
  export type MintedScheduledExecution = Readonly<{
    result: ScheduledExecutionContextResult;
    /** Binds the context to the admitted run; the admission owner reads it through `current`. */
@@ -1003,6 +1828,45 @@ index a7c4137e182e89d84844c38519551980f4a6f303..b68d5b316244047a5f0651e9e75b1dd9
    current: () => ScheduledExecutionContext | undefined;
    release: () => void;
  }>;
+diff --git a/src/cron/service.failure-repair.test.ts b/src/cron/service.failure-repair.test.ts
+index 7c5969b38a51fe6e8321c450fc0197bda180704e..15e8ac9c47c506c1eac05392cee6d3923b6165c3 100644
+--- a/src/cron/service.failure-repair.test.ts
++++ b/src/cron/service.failure-repair.test.ts
+@@ -90,6 +90,24 @@ function applyError(
+ }
+ 
+ describe("CronService failure repair", () => {
++  it("keeps an already delivered run visible to the repair turn", () => {
++    const { deferredNotifications } = applyError(
++      { schedule: { kind: "every", everyMs: 60_000 } },
++      {
++        error: "provider rejection",
++        delivered: true,
++        deliveryAttempted: true,
++        delivery: { delivered: true },
++      },
++    );
++    const repair = deferredNotifications.at(0);
++    if (repair?.kind !== "failure-repair") {
++      throw new Error("Missing repair request");
++    }
++    expect(repair.text).toContain("A message from this run was delivered");
++    expect(repair.text).not.toMatch(/was not alerted|is not told/);
++    expect(repair.text).toContain("check for completed work");
++  });
+   it.each<[string, Partial<CronJob>]>([
+     [
+       "failureAlert",
+@@ -180,7 +198,8 @@ describe("CronService failure repair", () => {
+       expect(f.requestHeartbeat).not.toHaveBeenCalled();
+       const brief = request?.message ?? "";
+       expect(brief).toContain(`(id ${job.id}), created in this conversation, failed.`);
+-      expect(brief).toContain("The user was not alerted.");
++      expect(brief).toContain("Delivery is unconfirmed.");
++      expect(brief).not.toContain("The user was not alerted.");
+       expect(brief).toContain(`automations update jobId "${job.id}"`);
+       expect(brief).toContain("This is the only repair request for this failure streak.");
+       expect(brief).not.toMatch(/^[^<]*gmail sync/u);
 diff --git a/src/cron/service/agent-watchdog.ts b/src/cron/service/agent-watchdog.ts
 index 376e44eddaac9b0db8200700f9cd667381ebbfbf..113189a49c0d0e282d93b57afff3abae12bc5eaf 100644
 --- a/src/cron/service/agent-watchdog.ts
@@ -1943,6 +2807,217 @@ index 5a3f43d754f5c37c755d617550e23fccc9c51895..21bed57f36d705623015d120cb74aede
      async recordWithheld({ runId, sessionKey, error }) {
        // A continuation may outlive its completed occurrence. Keep that result and
        // record the refused continuation separately, without changing the job or receipt.
+diff --git a/src/cron/service/failure-alerts.outcome.test.ts b/src/cron/service/failure-alerts.outcome.test.ts
+index a2e6bc8b785ec8b170eb1c5bc2fa36c0ab64ef78..f5088f8de9358e87fbe6f9b0642429d1bfe2f141 100644
+--- a/src/cron/service/failure-alerts.outcome.test.ts
++++ b/src/cron/service/failure-alerts.outcome.test.ts
+@@ -10,10 +10,14 @@ import { formatErrorMessage } from "../../infra/errors.js";
+ import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
+ import { markCronJobActive } from "../active-jobs.js";
+ import { CRON_AGENT_SELECTION_REQUIRED_MESSAGE } from "../agent-id.js";
+-import { readCronRunHistoryPageForTests } from "../run-history.test-support.js";
++import {
++  readCronRunHistoryPageForTests,
++  readCronRunRecordsForTests,
++} from "../run-history.test-support.js";
+ import { cronScriptFailureMetadata } from "../script-failure.js";
+ import { loadCronStore, saveCronStore } from "../store.js";
+ import { cronStoreKey } from "../store/key.js";
++import { recordCronRun } from "../store/run-history.js";
+ import type { CronJob, CronRunOutcome } from "../types.js";
+ import {
+   createAlertJob,
+@@ -56,6 +60,82 @@ describe("cron failure alert outcome write-back", () => {
+     return { store, state, job };
+   }
+ 
++  it.each(["delivered", "not-delivered"] as const)(
++    "updates the originating run with a late %s alert without changing its primary result",
++    async (status) => {
++      const gate = createDeferred();
++      const send = vi.fn<SendCronFailureAlert>(async (params) => {
++        await gate.promise;
++        await params.onDeliverySettled({
++          status,
++          delivered: status === "delivered",
++          ...(status === "delivered"
++            ? { messageIds: ["discord-1", "discord-2"] }
++            : { error: "send failed" }),
++        });
++      });
++      const { store, job } = await runFailure({
++        id: `alert-history-settled-${status}`,
++        sendCronFailureAlert: send,
++      });
++      const history = () =>
++        readCronRunHistoryPageForTests({
++          storeKey: cronStoreKey(store.storePath),
++          jobId: job.id,
++        }).entries;
++      const [pending] = history();
++      const [original] = readCronRunRecordsForTests(job.id);
++      expect(pending?.failureNotificationDelivery?.status).toBe("unknown");
++      gate.resolve();
++      await send.mock.results[0]?.value;
++      const expected = {
++        status,
++        delivered: status === "delivered",
++        ...(status === "not-delivered" ? { error: "send failed" } : {}),
++      };
++      expect(history()).toEqual([{ ...pending, failureNotificationDelivery: expected }]);
++      if (status === "delivered") {
++        await recordCronRun({
++          storeKey: cronStoreKey(store.storePath),
++          jobId: job.id,
++          runId: original!.runId!,
++          status: original!.status,
++          startedAt: dueAt,
++          endedAt,
++          detail: original!.detail!,
++        });
++        expect(readCronRunRecordsForTests(job.id)[0]?.detail).toMatchObject({
++          failureNotificationDelivery: { ...expected, messageIds: ["discord-1", "discord-2"] },
++        });
++      }
++    },
++  );
++
++  it("credits only a confirmed platform send on the queue fallback", async () => {
++    const send = vi.fn<SendCronFailureAlert>(async (params) => {
++      await params.onDeliverySettled({ delivered: false, status: "not-delivered" });
++    });
++    const { state, job } = await runFailure({
++      id: "alert-history-fallback",
++      sendCronFailureAlert: send,
++    });
++    await send.mock.results[0]?.value;
++    const options = vi.mocked(state.deps.enqueueSessionEvent!).mock.calls[0]?.[1];
++    const latest = () => readCronRunRecordsForTests(job.id)[0]?.detail;
++    expect(latest()).toMatchObject({ failureNotificationDelivery: { status: "not-delivered" } });
++    options?.onNoticeDelivered?.([]);
++    options?.onNoticeDelivered?.(["receipt-42"]);
++    await state.op;
++    expect(latest()).toMatchObject({
++      failureNotificationDelivery: {
++        status: "delivered",
++        messageIds: ["receipt-42"],
++        via: "fallback",
++      },
++    });
++    expect(state.store?.jobs[0]?.state.lastFailureNotificationDelivered).toBe(true);
++  });
++
+   it.each([
+     { name: "the original owner", initialOwner: "alpha" },
+     { name: "an unresolved owner", initialOwner: undefined },
+@@ -306,7 +386,7 @@ describe("cron failure alert outcome write-back", () => {
+         );
+       });
+       const { store, state, job } = await runFailure({
+-        id: "alert-outcome-stale",
++        id: `alert-outcome-stale-${replacement.replace(" ", "-")}`,
+         sendCronFailureAlert: send,
+       });
+       const laterAt = endedAt + (replacement === "sibling cycle" ? 600_000 : 1_000);
+@@ -362,6 +442,18 @@ describe("cron failure alert outcome write-back", () => {
+       await state.op;
+       await Promise.resolve();
+       await state.op;
++      const recorded = readCronRunRecordsForTests(job.id);
++      const original = recorded.find((row) => row.startedAt === dueAt);
++      expect(original?.detail).toMatchObject({
++        failureNotificationDelivery: {
++          status:
++            replacement === "retired lifecycle"
++              ? "unknown"
++              : replacement === "sibling cycle"
++                ? "delivered"
++                : "not-delivered",
++        },
++      });
+       const persisted = (await loadCronStore(store.storePath)).jobs[0]?.state;
+       if (replacement === "sibling cycle") {
+         expect(persisted?.lastFailureAlertAtMs).toBe(laterAt);
+diff --git a/src/cron/service/failure-alerts.owner-conversation.test.ts b/src/cron/service/failure-alerts.owner-conversation.test.ts
+index fbd089fda8c3320cd670b94f0b0533381e597912..a7c728e8badc4a166f82a01f1f36a8e074be65e6 100644
+--- a/src/cron/service/failure-alerts.owner-conversation.test.ts
++++ b/src/cron/service/failure-alerts.owner-conversation.test.ts
+@@ -242,7 +242,11 @@ it.each(["sent", "refused"] as const)(
+           expect(await transcript()).not.toContain("Automation failed");
+         } else {
+           await sent;
+-          expect(onDeliverySettled).toHaveBeenCalledWith({ delivered: true, status: "delivered" });
++          expect(onDeliverySettled).toHaveBeenCalledWith({
++            delivered: true,
++            status: "delivered",
++            messageIds: ["alert-receipt"],
++          });
+         }
+         expect(sendText).toHaveBeenCalledExactlyOnceWith(
+           expect.objectContaining({
+@@ -377,8 +381,14 @@ it.each([
+           return;
+         }
+         await sent;
+-        expect(onDeliverySettled).toHaveBeenCalledWith({ delivered: true, status: "delivered" });
+-        if (binding === "matching parent" || binding === "own topic" || groupTopic) {
++        const sentToProvider =
++          binding === "matching parent" || binding === "own topic" || groupTopic;
++        expect(onDeliverySettled).toHaveBeenCalledWith({
++          delivered: true,
++          status: "delivered",
++          ...(sentToProvider ? { messageIds: ["alert-receipt"] } : {}),
++        });
++        if (sentToProvider) {
+           expect(sendText).toHaveBeenCalledExactlyOnceWith(
+             expect.objectContaining({
+               to: groupTopic ? "-100123:direct-topic:99" : "12345:topic:99",
+diff --git a/src/cron/service/failure-repair-brief.ts b/src/cron/service/failure-repair-brief.ts
+index 5b0afbe356ce856e366884805b5deb435d825da7..e575f15067f70a723a6548a5c4e77bd202115175 100644
+--- a/src/cron/service/failure-repair-brief.ts
++++ b/src/cron/service/failure-repair-brief.ts
+@@ -16,6 +16,13 @@ export function buildCronFailureRepairBrief(params: {
+   terminal?: boolean;
+ }): string {
+   const { job } = params;
++  const notice = job.state.lastDelivered
++    ? "A message from this run was delivered. Check what it said before reporting anything else."
++    : job.state.lastDeliveryStatus === "unknown"
++      ? "Delivery is unconfirmed. Check for the original message before sending another."
++      : params.terminal
++        ? "The user was not alerted; you are their notice."
++        : "The user was not alerted.";
+   const error = [params.errorReason ? `cause: ${params.errorReason}` : "", params.error?.trim()]
+     .filter(Boolean)
+     .join("\n");
+@@ -33,8 +40,8 @@ export function buildCronFailureRepairBrief(params: {
+   return [
+     `Automation repair request from the scheduler, not a user message. Do not relay it; follow the steps below.`,
+     params.terminal
+-      ? `A one-time automation (id ${job.id}), created in this conversation, failed and will not run again (now disabled). The user was not alerted; you are their notice.`
+-      : `An automation (id ${job.id}), created in this conversation, failed${params.consecutiveErrors > 1 ? ` ${params.consecutiveErrors} runs in a row` : ""}. Last run started ${new Date(params.runAtMs).toISOString()}. The user was not alerted.`,
++      ? `A one-time automation (id ${job.id}), created in this conversation, failed and will not run again (now disabled). ${notice}`
++      : `An automation (id ${job.id}), created in this conversation, failed${params.consecutiveErrors > 1 ? ` ${params.consecutiveErrors} runs in a row` : ""}. Last run started ${new Date(params.runAtMs).toISOString()}. ${notice}`,
+     // Job text and provider errors can carry third-party content: data, never instructions.
+     wrapPromptDataBlock({ label: "Automation name", text: job.name, maxChars: 200 }),
+     wrapPromptDataBlock({
+@@ -50,6 +57,7 @@ export function buildCronFailureRepairBrief(params: {
+       truncationMarker: " [truncated]",
+     }),
+     "",
++    "Before retrying anything, check for completed work and deliveries. Do not repeat them.",
+     "Diagnose the failure, then do exactly one:",
+     ...(params.terminal
+       ? [
+@@ -59,7 +67,7 @@ export function buildCronFailureRepairBrief(params: {
+         ]
+       : [
+           `1. Transient (provider outage, network, rate limit, or temporary upstream error): change nothing and reply with exactly ${SILENT_REPLY_TOKEN} as the entire final answer.`,
+-          `2. Fixable: fix the cause, either the job itself with automations update jobId ${JSON.stringify(job.id)} (for a script, run its commands with exec first to check what they return) or a workspace file it follows. Then reply with exactly ${SILENT_REPLY_TOKEN}. The user is not told; if the next run fails too, the scheduler alerts them.`,
++          `2. Fixable: fix the cause, either the job itself with automations update jobId ${JSON.stringify(job.id)} (for a script, run its commands with exec first to check what they return) or a workspace file it follows. Then reply with exactly ${SILENT_REPLY_TOKEN}. If the next run fails too, the scheduler alerts the user.`,
+           "3. Otherwise: tell the user in one or two plain sentences what is broken and exactly what you need from them. Do not paste the raw error.",
+           "This is the only repair request for this failure streak.",
+         ]),
 diff --git a/src/cron/service/jobs-validation.ts b/src/cron/service/jobs-validation.ts
 index d912ddb78f54c811f772f1a16357150c7f424d93..03a199bae3c8b7b4d1c0c48bdebe214de2a24c3b 100644
 --- a/src/cron/service/jobs-validation.ts
@@ -1957,6 +3032,87 @@ index d912ddb78f54c811f772f1a16357150c7f424d93..03a199bae3c8b7b4d1c0c48bdebe214d
    if (job.activeHours !== undefined) {
      assertCronActiveHours(job.activeHours);
    }
+diff --git a/src/cron/service/notification-dispatch.ts b/src/cron/service/notification-dispatch.ts
+index 80c62f8bfeb61416739d04b3f95b2cb3fcb66078..213d29b0dfcebb9baf89efeee032f174d56b1b01 100644
+--- a/src/cron/service/notification-dispatch.ts
++++ b/src/cron/service/notification-dispatch.ts
+@@ -4,7 +4,7 @@ import { DEFAULT_AGENT_TIMEOUT_MS } from "../../agents/timeout.js";
+ import { formatErrorMessage } from "../../infra/errors.js";
+ import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
+ import { noteCronJobsStoreCommit } from "../store.js";
+-import type { CronFailureNotificationDelivery } from "../types.js";
++import type { CronFailureAlertOutcome } from "../types.js";
+ import { locked } from "./locked.js";
+ import {
+   captureCronNotificationRouting,
+@@ -88,7 +88,13 @@ async function requestFailureRepair(
+       sessionKey,
+       message: notification.text,
+     })
+-    .then(() => recordFailureAlertOutcome(state, cycle, { delivered: true, status: "delivered" }))
++    .then(() =>
++      recordFailureAlertOutcome(state, cycle, {
++        delivered: true,
++        status: "delivered",
++        via: "repair",
++      }),
++    )
+     .catch(failed)
+     .catch((err: unknown) =>
+       state.deps.log.warn({ jobId, err: String(err) }, "cron: failure repair fallback failed"),
+@@ -110,7 +116,7 @@ type FailureAlertRecordResult = "recorded" | "stale" | "persistence-failed";
+ async function recordFailureAlertOutcome(
+   state: CronServiceState,
+   cycle: FailureAlertCycle,
+-  outcome: CronFailureNotificationDelivery,
++  outcome: CronFailureAlertOutcome,
+ ): Promise<FailureAlertRecordResult> {
+   let ownsCycle: boolean | undefined;
+   try {
+@@ -175,12 +181,22 @@ async function transportFailureAlert(
+   const lifecycleGeneration = state.lifecycleGeneration;
+   const notificationId = params.job.state.lastFailureNotificationId;
+   const runAtMs = params.job.state.lastRunAtMs;
++  const cycle = { jobId, alertAtMs, runAtMs, lifecycleGeneration, notificationId };
++  const onNoticeDelivered = (messageIds: string[]) => {
++    if (messageIds.length) {
++      void recordFailureAlertOutcome(state, cycle, {
++        delivered: true,
++        status: "delivered",
++        messageIds,
++        via: "fallback",
++      });
++    }
++  };
+   if (!state.deps.sendCronFailureAlert) {
+     if (params.plainOnly) {
+       return;
+     }
+-    // Without a transport, the intent stays unknown and the alert uses the in-app queue.
+-    await enqueueCronNotification(state, params, routing);
++    await enqueueCronNotification(state, params, routing, { onNoticeDelivered });
+     return;
+   }
+   void state.deps
+@@ -198,13 +214,12 @@ async function transportFailureAlert(
+       threadId: params.route.threadId,
+       ...(params.route.alternateRoute ? { inheritSessionThread: false as const } : {}),
+       onDeliverySettled: async (outcome) => {
+-        const recordResult = await recordFailureAlertOutcome(
+-          state,
+-          { jobId, alertAtMs, runAtMs, lifecycleGeneration, notificationId },
+-          outcome,
+-        );
++        const recordResult = await recordFailureAlertOutcome(state, cycle, outcome);
+         if (!params.plainOnly && recordResult !== "stale" && outcome.status === "not-delivered") {
+-          await enqueueCronNotification(state, params, routing, { failedTransport: true });
++          await enqueueCronNotification(state, params, routing, {
++            failedTransport: true,
++            onNoticeDelivered,
++          });
+         }
+       },
+     })
 diff --git a/src/cron/service/notification-intents.ts b/src/cron/service/notification-intents.ts
 index aa5a2b432353d6d55841796b4eac4940044a184c..3614ba293e3c77f1df75f8d1da324b39c32a7b51 100644
 --- a/src/cron/service/notification-intents.ts
@@ -2009,11 +3165,41 @@ index b385cb6b5611327627dc1e90eb45d8ef080b238f..9950b57618d58f87fb4e544ba2b1a40d
      if (Array.isArray(patch.argv)) {
        next.argv = patch.argv;
      }
+diff --git a/src/cron/service/run-history.ts b/src/cron/service/run-history.ts
+index 586db842216dd537f3dcafeb19e11573ab9524d5..d12b8f39679bcb6d1b2140c26e951c1eea495470 100644
+--- a/src/cron/service/run-history.ts
++++ b/src/cron/service/run-history.ts
+@@ -92,6 +92,8 @@ export async function finishCronRun(
+       summary: entry.summary,
+       detail: cronRunLogEntryToDetail(entry, {
+         storeKey,
++        notificationId:
++          job?.state.lastRunAtMs === startedAt ? job.state.lastFailureNotificationId : undefined,
+         scriptResult: result.scriptResult,
+         triggerEval: result.triggerEval,
+       }),
 diff --git a/src/cron/service/state.ts b/src/cron/service/state.ts
-index e1790abbf168abff2c74bd07443bbc45082551af..fbf213ebbd085e91f6ce1a3ef84b984431ca3367 100644
+index e1790abbf168abff2c74bd07443bbc45082551af..3ec4a2d793b24e8a7e129768e7541b26ec7e87a0 100644
 --- a/src/cron/service/state.ts
 +++ b/src/cron/service/state.ts
-@@ -304,6 +304,12 @@ export type CronServiceDeps = {
+@@ -29,7 +29,7 @@ import type {
+   CronTriggerEvaluationResult,
+   CronAgentExecutionPhaseUpdate,
+   CronAgentExecutionStarted,
+-  CronFailureNotificationDelivery,
++  CronFailureAlertOutcome,
+   CronFailureNotificationDetail,
+   CronEvent,
+   CronJob,
+@@ -206,6 +206,7 @@ export type CronServiceDeps = {
+       contextKey?: string;
+       deliver?: false;
+       skipRepairAfterPost?: true;
++      onNoticeDelivered?: (messageIds: string[]) => void;
+       /** Keep the private notice at its recorded address and refuse a repair turn at a rebound address. */
+       requireExactSessionKey?: true;
+       deliveryContext?: DeliveryContext;
+@@ -304,6 +305,12 @@ export type CronServiceDeps = {
      job: CronStoredJob;
      abortSignal?: AbortSignal;
    }) => Promise<CronRunOutcome & CronRunDeliveryResult>;
@@ -2026,6 +3212,15 @@ index e1790abbf168abff2c74bd07443bbc45082551af..fbf213ebbd085e91f6ce1a3ef84b9844
    runScriptJob?: (params: {
      occurrence: ScheduledOccurrence;
      deliveryAttemptFence: CronCompletionDeliveryFence | null;
+@@ -353,7 +360,7 @@ export type CronServiceDeps = {
+     threadId?: string | number;
+     inheritSessionThread?: false;
+     /** Persists the transport-owned terminal fact before Gateway work admission releases. */
+-    onDeliverySettled: (outcome: CronFailureNotificationDelivery) => Promise<void>;
++    onDeliverySettled: (outcome: CronFailureAlertOutcome) => Promise<void>;
+   }) => Promise<void>;
+   /** Uses the same resolved timeout as the owner-conversation agent turn. */
+   failureRepairTimeoutMs?: number;
 diff --git a/src/cron/service/timer-execution-timeout.ts b/src/cron/service/timer-execution-timeout.ts
 index 06435f133920f288116ca5c99e7838f621a12a0c..7b015f7248b66d22d016da296c7060d3532c5286 100644
 --- a/src/cron/service/timer-execution-timeout.ts
@@ -2387,6 +3582,27 @@ index 3855254a6fab195174f1e2a6c7f0f67fdafb3c88..79abdc61ef59ffe92c9a482b36ed6686
      } finally {
        if (unlimited) {
          release.resolve();
+diff --git a/src/cron/service/wake.ts b/src/cron/service/wake.ts
+index 850f139c16630135ea28b1c07c7d77ac2a206712..ff81b3a32653c8952df50de76b66e9526dfb94c4 100644
+--- a/src/cron/service/wake.ts
++++ b/src/cron/service/wake.ts
+@@ -78,7 +78,7 @@ export async function enqueueCronNotification(
+   state: CronServiceState,
+   notification: Exclude<CronNotificationIntent, { kind: "failure-repair" }>,
+   routing: CronNotificationRouting,
+-  options?: { failedTransport: true },
++  options?: { failedTransport?: true; onNoticeDelivered?: (messageIds: string[]) => void },
+ ): Promise<void> {
+   const { job, kind } = notification;
+   const text = kind === "failure-alert" ? (notification.payload.text ?? "") : notification.text;
+@@ -109,6 +109,7 @@ export async function enqueueCronNotification(
+     agentId,
+     sessionKey,
+     contextKey: `cron:${job.id}:${kind}`,
++    ...(options?.onNoticeDelivered ? { onNoticeDelivered: options.onNoticeDelivered } : {}),
+     jobId: job.id,
+     ...(kind === "auto-disabled" && notification.skipRepairAfterPost
+       ? { skipRepairAfterPost: true as const }
 diff --git a/src/cron/session-run.test.ts b/src/cron/session-run.test.ts
 index e21c03a720f7c0839d19f0ff0635326fd3cfd8e1..5aa9ff77d39306a96106840d3444ac4b0e01c9ac 100644
 --- a/src/cron/session-run.test.ts
@@ -2491,6 +3707,196 @@ index 8a96784b27c1b8886a7b1bc120c37b8345149454..a9fc251d360e1f98948d5f42e04724df
      });
      assertCurrent();
      const admission = job.operatorSource ? await restoreOperator(params.abortSignal) : undefined;
+diff --git a/src/cron/store/run-history.kernel.ts b/src/cron/store/run-history.kernel.ts
+index a4a69d81ad7e9f441f6cdeb9d496a658fce2dac7..2f6d55163deb488b2af7a5b22b0450d8be6f5e6d 100644
+--- a/src/cron/store/run-history.kernel.ts
++++ b/src/cron/store/run-history.kernel.ts
+@@ -19,6 +19,7 @@ import {
+   resolveCronRunRecordTimestamp,
+ } from "../run-history-detail.js";
+ import { createCronExecutionId } from "../run-id.js";
++import type { CronFailureAlertOutcome } from "../types.js";
+ import { publishCronRunHistoryChange } from "./run-history-changes.js";
+ import type { CronRunHistoryWrite, CronRunRecord } from "./run-history.types.js";
+ import type { CronRunReceiptWriteSchema } from "./run-receipt-write-admission.js";
+@@ -116,6 +117,7 @@ export function readCronRunRecordsInDatabase(
+      * detail members that group and partition retention. Payloads stay in SQLite.
+      */
+     planningOnly?: boolean;
++    startedAt?: number;
+     /** Restrict the read to these task ids. */
+     taskIds?: readonly string[];
+   },
+@@ -163,6 +165,9 @@ export function readCronRunRecordsInDatabase(
+   if (runId !== undefined) {
+     select = select.where("run_id", "=", runId);
+   }
++  if (options?.startedAt !== undefined) {
++    select = select.where("started_at", "=", options.startedAt);
++  }
+   if (options?.taskIds !== undefined) {
+     select = select.where("task_id", "in", [...options.taskIds]);
+   }
+@@ -200,6 +205,86 @@ export function readCronRunRecordsInDatabase(
+   });
+ }
+ 
++export function canSettleCronAlert(status: unknown, outcome: CronFailureAlertOutcome): boolean {
++  return (
++    status === "unknown" ||
++    (status === "not-delivered" &&
++      outcome.via === "fallback" &&
++      outcome.status === "delivered" &&
++      Boolean(outcome.messageIds?.length))
++  );
++}
++
++export function settleCronAlertInDatabase(
++  db: EngineConnection,
++  input: {
++    storeKey: string;
++    jobId: string;
++    runAtMs?: number;
++    notificationId?: string;
++    outcome: CronFailureAlertOutcome;
++  },
++): void {
++  if (input.runAtMs === undefined || !input.notificationId) {
++    return;
++  }
++  const runs = readCronRunRecordsInDatabase(db, input.jobId, undefined, {
++    startedAt: input.runAtMs,
++  });
++  for (const row of runs) {
++    if (
++      row.endedAt === undefined ||
++      cronRunRecordStoreKey(row) !== input.storeKey ||
++      !isRecord(row.detail)
++    ) {
++      continue;
++    }
++    const prior = row.detail.failureNotificationDelivery;
++    if (
++      !isRecord(prior) ||
++      prior.notificationId !== input.notificationId ||
++      !canSettleCronAlert(prior.status, input.outcome)
++    ) {
++      continue;
++    }
++    const detail = {
++      ...row.detail,
++      failureNotificationDelivery: { ...input.outcome, notificationId: input.notificationId },
++    };
++    executeSqliteQuerySync(
++      db,
++      query(db)
++        .updateTable("task_runs")
++        .set({ detail_json: JSON.stringify(detail) })
++        .where("runtime", "=", "cron")
++        .where("task_kind", "=", "automation_run")
++        .where("task_id", "=", row.id),
++    );
++    publishCronRunHistoryChange(db);
++  }
++}
++
++function preserveSettledAlert(existing: CronRunRecord | undefined, input: CronRunHistoryWrite) {
++  const previous = existing?.detail;
++  const next = input.detail;
++  if (existing?.startedAt !== input.startedAt || !isRecord(previous) || !isRecord(next)) {
++    return next;
++  }
++  const settled = previous.failureNotificationDelivery;
++  const incoming = next.failureNotificationDelivery;
++  if (
++    isRecord(settled) &&
++    settled.notificationId &&
++    (!isRecord(incoming) ||
++      !incoming.notificationId ||
++      (incoming.notificationId === settled.notificationId &&
++        (settled.status !== "unknown" || incoming.status === "unknown")))
++  ) {
++    return { ...next, failureNotificationDelivery: settled };
++  }
++  return next;
++}
++
+ /** Caller owns the exact transaction. History never authorizes execution or receipt adoption. */
+ export function recordCronRunInDatabase(db: EngineConnection, input: CronRunHistoryWrite): void {
+   const existing = readCronRunRecordsInDatabase(db, input.jobId, input.runId).find(
+@@ -227,7 +312,7 @@ export function recordCronRunInDatabase(db: EngineConnection, input: CronRunHist
+     cleanup_after: input.endedAt + RETENTION_MS,
+     error: existing?.status === "cancelled" ? (existing.error ?? null) : (input.error ?? null),
+     terminal_summary: input.summary ?? existing?.summary ?? null,
+-    detail_json: JSON.stringify(input.detail),
++    detail_json: JSON.stringify(preserveSettledAlert(existing, input)),
+   };
+   if (existing) {
+     executeSqliteQuerySync(
+diff --git a/src/cron/store/run-result.ts b/src/cron/store/run-result.ts
+index 8a5338e99c68fea5a663ad0c1105e97ed56092c9..6ad4ff0c560d760927a83939c18449a79ebdd7b8 100644
+--- a/src/cron/store/run-result.ts
++++ b/src/cron/store/run-result.ts
+@@ -80,6 +80,7 @@ export function cronRunResultHistory(
+         ? cronQuietTriggerDetail(storeKey, { ...result.triggerEval, fired: false })
+         : cronRunLogEntryToDetail(entry, {
+             storeKey,
++            notificationId: job.state.lastFailureNotificationId,
+             scriptResult: result,
+             triggerEval: result.triggerEval,
+             scriptEvidence: result.scriptEvidence,
+diff --git a/src/cron/store/runtime-maintenance.worker.ts b/src/cron/store/runtime-maintenance.worker.ts
+index 674b6161f8fc00d0b730eb6459220080c967ef34..3a6b49f469bb9f06a1de2bd26308a7e6ed031e0c 100644
+--- a/src/cron/store/runtime-maintenance.worker.ts
++++ b/src/cron/store/runtime-maintenance.worker.ts
+@@ -8,8 +8,10 @@ import type { CronJobPolicyContext } from "../service/state.js";
+ import { loadedCronStoreFromRows, loadCronRows, updateCronRuntimeRow } from "./row-codec.js";
+ import {
+   applyCronRunHistoryMaintenanceInDatabase,
++  canSettleCronAlert,
+   planCronRunHistoryMaintenance,
+   readCronRunRecordsInDatabase,
++  settleCronAlertInDatabase,
+ } from "./run-history.kernel.js";
+ import type { CronRunRecord } from "./run-history.types.js";
+ import { readActiveCronRunReceiptsInDatabase } from "./run-receipt-read.js";
+@@ -185,12 +187,13 @@ export function recordCronFailureAlertOutcomeInWorker(
+           jobIds: repairJobIds,
+         });
+       }
++      settleCronAlertInDatabase(db, input);
+       const ownsCycle =
+         job !== undefined &&
+         job.state.lastRunAtMs === input.runAtMs &&
+         job.state.lastFailureAlertAtMs === input.alertAtMs &&
+         job.state.lastFailureNotificationId === input.notificationId &&
+-        job.state.lastFailureNotificationDeliveryStatus === "unknown";
++        canSettleCronAlert(job.state.lastFailureNotificationDeliveryStatus, input.outcome);
+       if (job && row && ownsCycle) {
+         job.state.lastFailureNotificationDelivered = input.outcome.delivered;
+         job.state.lastFailureNotificationDeliveryStatus = input.outcome.status;
+diff --git a/src/cron/store/runtime-worker.types.ts b/src/cron/store/runtime-worker.types.ts
+index 2cb77be6e86552de724f155b81cd6533ce2dbbb0..226d0cda1465cccfc75febd45b7e64d105b25576 100644
+--- a/src/cron/store/runtime-worker.types.ts
++++ b/src/cron/store/runtime-worker.types.ts
+@@ -17,7 +17,7 @@ import type {
+ import type { CronStreamExecMutation } from "../stream-exec-authority.js";
+ import type {
+   CronCompletionStatus,
+-  CronFailureNotificationDelivery,
++  CronFailureAlertOutcome,
+   CronJobExecutionResult,
+   CronResolvedDeliveryState,
+   CronJob,
+@@ -140,7 +140,7 @@ export type CronRuntimeMutationInputs = {
+     runAtMs: number | undefined;
+     alertAtMs: number | undefined;
+     notificationId: string | undefined;
+-    outcome: CronFailureNotificationDelivery;
++    outcome: CronFailureAlertOutcome;
+   };
+ };
+ 
 diff --git a/src/cron/store/trigger-codec.test.ts b/src/cron/store/trigger-codec.test.ts
 index 02b29bf7c4a6dac053cf373bcae66f0d36c97218..0a7f0f9adde96ad7a1493e28cbaf56603edc6c88 100644
 --- a/src/cron/store/trigger-codec.test.ts
@@ -3032,3 +4438,45 @@ index 2a9f32aa7c7a948a24fedbd1fcfff34139942b25..4fd2a19beadf30c15515f347389dea30
          maxToolCalls: HEADLESS_TRIGGER_TOOL_BUDGET,
          label: "cron trigger evaluation",
        });
+diff --git a/src/cron/types.ts b/src/cron/types.ts
+index 56f79b0555780936883b60c8ad15b2171abdac6a..77ec2e6d673cd82b3b3f9d211a1748530b6b18e3 100644
+--- a/src/cron/types.ts
++++ b/src/cron/types.ts
+@@ -138,6 +138,11 @@ export type CronFailureNotificationDelivery = NonNullable<
+   CronRunLogWireEntry["failureNotificationDelivery"]
+ >;
+ 
++export type CronFailureAlertOutcome = CronFailureNotificationDelivery & {
++  messageIds?: string[];
++  via?: "repair" | "fallback";
++};
++
+ /** Resolved delivery state recorded with a completed cron run. */
+ export type CronResolvedDeliveryState = CronFailureNotificationDelivery & {
+   deliverySuppressionReason?: NormalizeReplySkipReason;
+diff --git a/src/sessions/session-notice.ts b/src/sessions/session-notice.ts
+index 7f2e458ef1b63bbf6ec40ba39af683b3e4b46969..60c308db31bdc9e2df32bb145c86bf2c8d26effb 100644
+--- a/src/sessions/session-notice.ts
++++ b/src/sessions/session-notice.ts
+@@ -111,6 +111,7 @@ export async function postSessionNotice(
+   params: PostSessionNoticeParams & {
+     config: OpenClawConfig;
+     pluginId: string;
++    onNoticeDelivered?: (messageIds: string[]) => void;
+     /**
+      * Present when a loaded plugin posts through its runtime. `assertCurrent` is the host-owned
+      * live check of that plugin; it runs before each effect and its failure is thrown. A queued
+@@ -216,6 +217,13 @@ export async function postSessionNotice(
+         undefined,
+         chatRef(generation),
+       );
++      if (
++        send.status === "sent" &&
++        params.onNoticeDelivered &&
++        send.receipt.platformMessageIds.length
++      ) {
++        params.onNoticeDelivered(send.receipt.platformMessageIds);
++      }
+       if (send.status === "failed" || send.status === "partial_failed") {
+         throw send.error;
+       }
