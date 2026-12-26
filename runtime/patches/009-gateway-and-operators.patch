@@ -1544,6 +1544,159 @@ index 84876c41070ea3824d49c0010a92c308293e7803..5d541ee46bef16831b522834ce01604a
        const completion = await finalizeCronCompletionAnnouncement({
          deliveryAttemptFence,
          job,
+diff --git a/src/gateway/server-maintenance.test.ts b/src/gateway/server-maintenance.test.ts
+index 61367dc0475358f77d0226d470aef8f1c8405b7f..2e300a80bc385bc41a8453379320a35ffc005721 100644
+--- a/src/gateway/server-maintenance.test.ts
++++ b/src/gateway/server-maintenance.test.ts
+@@ -4,6 +4,7 @@ import { createDeferred } from "../../test/helpers/promise.js";
+ import { WorktreeGcProgress } from "../agents/worktrees/gc-progress.js";
+ import { formatWorktreeGcResult } from "../agents/worktrees/gc-result.js";
+ import { WORKTREE_GC_INTERVAL_MS } from "../agents/worktrees/service.js";
++import * as sessionChildren from "../config/sessions/session-entry-children-read.js";
+ import { SqliteSessionMutationConflictError } from "../config/sessions/session-mutation-conflict-error.js";
+ import * as subagentArchive from "../config/sessions/session-subagent-archive.js";
+ import * as sessionTargets from "../config/sessions/targets-runtime.js";
+@@ -18,6 +19,7 @@ import {
+ import { captureSessionTarget } from "../sessions/session-controller.lifecycle.js";
+ import { trackSessionControllerSourceWork } from "../sessions/session-controller.mailbox.js";
+ import { rpcSourceTesting } from "../sessions/session-lifecycle-admission.test-support.js";
++import * as deletions from "../state/agent-deletion-discovery.js";
+ import {
+   createGatewaySchedulerClock,
+   createTestGatewayScheduler,
+@@ -196,12 +198,12 @@ describe("startGatewayMaintenanceTimers", () => {
+     cleanupManagedOutgoingMediaRecordsMock.mockReset().mockResolvedValue(undefined);
+   });
+ 
+-  function startArchiveSweep() {
++  function startArchiveSweep(ids = ["first", "second"]) {
+     const clock = createGatewaySchedulerClock();
+-    const stores = [
+-      { agentId: "first", storePath: "first.sqlite" },
+-      { agentId: "second", storePath: "second.sqlite" },
+-    ];
++    const stores = ids.map((agentId) => ({ agentId, storePath: agentId + ".sqlite" }));
++    const retained = vi
++      .spyOn(deletions, "listRetainedDeletedAgentIdsForCleanup")
++      .mockResolvedValue(new Set<string>());
+     vi.spyOn(sessionTargets, "resolveAllAgentSessionStoreTargetsAsync").mockResolvedValue(stores);
+     const page = { archived: 0, unresolved: 0, samples: [] };
+     const reconcile = vi
+@@ -215,6 +217,7 @@ describe("startGatewayMaintenanceTimers", () => {
+     });
+     return {
+       page,
++      retained,
+       reconcile,
+       errors: deps.logHealth.error,
+       tick: () => clock.advanceBy(1_000),
+@@ -227,6 +230,71 @@ describe("startGatewayMaintenanceTimers", () => {
+     };
+   }
+ 
++  it("skips the same preserved stores when a user archives a parent session", async () => {
++    const stores = ["retired", "main", "recoverable"].map((agentId) => ({
++      agentId,
++      storePath: agentId + ".sqlite",
++    }));
++    vi.spyOn(sessionTargets, "resolveAllAgentSessionStoreTargetsAsync").mockResolvedValue(stores);
++    const retained = vi
++      .spyOn(deletions, "listRetainedDeletedAgentIdsForCleanup")
++      .mockResolvedValue(new Set(["retired", "main"]));
++    const children = vi
++      .spyOn(sessionChildren, "listSessionChildEntriesReadOnly")
++      .mockResolvedValue([]);
++    const root = { agentId: "main", sessionKey: "agent:main:parent" };
++    await subagentArchive.archiveSubagentDescendants({ cfg: {}, root });
++    expect(children.mock.calls.map(([store, parents]) => [store.agentId, parents])).toEqual([
++      ["main", [root.sessionKey]],
++      ["recoverable", [root.sessionKey]],
++    ]);
++    expect(retained).toHaveBeenCalledOnce();
++  });
++
++  it("skips retired stores while retaining configured and recoverable archive targets", async () => {
++    const sweep = startArchiveSweep(["retired", "main", "recoverable"]);
++    try {
++      sweep.retained.mockResolvedValue(new Set(["retired", "main"]));
++      await sweep.tick();
++      await sweep.tick();
++      await sweep.tick();
++      expect(sweep.visits()).toEqual([
++        ["main", undefined],
++        ["recoverable", undefined],
++      ]);
++      expect(sweep.retained).toHaveBeenCalledOnce();
++      expect(sweep.errors).not.toHaveBeenCalled();
++    } finally {
++      await sweep.stop();
++    }
++  });
++
++  it("keeps configured archives available when the deletion journal is unavailable", async () => {
++    const sweep = startArchiveSweep(["unknown", "main"]);
++    try {
++      sweep.retained.mockRejectedValue(new Error("journal unavailable"));
++      await sweep.tick();
++      await sweep.tick();
++      expect(sweep.visits()).toEqual([["main", undefined]]);
++      expect(sweep.errors).toHaveBeenCalledExactlyOnceWith(
++        expect.stringContaining("journal unavailable"),
++      );
++    } finally {
++      await sweep.stop();
++    }
++  });
++
++  it("does not inspect the deletion journal for a configured-only sweep", async () => {
++    const sweep = startArchiveSweep(["main"]);
++    try {
++      await sweep.tick();
++      expect(sweep.visits()).toEqual([["main", undefined]]);
++      expect(sweep.retained).not.toHaveBeenCalled();
++    } finally {
++      await sweep.stop();
++    }
++  });
++
+   it("rechecks the same archive page on the next tick after a preservation change", async () => {
+     const sweep = startArchiveSweep();
+     try {
+diff --git a/src/gateway/server-maintenance.ts b/src/gateway/server-maintenance.ts
+index 560e9fe8261742dcec440bc6b6368226e5d2cb4b..1dd335333a0df79177909d1338084883c4e2eb83 100644
+--- a/src/gateway/server-maintenance.ts
++++ b/src/gateway/server-maintenance.ts
+@@ -3,8 +3,10 @@ import { WorkerTaskError } from "@openclaw/worker-runtime";
+ import { isActiveEmbeddedRunId } from "../agents/embedded-agent-runner/runs.js";
+ import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
+ import { SqliteSessionMutationConflictError } from "../config/sessions/session-mutation-conflict-error.js";
+-import { reconcileSubagentArchivePage } from "../config/sessions/session-subagent-archive.js";
+-import { resolveAllAgentSessionStoreTargetsAsync } from "../config/sessions/targets-runtime.js";
++import {
++  reconcileSubagentArchivePage,
++  resolveSubagentArchiveStores,
++} from "../config/sessions/session-subagent-archive.js";
+ import { pruneRegisteredAgentToolUsage } from "../config/sessions/tool-usage.js";
+ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import {
+@@ -158,7 +160,7 @@ export function startGatewayMaintenanceTimers(params: {
+   let subagentArchiveSweep:
+     | {
+         cfg: OpenClawConfig;
+-        stores: Awaited<ReturnType<typeof resolveAllAgentSessionStoreTargetsAsync>>;
++        stores: Awaited<ReturnType<typeof resolveSubagentArchiveStores>>;
+         storeIndex: number;
+         cursor?: string;
+         pageRetry?: "preservation" | WorkerTaskError["recheckCapacity"];
+@@ -387,7 +389,7 @@ export function startGatewayMaintenanceTimers(params: {
+           if (subagentArchiveSweep?.cfg !== cfg) {
+             subagentArchiveSweep = {
+               cfg,
+-              stores: await resolveAllAgentSessionStoreTargetsAsync(cfg),
++              stores: await resolveSubagentArchiveStores(cfg, params.logHealth),
+               storeIndex: 0,
+               archived: 0,
+             };
 diff --git a/src/gateway/server-methods/chat-send-admission.ts b/src/gateway/server-methods/chat-send-admission.ts
 index 04cb25e743a920d1c27820adb5fa432147d04314..d4bf337f8fd63fa74dfe240778423135c6bf9b06 100644
 --- a/src/gateway/server-methods/chat-send-admission.ts
