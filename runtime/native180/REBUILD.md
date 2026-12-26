@@ -1,21 +1,21 @@
 # Rebuild the Darwin ARM64 Codex runtime
 
-The platform package uses Codex `rust-v0.177.4` with the adjacent source patch. It retains the stock launcher interface, ripgrep and native voice resources. Catalog backfill commits batches atomically, keeps readable sessions available during a source error, and retries the incomplete scan after access returns. The native transport preserves the original input across tool turns.
+The platform package uses Codex `rust-v0.180.0` with the adjacent source patch. It retains the stock launcher interface, ripgrep and native voice resources. Catalog backfill commits batches atomically, keeps readable sessions available during a source error, and retries the incomplete scan after access returns. The native transport preserves the original input across tool turns.
 
 ## Source
 
-Start with the [Codex repository](https://github.com/openai/codex) at commit `50c90d2e9294930c2a5ee77eb106498f1e2a096e`. Apply `native177-source.patch` to the index of that checkout. The expected Git tree is `cfbe63b86f4ea309e07f35c4eb2e4fdd787a2926`. The patch, Cargo lockfile and upstream notices have SHA-256 digests in `source-inputs.json`.
+Start with the [Codex repository](https://github.com/openai/codex) at commit `cc8ab2ea5654c15673ca3095fee461c88429a0c3`. Apply `native180-source.patch` to the index of that checkout. The expected Git tree is `ab69d744dd32fc644e7836dfeb13fd2c4fed8438`. The patch, Cargo lockfile and upstream notices have SHA-256 digests in `source-inputs.json`.
 
 ```sh
-git apply --index "$PACKET/native177-source.patch"
+git apply --index "$PACKET/native180-source.patch"
 git write-tree
 ```
 
-The native build uses commit `5ab29981e25e104d73d1575c30397919a38905c7`. The maintained source patch includes the updated test fixtures and resolved Cargo lockfile.
+The native build uses commit `604d677e5a3fdd081e3deffeb64d99c18be75761`. The patch preserves input across tool requests and keeps catalog recovery on the upstream session store. It includes the corresponding tests and Cargo lockfile.
 
 ## Build and package
 
-Use an ARM64 Mac, Rust 1.99.1 and a coherent Xcode compiler and macOS SDK. The package builder requires Python and npm. Set `CODEX_REPO_ROOT` to the patched checkout. Set `CARGO_TARGET_DIR` and `CARGO_HOME` to the dedicated target and dependency cache. Fetch the locked Darwin dependencies, including Git dependencies and their submodules, before the offline build.
+Use an ARM64 Mac, Rust 1.99.1 and a coherent Xcode compiler and macOS SDK. The package builder requires Python and npm. For build directories with spaces, set `CC_SHELL_ESCAPED_FLAGS=1`. Set `CODEX_REPO_ROOT` to the patched checkout. Set `CARGO_TARGET_DIR` and `CARGO_HOME` to the dedicated target and dependency cache. Fetch the locked Darwin dependencies, including Git dependencies and their submodules, before the offline build.
 
 Fetch both Darwin V8 inputs from the Codex release at `rusty-v8-v152.2.0`. Check their SHA-256 against `source-inputs.json` and the official release checksum file pinned by `third_party/v8/rusty_v8_152_2_0_release_manifests.sha256`. Set `RUSTY_V8_ARCHIVE` and `RUSTY_V8_SRC_BINDING_PATH` to the verified archive and bindings. Use short neutral build paths or remap the checkout, target, compiler sysroot, Cargo and build cache paths in Rust, C/C++ and Apple linker diagnostics.
 
@@ -29,12 +29,12 @@ CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo build --locked --offline \
 
 The producer uses the upstream release profile, including optimization level 3, ThinLTO, four codegen units and line tables.
 
-Set `STOCK` to `vendor/aarch64-apple-darwin` from the official npm package `@openai/codex@0.177.4-darwin-arm64`. Set `OUT` to an empty output directory. `selected-resources.json` records the stock ripgrep executable digest and the source identities for native resource notices.
+Set `STOCK` to `vendor/aarch64-apple-darwin` from the official npm package `@openai/codex@0.180.0-darwin-arm64`. Set `OUT` to an empty output directory. `selected-resources.json` records the stock ripgrep executable digest and the source identities for native resource notices.
 
 ```sh
 cd "$CODEX_REPO_ROOT"
 target=aarch64-apple-darwin
-version=0.177.4-openclaw.catalog.20261215.1
+version=0.180.0-openclaw.catalog.20261225.1
 bins="$CARGO_TARGET_DIR/$target/release"
 vendor="$OUT/vendor/$target"
 mkdir -p "$OUT/vendor"

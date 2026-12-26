@@ -10,15 +10,15 @@ In the [current manifest](../runtime/manifest.json), the distribution and compan
 
 ## Verify the supplied archive
 
-The helper provisions the file in `native-package-artifacts/` inside the checkout. The result records its relative path, byte count, SHA-256, SHA-512 and origin under `nativeDistribution.artifact`. Compare them with the package manifest and [native provenance](../runtime/native177/native177-provenance.json).
+The helper provisions the file in `native-package-artifacts/` inside the checkout. The result records its relative path, byte count, SHA-256, SHA-512 and origin under `nativeDistribution.artifact`. Compare them with the package manifest and [native provenance](../runtime/native180/native180-provenance.json).
 
 A valid existing archive can be reused. If a file fails verification, inspect the mismatch and repeat in an empty destination. Keep the exact verified input with the release material. The archive lives outside the normalized source tree.
 
 ## Rebuild Codex from source
 
-The [native build recipe](../runtime/native177/REBUILD.md) pins the Codex base, Rust toolchain, dependency inputs and tests. In that recipe `PACKET` points to the **native177 subdirectory**. The OpenClaw reconstruction helper reads `runtime/manifest.json` by default.
+The [native build recipe](../runtime/native180/REBUILD.md) pins the Codex base, Rust toolchain, dependency inputs and tests. In that recipe `PACKET` points to the **native180 subdirectory**. The OpenClaw reconstruction helper reads `runtime/manifest.json` by default.
 
-1. Reconstruct the Codex tree and compare its identity with [source inputs](../runtime/native177/source-inputs.json).
+1. Reconstruct the Codex tree and compare its identity with [source inputs](../runtime/native180/source-inputs.json).
 2. Build and package on ARM64 macOS. Verify the executable signatures, resource digests and [third-party notices](../runtime/THIRD_PARTY_NOTICES.md).
 3. Test the final package with its own executable. Record the local digest. Toolchains and signing can affect binary bytes even when the source trees match.
 

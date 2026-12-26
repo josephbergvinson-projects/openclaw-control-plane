@@ -284,10 +284,12 @@ examples do not select today's route. `AGENTS.md` owns when to execute directly
 or use bounded delegation.
 
 Preserve explicit model and effort choices on operator-owned `agentTurn` jobs.
-Check migrated monitoring tasks under automations. Keep dreaming, skill review
-and inference hooks with their native owners. Preserve schedules, disabled jobs
-and delivery scope. Command jobs need no scheduler model. Check whether the
-command itself calls a model.
+Check migrated monitoring tasks under automations. Before an upgrade, compare
+scheduled work with the features the new release retires. For example, check
+whether an existing daily review still promotes verified notes to MEMORY.md.
+Keep skill review and inference hooks with their native owners. Preserve
+schedules, disabled jobs and delivery scope. Check whether a command job calls
+a model directly.
 
 Use supported scoped model/effort overrides when work needs them. Child selection
 follows the [native precedence reference](../config/README.md#child-model-and-effort);

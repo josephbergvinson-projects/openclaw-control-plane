@@ -28,7 +28,8 @@ Check that your provider account can use the selected model and effort. The cata
 
 ## Background model and existing overrides
 
-- Dreaming uses its configured model across phases unless a phase selects another model. Active memory has separate model and effort settings. Review migrated heartbeat tasks under automations.
+- Active memory has its own model and effort settings. Review migrated heartbeat tasks under automations.
+- OpenClaw 2026.12.21 [retires Dreaming](https://github.com/openclaw/openclaw/blob/v2026.12.21/docs/concepts/memory.md#existing-dreaming-data). It keeps daily notes, existing promotions and transcripts. Before upgrading, back up the state and workspace memory and check whether an existing scheduled review depends on the retired writer. To keep a daily review, edit the existing task to ask the agent to compare dated notes with their sources and update only supported facts in `MEMORY.md`. Confirm its ID, timing, permissions and delivery before and after migration.
 - A saved agent task may specify its own model or effort. Command jobs run without model inference. Inspect the saved definition and an actual invocation.
 - A profile merge leaves existing settings outside the patch intact. For fast mode, `/fast status` shows the resolved policy and `/fast default` clears the stored session choice.
 - Compare the selected and accepted model, effort and response length on the channel you care about. Include a resumed session and one background task. See [evaluation](../docs/22-evaluation-and-future-work.md).

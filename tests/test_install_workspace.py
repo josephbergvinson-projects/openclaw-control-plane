@@ -133,8 +133,11 @@ class WorkspaceInstallTests(unittest.TestCase):
         self.assertEqual("max", defaults["subagents"]["thinking"])
         self.assertEqual("suggest", defaults["subagents"]["delegationMode"])
         plugins = config["plugins"]["entries"]
-        dreaming = plugins["memory-core"]["config"]["dreaming"]
-        self.assertEqual(model, dreaming["model"])
+        memory_core = plugins["memory-core"]
+        self.assertTrue(memory_core["enabled"])
+        self.assertTrue(memory_core["subagent"]["allowModelOverride"])
+        self.assertNotIn("dreaming", memory_core.get("config", {}))
+        self.assertTrue(defaults["compaction"]["memoryFlush"]["enabled"])
         active_memory = plugins["active-memory"]["config"]
         self.assertEqual(model, active_memory["model"])
         self.assertEqual("max", active_memory["thinking"])
