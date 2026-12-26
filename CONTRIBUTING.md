@@ -50,7 +50,7 @@ The [runtime manifest](runtime/manifest.json) selects one release for installati
 
 [Verify reference](https://github.com/josephbergvinson-projects/openclaw-control-plane/actions/workflows/verify-reference.yml) runs on pull requests, pushes to `main` and manual dispatch. The macOS job checks the repository, workspace and companion source. Two Linux jobs run native checks and build the same release. All three must pass for `reconstruct-and-build` to succeed.
 
-Batch related changes. For manual qualification, supply the reviewed commits. Select `verify_apple` to run the additional Apple Silicon checks on macOS 26. Review runner labels and GitHub App access before enabling CI on a fork.
+Pushes and pull requests use standard GitHub-hosted runners on macOS 15 (Apple Silicon) and Ubuntu 24.04 (x64). For manual qualification, supply the reviewed commits. Selecting `verify_apple` moves the macOS job to a paid Blacksmith macOS 26 runner for additional Apple Silicon checks. Review runner labels and GitHub App access before enabling CI on a fork.
 
 ## Publication review
 

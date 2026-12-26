@@ -29,13 +29,13 @@ class RuntimeWorkflowTargetsTests(unittest.TestCase):
             "cancel-in-progress": "${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}",
         }, self.workflow["concurrency"])
 
-    def test_blacksmith_runners_preserve_platforms_and_size_jobs_individually(self):
+    def test_standard_public_runners_and_explicit_apple_integration(self):
         expected = {
             "reference-checks": ("${{ github.event_name == 'workflow_dispatch' && inputs.verify_apple "
-                                 "&& 'blacksmith-6vcpu-macos-26' || 'blacksmith-6vcpu-macos-15' }}"),
-            "runtime-checks": "blacksmith-4vcpu-ubuntu-2404",
-            "runtime-build": "blacksmith-4vcpu-ubuntu-2404",
-            "reconstruct-and-build": "blacksmith-2vcpu-ubuntu-2404",
+                                 "&& 'blacksmith-6vcpu-macos-26' || 'macos-15' }}"),
+            "runtime-checks": "ubuntu-24.04",
+            "runtime-build": "ubuntu-24.04",
+            "reconstruct-and-build": "ubuntu-24.04",
         }
         self.assertEqual(expected, {name: job["runs-on"] for name, job in self.jobs.items()})
         for job in self.jobs.values():
