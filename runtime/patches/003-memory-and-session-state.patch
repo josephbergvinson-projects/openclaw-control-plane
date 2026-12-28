@@ -1,3 +1,147 @@
+diff --git a/extensions/memory-core/index.test.ts b/extensions/memory-core/index.test.ts
+index e1bc618febb7cb611c2a882d025436b38d504797..3c23baa627c2fb6fccbbcd1c4233d0cb240ca91c 100644
+--- a/extensions/memory-core/index.test.ts
++++ b/extensions/memory-core/index.test.ts
+@@ -213,6 +213,19 @@ describe("buildPromptSection", () => {
+     expect(result.at(-1)).toBe("");
+   });
+ 
++  it("points to the original turn for past chats when exact history is available", () => {
++    const { promptBuilder } = captureMemoryModelContract(indexConfig());
++    const prompt = (tools: string[]) =>
++      promptBuilder({ availableTools: new Set(["memory_search", ...tools]), agentId: "main" }).join(
++        "\n",
++      );
++    expect(prompt(["sessions_search", "sessions_history"])).toContain(
++      "sessions_search then sessions_history",
++    );
++    expect(prompt(["sessions_search"])).not.toContain("sessions_history");
++    expect(prompt([])).not.toContain("sessions_search");
++  });
++
+   it("defers session recall recipes without changing definitions with turn availability", () => {
+     const { search, get } = captureMemoryModelContract({
+       agents: { entries: { main: {} } },
+@@ -243,6 +256,12 @@ describe("buildPromptSection", () => {
+       memory: { search: { provider: "none", extraPaths: sourceCase.extraPaths } },
+     } as OpenClawConfig;
+     const lazy = captureMemoryModelContract(config);
++    expect(lazy.search.parameters).toHaveProperty(
++      "properties.corpus.enum",
++      sourceCase.sessions ? ["memory", "wiki", "all", "sessions"] : ["memory", "wiki", "all"],
++    );
++    expect(lazy.search.description.includes("corpus=sessions")).toBe(sourceCase.sessions);
++    expect(lazy.get.parameters).toHaveProperty("properties.corpus.enum", ["memory", "wiki", "all"]);
+     for (const text of [lazy.search.description, lazy.get.description]) {
+       expect(text).toContain("MEMORY.md, USER.md");
+       expect(text).toContain("recursively under memory/");
+diff --git a/extensions/memory-core/index.ts b/extensions/memory-core/index.ts
+index d82597d4d4c7e5459c12240a992b9e547d618b9f..2849df13e80039870049c84a98306728f3cea53c 100644
+--- a/extensions/memory-core/index.ts
++++ b/extensions/memory-core/index.ts
+@@ -67,7 +67,7 @@ function createLazyMemoryTool(params: {
+     label: params.contract.label,
+     name: params.contract.name,
+     description: params.contract.describe(initialContext.sources),
+-    parameters: params.contract.parameters,
++    parameters: params.contract.parameters(initialContext.sources),
+     prepareArguments: params.contract.prepareArguments,
+     execute: async (toolCallId, toolParams, signal, onUpdate) => {
+       toolPromise ??= loadMemoryToolsModule().then((module) => params.load(module, params.options));
+diff --git a/extensions/memory-core/src/memory-tool-contract.ts b/extensions/memory-core/src/memory-tool-contract.ts
+index b179df5f33890634f98db9aa39133531dcba753c..ee016d5743462fe9f6e52096627bf8939df66a18 100644
+--- a/extensions/memory-core/src/memory-tool-contract.ts
++++ b/extensions/memory-core/src/memory-tool-contract.ts
+@@ -51,11 +51,13 @@ const MemoryGetSchema = {
+ type MemorySourceContract = Readonly<{
+   files: string;
+   search: string;
++  sessionSearch: boolean;
+   citationsMode?: NonNullable<OpenClawConfig["memory"]>["citations"];
+ }>;
+ 
+ function resolveMemorySourceContract(
+   settings: NonNullable<ReturnType<typeof resolveMemorySearchIndexConfig>>,
++  conversationRecall: MemoryToolOptions["conversationRecall"],
+ ): MemorySourceContract {
+   const files = [
+     "MEMORY.md, USER.md, Markdown files recursively under memory/",
+@@ -63,11 +65,12 @@ function resolveMemorySourceContract(
+   ]
+     .filter(Boolean)
+     .join(", ");
++  const indexed = settings.searchSources.includes("sessions");
+   return {
+     files,
+-    search: settings.searchSources.includes("sessions")
+-      ? `${files}, indexed session transcripts`
+-      : files,
++    // Explicit conversation recall can search sessions without a general transcript index.
++    sessionSearch: indexed || Boolean(conversationRecall),
++    search: indexed ? `${files}, indexed session transcripts` : files,
+   };
+ }
+ 
+@@ -87,7 +90,10 @@ export function resolveMemoryToolContext(options: MemoryToolOptions) {
+         cfg,
+         agentId,
+         settings,
+-        sources: { ...resolveMemorySourceContract(settings), citationsMode: cfg.memory?.citations },
++        sources: {
++          ...resolveMemorySourceContract(settings, options.conversationRecall),
++          citationsMode: cfg.memory?.citations,
++        },
+       }
+     : null;
+ }
+@@ -107,7 +113,16 @@ const GET_READ_OUTCOME_GUIDANCE =
+ export const MEMORY_SEARCH_TOOL_CONTRACT = {
+   label: "Memory Search",
+   name: "memory_search",
+-  parameters: MemorySearchSchema,
++  parameters: ({ sessionSearch }: MemorySourceContract) =>
++    sessionSearch
++      ? MemorySearchSchema
++      : {
++          ...MemorySearchSchema,
++          properties: {
++            ...MemorySearchSchema.properties,
++            corpus: MemoryGetSchema.properties.corpus,
++          },
++        },
+   prepareArguments: (args: unknown) => {
+     const params = asToolParamsRecord(args);
+     const aliases = [
+@@ -127,14 +142,14 @@ export const MEMORY_SEARCH_TOOL_CONTRACT = {
+     }
+     return normalized;
+   },
+-  describe: ({ search, citationsMode }: MemorySourceContract) =>
+-    `Semantically search ${search} when an answer depends on prior work, decisions, dates, people, preferences, or todos not already present in the current turn. Do not repeat memory retrieval when supplied context fully answers the question. Omit \`corpus\` to search those configured sources. Use memory_get for only the needed lines of file hits. Session results are transcript search references, not readable memory-file paths. ${SESSION_RECALL_GUIDANCE} Optional \`corpus=wiki\` or \`corpus=all\` also searches registered compiled-wiki supplements; use \`corpus=all\` only when compiled wiki supplements are needed. \`corpus=memory\` restricts hits to indexed memory files (excludes session transcript chunks from ranking). \`corpus=sessions\` searches indexed session transcripts under the same visibility rules as session history tools and returns unavailable when semantic session indexing is disabled. ${SEARCH_CORPUS_OUTCOME_GUIDANCE} ${describeMemoryCitations(citationsMode)}`,
++  describe: ({ search, sessionSearch, citationsMode }: MemorySourceContract) =>
++    `Semantically search ${search} when an answer depends on prior work, decisions, dates, people, preferences, or todos not already present in the current turn. Do not repeat memory retrieval when supplied context fully answers the question. Omit \`corpus\` to search those configured sources. Use memory_get for only the needed lines of file hits. Session results are transcript search references, not readable memory-file paths. ${SESSION_RECALL_GUIDANCE} Optional \`corpus=wiki\` or \`corpus=all\` also searches registered compiled-wiki supplements; use \`corpus=all\` only when compiled wiki supplements are needed. \`corpus=memory\` restricts hits to indexed memory files (excludes session transcript chunks from ranking). ${sessionSearch ? "`corpus=sessions` searches session transcripts under the same visibility rules as session history tools." : "This search covers notes. For previous chats, use sessions_search then sessions_history when available."} ${SEARCH_CORPUS_OUTCOME_GUIDANCE} ${describeMemoryCitations(citationsMode)}`,
+ } as const;
+ 
+ export const MEMORY_GET_TOOL_CONTRACT = {
+   label: "Memory Get",
+   name: "memory_get",
+-  parameters: MemoryGetSchema,
++  parameters: () => MemoryGetSchema,
+   describe: ({ files, citationsMode }: MemorySourceContract) =>
+     `Safe exact excerpt read from ${files}; read only the needed lines. Session transcript paths are unsupported. ${SESSION_RECALL_GUIDANCE} Defaults to a bounded excerpt when lines are omitted and includes truncation/continuation info when more content exists. \`corpus=wiki\` reads registered compiled-wiki supplements. ${GET_READ_OUTCOME_GUIDANCE} ${SEARCH_CORPUS_OUTCOME_GUIDANCE} ${describeMemoryCitations(citationsMode)}`,
+ } as const;
+@@ -160,6 +175,11 @@ export function buildMemoryPromptSection({
+   return [
+     "## Memory Recall",
+     guidance,
++    ...(hasMemorySearch &&
++    availableTools.has("sessions_search") &&
++    availableTools.has("sessions_history")
++      ? ["For an exact turn from a past chat, use sessions_search then sessions_history."]
++      : []),
+     ...(citationsMode === "off" ? [describeMemoryCitations(citationsMode)] : []),
+     "",
+   ];
 diff --git a/extensions/memory-core/src/memory/manager-search-orchestration.ts b/extensions/memory-core/src/memory/manager-search-orchestration.ts
 index 8ad20a681b83e90d087309b55aa4bc097de08886..eb1d2d553d2d1fa6f8cbe6cf4f083a61ebd7c5d1 100644
 --- a/extensions/memory-core/src/memory/manager-search-orchestration.ts
@@ -165,6 +309,38 @@ index fce0a4a597bcbded572b75376b85d83f2423374a..bcb161208f2aec7c636125ad56c64e70
    expect(await manager.search("wibble", { lexicalOnly: true })).toEqual(
      expect.arrayContaining([expect.objectContaining({ path: "notes/new/entry.md" })]),
    );
+diff --git a/extensions/memory-core/src/memory/manager-worker-reads.test.ts b/extensions/memory-core/src/memory/manager-worker-reads.test.ts
+index ba2282ce5d5c5b8240fdb967b8eebacc6739d835..7d6c186d92d8ff304ab8745acd5bec78c21e3be1 100644
+--- a/extensions/memory-core/src/memory/manager-worker-reads.test.ts
++++ b/extensions/memory-core/src/memory/manager-worker-reads.test.ts
+@@ -132,6 +132,27 @@ describe("memory manager retained worker reads", () => {
+     expect(observed.queries).toEqual([]);
+   });
+ 
++  it("rechecks a retained session after a host write and preserves duplicate scopes across batches", async () => {
++    const source = { agentId: "main", sessionId: "stats-refresh" };
++    const scopes = [
++      source,
++      ...Array.from({ length: 400 }, (_, index) => ({ ...source, sessionId: "gap-" + index })),
++      source,
++    ];
++    await seedSession(source.sessionId, "Before");
++    const baseline = readTranscriptStatsBatchReadOnlySync(scopes);
++    expect(await cpuRuntime.readMemoryTranscriptStatsInWorker(scopes)).toEqual(baseline);
++    expect(await cpuRuntime.readMemoryTranscriptStatsInWorker(scopes)).toEqual(baseline);
++    await seedSession(source.sessionId, "Larger replacement after initial recovery.");
++    const latest = readTranscriptStatsBatchReadOnlySync(scopes);
++    expect(latest[0]?.sizeBytes).toBeGreaterThan(baseline[0]?.sizeBytes ?? 0);
++    using observed = observeSql();
++    const refreshed = await cpuRuntime.readMemoryTranscriptStatsInWorker(scopes);
++    expect(refreshed).toEqual(latest);
++    expect(refreshed.at(-1)).toEqual(latest[0]);
++    expect(observed.queries).toEqual([]);
++  });
++
+   it("joins a startup statistics read before closing without scheduling late sync", async () => {
+     await seedSession("startup-close", "Unindexed startup statistics.");
+     const delivered = createDeferred<void>();
 diff --git a/extensions/memory-core/src/memory/manager.ts b/extensions/memory-core/src/memory/manager.ts
 index b929d06e33a7f31b29ef333a8a99f30c4ab93e4b..2a4f40297351317d8111a104ffcf7acbe880b2de 100644
 --- a/extensions/memory-core/src/memory/manager.ts
@@ -261,6 +437,473 @@ index a2b8178518ce943d39185af597a05a14ccf3b78e..974b19023546e4bbd79f89a0c7905ed9
    it("reads published memory changes without database diagnostic queries", async () => {
      const cfg = keywordConfig();
      const manager = await indexedManager(cfg);
+diff --git a/extensions/memory-core/src/tools.shared.ts b/extensions/memory-core/src/tools.shared.ts
+index 393afbe5e4466b88be40f66fe2ce0a3f877d6976..973578d55b1d88103efee0f88a1137d31a1cd99b 100644
+--- a/extensions/memory-core/src/tools.shared.ts
++++ b/extensions/memory-core/src/tools.shared.ts
+@@ -48,7 +48,7 @@ export function createMemoryTool(params: {
+     label: params.contract.label,
+     name: params.contract.name,
+     description: params.contract.describe(ctx.sources),
+-    parameters: params.contract.parameters,
++    parameters: params.contract.parameters(ctx.sources),
+     prepareArguments: params.contract.prepareArguments,
+     execute: async (toolCallId, toolParams, signal, onUpdate) => {
+       const latestCtx = params.options.getConfig ? resolveMemoryToolContext(params.options) : ctx;
+diff --git a/extensions/memory-core/src/tools.test.ts b/extensions/memory-core/src/tools.test.ts
+index a5fdabe4622c400ac12fc2818993d44d9c2e31e1..b7dc012826e392dc353be4a52b7596c86392613e 100644
+--- a/extensions/memory-core/src/tools.test.ts
++++ b/extensions/memory-core/src/tools.test.ts
+@@ -104,6 +104,31 @@ describe("memory tool schemas", () => {
+     }
+   });
+ 
++  it("advertises only usable memory corpora without dropping scoped conversation recall", () => {
++    const notes = corpusTool({ sources: ["memory"] });
++    const scoped = corpusTool({ sources: ["memory"] }, { conversationRecall: recall("sessions") });
++    const configured = corpusTool(
++      { sources: ["memory"] },
++      { conversationRecall: recall("configured") },
++    );
++    const indexed = corpusTool({
++      sources: ["memory", "sessions"],
++      experimental: { sessionMemory: true },
++    });
++    for (const tool of [notes, scoped, configured, indexed]) {
++      const searchable = tool !== notes;
++      expect(Value.Check(tool.parameters, { query: "past chat", corpus: "sessions" })).toBe(
++        searchable,
++      );
++      expect(tool.description.includes("corpus=sessions")).toBe(searchable);
++      for (const corpus of ["memory", "wiki", "all"]) {
++        expect(Value.Check(tool.parameters, { query: "note", corpus })).toBe(true);
++      }
++    }
++    expect(notes.description).toContain("sessions_search");
++    expect(notes.description).toContain("sessions_history");
++  });
++
+   it("describes search as evidence-driven without repeating supplied recall", () => {
+     const description = createMemorySearchToolOrThrow().description;
+ 
+diff --git a/src/config/sessions/session-accessor.sqlite-archive-inventory.test.ts b/src/config/sessions/session-accessor.sqlite-archive-inventory.test.ts
+index ea60b6525655c7d1c691818267a9dea1394985ca..6eb081b753a152aeacc11f6848ea8ccacbb2cc38 100644
+--- a/src/config/sessions/session-accessor.sqlite-archive-inventory.test.ts
++++ b/src/config/sessions/session-accessor.sqlite-archive-inventory.test.ts
+@@ -1,7 +1,7 @@
+ import fs from "node:fs";
+ import path from "node:path";
+ import { DatabaseSync } from "node:sqlite";
+-import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+ import { clearNodeSqliteKyselyCacheForDatabase } from "../../infra/kysely-sync.js";
+ import { ensureSessionTranscriptArchiveSchema } from "../../state/openclaw-agent-session-transcript-archive-schema.js";
+@@ -96,6 +96,84 @@ describe("SQLite archive inventory", () => {
+     },
+   );
+ 
++  it("loads dates and sessions for a whole archive inventory using the retention index", () => {
++    db.exec("DROP TABLE session_transcript_archives");
++    ensureSessionTranscriptArchiveSchema(db);
++    const database = { db, agentId: "main" };
++    const insert = database.db.prepare(`INSERT INTO session_transcript_archives
++      (session_id, generation, session_key, reason, encoding, archive_blob, archive_sha256, archive_name, created_at)
++      VALUES (?, ?, ?, 'reset', 'identity', zeroblob(8192), ?, ?, ?)`);
++    const entries = Array.from({ length: 360 }, (_, i) => {
++      const agentId = i % 5 === 0 ? "other" : "main";
++      const sessionId =
++        "s" +
++        Math.floor(i / 2)
++          .toString()
++          .padStart(3, "0");
++      return {
++        sessionId,
++        sessionKey: `agent:${agentId}:${sessionId}`,
++        archiveName: `item-${i}.jsonl`,
++        agentId,
++        createdAt: 800 - (i % 107),
++      };
++    });
++
++    for (const [i, row] of entries.entries()) {
++      insert.run(
++        row.sessionId,
++        "g" + (i % 2),
++        row.sessionKey,
++        "a".repeat(64),
++        row.archiveName,
++        row.createdAt,
++      );
++    }
++    const names = [
++      ...entries.map((v) => v.archiveName).toReversed(),
++      entries[1]!.archiveName,
++      "absent.jsonl",
++    ];
++    const order = (a: (typeof entries)[number], b: (typeof entries)[number]) =>
++      a.createdAt - b.createdAt || a.sessionId.localeCompare(b.sessionId);
++    const expected = entries.toSorted(order);
++
++    const prepare = db.prepare.bind(db);
++    const seen: string[] = [];
++    const spy = vi.spyOn(db, "prepare").mockImplementation((text) => {
++      if (text.includes('from "session_transcript_archives"')) {
++        seen.push(text);
++      }
++      return prepare(text);
++    });
++    try {
++      const list = (who: string | undefined, keys: string[], selected: string[]) =>
++        listTranscriptArchivesFromDatabase(database, who, keys, selected);
++      expect(list(undefined, [], names)).toEqual(expected);
++      expect(list("main", [], names)).toEqual(expected.filter((r) => r.agentId === "main"));
++      const plan = prepare("EXPLAIN QUERY PLAN " + seen[0]).all(JSON.stringify(names));
++      expect(
++        plan.some((row) =>
++          String(row.detail).includes(
++            "COVERING INDEX idx_agent_session_transcript_archives_retention",
++          ),
++        ),
++      ).toBe(true);
++      expect(list(undefined, [], [names[0]!, names[0]!])).toEqual([entries.at(-1)!]);
++      const rest = entries.slice(6).map((r) => r.archiveName);
++      expect(list(undefined, [entries[0]!.sessionId, entries[2]!.sessionKey], rest)).toEqual(
++        expected.filter(
++          (r) =>
++            rest.includes(r.archiveName) ||
++            r.sessionId === entries[0]!.sessionId ||
++            r.sessionKey === entries[2]!.sessionKey,
++        ),
++      );
++    } finally {
++      spy.mockRestore();
++    }
++  });
++
+   it.runIf(fs.existsSync("/proc/self/io"))("lists usage identities without reading blobs", () => {
+     const file = path.join(tempDirs.make("openclaw-archive-inventory-"), "agent.sqlite");
+     const writer = new DatabaseSync(file);
+@@ -134,6 +212,16 @@ describe("SQLite archive inventory", () => {
+         agentId: "main",
+       });
+       expect(archives).toHaveLength(names.length);
++      const beforeDates = readBytes();
++      const withDates = listTranscriptArchivesFromDatabase(
++        { db: reader, agentId: "main" },
++        "main",
++        [],
++        names,
++      );
++      expect(readBytes() - beforeDates).toBeLessThan((names.length * 256 * 1024) / 16);
++      expect(withDates.map((row) => row.archiveName)).toEqual(names);
++      expect(withDates.map((row) => row.createdAt)).toEqual(names.map((_, i) => i));
+     } finally {
+       clearNodeSqliteKyselyCacheForDatabase(reader);
+       reader.close();
+diff --git a/src/config/sessions/session-accessor.sqlite-archive-metadata.ts b/src/config/sessions/session-accessor.sqlite-archive-metadata.ts
+index 21d6a567fbccf327704bd55b8fc0c0edf3f370c6..9cc6962065f39b776d5ac26f8f203c703714d17a 100644
+--- a/src/config/sessions/session-accessor.sqlite-archive-metadata.ts
++++ b/src/config/sessions/session-accessor.sqlite-archive-metadata.ts
+@@ -1,12 +1,14 @@
++import type { Kysely } from "kysely";
+ import {
+   executeSqliteQuerySync,
+   getNodeSqliteKysely,
+   sqliteStringSet,
+ } from "../../infra/kysely-sync.js";
++import { isPostgresSqlConnection } from "../../infra/sql-connection.js";
+ import { resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
+ import type { DB } from "../../state/openclaw-agent-db.generated.js";
+ import type { OpenClawAgentDatabase } from "../../state/openclaw-agent-db.js";
+-import { tableExists } from "../../state/openclaw-state-db-schema-helpers.js";
++import { tableExists, tableHasColumn } from "../../state/openclaw-state-db-schema-helpers.js";
+ 
+ type ArchiveDatabase = Pick<DB, "session_transcript_archives">;
+ 
+@@ -28,6 +30,39 @@ export function listTranscriptArchiveIdentitiesFromDatabase(
+   );
+ }
+ 
++// The time field follows the archived content in the SQLite row. For
++// bulk inventories, read dates from the retention index in this same
++// statement. The name index and the first three fields of the table
++// provide the remaining data without walking the overflow pages.
++function archiveNamesWithIndexedDates(db: Kysely<ArchiveDatabase>, names: readonly string[]) {
++  return db
++    .with(
++      (cte) => cte("times").materialized(),
++      (qb) =>
++        qb
++          .selectFrom("session_transcript_archives")
++          .select(["created_at", "session_id", "generation"])
++          .orderBy("created_at")
++          .orderBy("session_id")
++          .orderBy("generation"),
++    )
++    .selectFrom("session_transcript_archives as a")
++    .innerJoin("times", (join) =>
++      join
++        .onRef("times.session_id", "=", "a.session_id")
++        .onRef("times.generation", "=", "a.generation"),
++    )
++    .select([
++      "a.archive_name as archiveName",
++      "a.session_id as sessionId",
++      "a.session_key as sessionKey",
++      "times.created_at as createdAt",
++    ])
++    .where("a.archive_name", "in", sqliteStringSet(names))
++    .orderBy("times.created_at")
++    .orderBy("a.session_id");
++}
++
+ function readTranscriptArchiveRows(
+   { db, agentId }: Pick<OpenClawAgentDatabase, "db" | "agentId">,
+   logicalAgentId: string | undefined,
+@@ -39,25 +74,36 @@ function readTranscriptArchiveRows(
+     return [];
+   }
+   const selected = sqliteStringSet(selectors);
+-  const query = getNodeSqliteKysely<ArchiveDatabase>(db)
+-    .selectFrom("session_transcript_archives")
+-    .select((expression) => [
+-      "archive_name as archiveName",
+-      "session_id as sessionId",
+-      "session_key as sessionKey",
+-      (ordered ? expression.ref("created_at") : expression.lit(0)).as("createdAt"),
+-    ])
+-    .$if(ordered, (ordering) => ordering.orderBy("created_at").orderBy("session_id"))
+-    .where((expression) =>
+-      expression.or([
+-        ...(selectors.length > 0
+-          ? [expression("session_id", "in", selected), expression("session_key", "in", selected)]
+-          : []),
+-        ...(archiveNames.length > 0
+-          ? [expression("archive_name", "in", sqliteStringSet(archiveNames))]
+-          : []),
+-      ]),
+-    );
++  const database = getNodeSqliteKysely<ArchiveDatabase>(db);
++  const query =
++    ordered &&
++    selectors.length === 0 &&
++    archiveNames.length >= 64 &&
++    !isPostgresSqlConnection(db) &&
++    tableHasColumn(db, "session_transcript_archives", "generation")
++      ? archiveNamesWithIndexedDates(database, archiveNames)
++      : database
++          .selectFrom("session_transcript_archives")
++          .select((expression) => [
++            "archive_name as archiveName",
++            "session_id as sessionId",
++            "session_key as sessionKey",
++            (ordered ? expression.ref("created_at") : expression.lit(0)).as("createdAt"),
++          ])
++          .$if(ordered, (ordering) => ordering.orderBy("created_at").orderBy("session_id"))
++          .where((expression) =>
++            expression.or([
++              ...(selectors.length > 0
++                ? [
++                    expression("session_id", "in", selected),
++                    expression("session_key", "in", selected),
++                  ]
++                : []),
++              ...(archiveNames.length > 0
++                ? [expression("archive_name", "in", sqliteStringSet(archiveNames))]
++                : []),
++            ]),
++          );
+   const rows = executeSqliteQuerySync(db, query).rows;
+   return rows
+     .map((row) =>
+diff --git a/src/config/sessions/session-accessor.sqlite-cold-read.test.ts b/src/config/sessions/session-accessor.sqlite-cold-read.test.ts
+index cd8d2cf4aa9ae4cbc6a5ef769aa12c7906aae6fd..222d20157a5b7be6bbbfd1f5f0580164e53875a9 100644
+--- a/src/config/sessions/session-accessor.sqlite-cold-read.test.ts
++++ b/src/config/sessions/session-accessor.sqlite-cold-read.test.ts
+@@ -11,6 +11,10 @@ import {
+   getNodeSqliteKysely,
+ } from "../../infra/kysely-sync.js";
+ import { openNodeSqliteDatabase } from "../../infra/node-sqlite.js";
++import {
++  sqliteSessionIdWriteScope,
++  withSqliteDatabaseWriteScope,
++} from "../../infra/sqlite-database-admission.js";
+ import { createVerifiedSqliteSnapshot } from "../../infra/sqlite-snapshot.js";
+ import {
+   runSqliteDeferredTransactionSync,
+@@ -40,7 +44,10 @@ import {
+ } from "./session-accessor.sqlite-read.js";
+ import { readTranscriptMutationStateInTransaction } from "./session-accessor.sqlite-transcript-state.js";
+ import { readTranscriptStatsBatchReadOnlySync } from "./session-accessor.sqlite-transcript-stats-read.js";
+-import { readTranscriptStatsBatchFromDatabase } from "./session-accessor.sqlite-transcript-stats.js";
++import {
++  readRetainedTranscriptStatsBatch,
++  readTranscriptStatsBatchFromDatabase,
++} from "./session-accessor.sqlite-transcript-stats.js";
+ import { replaceTranscriptEvents } from "./session-accessor.sqlite-transcript-write.test-support.js";
+ import { resolveSessionColdArchivePath } from "./session-cold-storage-codec.js";
+ import { readSessionColdStorageInventory } from "./session-cold-storage-inventory.js";
+@@ -422,6 +429,159 @@ it.each(["batch stats", "search", "mutation", "inventory"] as const)(
+   },
+ );
+ 
++it("remeasures only changed transcript bytes on a repeated recovery pass", async () => {
++  await withOpenClawTestState({ label: "transcript-recovery" }, async (state) => {
++    await captureRuntimeConfigAsyncReader()();
++    const ids = Array.from({ length: 401 }, (_, i) => "window-" + i);
++    const selection = [...ids, ids[3]!, "unavailable"];
++    const seedStore = (agentId: string) => {
++      const database = openOpenClawAgentDatabase({ agentId, env: state.env });
++      const node = database.db.prepare(
++        "INSERT INTO session_nodes(session_key,current_session_id,entry_json,updated_at) VALUES (?, ?, '{}', 1)",
++      );
++      const window = database.db.prepare(
++        "INSERT INTO session_windows(session_id,session_key,created_at,updated_at,transcript_updated_at) VALUES (?, ?, 1, 1, 10)",
++      );
++      const append = database.db.prepare(
++        "INSERT INTO transcript_events(session_id,seq,event_json,created_at) VALUES (?, ?, ?, 1)",
++      );
++      runSqliteImmediateTransactionSync(database.db, () => {
++        for (const id of ids) {
++          const key = "agent:" + agentId + ":" + id;
++          node.run(key, id);
++          window.run(id, key);
++          append.run(id, 1, JSON.stringify({ text: agentId + " 🚀 " + id }));
++        }
++      });
++      return { database, append };
++    };
++    const a = seedStore("main");
++    const b = seedStore("other");
++    const tracking = trackSqliteStatementExecutions(
++      requireNativeSqliteDatabase(a.database.db),
++      ["measure", "validate"],
++      (query) => {
++        if (!query.includes('from "transcript_events"')) {
++          return null;
++        }
++        return query.includes('"event_json"') ? "measure" : "validate";
++      },
++    );
++    const read = (store = a) => readRetainedTranscriptStatsBatch(store.database, selection);
++    const full = (store = a) => readTranscriptStatsBatchFromDatabase(store.database, selection);
++    try {
++      const baseline = full();
++      const first = read();
++      expect(first).toEqual(baseline);
++      expect(first[3]).not.toBe(first.at(-2));
++      expect(first.at(-2)).toEqual(first[3]);
++      first[3]!.sizeBytes = -1;
++      const alternate = read(b);
++      expect(alternate).toEqual(full(b));
++      expect(alternate[3]).not.toEqual(baseline[3]);
++      const measured = tracking.counts.measure;
++      expect(read()).toEqual(baseline);
++      expect(tracking.counts.measure).toBe(measured);
++      expect(tracking.counts.validate).toBeGreaterThanOrEqual(2);
++      // A normal scoped write must not invalidate the rest of the page. No
++      // count, max sequence, timestamp or generation changes in this rewrite.
++      const priorRows = tracking.rowCounts.measure;
++      const rewriteId = ids[21]!;
++      withSqliteDatabaseWriteScope(a.database.db, [sqliteSessionIdWriteScope(rewriteId)], () => {
++        a.database.db
++          .prepare("UPDATE transcript_events SET event_json = ? WHERE session_id = ? AND seq = 1")
++          .run('{"text":"replacement"}', rewriteId);
++      });
++      const edited = read();
++      expect(tracking.rowCounts.measure - priorRows).toBe(1);
++      expect(edited[21]?.sizeBytes).not.toBe(baseline[21]?.sizeBytes);
++      expect(edited).toEqual(full());
++      a.append.run(ids[3]!, 2, '{"message":"appended"}');
++      expect(read()).toEqual(full());
++      a.database.db
++        .prepare("UPDATE transcript_events SET event_json = ? WHERE session_id = ? AND seq = 1")
++        .run('{"text":"changed by a rewrite"}', ids[2]!);
++      a.database.db
++        .prepare("INSERT INTO transcript_rewrite_watermarks VALUES (?, 'rewritten', 99)")
++        .run(ids[2]!);
++      expect(read()).toEqual(full());
++      a.database.db
++        .prepare(
++          "UPDATE session_windows SET transcript_updated_at = 18, transcript_observed_at = 21 WHERE session_id = ?",
++        )
++        .run(ids[3]!);
++      expect(read()).toEqual(full());
++      a.database.db.prepare("DELETE FROM session_windows WHERE session_id = ?").run(ids[4]!);
++      expect(read()).toEqual(full());
++      a.database.db
++        .prepare(`INSERT INTO session_transcript_cold_archives
++        (session_id,generation,archive_name,archive_sha256,event_count,raw_bytes,archive_bytes,last_seq,archived_at,storage)
++        VALUES (?, 'archived', 'sample.jsonl.zst', ?, 7, 15439, 131, 9, 23, 'file')`)
++        .run(ids[11]!, "a".repeat(64));
++      const cold = read();
++      expect(cold).toEqual(full());
++      expect(cold[11]?.sizeBytes).toBe(15439);
++      a.database.db
++        .prepare("DELETE FROM session_transcript_cold_archives WHERE session_id = ?")
++        .run(ids[11]!);
++      expect(read()).toEqual(full());
++      runSqliteImmediateTransactionSync(a.database.db, () => {
++        a.append.run(ids[17]!, 2, '{"tag":"inside"}');
++        expect(read()).toEqual(full());
++      });
++      expect(read()).toEqual(full());
++
++      // Commit an edit with unchanged metadata and an append together,
++      // after receipt lookup but before the first snapshot read.
++      const writer = a.database.db;
++      const native = writer.exec.bind(writer);
++      let written = false;
++      const exec = vi.spyOn(writer, "exec").mockImplementation((sql) => {
++        if (sql === "BEGIN" && !written) {
++          written = true;
++          const editId = ids[15]!;
++          const appendId = ids[16]!;
++          withSqliteDatabaseWriteScope(
++            writer,
++            [sqliteSessionIdWriteScope(editId), sqliteSessionIdWriteScope(appendId)],
++            () =>
++              runSqliteImmediateTransactionSync(writer, () => {
++                writer
++                  .prepare(
++                    "UPDATE transcript_events SET event_json = ? WHERE session_id = ? AND seq = 1",
++                  )
++                  .run(
++                    '{"text":"new payload with a distinct measured byte count after atomically replacing this event"}',
++                    editId,
++                  );
++                a.append.run(appendId, 2, '{"text":"insert in the same commit"}');
++              }),
++          );
++        }
++        return native(sql);
++      });
++      const readWithWriter = () => {
++        try {
++          return read();
++        } finally {
++          exec.mockRestore();
++        }
++      };
++      const mixed = readWithWriter();
++      expect(written).toBe(true);
++      const fresh = full();
++      expect(fresh[15]!.sizeBytes).not.toBe(baseline[15]!.sizeBytes);
++      expect(fresh[16]!.sizeBytes).not.toBe(baseline[16]!.sizeBytes);
++      expect(mixed[16]).toEqual(fresh[16]);
++      expect(mixed[15]).toEqual(fresh[15]);
++      expect(mixed).toEqual(fresh);
++      expect(read()).toEqual(fresh);
++    } finally {
++      tracking.restore();
++    }
++  });
++});
++
+ it("preserves partial-store stats, UTF-8 bytes, and batch scope-cache freshness", async () => {
+   await withOpenClawTestState({ label: "stats-batch-partial-store" }, async (state) => {
+     await captureRuntimeConfigAsyncReader()();
 diff --git a/src/config/sessions/session-accessor.sqlite-export-read.ts b/src/config/sessions/session-accessor.sqlite-export-read.ts
 index dea63d896f646a4627697609167b62a78866b184..ec97e307d67e033fed658e023d171be8f2b4d809 100644
 --- a/src/config/sessions/session-accessor.sqlite-export-read.ts
@@ -315,6 +958,231 @@ index 781c570ab348684f071bb75315cf46dcbe07c6a1..52fd61531b13c9dce86295175c208295
        if (!next.found || !next.value) {
          throw new SessionTranscriptExportChangedError(sessionId);
        }
+diff --git a/src/config/sessions/session-accessor.sqlite-transcript-stats-read.ts b/src/config/sessions/session-accessor.sqlite-transcript-stats-read.ts
+index 72b9db56df93c903f580836db97fe398f3b49980..2706d267763110d772974747248d0decc8a5ff5c 100644
+--- a/src/config/sessions/session-accessor.sqlite-transcript-stats-read.ts
++++ b/src/config/sessions/session-accessor.sqlite-transcript-stats-read.ts
+@@ -1,3 +1,4 @@
++import { isMainThread } from "node:worker_threads";
+ import { withOpenClawAgentDatabaseReadOnly } from "../../state/openclaw-agent-db-readonly.js";
+ import { resolveOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.paths.js";
+ import { SessionMetadataUnavailableError } from "../../state/session-metadata-unavailable-error.js";
+@@ -10,7 +11,10 @@ import {
+   type SessionSqliteTargetResolutionCache,
+ } from "./session-accessor.sqlite-read-scope.js";
+ import { toDatabaseOptions } from "./session-accessor.sqlite-scope-helpers.js";
+-import { readTranscriptStatsBatchFromDatabase } from "./session-accessor.sqlite-transcript-stats.js";
++import {
++  readRetainedTranscriptStatsBatch,
++  readTranscriptStatsBatchFromDatabase,
++} from "./session-accessor.sqlite-transcript-stats.js";
+ 
+ export function readTranscriptStatsBatchReadOnlySync(
+   scopes: readonly SessionTranscriptReadScope[],
+@@ -37,7 +41,7 @@ export function readTranscriptStatsBatchReadOnlySync(
+     try {
+       const read = withOpenClawAgentDatabaseReadOnly(
+         (database) =>
+-          readTranscriptStatsBatchFromDatabase(
++          (isMainThread ? readTranscriptStatsBatchFromDatabase : readRetainedTranscriptStatsBatch)(
+             database,
+             group.items.map((item) => item.sessionId),
+           ),
+diff --git a/src/config/sessions/session-accessor.sqlite-transcript-stats.ts b/src/config/sessions/session-accessor.sqlite-transcript-stats.ts
+index ac3fd9514cffa39393565345a4e52c5a5be85513..5e6657fcfb59d77f6e6b6b65dad60f8569a2e3fc 100644
+--- a/src/config/sessions/session-accessor.sqlite-transcript-stats.ts
++++ b/src/config/sessions/session-accessor.sqlite-transcript-stats.ts
+@@ -5,7 +5,13 @@ import {
+   prepareSqliteQuerySync,
+   sqliteStringSetEntries,
+ } from "../../infra/kysely-sync.js";
++import { LruCache } from "../../infra/lru-cache.js";
+ import { isPostgresSqlConnection, type EngineConnection } from "../../infra/sql-connection.js";
++import {
++  readSqliteDatabaseScopedWriteTokensForPath,
++  sqliteSessionIdWriteScope,
++} from "../../infra/sqlite-database-admission.js";
++import { runSqliteReadSnapshotSync } from "../../infra/sqlite-transaction.js";
+ import type { OpenClawAgentDatabase } from "../../state/openclaw-agent-db.js";
+ import { chunkItems } from "../../utils/chunk-items.js";
+ import type { SessionTranscriptStats } from "./session-accessor.sqlite-contract.js";
+@@ -38,7 +44,7 @@ function transcriptStatsFromRow(row: TranscriptStatsRow | undefined): SessionTra
+ 
+ const transcriptStatsQuery = createSqliteQueryCache((database: EngineConnection) => {
+   const db = getSessionKysely(database);
+-  const prepare = (point: boolean, includeGeneration = false) =>
++  const prepare = (point: boolean, includeGeneration = false, measureBytes = true) =>
+     prepareSqliteQuerySync<readonly string[], TranscriptStatsRow>(database, (parameter) => {
+       const id = parameter((ids) => ids[0]!);
+       const requested = (): AliasableExpression<{ key: number; value: string | null }> =>
+@@ -59,10 +65,12 @@ const transcriptStatsQuery = createSqliteQueryCache((database: EngineConnection)
+               "session_id",
+               eb.fn.countAll<number>().as("event_count"),
+               eb.fn.max<number>("seq").as("max_seq"),
+-              // kysely-allow-raw: JSONL byte size includes newline separators without decoding payloads.
+-              sql<number>`CAST(COALESCE(SUM(${transcriptEventHeaderReadBytesSql()}), 0) + COUNT(*) - 1 AS BIGINT)`.as(
+-                "size_bytes",
+-              ),
++              measureBytes
++                ? // kysely-allow-raw: JSONL byte size includes newline separators without decoding payloads.
++                  sql<number>`CAST(COALESCE(SUM(${transcriptEventHeaderReadBytesSql()}), 0) + COUNT(*) - 1 AS BIGINT)`.as(
++                    "size_bytes",
++                  )
++                : eb.val(0).as("size_bytes"),
+             ])
+             .where("session_id", point ? "=" : "in", hotIds)
+             .$if(!point || isPostgresSqlConnection(database), (query) =>
+@@ -104,6 +112,7 @@ const transcriptStatsQuery = createSqliteQueryCache((database: EngineConnection)
+     batch: prepare(false),
+     export: prepare(true, true),
+     batchWithGeneration: prepare(false, true),
++    progress: prepare(false, true, false),
+   };
+ });
+ 
+@@ -163,3 +172,109 @@ export function readTranscriptStatsFromDatabase(
+ ): SessionTranscriptStats {
+   return readTranscriptStatsBatchFromDatabase(database, [sessionId])[0]!;
+ }
++
++// The five-minute memory reconciliation asks for the same hot transcripts over
++// and over. Retain just the byte total, never an event or an authorization
++// result. Recheck the indexed counters, rewrite watermark and both timestamps
++// on every pass. A changed writer receipt always invalidates a retained size.
++type MeasuredTranscript = {
++  keyLength: number;
++  receipt: string;
++  count: number;
++  maxSeq: number;
++  generation: string | null;
++  updated: number;
++  observed: number | null;
++  bytes: number;
++};
++const measuredTranscripts = new LruCache<MeasuredTranscript>(4096, {
++  maxBytes: 4 * 1024 * 1024,
++  sizeOf: (entry) =>
++    256 + 2 * (entry.keyLength + entry.receipt.length + (entry.generation?.length ?? 0)),
++});
++
++export function readRetainedTranscriptStatsBatch(
++  database: Pick<OpenClawAgentDatabase, "db" | "agentId" | "path">,
++  sessionIds: readonly string[],
++): SessionTranscriptStats[] {
++  if (
++    sessionIds.length <= 10 ||
++    isPostgresSqlConnection(database.db) ||
++    database.db.isTransaction
++  ) {
++    return readTranscriptStatsBatchFromDatabase(database, sessionIds);
++  }
++  const queries = transcriptStatsQuery(database.db);
++  return chunkItems(sessionIds, 400).flatMap((ids) => {
++    const scopes = ids.map((id) => [sqliteSessionIdWriteScope(id)]);
++    const receipts = readSqliteDatabaseScopedWriteTokensForPath(database.path, scopes);
++    if (!receipts) {
++      return readTranscriptStatsBatchFromDatabase(database, ids);
++    }
++    const keys = ids.map((id) => JSON.stringify([database.path, database.agentId, id]));
++    const prior = keys.map((key, i) => {
++      const entry = measuredTranscripts.get(key);
++      return entry?.receipt === receipts[i] ? entry : undefined;
++    });
++    // A changed and an unchanged transcript in this chunk must describe
++    // the same snapshot, including while a cold archive is being installed.
++    return runSqliteReadSnapshotSync(database.db, () => {
++      const output = new Map<number, SessionTranscriptStats>();
++      const pending: number[] = [];
++      if (prior.some(Boolean)) {
++        const rows = queries.progress(ids).rows;
++        // BEGIN is deferred. A rewrite that preserves all the indexed
++        // fields can commit before the first SELECT pins our snapshot.
++        // Reuse a size only if its write receipt spans that first read.
++        const verified = readSqliteDatabaseScopedWriteTokensForPath(database.path, scopes);
++        for (const row of rows) {
++          const cached = prior[row.position];
++          if (row.coldSessionId != null || !row.eventCount) {
++            output.set(row.position, transcriptStatsFromRow(row));
++          } else if (
++            cached &&
++            cached.receipt === verified?.[row.position] &&
++            cached.updated === row.lastMutationAtMs &&
++            cached.observed === row.lastObservedMutationAtMs &&
++            cached.generation === row.generation &&
++            cached.maxSeq === row.maxSeq &&
++            cached.count === row.eventCount
++          ) {
++            output.set(row.position, { ...transcriptStatsFromRow(row), sizeBytes: cached.bytes });
++          } else {
++            pending.push(row.position);
++          }
++        }
++      } else {
++        for (const i of ids.keys()) {
++          pending.push(i);
++        }
++      }
++      if (pending.length > 0) {
++        const measured = queries.batchWithGeneration(pending.map((i) => ids[i]!));
++        for (const row of measured.rows) {
++          const i = pending[row.position]!;
++          output.set(i, transcriptStatsFromRow(row));
++          if (
++            row.coldSessionId == null &&
++            row.lastMutationAtMs != null &&
++            row.lastMutationAtMs > 0 &&
++            row.eventCount > 0
++          ) {
++            measuredTranscripts.set(keys[i]!, {
++              keyLength: keys[i]!.length,
++              receipt: receipts[i]!,
++              count: row.eventCount,
++              maxSeq: row.maxSeq,
++              generation: row.generation,
++              updated: row.lastMutationAtMs,
++              observed: row.lastObservedMutationAtMs,
++              bytes: row.sizeBytes,
++            });
++          }
++        }
++      }
++      return ids.map((_, i) => output.get(i) ?? transcriptStatsFromRow(undefined));
++    });
++  });
++}
+diff --git a/src/config/sessions/session-maintenance-targets.ts b/src/config/sessions/session-maintenance-targets.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..56173ceeb5ba1ea98b19d4bc14825ab8e2ffce87
+--- /dev/null
++++ b/src/config/sessions/session-maintenance-targets.ts
+@@ -0,0 +1,27 @@
++import { formatErrorMessage } from "../../infra/errors.js";
++import { createSubsystemLogger } from "../../logging/subsystem.js";
++import { listRetainedDeletedAgentIdsForCleanup } from "../../state/agent-deletion-discovery.js";
++import type { OpenClawConfig } from "../types.openclaw.js";
++import { listConfiguredSessionStoreAgentIds } from "./targets-configured-agents.js";
++import { resolveAllAgentSessionStoreTargetsAsync } from "./targets-runtime.js";
++
++export async function resolveSessionMaintenanceTargets(
++  cfg: OpenClawConfig,
++  log?: { error: (message: string) => void },
++) {
++  const stores = await resolveAllAgentSessionStoreTargetsAsync(cfg);
++  const configured = new Set(listConfiguredSessionStoreAgentIds(cfg));
++  if (stores.every(({ agentId }) => configured.has(agentId))) {
++    return stores;
++  }
++  // Recovery discovers preserved stores that upgrades intentionally leave on their old schema.
++  try {
++    const retained = await listRetainedDeletedAgentIdsForCleanup(process.env);
++    return stores.filter(({ agentId }) => configured.has(agentId) || !retained.has(agentId));
++  } catch (error) {
++    (log ?? createSubsystemLogger("sessions/maintenance")).error(
++      "Session maintenance deferred unconfigured stores: " + formatErrorMessage(error),
++    );
++    return stores.filter(({ agentId }) => configured.has(agentId));
++  }
++}
 diff --git a/src/config/sessions/session-memory-entry.worker.test.ts b/src/config/sessions/session-memory-entry.worker.test.ts
 index 7fddb82aa0725aa35733f1fb711868373d5b6986..860dd55650c26c6439056235b6932f8f6a4b4d59 100644
 --- a/src/config/sessions/session-memory-entry.worker.test.ts
@@ -421,59 +1289,31 @@ index d70319d65cdbdc8f79e5c2a3789e07297dc559a4..fe4bd5b979a5282e56cbaaa6a459635c
  ) {
    const opened = runWithSessionTranscriptReadFence(request.admission, () =>
 diff --git a/src/config/sessions/session-subagent-archive.ts b/src/config/sessions/session-subagent-archive.ts
-index de928211effde135d5a1a190902d4fc0817e05d7..42c5e1a4597e5913c57fa989612c2e5124921079 100644
+index de928211effde135d5a1a190902d4fc0817e05d7..d21a1e1e64ba6460e48cd0988c9609eca08e684a 100644
 --- a/src/config/sessions/session-subagent-archive.ts
 +++ b/src/config/sessions/session-subagent-archive.ts
-@@ -1,6 +1,9 @@
- import { listChatRunningSessions } from "../../agents/bash-process-registry.js";
-+import { formatErrorMessage } from "../../infra/errors.js";
-+import { createSubsystemLogger } from "../../logging/subsystem.js";
- import { isSubagentSessionKey, parseAgentSessionKey } from "../../sessions/session-key-utils.js";
- import { isSubagentSessionRow } from "../../shared/session-list-visibility.js";
-+import { listRetainedDeletedAgentIdsForCleanup } from "../../state/agent-deletion-discovery.js";
- import type { OpenClawConfig } from "../types.openclaw.js";
- import { patchSessionEntryCore } from "./session-accessor.sqlite-entry.js";
- import type { SessionEntrySummary } from "./session-accessor.types.js";
-@@ -13,6 +16,7 @@ import {
+@@ -10,13 +10,11 @@ import {
+   readSessionEntrySummariesInWorker,
+   withSessionStoreReaderInWorker,
+ } from "./session-entry-read-runtime.js";
++import { resolveSessionMaintenanceTargets } from "./session-maintenance-targets.js";
  import { resolveSessionMaintenancePreserveKeys } from "./store-maintenance-preserve-snapshot.js";
  import { prepareSessionMaintenancePreservation } from "./store-maintenance-preserve.js";
  import { shouldPreserveMaintenanceEntry } from "./store-maintenance.js";
-+import { listConfiguredSessionStoreAgentIds } from "./targets-configured-agents.js";
- import {
-   resolveAllAgentSessionStoreTargetsAsync,
-   resolveExistingAgentSessionStoreTargetsAsync,
-@@ -114,12 +118,33 @@ async function archiveSubagentEntries(scope: ArchiveScope, children: readonly Ar
-   return archived;
- }
+-import {
+-  resolveAllAgentSessionStoreTargetsAsync,
+-  resolveExistingAgentSessionStoreTargetsAsync,
+-} from "./targets-runtime.js";
++import { resolveExistingAgentSessionStoreTargetsAsync } from "./targets-runtime.js";
+ import type { SessionStoreTarget } from "./targets.js";
+ import type { SessionEntry } from "./types.js";
  
-+export async function resolveSubagentArchiveStores(
-+  cfg: OpenClawConfig,
-+  log?: { error: (message: string) => void },
-+) {
-+  const stores = await resolveAllAgentSessionStoreTargetsAsync(cfg);
-+  const configured = new Set(listConfiguredSessionStoreAgentIds(cfg));
-+  if (stores.every(({ agentId }) => configured.has(agentId))) {
-+    return stores;
-+  }
-+  // Recovery discovers preserved stores that upgrades intentionally leave on their old schema.
-+  try {
-+    const retained = await listRetainedDeletedAgentIdsForCleanup(process.env);
-+    return stores.filter(({ agentId }) => configured.has(agentId) || !retained.has(agentId));
-+  } catch (error) {
-+    (log ?? createSubsystemLogger("sessions/archive")).error(
-+      "Subagent archive maintenance deferred unconfigured stores: " + formatErrorMessage(error),
-+    );
-+    return stores.filter(({ agentId }) => configured.has(agentId));
-+  }
-+}
-+
- export async function archiveSubagentDescendants(params: {
-   cfg: OpenClawConfig;
+@@ -119,7 +117,7 @@ export async function archiveSubagentDescendants(params: {
    root: { agentId: string; sessionKey: string };
  }): Promise<void> {
    const { cfg, root } = params;
 -  const stores = await resolveAllAgentSessionStoreTargetsAsync(cfg);
-+  const stores = await resolveSubagentArchiveStores(cfg);
++  const stores = await resolveSessionMaintenanceTargets(cfg);
    const pending = [root.sessionKey];
    const seen = new Set(pending);
    for (let offset = 0; offset < pending.length;) {

@@ -17,6 +17,211 @@ index 646d5c8a531558611d5b19146ce8a80eced837d9..4d1ea3bba31c89c2c8bf9ac2b0471316
  
  ### Describe
  
+diff --git a/src/agents/agent-bundle-mcp-webchat-requester.test.ts b/src/agents/agent-bundle-mcp-webchat-requester.test.ts
+index b504cff36e59567c85a7917f1e5925160fef3b98..942e1d5f9462d096d0106d912d7001034c9ecf16 100644
+--- a/src/agents/agent-bundle-mcp-webchat-requester.test.ts
++++ b/src/agents/agent-bundle-mcp-webchat-requester.test.ts
+@@ -15,7 +15,11 @@ import {
+ } from "./agent-bundle-mcp-manager.test-support.js";
+ import { materializeBundleMcpToolsForRun } from "./agent-bundle-mcp-materialize.js";
+ import { createMcpRunView } from "./agent-bundle-mcp-run-view.js";
+-import { readWebchatMcpRequester } from "./agent-bundle-mcp-webchat-requester.js";
++import {
++  readWebchatMcpRequester,
++  captureRunMcpRequester,
++  retainMovedMcpRequester,
++} from "./agent-bundle-mcp-webchat-requester.js";
+ import { withPreparedEmbeddedRunToolAuthority } from "./harness/tool-authority.runtime.js";
+ import { admitted, attempt } from "./harness/tool-authority.runtime.test-support.js";
+ import { requesterMcpOAuthIdentity } from "./mcp-oauth-identity.js";
+@@ -476,3 +480,71 @@ it("does not borrow a person's credentials for a queued follow-up", async () =>
+     "queued_followup",
+   );
+ });
++
++it("retains only the original requester during a successful project move", () => {
++  const profileId = "ada-profile";
++  const operatorAuthority = createTestOperatorAuthority({
++    profileId,
++    canonicalIdentity: { profileId },
++    scopes: ["operator.read", "operator.write"],
++    gatewayAccessGrant: null,
++    modelPolicy: prepareOperatorModelPolicy({ cfg: {}, policy: {} }),
++  });
++  const context = { operatorAuthority, directBrowserTurn: false, assertActive: vi.fn() };
++  const inputProvenance = {
++    kind: "internal_system" as const,
++    sourceTool: "tool_handoff",
++    runId: "before-move",
++    completedToolCall: { id: "move-tool", result: '{"status":"moved"}' },
++  };
++  const input = { sessionKey: "agent:main:one", sessionId: "abc", inputProvenance };
++  const current = vi.fn();
++  expect(captureRunMcpRequester(input, context)).toBeUndefined();
++  const release = retainMovedMcpRequester(operatorAuthority, {
++    sessionKey: input.sessionKey,
++    sessionId: input.sessionId,
++    profileId,
++    runId: inputProvenance.runId,
++    callId: inputProvenance.completedToolCall.id,
++    assertCurrent: current,
++  });
++  const captured = captureRunMcpRequester(input, context);
++  try {
++    expect(captured?.requesterSenderId).toBe(profileId);
++    captured?.assertCurrent();
++    expect(current).toHaveBeenCalledOnce();
++    expect(context.assertActive).toHaveBeenCalledOnce();
++    for (const delta of [
++      { sessionKey: "agent:main:other" },
++      { sessionId: "abc-next" },
++      { spawnedBy: "agent:main:two" },
++      { senderId: profileId },
++      { scheduledToolPolicy: {} },
++      { controlOperation: {} },
++      { gatewayUiCommandTarget: { connId: "other", profileId } },
++      { inputProvenance: { ...inputProvenance, runId: "other" } },
++      { inputProvenance: { ...inputProvenance, sourceTool: "exec" } },
++      { inputProvenance: { ...inputProvenance, completedToolCall: undefined } },
++      { inputProvenance: { ...inputProvenance, completedToolCall: { id: "old", result: "{}" } } },
++    ]) {
++      expect(captureRunMcpRequester({ ...input, ...delta }, context)).toBeUndefined();
++    }
++    for (const delta of [
++      { trigger: "memory" },
++      { mcpRequesterProfileId: "other" },
++      { operatorAuthority: undefined },
++      { operatorAuthority: { ...operatorAuthority, profileId: "other" } },
++      { operatorAuthority: { ...operatorAuthority, source: {} } },
++    ]) {
++      expect(captureRunMcpRequester(input, { ...context, ...delta })).toBeUndefined();
++    }
++    current.mockImplementationOnce(() => {
++      throw new Error("revoked");
++    });
++    expect(() => captured?.assertCurrent()).toThrow("revoked");
++  } finally {
++    release();
++  }
++  expect(captureRunMcpRequester(input, context)).toBeUndefined();
++  expect(() => captured?.assertCurrent()).toThrow("project move has ended");
++});
+diff --git a/src/agents/agent-bundle-mcp-webchat-requester.ts b/src/agents/agent-bundle-mcp-webchat-requester.ts
+index a86cb425100c257a6261441b579036d90a5d240f..dbd7f5f7d8d9942392195df3d70aa4824acd0105 100644
+--- a/src/agents/agent-bundle-mcp-webchat-requester.ts
++++ b/src/agents/agent-bundle-mcp-webchat-requester.ts
+@@ -14,9 +14,80 @@ export function readWebchatMcpRequester(run: {
+   return caller?.sessionKey === run.sessionKey ? caller?.webchatMcpRequester : undefined;
+ }
+ 
++type MovedRequester = Readonly<{
++  sessionKey: string;
++  sessionId: string;
++  runId: string;
++  callId: string;
++  profileId: string;
++  assertCurrent: () => void;
++}>;
++
++// Match only the successful handoff the host just enqueued. Persisted move
++// receipts, message content and operator profile strings convey no authority.
++const moves = new WeakMap<object, Set<MovedRequester>>();
++
++export function retainMovedMcpRequester(
++  authority: AdmittedRunOperatorAuthority,
++  binding: MovedRequester,
++): () => void {
++  const key = authority.source ?? authority;
++  const active = moves.get(key) ?? new Set<MovedRequester>();
++  active.add(binding);
++  moves.set(key, active);
++  return () => {
++    active.delete(binding);
++    if (active.size === 0 && moves.get(key) === active) {
++      moves.delete(key);
++    }
++  };
++}
++
++function readMovedMcpRequester(
++  attempt: { sessionKey?: string; sessionId: string; inputProvenance?: InputProvenance },
++  authority?: AdmittedRunOperatorAuthority,
++): MovedRequester | undefined {
++  const source = attempt.inputProvenance;
++  if (
++    !authority ||
++    source?.kind !== "internal_system" ||
++    source.sourceTool !== "tool_handoff" ||
++    !source.runId ||
++    !source.completedToolCall?.id
++  ) {
++    return undefined;
++  }
++  const active = moves.get(authority.source ?? authority);
++  if (!active) {
++    return undefined;
++  }
++  for (const move of active) {
++    if (
++      move.sessionKey === attempt.sessionKey &&
++      move.sessionId === attempt.sessionId &&
++      move.profileId === authority.profileId &&
++      move.runId === source.runId &&
++      move.callId === source.completedToolCall.id
++    ) {
++      return {
++        ...move,
++        assertCurrent() {
++          if (!active.has(move)) {
++            throw new Error("The project move has ended.");
++          }
++          authority.signal?.throwIfAborted();
++          move.assertCurrent();
++        },
++      };
++    }
++  }
++  return undefined;
++}
++
+ export function captureRunMcpRequester(
+   attempt: {
+     sessionId: string;
++    sessionKey?: string;
+     gatewayUiCommandTarget?: GatewayUiCommandTarget;
+     senderId?: string | null;
+     messageChannel?: string | null;
+@@ -35,14 +106,20 @@ export function captureRunMcpRequester(
+     trigger?: string;
+   },
+ ): WebchatMcpRequester | undefined {
+-  const { operatorAuthority, mcpRequesterProfileId: profileId, participants } = params;
++  const { operatorAuthority, participants } = params;
++  const move = readMovedMcpRequester(attempt, operatorAuthority);
++  const profileId = move?.profileId ?? params.mcpRequesterProfileId;
+   if (
+     !profileId ||
+     attempt.spawnedBy ||
+     params.trigger === "memory" ||
+     attempt.controlOperation ||
+     attempt.scheduledToolPolicy ||
+-    (attempt.inputProvenance && attempt.inputProvenance.kind !== "external_user")
++    (move &&
++      (params.mcpRequesterProfileId ||
++        attempt.senderId?.trim() ||
++        attempt.gatewayUiCommandTarget)) ||
++    (!move && attempt.inputProvenance && attempt.inputProvenance.kind !== "external_user")
+   ) {
+     return undefined;
+   }
+@@ -69,6 +146,7 @@ export function captureRunMcpRequester(
+     requesterSenderId: profileId,
+     assertCurrent: () => {
+       params.assertActive();
++      move?.assertCurrent();
+       if (operatorAuthority?.profileId !== profileId) {
+         throw new Error("Personal MCP requires the current authenticated requester.");
+       }
 diff --git a/src/agents/tool-search-request.ts b/src/agents/tool-search-request.ts
 index 07a55fa6c405904ffe5fb7a5af51e7f0703306b5..5d82f24c75ea68acbe4d5a0507c6f2c6ba52df6c 100644
 --- a/src/agents/tool-search-request.ts
@@ -3260,6 +3465,77 @@ index 4899006b7a703c27e83b6e249ad7012df329b7c8..4028f1b2acc5f6cdacb5cf8102afb7a6
      cronCreatorAuthorityResolver,
    };
  }
+diff --git a/src/agents/tools/session-tool-handoff.ts b/src/agents/tools/session-tool-handoff.ts
+index 439cad28872b87ec43c5d2f400d8a396420390a9..79b3e5576bc415212237f8f269a782a38cadaf9e 100644
+--- a/src/agents/tools/session-tool-handoff.ts
++++ b/src/agents/tools/session-tool-handoff.ts
+@@ -38,6 +38,7 @@ import { createDeferredCore } from "../../shared/deferred.js";
+ import { runInDetachedAsyncContext } from "../../shared/detached-async-context.js";
+ import { isInternalRouteContext } from "../../utils/delivery-context.shared.js";
+ import { INTERNAL_MESSAGE_CHANNEL } from "../../utils/message-channel-constants.js";
++import { retainMovedMcpRequester } from "../agent-bundle-mcp-webchat-requester.js";
+ import { createToolTurnHandoff } from "../agent-tools.abort.js";
+ import { buildSessionToolHandoffNotice } from "../sessions-yield-context.js";
+ import { isToolResultValueDelivery } from "../tool-result-limits.js";
+@@ -142,6 +143,16 @@ export async function handoffSessionTool(
+   }
+   const runId = caller.operationalRunInstance?.runId ?? params.runId;
+   const handoffLane = runId ? getAgentRunContext(runId)?.replyLane : undefined;
++  let requesterId: string | undefined;
++  if (
++    params.retainRequester &&
++    params.resumeInMovedWorkspace &&
++    caller.webchatMcpRequester?.sessionId === params.sessionId
++  ) {
++    caller.webchatMcpRequester.assertCurrent();
++    requesterId = caller.webchatMcpRequester.requesterSenderId;
++  }
++  let releaseRequester: (() => void) | undefined;
+   pending.add(operation);
+   const handoffSettled = createDeferredCore();
+   let continuation:
+@@ -196,6 +207,25 @@ export async function handoffSessionTool(
+                   producerPolicy: { toolsAllow: original.toolsAllow, settings: original.settings },
+                 },
+               );
++              const authority = getGatewayToolCallerIdentity()?.operatorAuthority;
++              const move = options.completedToolCall;
++              if (
++                requesterId &&
++                authority?.profileId === requesterId &&
++                options.sourceRunId &&
++                move?.id &&
++                expectedTarget.sessionId &&
++                expectedTarget.sessionId === original.sessionId
++              ) {
++                releaseRequester = retainMovedMcpRequester(authority, {
++                  sessionKey: caller.sessionKey,
++                  sessionId: expectedTarget.sessionId,
++                  profileId: requesterId,
++                  runId: options.sourceRunId,
++                  callId: move.id,
++                  assertCurrent: captured.assertCurrent,
++                });
++              }
+               expectedTarget.deliver = original.deliver;
+               expectedTarget.deliveryContext = original.deliveryContext;
+               return runOutsidePluginRuntimeRegistryScope(() =>
+@@ -406,6 +436,7 @@ export async function handoffSessionTool(
+           handoffSettled.resolve(undefined);
+           pending.delete(operation);
+           releaseWork?.();
++          releaseRequester?.();
+           retained.release();
+         }),
+     );
+@@ -414,6 +445,7 @@ export async function handoffSessionTool(
+     handoffSettled.resolve(undefined);
+     pending.delete(operation);
+     releaseWork?.();
++    releaseRequester?.();
+     continuation?.release();
+     throw error;
+   }
 diff --git a/src/agents/tools/sessions-access.ts b/src/agents/tools/sessions-access.ts
 index b511458374b11465b6826835582b109f28681551..cbe603954ad0fbfb20ccc3e5b2699003a3b4c54b 100644
 --- a/src/agents/tools/sessions-access.ts
@@ -4825,3 +5101,185 @@ index 8317e82bfde9f0f7294d2f7e8323a2474d7e7901..edb4311a50e9b335d987941a04e05cec
              writeCache(FETCH_CACHE, cacheKey, payload, cacheTtlMs);
            }
            return payload;
+diff --git a/src/skills/runtime/discovery.integration.test.ts b/src/skills/runtime/discovery.integration.test.ts
+index 5483945a9a3519da02c03c58c7b826fbbab67e84..745110760d69e75430b12d9c39e4b8f6c8b32565 100644
+--- a/src/skills/runtime/discovery.integration.test.ts
++++ b/src/skills/runtime/discovery.integration.test.ts
+@@ -371,6 +371,49 @@ it("discovers external edits without waiting for a periodic scan and shares one
+   await expect.poll(() => descriptions(request(other)), { timeout: 10_000 }).toEqual(["Other"]);
+ });
+ 
++it.runIf(process.platform === "darwin")(
++  "tracks admitted edits and replacements while directory notifications are delayed",
++  async () => {
++    vi.useRealTimers();
++    const input = request();
++    await write("Original");
++    const file = path.join(workspace, "skills", "guide", "SKILL.md");
++    const admitted = Promise.withResolvers<void>();
++    const open = directoryWatch.watchDirectory;
++    const watch = vi
++      .spyOn(directoryWatch, "watchDirectory")
++      .mockImplementation((target, listener, recursive) =>
++        open(
++          target,
++          (event, filename) => {
++            if (path.basename(target) === "SKILL.md") {
++              listener(event, filename);
++            } else if (event === "change" && filename === undefined) {
++              listener(event, filename);
++              admitted.resolve();
++            }
++          },
++          recursive,
++        ),
++      );
++    expect(await descriptions(input, false)).toEqual(["Original"]);
++    expect(watch).not.toHaveBeenCalled();
++    expect(await descriptions(input)).toEqual(["Original"]);
++    await withinTest(admitted.promise, AbortSignal.timeout(10_000));
++    await refreshSkillsDiscovery();
++    await write("Edited");
++    await expect.poll(() => descriptions(input), { timeout: 10_000 }).toEqual(["Edited"]);
++    const replacement = path.join(workspace, "replacement");
++    await writeSkill({ dir: replacement, name: "guide", description: "Replaced" });
++    await fs.rename(path.join(replacement, "SKILL.md"), file);
++    await expect.poll(() => descriptions(input), { timeout: 10_000 }).toEqual(["Replaced"]);
++    await write("After replacement");
++    await expect
++      .poll(() => descriptions(input), { timeout: 10_000 })
++      .toEqual(["After replacement"]);
++  },
++);
++
+ it("retires idle discovery workers while retaining the catalog and explicit refresh", async ({
+   signal,
+ }) => {
+diff --git a/src/skills/runtime/refresh.ts b/src/skills/runtime/refresh.ts
+index e68fb0ec08ba75d03eeb820e6fb67c9cde6724a2..61b0b118813f7ae355186fdf71a1e34cc228b112 100644
+--- a/src/skills/runtime/refresh.ts
++++ b/src/skills/runtime/refresh.ts
+@@ -1,4 +1,5 @@
+ import { AsyncLocalStorage } from "node:async_hooks";
++import path from "node:path";
+ import { isDeepStrictEqual } from "node:util";
+ import { getFsSafeNativeConfig } from "@openclaw/fs-safe/config";
+ import { getAgentWorkspaceAccess } from "../../agents/workspace-access.js";
+@@ -61,6 +62,7 @@ const log = createSubsystemLogger("gateway/skills");
+ const runInDiscoveryContext = AsyncLocalStorage.snapshot();
+ const SAFETY_REFRESH_MS = 30 * 60_000;
+ const MAX_SOURCES = 128;
++const MAX_DIRECT_SKILL_WATCHES = 128;
+ const STALLED_AFTER_MS = 1_000;
+ type Scan = { progress: Promise<void> };
+ type Source = {
+@@ -77,6 +79,7 @@ type Source = {
+   syncedContentVersion?: number;
+   unavailable?: boolean;
+   watchDirectories?: string[];
++  watchFiles?: Set<string>;
+   observations: Map<string, ReturnType<typeof observeOwnedDirectory>>;
+   retiredBy?: "refresh" | "shutdown";
+ };
+@@ -150,6 +153,45 @@ export const {
+   return pool();
+ });
+ 
++// macOS reports directory changes through FSEvents and individual file changes
++// through kqueue. Share a bounded set of document watches in the same host so
++// edits can invalidate a catalog even while directory notifications are late.
++function localSkillDocuments(source: Source): Set<string> {
++  const files = new Set<string>();
++  if (!source.sources) {
++    return files;
++  }
++  const occupied = new Set<string>();
++  for (const peer of state.sources.values()) {
++    if (peer !== source && peer.watchFiles) {
++      for (const file of peer.watchFiles) {
++        occupied.add(file);
++      }
++    }
++  }
++  for (const { skill } of [...source.sources.entries, ...source.sources.executionEntries]) {
++    const root = skill.resourceRootIdentity;
++    if (
++      !root ||
++      !("realPath" in root) ||
++      skill.fileHost === "workspace" ||
++      skill.source === "openclaw-bundled" ||
++      skill.source === "openclaw-custodian" ||
++      !path.isAbsolute(root.realPath) ||
++      !path.isAbsolute(skill.filePath) ||
++      path.basename(skill.filePath).toLowerCase() !== "skill.md"
++    ) {
++      continue;
++    }
++    const file = path.join(root.realPath, path.basename(skill.filePath));
++    if (occupied.has(file) || occupied.size < MAX_DIRECT_SKILL_WATCHES) {
++      occupied.add(file);
++      files.add(file);
++    }
++  }
++  return files;
++}
++
+ function observeSource(source: Source) {
+   if (
+     !source.watch ||
+@@ -159,24 +201,30 @@ function observeSource(source: Source) {
+     return;
+   }
+   const directories = new Set(source.watchDirectories);
+-  for (const [directory, observation] of source.observations) {
+-    if (!directories.has(directory)) {
++  if (process.platform === "darwin") {
++    source.watchFiles ??= localSkillDocuments(source);
++  }
++  const paths = source.watchFiles?.size
++    ? new Set([...source.watchFiles, ...directories])
++    : directories;
++  for (const [target, observation] of source.observations) {
++    if (!paths.has(target)) {
+       observation.close();
+-      source.observations.delete(directory);
++      source.observations.delete(target);
+     }
+   }
+-  for (const directory of directories) {
+-    if (!source.observations.has(directory)) {
++  for (const target of paths) {
++    if (!source.observations.has(target)) {
+       const watchRoot =
+         process.platform === "win32"
+           ? [source.workspaceDir, source.selection.request.executionWorkspaceDir]
+-              .filter((root): root is string => Boolean(root && isPathInside(root, directory)))
++              .filter((root): root is string => Boolean(root && isPathInside(root, target)))
+               .toSorted((a, b) => a.length - b.length)[0]
+           : undefined;
+       source.observations.set(
+-        directory,
++        target,
+         observeOwnedDirectory(
+-          directory,
++          target,
+           () => {
+             source.dirty = true;
+             state.refreshTimer ??= runInDiscoveryContext(() =>
+@@ -188,7 +236,7 @@ function observeSource(source: Source) {
+               }, 50).unref(),
+             );
+           },
+-          { recursive: true, reconcileIntervalMs: SAFETY_REFRESH_MS, watchRoot },
++          { recursive: directories.has(target), reconcileIntervalMs: SAFETY_REFRESH_MS, watchRoot },
+         ),
+       );
+     }
+@@ -361,6 +409,7 @@ function startScan(): Scan {
+       source.sources = result.sources;
+       source.fingerprint = result.fingerprint;
+       source.watchDirectories = result.watchDirectories;
++      source.watchFiles = undefined;
+       observeSource(source);
+     }
+     while (state.plans.size > MAX_SOURCES) {

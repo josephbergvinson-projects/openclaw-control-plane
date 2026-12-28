@@ -4038,6 +4038,118 @@ index 9a6a140964262461ae4003814f02a6e3838b6a0f..ed526a123cf6dc36d4386ad71e89a938
    const configuredModelProvider = providerConfig
      ? {
          api: modelConfig?.api ?? providerConfig.api,
+diff --git a/src/agents/prompt-cache-keep-warm.test.ts b/src/agents/prompt-cache-keep-warm.test.ts
+index 076a12086f5dd43681ec24b64b7147b5394b1381..004e6839928b7ea2b02b5b8a8b73859a0b447541 100644
+--- a/src/agents/prompt-cache-keep-warm.test.ts
++++ b/src/agents/prompt-cache-keep-warm.test.ts
+@@ -9,6 +9,7 @@ import { upsertSessionEntryCore } from "../config/sessions/session-accessor.js";
+ import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
+ import { rewritePreparedTranscriptMessageAtAnchor } from "../config/sessions/session-message-rewrite.js";
+ import { captureSessionModelContextView } from "../config/sessions/session-model-context-view.js";
++import * as recovery from "../config/sessions/session-prompt-cache-recovery.js";
+ import { readActiveTranscriptEntryAnchorAsync } from "../config/sessions/session-transcript-anchor-read.js";
+ import * as sessionTargets from "../config/sessions/targets-runtime.js";
+ import { captureSessionTranscriptTargetBinding } from "../config/sessions/transcript-target-binding.js";
+@@ -17,6 +18,7 @@ import * as memoryState from "../plugins/memory-state.js";
+ import * as providerRuntime from "../plugins/provider-runtime.js";
+ import { resetGatewayWorkAdmission } from "../process/gateway-work-admission.js";
+ import { attachSessionTranscriptRunId } from "../sessions/transcript-events.js";
++import * as deletions from "../state/agent-deletion-discovery.js";
+ import { InactiveAdmittedRunError } from "./admitted-run-context.js";
+ import { readObservedPromptCacheTtlMs } from "./embedded-agent-runner/cache-ttl.js";
+ import { makeResponsesModel } from "./openai-transport-stream.test-harness.js";
+@@ -230,6 +232,55 @@ it("recovers an empty prompt cache without loading the model resolver", async ()
+   }
+ });
+ 
++it.each([
++  {
++    name: "ignores preserved stores and continues past a failed read",
++    available: true,
++    expected: ["broken", "main", "discoverable"],
++  },
++  {
++    name: "keeps configured stores available if deletion history is unavailable",
++    available: false,
++    expected: ["main"],
++  },
++])("keep-warm recovery $name", async ({ available, expected }) => {
++  const recovered = promptCacheKeepWarmState.recovered;
++  promptCacheKeepWarmState.recovered = false;
++  resetGatewayWorkAdmission();
++  try {
++    vi.spyOn(runtimeConfig, "getRuntimeConfig").mockReturnValue({});
++    vi.spyOn(hostMemory, "isMemoryPressureHigh").mockReturnValue(false);
++    const ids = ["preserved", "broken", "main", "discoverable"];
++    vi.spyOn(sessionTargets, "resolveAllAgentSessionStoreTargetsAsync").mockResolvedValue(
++      ids.map((agentId) => ({ agentId, storePath: agentId + ".sqlite" })),
++    );
++    const retained = vi.spyOn(deletions, "listRetainedDeletedAgentIdsForCleanup");
++    if (available) {
++      // A configured agent can reuse an ID recorded in the deletion journal.
++      retained.mockResolvedValue(new Set(["preserved", "main"]));
++    } else {
++      retained.mockRejectedValue(new Error("journal unavailable"));
++    }
++    const reads = vi
++      .spyOn(recovery, "readPromptCacheRecoveryKeysInWorker")
++      .mockImplementation(async ({ agentId }) => {
++        if (agentId === "broken") {
++          throw new Error("unreadable store");
++        }
++        return [];
++      });
++    const signal = new AbortController().signal;
++    await expect(runPromptCacheKeepWarm(signal)).resolves.toBe(Infinity);
++    await expect(runPromptCacheKeepWarm(signal)).resolves.toBe(Infinity);
++    expect(reads.mock.calls.map(([target]) => target.agentId)).toEqual(expected);
++    expect(retained).toHaveBeenCalledOnce();
++  } finally {
++    promptCacheKeepWarmState.recovered = recovered;
++    vi.restoreAllMocks();
++    resetGatewayWorkAdmission();
++  }
++});
++
+ it("defers keep-warm session recovery until host memory returns", async () => {
+   const recovered = promptCacheKeepWarmState.recovered;
+   promptCacheKeepWarmState.recovered = false;
+diff --git a/src/agents/prompt-cache-keep-warm.ts b/src/agents/prompt-cache-keep-warm.ts
+index a53d13a15857bb3f682b56bb3654b01b1f64aeaa..cae130e85a7fb7959aa6df7da25b6b00890e16ed 100644
+--- a/src/agents/prompt-cache-keep-warm.ts
++++ b/src/agents/prompt-cache-keep-warm.ts
+@@ -15,10 +15,10 @@ import { observeSessionTranscriptDatabase } from "../config/sessions/prepared-se
+ import { applySessionEntryOperation } from "../config/sessions/session-accessor.sqlite-entry.js";
+ import { isExplicitChatFork } from "../config/sessions/session-entry-lineage.js";
+ import { withSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
++import { resolveSessionMaintenanceTargets } from "../config/sessions/session-maintenance-targets.js";
+ import { readPromptCacheRecoveryKeysInWorker } from "../config/sessions/session-prompt-cache-recovery.js";
+ import { resolveSessionStorePathForScope } from "../config/sessions/session-store-path.js";
+ import { readActiveTranscriptEntryAnchorAsync } from "../config/sessions/session-transcript-anchor-read.js";
+-import { resolveAllAgentSessionStoreTargetsAsync } from "../config/sessions/targets-runtime.js";
+ import type { TranscriptEntryAnchor } from "../config/sessions/transcript-entry-anchor.js";
+ import { sameSessionTranscriptStorePath } from "../config/sessions/transcript-store-identity.js";
+ import {
+@@ -189,9 +189,17 @@ export function resolvePromptCacheKeepWarmMaxPings(
+ }
+ 
+ async function recoverCandidates(cfg: OpenClawConfig, now: number): Promise<void> {
+-  const targets = await resolveAllAgentSessionStoreTargetsAsync(cfg);
++  const targets = await resolveSessionMaintenanceTargets(cfg, log);
+   for (const target of targets) {
+-    const keys = await readPromptCacheRecoveryKeysInWorker(target, now - MAX_WARM_TTL_MS);
++    let keys: string[];
++    try {
++      keys = await readPromptCacheRecoveryKeysInWorker(target, now - MAX_WARM_TTL_MS);
++    } catch (error) {
++      log.warn(`Prompt cache keep-warm recovery skipped a store: ${formatErrorMessage(error)}`, {
++        agentIdHash: redactIdentifier(target.agentId),
++      });
++      continue;
++    }
+     for (const sessionKey of keys) {
+       const key = candidateKey(target.agentId, sessionKey);
+       if (!state.candidates.has(key)) {
 diff --git a/src/shared/assistant-error-format.ts b/src/shared/assistant-error-format.ts
 index ea33f31dbc6e198c66a0c066997948f296b34661..dddca2bffd76e6e33ef82d7ef9d145ee1dc3bf9a 100644
 --- a/src/shared/assistant-error-format.ts
