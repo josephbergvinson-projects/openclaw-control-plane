@@ -83,6 +83,132 @@ index e3eaac4156a96f01d1b84d1cd0f180f3c4348fe0..ad6925bf373a46b9a5125f32c5fd4c19
        requireExplicitMessageTarget:
          params.requireExplicitMessageTarget ?? isSubagentSessionKey(params.sessionKey),
        disableMessageTool: input.ignoreDisableMessageTool ? false : params.disableMessageTool,
+diff --git a/extensions/codex/src/app-server/dynamic-tool-execution.test.ts b/extensions/codex/src/app-server/dynamic-tool-execution.test.ts
+index 76a13e49ad5df86bbd1e526cdadedab734014232..5453a46c73991530d552ba718535567bfe0024bd 100644
+--- a/extensions/codex/src/app-server/dynamic-tool-execution.test.ts
++++ b/extensions/codex/src/app-server/dynamic-tool-execution.test.ts
+@@ -180,6 +180,79 @@ describe("dynamic tool execution helpers", () => {
+     expect(fullWaitTimeoutMs).toBe(630_000);
+   });
+ 
++  it("keeps an all-results join open past the ordinary tool cap until its parent settles", async () => {
++    vi.useFakeTimers();
++    const call = toolCall("agents_wait", { ids: ["child"], awaitResults: true });
++    const joinTimeout = (parentTimeoutMs: number) =>
++      resolveDynamicToolCallTimeoutMs({ call, config: undefined, parentTimeoutMs });
++    expect(joinTimeout(1_800_000)).toBe(1_830_000);
++    expect(joinTimeout(2_147_483_647)).toBeNull();
++    const handleToolCall = vi.fn(async () => {
++      await new Promise<void>((resolve) => {
++        setTimeout(resolve, 1_330_000);
++      });
++      return textResponse("collected");
++    });
++    const result = executeTool({
++      call,
++      toolBridge: { handleToolCall },
++      timeoutMs: joinTimeout(1_800_000),
++    });
++    await vi.advanceTimersByTimeAsync(1_330_001);
++    await expect(result).resolves.toMatchObject({ success: true });
++    expect(handleToolCall).toHaveBeenCalledTimes(1);
++  });
++
++  it("propagates cancellation during an all-results join without starting a second call", async () => {
++    const controller = new AbortController();
++    const call = toolCall("agents_wait", { ids: ["child"], awaitResults: true });
++    const handleToolCall = vi.fn(pendingTool);
++    const result = executeTool({
++      call,
++      signal: controller.signal,
++      toolBridge: { handleToolCall },
++      timeoutMs: resolveDynamicToolCallTimeoutMs({
++        call,
++        config: undefined,
++        parentTimeoutMs: 2_147_483_647,
++      }),
++    });
++    controller.abort(new Error("owner stopped"));
++    await expect(result).resolves.toMatchObject({ success: false });
++    expect(handleToolCall).toHaveBeenCalledTimes(1);
++  });
++
++  it("uses the same deadline for an agents_wait dispatched by tool search", () => {
++    const dispatch = (id: string, timeoutSeconds?: number) =>
++      resolveDynamicToolCallTimeoutMs({
++        call: toolCall("dispatch_action", {
++          id,
++          args: {
++            ids: ["child"],
++            awaitResults: true,
++            ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }),
++          },
++        }),
++        config: undefined,
++        parentTimeoutMs: 1_800_000,
++      });
++    expect(dispatch("agents_wait")).toBe(1_830_000);
++    expect(dispatch("agents_wait", 180)).toBe(210_000);
++    expect(dispatch("other")).toBe(90_000);
++  });
++
++  it("retains explicit and non-joining collector timeouts", () => {
++    const timeout = (options: Record<string, boolean | number>) =>
++      resolveDynamicToolCallTimeoutMs({
++        call: toolCall("agents_wait", { ids: ["child"], ...options }),
++        config: undefined,
++        parentTimeoutMs: 1_800_000,
++      });
++    expect(timeout({ awaitResults: true, timeoutSeconds: 120 })).toBe(150_000);
++    expect(timeout({ awaitResults: false })).toBe(630_000);
++    expect(timeout({})).toBe(630_000);
++  });
++
+   it("preserves the invalid fractional human question wait", () => {
+     for (const tool of ["secrets", "ask_user"]) {
+       expect(
+diff --git a/extensions/codex/src/app-server/dynamic-tool-execution.ts b/extensions/codex/src/app-server/dynamic-tool-execution.ts
+index 37dde36c2a66e61aa90dcba5af43a92c005d6e7b..0ad4bffa1d3c55b623fdf3152a30357e2e2bc336 100644
+--- a/extensions/codex/src/app-server/dynamic-tool-execution.ts
++++ b/extensions/codex/src/app-server/dynamic-tool-execution.ts
+@@ -401,15 +401,23 @@ export function resolveDynamicToolCallTimeoutMs(params: {
+   toolBridge?: Pick<CodexDynamicToolBridge, "availableTools">;
+   parentTimeoutMs?: number;
+ }): number | null {
+-  if (params.call.tool === "autoreview" && params.parentTimeoutMs !== undefined) {
+-    return params.parentTimeoutMs >= MAX_TIMER_TIMEOUT_MS
++  const args = isJsonObject(params.call.arguments) ? params.call.arguments : undefined;
++  const nestedWait =
++    params.call.tool === "dispatch_action" && args?.id === "agents_wait" && isJsonObject(args.args)
++      ? args.args
++      : undefined;
++  const isCollectorWait = params.call.tool === "agents_wait" || nestedWait !== undefined;
++  const waitArgs = nestedWait ?? args;
++  const join =
++    isCollectorWait && waitArgs?.awaitResults === true && waitArgs.timeoutSeconds === undefined;
++  if ((params.call.tool === "autoreview" || join) && params.parentTimeoutMs !== undefined) {
++    return params.parentTimeoutMs >= MAX_TIMER_TIMEOUT_MS || (join && params.parentTimeoutMs === 0)
+       ? null
+       : addSafeTimeoutDelayGraceMs(
+           params.parentTimeoutMs,
+           CODEX_DYNAMIC_TOOL_TIMEOUT_SECONDS_GRACE_MS,
+         );
+   }
+-  const args = isJsonObject(params.call.arguments) ? params.call.arguments : undefined;
+   const executionTimeoutMs = params.toolBridge?.availableTools
+     .find((tool) => tool.name === params.call.tool)
+     ?.getExecutionTimeoutMs?.(params.call.arguments);
+@@ -447,9 +455,8 @@ export function resolveDynamicToolCallTimeoutMs(params: {
+   if (params.call.tool === "message") {
+     return CODEX_DYNAMIC_MESSAGE_TOOL_TIMEOUT_MS;
+   }
+-  const isCollectorWait = params.call.tool === "agents_wait";
+   return clampDynamicToolTimeoutMs(
+-    readDynamicToolCallTimeoutMs(params.call.arguments) ??
++    readDynamicToolCallTimeoutMs(nestedWait ?? params.call.arguments) ??
+       readConfiguredDynamicToolTimeoutMs(params.call.tool, params.config) ??
+       (isCollectorWait ? CODEX_DYNAMIC_AGENTS_WAIT_TOOL_TIMEOUT_MS : CODEX_DYNAMIC_TOOL_TIMEOUT_MS),
+     isCollectorWait ? CODEX_DYNAMIC_AGENTS_WAIT_TOOL_TIMEOUT_MS : CODEX_DYNAMIC_TOOL_MAX_TIMEOUT_MS,
 diff --git a/extensions/codex/src/app-server/dynamic-tools.test.ts b/extensions/codex/src/app-server/dynamic-tools.test.ts
 index 7cee35e6caead2e01a2c973ae4cb9fb209341649..7baf66ea2c2a5e5f274c17c088db6e37844140a3 100644
 --- a/extensions/codex/src/app-server/dynamic-tools.test.ts
