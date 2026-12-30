@@ -143,10 +143,28 @@ index b179df5f33890634f98db9aa39133531dcba753c..ee016d5743462fe9f6e52096627bf893
      "",
    ];
 diff --git a/extensions/memory-core/src/memory/manager-search-orchestration.ts b/extensions/memory-core/src/memory/manager-search-orchestration.ts
-index be6aa8f0f68787d83b6f1d628381df14f9006fdd..0a7b0a3619c73c247a53f1ee989c83b112f86cfb 100644
+index be6aa8f0f68787d83b6f1d628381df14f9006fdd..c662581f5771ae8083055b48255c86af80b158cb 100644
 --- a/extensions/memory-core/src/memory/manager-search-orchestration.ts
 +++ b/extensions/memory-core/src/memory/manager-search-orchestration.ts
-@@ -393,7 +393,29 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
+@@ -87,6 +87,8 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
+     const results = await this.searchCandidates(normalizedQuery, {
+       ...opts,
+       signal,
++      // The merged signal also carries manager shutdown, even for an unbounded lookup.
++      callerSignal: opts?.signal !== undefined,
+       maxResults: candidateMaxResults,
+       minScore,
+       onPartialResults: opts?.onPartialResults
+@@ -142,7 +144,7 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
+ 
+   private async searchCandidates(
+     normalizedQuery: string,
+-    opts?: MemoryIndexSearchOptions,
++    opts: MemoryIndexSearchOptions & { callerSignal: boolean },
+   ): Promise<MemoryRetrievalResult[]> {
+     const minScore = opts?.minScore ?? this.settings.query.minScore;
+     const maxResults = opts?.maxResults ?? this.settings.query.maxResults;
+@@ -393,7 +395,29 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
          indexState.meta.providerKey &&
          indexState.meta.providerKey !== this.providerKey &&
          searchSyncEnabled;
@@ -167,7 +185,7 @@ index be6aa8f0f68787d83b6f1d628381df14f9006fdd..0a7b0a3619c73c247a53f1ee989c83b1
 +        this.purpose === "default" &&
 +        (this.reindexProgress ||
 +          opts?.[MEMORY_SEARCH_DEADLINE_CONTROL] ||
-+          (opts?.lexicalOnly && opts.signal)) &&
++          (opts.lexicalOnly && opts.callerSignal)) &&
 +        formatUpgradePendingKeywordOnly(indexIdentity);
 +      if (serveDuringUpgrade) {
 +        if (!this.reindexProgress) {
@@ -177,7 +195,7 @@ index be6aa8f0f68787d83b6f1d628381df14f9006fdd..0a7b0a3619c73c247a53f1ee989c83b1
          await releaseReadGeneration();
          if (shouldRepairIdentity) {
            this.recordAutomaticRebuild();
-@@ -412,13 +434,6 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
+@@ -412,13 +436,6 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
        }
        const repairedIndexIdentity =
          shouldRepairIdentity || shouldUpgradeProviderKey ? refreshSearchIdentity() : indexIdentity;
@@ -192,7 +210,7 @@ index be6aa8f0f68787d83b6f1d628381df14f9006fdd..0a7b0a3619c73c247a53f1ee989c83b1
          if (!formatUpgradePendingKeywordOnly(repairedIndexIdentity)) {
            return [];
 diff --git a/extensions/memory-core/src/memory/manager-search-upgrade.test.ts b/extensions/memory-core/src/memory/manager-search-upgrade.test.ts
-index fce0a4a597bcbded572b75376b85d83f2423374a..bcb161208f2aec7c636125ad56c64e70dde3986f 100644
+index fce0a4a597bcbded572b75376b85d83f2423374a..a664d2754fb4fe98bbb5eb34d70f708d8e624657 100644
 --- a/extensions/memory-core/src/memory/manager-search-upgrade.test.ts
 +++ b/extensions/memory-core/src/memory/manager-search-upgrade.test.ts
 @@ -2,10 +2,12 @@ import fs from "node:fs/promises";
@@ -220,62 +238,92 @@ index fce0a4a597bcbded572b75376b85d83f2423374a..bcb161208f2aec7c636125ad56c64e70
  import {
    MEMORY_INDEX_PROVENANCE_VERSION,
    resolveConfiguredScopeHash,
-@@ -302,6 +307,54 @@ it("rebuilds unchanged version 6 content on the first default search", async ()
+@@ -284,7 +289,18 @@ it("rebuilds unchanged version 6 content on the first default search", async ()
+   const dbPath = await publishIndex(cfg, "chunkingVersion", 6 - MEMORY_CHUNKING_VERSION);
+   const manager = await fixture.getFreshManager(cfg, "default");
+   expect(withDatabase(dbPath, readMeta).chunkingVersion).toBe(6);
+-  expect(await manager.search("alpha", { lexicalOnly: true })).toEqual(alphaResult);
++  // The manager always supplies its own shutdown signal. It must not move
++  // an ordinary lookup onto the deadline path, even if the rebuild is fast.
++  const background = vi.spyOn(
++    manager as unknown as { syncInBackground(params: { reason: string }): void },
++    "syncInBackground",
++  );
++  try {
++    expect(await manager.search("alpha", { lexicalOnly: true })).toEqual(alphaResult);
++    expect(background).not.toHaveBeenCalledWith({ reason: "search" });
++  } finally {
++    background.mockRestore();
++  }
+   expect(manager.status().custom?.indexIdentity).toEqual({ status: "valid" });
+   expect(withDatabase(dbPath, readMeta).chunkingVersion).toBe(MEMORY_CHUNKING_VERSION);
+   await closeManager(manager);
+@@ -302,6 +318,64 @@ it("rebuilds unchanged version 6 content on the first default search", async ()
    expect(publication()).toEqual(rebuilt);
  });
  
-+it("serves a deadline-bound lookup while old chunks and embeddings are replaced", async () => {
-+  const cfg = createConfig("embeddinggemma");
-+  const dbPath = await publishIndex(cfg, "chunkingVersion", 5 - MEMORY_CHUNKING_VERSION);
-+  withDatabase(dbPath, (db) => {
-+    const meta = readMeta(db);
-+    delete meta.embeddingInputFormatVersion;
-+    meta.providerKey = hashText(JSON.stringify({ provider: meta.provider, model: meta.model }));
-+    updateMeta(db, meta);
-+  });
-+  const manager = await fixture.getFreshManager(cfg, "default");
-+  const gate = holdMemoryTestOperation(() => undefined);
-+  const batch = vi.fn(gate.run);
-+  provider.beforeEmbedBatch = batch;
-+  const debug = vi.fn();
-+  const deadline = () => ({
-+    [MEMORY_SEARCH_DEADLINE_CONTROL]: createMemorySearchDeadlineControl(),
-+  });
-+  const delivered = vi.fn();
-+  const lookup = (async () => {
-+    delivered(await manager.search("alpha", { ...deadline(), onDebug: debug }));
-+    await gate.entered;
-+    delivered(await manager.search("alpha", deadline()));
-+  })();
-+  // A synchronous join would wait for the gate. Bound the assertion and always release it.
-+  try {
-+    await Promise.all([
-+      lookup,
-+      vi.waitFor(() => expect(delivered).toHaveBeenCalledTimes(2), { timeout: 5000 }),
-+    ]);
-+    expect(batch).toHaveBeenCalledOnce();
-+    expect(debug).toHaveBeenCalledWith({ backend: "builtin", effectiveMode: "keyword-only" });
-+    expect(delivered).toHaveBeenNthCalledWith(1, alphaResult);
-+    expect(delivered).toHaveBeenNthCalledWith(2, alphaResult);
-+    expect(provider.embeddedQueryTexts).toEqual([]);
-+    expect(withDatabase(dbPath, readMeta).chunkingVersion).toBe(5);
-+  } finally {
-+    gate.release();
-+    provider.beforeEmbedBatch = null;
-+    await manager.sync({ reason: "test" });
-+  }
-+  expect(withDatabase(dbPath, readMeta)).toMatchObject({
-+    chunkingVersion: MEMORY_CHUNKING_VERSION,
-+    embeddingInputFormatVersion: 1,
-+  });
-+  expect(await manager.search("alpha", deadline())).toEqual(alphaResult);
-+  expect(provider.embeddedQueryTexts).toEqual(["task: search result | query: alpha"]);
-+});
++it.each(["deadline", "caller signal"])(
++  "serves a deadline-bound lookup while old chunks and embeddings are replaced (%s)",
++  async (bound) => {
++    const cfg = createConfig("embeddinggemma");
++    const dbPath = await publishIndex(cfg, "chunkingVersion", 5 - MEMORY_CHUNKING_VERSION);
++    withDatabase(dbPath, (db) => {
++      const meta = readMeta(db);
++      delete meta.embeddingInputFormatVersion;
++      meta.providerKey = hashText(JSON.stringify({ provider: meta.provider, model: meta.model }));
++      updateMeta(db, meta);
++    });
++    const manager = await fixture.getFreshManager(cfg, "default");
++    const gate = holdMemoryTestOperation(() => undefined);
++    const batch = vi.fn(gate.run);
++    provider.beforeEmbedBatch = batch;
++    const debug = vi.fn();
++    const deadline = () => ({
++      [MEMORY_SEARCH_DEADLINE_CONTROL]: createMemorySearchDeadlineControl(),
++    });
++    const delivered = vi.fn();
++    const lookup = (async () => {
++      const first =
++        bound === "deadline"
++          ? deadline()
++          : {
++              lexicalOnly: true,
++              signal: new AbortController().signal,
++            };
++      delivered(await manager.search("alpha", { ...first, onDebug: debug }));
++      await gate.entered;
++      delivered(await manager.search("alpha", deadline()));
++    })();
++    // A synchronous join would wait for the gate. Bound the assertion and always release it.
++    try {
++      await Promise.all([
++        lookup,
++        vi.waitFor(() => expect(delivered).toHaveBeenCalledTimes(2), { timeout: 5000 }),
++      ]);
++      expect(batch).toHaveBeenCalledOnce();
++      expect(debug).toHaveBeenCalledWith({ backend: "builtin", effectiveMode: "keyword-only" });
++      expect(delivered).toHaveBeenNthCalledWith(1, alphaResult);
++      expect(delivered).toHaveBeenNthCalledWith(2, alphaResult);
++      expect(provider.embeddedQueryTexts).toEqual([]);
++      expect(withDatabase(dbPath, readMeta).chunkingVersion).toBe(5);
++    } finally {
++      gate.release();
++      provider.beforeEmbedBatch = null;
++      await manager.sync({ reason: "test" });
++    }
++    expect(withDatabase(dbPath, readMeta)).toMatchObject({
++      chunkingVersion: MEMORY_CHUNKING_VERSION,
++      embeddingInputFormatVersion: 1,
++    });
++    expect(await manager.search("alpha", deadline())).toEqual(alphaResult);
++    expect(provider.embeddedQueryTexts).toEqual(["task: search result | query: alpha"]);
++  },
++);
 +
  it("keeps status inspection read-only during a version 6 upgrade", async () => {
    const cfg = createConfig();
    const dbPath = await publishIndex(cfg, "chunkingVersion", 6 - MEMORY_CHUNKING_VERSION);
-@@ -437,7 +490,7 @@ it("keeps an existing media index until partial indexing is explicitly enabled",
+@@ -437,7 +511,7 @@ it("keeps an existing media index until partial indexing is explicitly enabled",
    }
  });
  
@@ -284,7 +332,7 @@ index fce0a4a597bcbded572b75376b85d83f2423374a..bcb161208f2aec7c636125ad56c64e70
    const oldPath = path.join(fixture.paths.workspace, "notes", "old");
    const newPath = path.join(fixture.paths.workspace, "notes", "new");
    await fs.mkdir(oldPath, { recursive: true });
-@@ -449,7 +502,7 @@ it("rebuilds changed extra-path scope without serving stale rows", async () => {
+@@ -449,7 +523,7 @@ it("rebuilds changed extra-path scope without serving stale rows", async () => {
      multimodal: stableMultimodal,
      vectorEnabled: false,
    });
@@ -293,7 +341,7 @@ index fce0a4a597bcbded572b75376b85d83f2423374a..bcb161208f2aec7c636125ad56c64e70
    const newConfig = fixture.createConfig({
      extraPaths: [newPath],
      multimodal: stableMultimodal,
-@@ -457,7 +510,14 @@ it("rebuilds changed extra-path scope without serving stale rows", async () => {
+@@ -457,7 +531,14 @@ it("rebuilds changed extra-path scope without serving stale rows", async () => {
    });
  
    const manager = await fixture.getFreshManager(newConfig, "default");
